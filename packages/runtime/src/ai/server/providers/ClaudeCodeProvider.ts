@@ -2753,6 +2753,12 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
       } else if (this.abortController) {
         // A turn is being set up; its system/init puts the bridge on its process.
         this.setRemoteControlState('connecting', null, true);
+      } else if (!this.canSpawnRemoteControlWarmQuery()) {
+        // No turn has run on this provider (a new session, or the first since
+        // launch), so there is nothing to rebuild a process from. Keep the
+        // request: the next turn's system/init puts the bridge on its process.
+        console.log('[CLAUDE-CODE] REMOTE_CONTROL: no turn has run yet; starting with the next turn');
+        this.setRemoteControlState('disconnected', null, true);
       } else {
         await this.spawnRemoteControlWarmQuery();
       }
@@ -2811,7 +2817,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
   }
 
   private resumeRemoteControlCarry(carry: RemoteControlCarry): void {
-    console.log('[CLAUDE-CODE] REMOTE_CONTROL: resuming after the provider was replaced; reattaching on this turn');
+    console.log(`[CLAUDE-CODE] REMOTE_CONTROL: wanted before this provider's first turn; ${carry.bridgeSessionId ? 'reattaching' : 'starting'} on this turn`);
     this.rcDesired = true;
     this.rcName = carry.name;
     this.rcInfo = carry.bridgeSessionId || carry.sessionUrl
@@ -3144,6 +3150,12 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
    * per the probe), put the bridge on it, and park it. Rebuilt from the last
    * turn's spawn inputs with its own abort controller and hooks.
    */
+  /** A warm query can be rebuilt: a turn has run and its Claude conversation exists. */
+  private canSpawnRemoteControlWarmQuery(): boolean {
+    const context = this.lastSpawnContext;
+    return !!context && !!this.sessions.getSessionId(context.sessionId);
+  }
+
   private spawnRemoteControlWarmQuery(): Promise<void> {
     if (this.rcWarmSpawn) return this.rcWarmSpawn;
     const context = this.lastSpawnContext;

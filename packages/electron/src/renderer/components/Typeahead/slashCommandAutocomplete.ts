@@ -1,6 +1,7 @@
 import type { TypeaheadOption } from './GenericTypeahead';
 import type { SlashTypeaheadScope } from './typeaheadUtils';
 import { supportsWorkspaceSlashWorkflowProvider } from '../../../shared/agentWorkflowProviders';
+import { REMOTE_CONTROL_PROVIDERS } from '../../store/atoms/remoteControl';
 
 export interface SlashCommandEntry {
   name: string;
@@ -37,13 +38,45 @@ export async function fetchSlashCommandEntries(options: {
       provider: resolvedProvider,
     });
     if (workflowResult?.success && Array.isArray(workflowResult.workflows)) {
-      return workflowResult.workflows;
+      return withHostSlashCommands(resolvedProvider, workflowResult.workflows);
     }
   } catch (workflowError) {
     console.warn('[slashCommandAutocomplete] Failed to get agent workflows:', workflowError);
   }
 
-  return [];
+  return withHostSlashCommands(resolvedProvider, []);
+}
+
+/**
+ * Commands the composer handles itself instead of sending to the model
+ * (`remoteControlCommand.ts`). No provider catalog lists them, so they are
+ * added here for the sessions that intercept them. They replace a provider
+ * entry of the same name, since that one would never run.
+ */
+const REMOTE_CONTROL_SLASH_COMMANDS: SlashCommandEntry[] = [
+  {
+    name: 'rc',
+    description: 'Remote Control: continue this session from claude.ai or the Claude app. /rc off stops it.',
+    argumentHint: '[name|off]',
+    source: 'builtin',
+    kind: 'command',
+  },
+  {
+    name: 'remote-control',
+    description: 'Remote Control: continue this session from claude.ai or the Claude app. /remote-control off stops it.',
+    argumentHint: '[name|off]',
+    source: 'builtin',
+    kind: 'command',
+  },
+];
+
+export function withHostSlashCommands(provider: string | null | undefined, entries: SlashCommandEntry[]): SlashCommandEntry[] {
+  if (!provider || !REMOTE_CONTROL_PROVIDERS.has(provider)) return entries;
+  const hostNames = new Set(REMOTE_CONTROL_SLASH_COMMANDS.map(command => command.name));
+  return [
+    ...REMOTE_CONTROL_SLASH_COMMANDS,
+    ...entries.filter(entry => entry.kind === 'skill' || !hostNames.has(entry.name)),
+  ];
 }
 
 function getCommandIcon(command: SlashCommandEntry): string {

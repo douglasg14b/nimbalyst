@@ -122,11 +122,21 @@ describe('RemoteControlChip', () => {
     expect(screen.queryByTestId('remote-control-chip')).toBeNull();
   });
 
-  it('stays hidden until the session has a live provider', async () => {
-    installApi(snapshot({ active: false }));
+  // After an app restart no session has run a turn yet. The control must still
+  // be there, and turning it on says it starts with the next message.
+  it('shows on a session with no live provider, and an enable there waits for the next message', async () => {
+    const waiting = snapshot({ active: false, desired: true, state: 'disconnected', name: null });
+    installApi(snapshot({ active: false }), { 'ai:remote-control:enable': { success: true, snapshot: waiting } });
     renderChip();
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('ai:remote-control:get', { sessionId: SESSION_ID, provider: 'claude-code' }));
-    expect(screen.queryByTestId('remote-control-chip')).toBeNull();
+    const chip = await screen.findByTestId('remote-control-chip');
+    expect(chipState()).toBe('off');
+
+    fireEvent.click(chip);
+    await act(async () => { fireEvent.click(screen.getByTestId('remote-control-enable')); });
+
+    await waitFor(() => expect(chip.textContent).toBe('Remote waiting'));
+    expect(screen.getByTestId('remote-control-state').textContent).toMatch(/next message/);
+    expect(screen.getByTestId('remote-control-disable')).toBeTruthy();
   });
 
   it('turns on from the popover and shows the link and QR code', async () => {

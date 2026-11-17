@@ -48,6 +48,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 
 import os from 'os';
 import { ClaudeCodeProvider } from '../ClaudeCodeProvider';
+import { remoteControlCarryOver } from '../claudeCode/remoteControl';
 import type { StreamChunk } from '../../types';
 
 const SESSION = 'nimbalyst-session-1';
@@ -386,6 +387,26 @@ describe('ClaudeCodeProvider with Remote Control on', () => {
     expect(options.resume).toBe('sdk-session-1');
   });
 
+  // A new session's provider exists before its first turn, but there is no
+  // spawn context to rebuild a process from yet. The request is kept, not
+  // refused, and that first turn puts the bridge on its own process.
+  it('keeps an enable made before the first turn and starts the bridge on that turn', async () => {
+    const provider = await makeProvider();
+    const [live] = installQueries([liveQuery()]);
+
+    const status = await provider.enableRemoteControl('laptop');
+
+    expect(queryMock).not.toHaveBeenCalled();
+    expect(status).toEqual({ desired: true, state: 'disconnected', sessionUrl: null, name: 'laptop', error: null });
+
+    live.send(...answer('msg_1', 'hello'));
+    await runTurn(provider, 'hi');
+
+    expect(live.enableRemoteControl).toHaveBeenCalledWith(true, 'laptop', undefined);
+    expect(provider.getRemoteControlStatus()).toMatchObject({ desired: true, state: 'ready', sessionUrl: 'https://claude.ai/code/session_test' });
+    await provider.disableRemoteControl();
+  });
+
   /** A plain first turn, then enable at idle with a warm query whose init only settles on release. */
   async function enableAtIdleWithSlowWarmQuery() {
     const provider = await makeProvider();
@@ -692,6 +713,22 @@ describe('ClaudeCodeProvider with Remote Control on', () => {
     expect(replacement.enableRemoteControl).toHaveBeenCalledWith(true, 'laptop', { reattachSessionId: 'cse_test' });
     expect(successor.getRemoteControlStatus()).toMatchObject({ desired: true, state: 'ready' });
     await successor.disableRemoteControl();
+  });
+
+  // The host keeps an enable for a session with no provider (after an app
+  // restart) as a carry with no bridge: the first turn starts a fresh bridge.
+  it('starts a fresh bridge on the first turn from a carry with no bridge session', async () => {
+    remoteControlCarryOver.stash(SESSION, { name: 'phone' });
+    const provider = await makeProvider();
+    const [live] = installQueries([liveQuery()]);
+    live.send(...answer('msg_1', 'hello'));
+
+    await runTurn(provider, 'hi');
+
+    expect(live.enableRemoteControl).toHaveBeenCalledWith(true, 'phone', undefined);
+    expect(provider.getRemoteControlStatus()).toMatchObject({ desired: true, state: 'ready', name: 'phone' });
+    expect(remoteControlCarryOver.peek(SESSION)).toBeUndefined();
+    await provider.disableRemoteControl();
   });
 });
 

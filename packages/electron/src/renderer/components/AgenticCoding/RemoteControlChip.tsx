@@ -161,11 +161,13 @@ export function RemoteControlChip({ sessionId, provider }: RemoteControlChipProp
   // Hidden, not disabled, where it can never work (Codex, the claude-code-cli
   // terminal mode): a dead control would read as a broken feature.
   if (!supported) return null;
-  // Nothing known yet, or a session with no live provider that does not want
-  // Remote Control: there is no process to bridge until it runs a turn.
-  if (!status || (!status.active && !status.desired)) return null;
+  // Shown on every Claude Agent session, including one that has not run a turn
+  // since launch: turning it on there is kept for its next message.
+  if (!status) return null;
 
   const state: RemoteControlState = status.desired ? status.state : status.state === 'error' ? 'error' : 'off';
+  // Wanted, but no process has had a bridge yet: it starts with the next message.
+  const waiting = status.desired && state === 'disconnected' && !status.sessionUrl;
   const chipTone = commandError ? 'error' : tone(state, status.desired);
   const error = commandError ?? status.error;
 
@@ -180,7 +182,7 @@ export function RemoteControlChip({ sessionId, provider }: RemoteControlChipProp
         data-state={state}
       >
         <span className={`remote-control-chip-dot w-1.5 h-1.5 rounded-full ${DOT_CLASS[chipTone]}`} />
-        {chipLabel(state, busy)}
+        {waiting && !busy ? 'Remote waiting' : chipLabel(state, busy)}
       </button>
 
       {open && (
@@ -195,7 +197,7 @@ export function RemoteControlChip({ sessionId, provider }: RemoteControlChipProp
             <div className="remote-control-popover-head flex items-baseline justify-between gap-2">
               <span className="remote-control-popover-title text-xs font-semibold text-[var(--nim-text)]">Remote Control</span>
               <span className="remote-control-popover-state text-[0.6875rem] text-[var(--nim-text-muted)]" data-testid="remote-control-state">
-                {STATE_LABEL[state]}
+                {waiting ? 'Waiting: starts with this session\'s next message' : STATE_LABEL[state]}
               </span>
             </div>
 
@@ -239,7 +241,9 @@ export function RemoteControlChip({ sessionId, provider }: RemoteControlChipProp
               </>
             ) : (
               <div className="remote-control-popover-hint text-[0.6875rem] leading-snug text-[var(--nim-text-faint)]">
-                Turn it on to get a link and QR code for claude.ai/code or the Claude app. You can also type /rc in the composer.
+                {waiting
+                  ? 'Send a message in this session to start it. The link and QR code appear here once it is up.'
+                  : 'Turn it on to get a link and QR code for claude.ai/code or the Claude app. You can also type /rc in the composer.'}
               </div>
             )}
 

@@ -1,6 +1,33 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { buildSlashCommandOptions, supportsWorkspaceSlashCommands, type SlashCommandEntry } from '../slashCommandAutocomplete';
+import {
+  buildSlashCommandOptions,
+  supportsWorkspaceSlashCommands,
+  withHostSlashCommands,
+  type SlashCommandEntry,
+} from '../slashCommandAutocomplete';
+
+describe('withHostSlashCommands', () => {
+  // /rc and /remote-control are handled by the composer, not the model, so no
+  // provider catalog lists them; without this they never appear in the menu.
+  it('lists the Remote Control commands in Claude Agent sessions, replacing a provider entry of the same name', () => {
+    const fromProvider: SlashCommandEntry[] = [
+      { name: 'compact', source: 'builtin' },
+      { name: 'remote-control', source: 'builtin', description: 'CLI copy' },
+    ];
+
+    const entries = withHostSlashCommands('claude-code', fromProvider);
+
+    expect(entries.map(entry => entry.name)).toEqual(['rc', 'remote-control', 'compact']);
+    expect(entries.find(entry => entry.name === 'remote-control')?.description).not.toBe('CLI copy');
+    expect(buildSlashCommandOptions(entries, 'rc', 'commands')[0]?.id).toBe('rc');
+  });
+
+  it.each(['openai-codex', 'claude-code-cli', 'opencode'])('adds nothing for %s', (provider) => {
+    const fromProvider: SlashCommandEntry[] = [{ name: 'review', source: 'builtin' }];
+    expect(withHostSlashCommands(provider, fromProvider)).toBe(fromProvider);
+  });
+});
 
 describe('buildSlashCommandOptions', () => {
   it('ranks exact and prefix matches first, with alphabetical ties within each match tier', () => {

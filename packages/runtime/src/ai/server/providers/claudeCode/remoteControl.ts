@@ -397,10 +397,12 @@ export interface RemoteControlCarry {
 }
 
 /**
- * Remote Control state that outlives a provider instance. Changing a session's
- * model destroys its provider (SessionHandlers `session:update`); the session
- * id keys what the next provider needs to reattach on its first turn. Empty
- * unless a session with Remote Control on had its model changed.
+ * Remote Control wanted by a session that has no provider instance. Two ways
+ * in: changing a session's model destroys its provider (SessionHandlers
+ * `session:update`), and turning it on for a session that has not run a turn
+ * since launch (the host never creates a provider for that). The session id
+ * keys what the next provider needs on its first turn: with a bridge session it
+ * reattaches to the same link, without one it starts a fresh bridge.
  */
 class RemoteControlCarryOverRegistry {
   private readonly carries = new Map<string, RemoteControlCarry>();

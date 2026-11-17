@@ -4,7 +4,8 @@
  *
  * The distinctions these defend: "this provider cannot bridge at all" (hide the
  * control), "this session has no live provider yet" (nothing to bridge), and
- * the provider's own honest state. Commands never create a provider, and the
+ * the provider's own honest state. Commands never create a provider (an enable
+ * with none is kept for the session's next turn), and the
  * `/rc` outcome lands in the transcript as a host notice, not a model prompt.
  */
 
@@ -125,16 +126,30 @@ describe('runRemoteControlCommand', () => {
     expect(result.error).toBe('not logged in to claude.ai');
   });
 
-  it('refuses to enable without a live provider, and never creates one', async () => {
+  // After an app restart no session has a provider until it runs a turn. The
+  // request is kept for that turn instead of refused, so the chip and /rc work
+  // on any Claude Agent session.
+  it('keeps an enable without a live provider for the next turn, and never creates one', async () => {
+    remoteControlCarryOver.clear('s1');
     getProvider.mockReturnValue(undefined);
-    const result = await runRemoteControlCommand('enable', 's1', 'claude-code');
-    expect(result.success).toBe(false);
-    expect(result.error).toMatch(/Send a message/);
+
+    const result = await runRemoteControlCommand('enable', 's1', 'claude-code', 'laptop');
+
+    expect(result.success).toBe(true);
+    expect(result.snapshot).toMatchObject({ active: false, desired: true, state: 'disconnected', sessionUrl: null, name: 'laptop' });
+    expect(remoteControlCarryOver.peek('s1')).toEqual({ name: 'laptop' });
+    expect(remoteControlNoticeText('enable', result)).toMatch(/next message/);
+    remoteControlCarryOver.clear('s1');
   });
 
-  it('treats disabling with nothing to stop as success', async () => {
+  it('treats disabling with nothing to stop as success, and drops a kept enable', async () => {
     getProvider.mockReturnValue(undefined);
-    await expect(runRemoteControlCommand('disable', 's1', 'claude-code')).resolves.toMatchObject({ success: true });
+    await runRemoteControlCommand('enable', 's1', 'claude-code');
+    await expect(runRemoteControlCommand('disable', 's1', 'claude-code')).resolves.toMatchObject({
+      success: true,
+      snapshot: { desired: false, state: 'off' },
+    });
+    expect(remoteControlCarryOver.peek('s1')).toBeUndefined();
   });
 
   it('refuses on a provider that cannot bridge', async () => {

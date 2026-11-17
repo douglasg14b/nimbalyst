@@ -11,7 +11,8 @@
  * `getRemoteControlSnapshot`, so a pushed snapshot and a pulled one agree.
  *
  * Never creates a provider. A session that has not run a turn since the app
- * started has no process to put a bridge on, which reads as `active: false`.
+ * started has no process to put a bridge on, which reads as `active: false`;
+ * turning Remote Control on there is kept for the session's next turn.
  */
 
 import { ProviderFactory } from '@nimbalyst/runtime/ai/server';
@@ -217,6 +218,9 @@ export function remoteControlNoticeText(action: 'enable' | 'disable', result: Re
   if (snapshot.sessionUrl && (snapshot.state === 'ready' || snapshot.state === 'connected')) {
     return `Remote Control is on. Open ${snapshot.sessionUrl} or scan the QR code in the Remote chip to continue this session from your phone or browser.`;
   }
+  if (snapshot.state === 'disconnected' && !snapshot.sessionUrl) {
+    return 'Remote Control will start with this session\'s next message. The Remote chip then shows the link and QR code.';
+  }
   return 'Remote Control is starting. It connects when this session\'s turn starts; the Remote chip shows the link and QR code.';
 }
 
@@ -236,8 +240,6 @@ function requireArgs(channel: string, payload: CommandPayload | undefined) {
   return { sessionId: payload.sessionId, provider: payload.provider };
 }
 
-const NOT_STARTED = 'Remote Control starts once this session has run a turn. Send a message, then try again.';
-
 /** Run enable or disable and describe the outcome. Exported for tests. */
 export async function runRemoteControlCommand(
   action: 'enable' | 'disable',
@@ -255,7 +257,11 @@ export async function runRemoteControlCommand(
       forgetRemoteControlForSession(sessionId);
       return { success: true, snapshot: getRemoteControlSnapshot(sessionId, provider) };
     }
-    return { success: false, error: NOT_STARTED, snapshot: getRemoteControlSnapshot(sessionId, provider) };
+    // No provider until the session runs a turn (always the case after an app
+    // restart). Keep the request; that turn's provider starts the bridge.
+    const kept = remoteControlCarryOver.peek(sessionId);
+    remoteControlCarryOver.stash(sessionId, { ...kept, name: name === undefined ? kept?.name : name.trim() || undefined });
+    return { success: true, snapshot: getRemoteControlSnapshot(sessionId, provider) };
   }
   try {
     if (action === 'enable') await instance.enableRemoteControl(name);

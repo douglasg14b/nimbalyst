@@ -66,6 +66,7 @@ vi.mock('@nimbalyst/runtime/ai/server/SessionStateManager', () => ({
 }));
 vi.mock('../../database/initialize', () => ({ getDatabase: vi.fn() }));
 vi.mock('../electronUpdaterPatch', () => ({ installAtomFeedFilter: vi.fn() }));
+vi.mock('../../extensions/backendTerminals', () => ({ stopAllBackendTerminals: vi.fn(async () => {}) }));
 vi.mock('../windowsSignatureVerifier', () => ({ createWindowsSignatureVerifier: vi.fn() }));
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();

@@ -26,7 +26,7 @@ const FORK_TESTS = [
   'packages/electron/src/main/services/__tests__/autoUpdater.forkBuild.test.ts',
   'packages/electron/src/main/services/__tests__/forkUpdateStatus.test.ts',
   'packages/electron/src/main/services/__tests__/autoUpdater.channelPolicy.test.ts',
-  // fork/worktree-auto-commit
+  // Upstream #1968: auto-commit into another worktree (replaced fork/worktree-auto-commit)
   'packages/electron/src/main/mcp/__tests__/gitCommitProposalTarget.test.ts',
   // fork/remote-control
   'packages/runtime/src/ai/server/providers/__tests__/ClaudeCodeProvider.remoteControl.test.ts',

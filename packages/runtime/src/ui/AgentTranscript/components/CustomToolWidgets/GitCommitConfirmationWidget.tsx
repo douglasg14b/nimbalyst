@@ -991,9 +991,7 @@ export const GitCommitConfirmationWidget: React.FC<CustomToolWidgetProps> = ({
   // preference predicate covers only the moment before the host row lands.
   const hostAutoApproved: boolean | undefined =
     typeof args.autoApproved === 'boolean' ? args.autoApproved : undefined;
-  // Same rule as the host: a sibling worktree needs the second setting too.
-  const autoApproved = hostAutoApproved
-    ?? (!!host?.autoCommitEnabled && (!targetWorktree || !!host?.autoCommitOtherWorktreesEnabled));
+  const autoApproved = hostAutoApproved ?? (!!host?.autoCommitEnabled && !targetWorktree);
   if (autoApproved && !isCommitting) {
     return (
       <div data-testid="git-commit-widget" data-state="committing"

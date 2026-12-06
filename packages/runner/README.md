@@ -2,6 +2,8 @@
 
 Run Claude Code sessions in dev containers on runners (other machines), driven from the Nimbalyst desktop as if they were local.
 
+Setting it all up from scratch (GitHub, signing key, tokens, Coolify, Caddy, OpenObserve, the runner VM, the app): [SETUP.md](SETUP.md).
+
 ```
 desktop (Nimbalyst, SDK query)  --wss-->  control server  <--wss--  runner daemon  --docker-->  dev container (claude CLI)
 ```

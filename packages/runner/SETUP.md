@@ -1,0 +1,139 @@
+# Setting up runner sessions from scratch
+
+The complete, ordered setup for runner sessions on the `douglasg14b/nimbalyst` fork: GitHub, the release signing key, tokens, the control server on Coolify behind Caddy, log shipping to OpenObserve, the runner VM, and the Nimbalyst desktop app. Follow it top to bottom when rebuilding anything; each step says where its value comes from and where it goes.
+
+How the pieces fit:
+
+| Piece | Where it runs | Talks to |
+| --- | --- | --- |
+| Control server | Coolify (Docker Compose), behind Caddy at `nimbalyst-runners.moochermedia.co` | Accepts WebSockets from runners and desktops |
+| Runner daemon | The runner VM (Ubuntu Server 26.04 on Proxmox), systemd service `nimbalyst-runner` | Dials out to the control server; ships logs to OpenObserve |
+| Updater | The runner VM, systemd timer `nimbalyst-runner-update` | GitHub Releases only |
+| Nimbalyst desktop | Your machine | Dials out to the control server |
+
+Details live in [deploy/coolify/README.md](deploy/coolify/README.md) (control server), [installer/README.md](installer/README.md) (runner VM, releases, auto-update, security model) and [README.md](README.md) (protocol and behavior).
+
+## 1. GitHub repository
+
+All in the fork's settings on github.com (`douglasg14b/nimbalyst`).
+
+1. **Default branch: `fork/main`.** Settings > General > Default branch. `main` is a mirror of upstream that `scripts/fork/sync-upstream.mjs` fast-forwards, so nothing of ours lives there. `workflow_dispatch` workflows can only be started when their file is on the default branch. CLI: `gh repo edit douglasg14b/nimbalyst --default-branch fork/main`.
+2. **Actions enabled.** Open the Actions tab and confirm enabling workflows if GitHub asks.
+3. **Actions policy.** Settings > Actions > General > Actions permissions:
+   - Choose "Allow douglasg14b, and select non-douglasg14b, actions and reusable workflows".
+   - Leave "Allow actions created by GitHub" and "Allow actions by Marketplace verified creators" unticked.
+   - In "Allow specified actions and reusable workflows", enter exactly:
+
+     ```
+     actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+     ```
+
+     These are the only external actions `.github/workflows/runner-release.yml` uses, at the commits it pins (`actions/checkout` v7.0.1, `actions/setup-node` v7.2.0). Pinning the SHA in the allowlist allows only those commits.
+   - Optional: tick "Require actions to be pinned to a full-length commit SHA".
+   - With "Allow only local actions" the release run fails at startup (`startup_failure`, no jobs).
+   - **When you bump an action in the workflow, update this list to the new SHA in the same change**, or the next release fails at startup.
+4. **Upstream workflows (optional).** The fork carries upstream's workflows (`ci.yml`, `electron-build.yml`, `android-build.yml`, `ios-transcript-tests.yml`, `publish-cli.yml`, `publish-extension-sdk.yml`). The policy above already blocks the actions they use. To stop them from even starting: `gh workflow disable "<name>" --repo douglasg14b/nimbalyst` for each, or the "..." menu on each workflow in the Actions tab.
+5. **Release environment.** Settings > Environments > New environment, named exactly `runner-release`:
+   - Tick "Required reviewers" and add yourself. Every release run then waits for your approval before it can read the signing key.
+   - Optional: "Deployment branches and tags" > selected branches > `fork/main`.
+
+## 2. Release signing key
+
+Runners install and update only from releases signed with this key. The private half lives only in the `runner-release` environment (and your password manager); the public half is committed and pinned on every runner at install.
+
+1. **Generate it, with no passphrase** (the workflow cannot type one; the environment's required reviewer protects it instead).
+   - Windows (PowerShell; the OpenSSH client is built in): `ssh-keygen -t ed25519 -C runner-release -f $HOME\.ssh\nimbalyst-runner-release`, press Enter twice at the passphrase prompt. If `.ssh` does not exist, `mkdir $HOME\.ssh` first.
+   - Linux or macOS: `ssh-keygen -t ed25519 -C runner-release -f ~/.ssh/nimbalyst-runner-release`.
+2. **Commit the public half** into [installer/release-signers](installer/release-signers) as one line (the workflow refuses to sign while the file holds a placeholder):
+
+   ```
+   runner-release namespaces="nimbalyst-runner-release" <contents of nimbalyst-runner-release.pub>
+   ```
+
+   Commit it on a branch, merge into `fork/main`, push.
+3. **Store the private half as the environment secret** `RUNNER_SIGNING_KEY` (create the environment first; the command fails without it). The file must arrive byte for byte:
+   - Windows PowerShell (its own `<` does not exist, and piping through `Get-Content` can change line endings): `cmd /c "gh secret set RUNNER_SIGNING_KEY --env runner-release --repo douglasg14b/nimbalyst < %USERPROFILE%\.ssh\nimbalyst-runner-release"`
+   - Git Bash, Linux or macOS: `gh secret set RUNNER_SIGNING_KEY --env runner-release --repo douglasg14b/nimbalyst < ~/.ssh/nimbalyst-runner-release`
+   - Check: `gh secret list --env runner-release --repo douglasg14b/nimbalyst` lists it.
+4. **Back up the private key** in your password manager, then delete the local copy if you like.
+5. **Rotating or losing the key:** generate a new pair, repeat steps 2 and 3, mint a release, then re-run the install one-liner (section 7) on every runner. Updates never replace the pinned key, so runners keep refusing releases from the new key until reinstalled.
+
+## 3. Minting a release
+
+```
+gh workflow run runner-release.yml -f version=0.1.0 --repo douglasg14b/nimbalyst
+```
+
+- Approve it: the run's page on GitHub shows "Review deployments" for `runner-release`; or `gh run list --workflow runner-release.yml --repo douglasg14b/nimbalyst` for the run id, then approve on its page.
+- Each release needs a strictly higher `X.Y.Z` than every existing `runner-v*`.
+- It publishes `runner-v<version>` and refreshes the rolling prerelease `runner-latest`, which the installer and every runner's updater read. Both are marked not-latest. Fork desktop builds use the inert updater (see [FORK.md](../../FORK.md)), so these releases never reach the desktop app.
+- Merging upstream into the fork changes nothing on runners until you mint a release.
+- Pinned versions (Node, Kata, Claude Code) are in [versions.env](versions.env); see installer/README.md, "Releases and auto-update", for bumping them.
+
+## 4. Tokens
+
+Two kinds of shared secret, both generated by you. Nothing can read them back later, so keep each in your password manager.
+
+- **Runner token**, one per runner. Goes in Coolify (`CONTROL_RUNNER_TOKENS`) and on that runner (the installer's `--token-file`).
+- **Client token**, one or more for desktops. Goes in Coolify (`CONTROL_CLIENT_TOKENS`) and in Nimbalyst, Settings > Runners.
+
+Generate with `openssl rand -hex 32`, or a password manager generator of 32+ characters. Any characters work except: `,` (separates tokens), `$` (Docker Compose interpolation in Coolify mangles it), quotes, `\` and `#` (systemd's environment file parsing), and leading or trailing spaces (trimmed). Letters, digits and `-_.~@!%+*^:` are safe.
+
+To replace a token, change it on both sides: Coolify plus the runner (re-run the installer with `--token-file`) or plus the app.
+
+## 5. Control server (Coolify behind Caddy)
+
+Full reference: [deploy/coolify/README.md](deploy/coolify/README.md).
+
+1. **Coolify resource:** Docker Compose, repository `douglasg14b/nimbalyst`, branch `fork/main`, base directory `/packages/runner`, compose file `/deploy/coolify/docker-compose.yaml`. Give the service no Coolify domain; Caddy fronts it.
+2. **Variables in Coolify:**
+   - `CONTROL_CLIENT_TOKENS`: the client tokens, comma-separated.
+   - `CONTROL_RUNNER_TOKENS`: `runnerId=token` pairs, comma-separated, e.g. `proxmox-1=<token>`. The runner id is what sessions and agents use to pick the runner.
+   - Optional: `CONTROL_HOST_PORT` (default 8787), `LOG_LEVEL` (default info), and the lifecycle knobs listed in the compose file.
+   - Coolify's deploy logs print the whole environment in plain text; do not paste them anywhere.
+3. **Deploy**, then on the Coolify host: `curl -k https://127.0.0.1:8787/healthz` prints `ok`. The port serves TLS with a self-signed certificate the container makes at each start.
+4. **Firewall on the Coolify host:** allow port 8787 only from the Caddy machine.
+5. **Caddy** (`/etc/caddy/Caddyfile` on the Caddy machine; see the homelab's `servers/caddyproxy.md`): add the block from [deploy/caddy/Caddyfile](deploy/caddy/Caddyfile), with `COOLIFY_HOST` replaced by the Coolify host's address and the runner VM's subnet in `remote_ip` if it is not `192.168.2.0/24` or `192.168.30.0/24`. Then `sudo systemctl restart caddy` and check `https://nimbalyst-runners.moochermedia.co/healthz` prints `ok`.
+6. **State** is one SQLite file in the `control-state` volume: runners, sessions, prebuilt environments and the event log. Back up that volume. Each session's conversation and branch stay on the desktop regardless, but without this file the control server no longer knows what is on each runner.
+7. **Logs** are one JSON object per line on stdout (`time`, `level`, `service`, `msg`, fields), collected by Coolify's log drain into OpenObserve.
+
+## 6. OpenObserve (runner logs)
+
+The control server's logs arrive through Coolify's log drain; nothing to set up for them here. The runner daemon ships its own logs over OTLP/HTTP:
+
+1. **Organization:** the OpenObserve organization the logs go to (`default` unless you made another).
+2. **Authorization value:** in OpenObserve, Data Sources > Custom > Logs > OTEL Collector shows `Authorization: Basic ...`. Prefer a dedicated ingestion-only user to your admin login. Save just the value (`Basic ...`), one line, in a file on the runner VM, e.g. `otlp.auth`.
+3. **Stream:** `nimbalyst_runner` by default.
+4. These go to the installer in section 7. Caddy's block for `logs.moochermedia.co` must admit the runner VM.
+
+## 7. Runner VM
+
+Requirements (Ubuntu Server 26.04, nested virtualization, outbound HTTPS) and everything the installer does: [installer/README.md](installer/README.md).
+
+1. **Token file:** only the runner token on one line (a trailing newline is fine). Create it without the token landing in shell history, e.g. `nano runner.token` and paste, then `chmod 600 runner.token`.
+2. **Install** (log flags optional):
+
+   ```
+   curl -fsSL https://github.com/douglasg14b/nimbalyst/releases/download/runner-latest/install.sh \
+     | sudo bash -s -- \
+       --control-url wss://nimbalyst-runners.moochermedia.co/v1/connect \
+       --token-file ./runner.token \
+       --name proxmox-1 \
+       --log-otlp-url https://logs.moochermedia.co/api/<organization>/v1/logs \
+       --log-otlp-auth-file ./otlp.auth
+   ```
+
+   `install.sh` verifies the release signature and the bundle's sha256 before running anything, and pins the release key on the runner.
+3. **Delete** `runner.token` and `otlp.auth` afterwards. The installer copied them into root-only files under `/etc/nimbalyst-runner/`, and upgrades keep them.
+4. **Verify:** `journalctl -u nimbalyst-runner -f` shows `connected to control server as proxmox-1`; then the checks under "Verify after installing" in installer/README.md (Kata isolation first).
+5. **Updates** are automatic: every 15 minutes the runner checks `runner-latest` and applies a newer signed release only while idle, rolling back if the new daemon does not reconnect. `journalctl -u nimbalyst-runner-update` shows what it did.
+
+## 8. Nimbalyst desktop
+
+Settings > Runners: control server URL `wss://nimbalyst-runners.moochermedia.co/v1/connect` and a client token. The runner then appears in the composer's runner picker and in `list_runners` for agents.
+
+## What to keep in a password manager
+
+- The release signing private key (section 2).
+- Every runner token and client token (section 4).
+- The OpenObserve ingestion credentials (section 6).

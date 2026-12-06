@@ -1,0 +1,158 @@
+/**
+ * Settings > Runners: the control server URL (app settings store) and two
+ * secrets kept like extension secrets (safeStorage-encrypted files under
+ * `<userData>/runner-secrets/`):
+ * - the client token the desktop presents to the control server;
+ * - the Claude token passed to runner CLIs as CLAUDE_CODE_OAUTH_TOKEN.
+ *
+ * Secrets never go back to the renderer; it only learns whether each is saved.
+ *
+ * Either token may instead come from a file the user already keeps (e.g. the
+ * output of `claude setup-token` saved to disk): only the path is stored, and
+ * the file is read each time the token is needed. Each token has exactly one
+ * source at a time: saving a file path deletes a stored token, and storing a
+ * token clears the file path.
+ */
+
+export const RUNNER_CONTROL_URL_SETTING = 'runnerControlUrl';
+export const RUNNER_CLIENT_TOKEN_SECRET = 'runner-client-token';
+export const RUNNER_CLAUDE_TOKEN_SECRET = 'runner-claude-token';
+export const RUNNER_CLIENT_TOKEN_FILE_SETTING = 'runnerClientTokenFile';
+export const RUNNER_CLAUDE_TOKEN_FILE_SETTING = 'runnerClaudeTokenFile';
+
+export interface RunnerSettings {
+  controlUrl: string;
+  clientToken: string | null;
+  claudeToken: string | null;
+}
+
+/** Where a token comes from: a file read on use, a token stored (encrypted) by the app, or nowhere. */
+export type RunnerTokenSource = 'file' | 'stored' | null;
+
+/** What the renderer may see: never a token, only paths and whether each token resolves. */
+export interface RunnerSettingsView {
+  controlUrl: string;
+  hasClientToken: boolean;
+  hasClaudeToken: boolean;
+  clientTokenSource: RunnerTokenSource;
+  claudeTokenSource: RunnerTokenSource;
+  clientTokenFile: string;
+  claudeTokenFile: string;
+  /** Set when a token file is configured but cannot be read or is empty. */
+  clientTokenFileError?: string;
+  claudeTokenFileError?: string;
+}
+
+/** `null` clears a secret; `undefined` leaves it alone. An empty file path clears it. */
+export interface RunnerSettingsUpdate {
+  controlUrl?: string;
+  clientToken?: string | null;
+  claudeToken?: string | null;
+  clientTokenFile?: string;
+  claudeTokenFile?: string;
+}
+
+export interface RunnerSettingsBackend {
+  getSetting(key: string): unknown;
+  setSetting(key: string, value: unknown): void;
+  readSecret(key: string): string | null;
+  writeSecret(key: string, value: string): void;
+  deleteSecret(key: string): void;
+  /** Reads a UTF-8 file; throws when it cannot. */
+  readFile(filePath: string): string;
+  homeDir(): string;
+}
+
+type TokenSource = { token: string | null; source: RunnerTokenSource; file: string; fileError?: string };
+
+export class RunnerSettingsStore {
+  private listeners = new Set<() => void>();
+
+  constructor(private readonly backend: RunnerSettingsBackend) {}
+
+  /** `~`, `$HOME` and `%USERPROFILE%` at the start of a path mean the home directory. */
+  private expandPath(filePath: string): string {
+    const match = /^(~|\$HOME|%USERPROFILE%)(?=$|[\\/])/i.exec(filePath);
+    return match ? this.backend.homeDir() + filePath.slice(match[0].length) : filePath;
+  }
+
+  private resolve(secretKey: string, fileSetting: string): TokenSource {
+    const secret = this.backend.readSecret(secretKey)?.trim() || null;
+    const fileValue = this.backend.getSetting(fileSetting);
+    const file = typeof fileValue === 'string' ? fileValue.trim() : '';
+    if (secret) return { token: secret, source: 'stored', file: '' };
+    if (!file) return { token: null, source: null, file };
+    try {
+      const token = this.backend.readFile(this.expandPath(file)).trim();
+      return token ? { token, source: 'file', file } : { token: null, source: 'file', file, fileError: `${file} is empty` };
+    } catch (error) {
+      return { token: null, source: 'file', file, fileError: `Cannot read ${file}: ${(error as Error)?.message ?? error}` };
+    }
+  }
+
+  get(): RunnerSettings {
+    const url = this.backend.getSetting(RUNNER_CONTROL_URL_SETTING);
+    return {
+      controlUrl: typeof url === 'string' ? url.trim() : '',
+      clientToken: this.resolve(RUNNER_CLIENT_TOKEN_SECRET, RUNNER_CLIENT_TOKEN_FILE_SETTING).token,
+      claudeToken: this.resolve(RUNNER_CLAUDE_TOKEN_SECRET, RUNNER_CLAUDE_TOKEN_FILE_SETTING).token,
+    };
+  }
+
+  view(): RunnerSettingsView {
+    const url = this.backend.getSetting(RUNNER_CONTROL_URL_SETTING);
+    const client = this.resolve(RUNNER_CLIENT_TOKEN_SECRET, RUNNER_CLIENT_TOKEN_FILE_SETTING);
+    const claude = this.resolve(RUNNER_CLAUDE_TOKEN_SECRET, RUNNER_CLAUDE_TOKEN_FILE_SETTING);
+    return {
+      controlUrl: typeof url === 'string' ? url.trim() : '',
+      hasClientToken: !!client.token,
+      hasClaudeToken: !!claude.token,
+      clientTokenSource: client.source,
+      claudeTokenSource: claude.source,
+      clientTokenFile: client.file,
+      claudeTokenFile: claude.file,
+      ...(client.fileError && { clientTokenFileError: client.fileError }),
+      ...(claude.fileError && { claudeTokenFileError: claude.fileError }),
+    };
+  }
+
+  /** True when the desktop can reach a control server at all. */
+  isConfigured(): boolean {
+    const settings = this.get();
+    return !!settings.controlUrl && !!settings.clientToken;
+  }
+
+  update(update: RunnerSettingsUpdate): RunnerSettingsView {
+    if (update.controlUrl !== undefined) {
+      const url = update.controlUrl.trim();
+      if (url && !/^wss?:\/\//i.test(url)) throw new Error('The control server URL must start with ws:// or wss://');
+      this.backend.setSetting(RUNNER_CONTROL_URL_SETTING, url);
+    }
+    // One source per token: a stored token clears the file path and vice versa.
+    const applyToken = (secretKey: string, fileSetting: string, token: string | null | undefined, file: string | undefined) => {
+      if (token !== undefined) {
+        const trimmed = token?.trim() ?? '';
+        if (trimmed) {
+          this.backend.writeSecret(secretKey, trimmed);
+          this.backend.setSetting(fileSetting, '');
+        } else {
+          this.backend.deleteSecret(secretKey);
+        }
+      }
+      if (file !== undefined) {
+        const trimmed = file.trim();
+        this.backend.setSetting(fileSetting, trimmed);
+        if (trimmed) this.backend.deleteSecret(secretKey);
+      }
+    };
+    applyToken(RUNNER_CLIENT_TOKEN_SECRET, RUNNER_CLIENT_TOKEN_FILE_SETTING, update.clientToken, update.clientTokenFile);
+    applyToken(RUNNER_CLAUDE_TOKEN_SECRET, RUNNER_CLAUDE_TOKEN_FILE_SETTING, update.claudeToken, update.claudeTokenFile);
+    for (const listener of this.listeners) listener();
+    return this.view();
+  }
+
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+}

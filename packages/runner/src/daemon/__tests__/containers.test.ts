@@ -1,0 +1,500 @@
+// @vitest-environment node
+import { copyFile, mkdtemp, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
+import { existsSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { posix, join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { CommandResult, CommandRunner } from '../command.ts';
+import {
+  BUILTIN_DEFAULT_IMAGE,
+  ContainerManager,
+  DEFAULT_DEV_DOCKERFILE,
+  buildSetupArg,
+  sessionHostRunArgs,
+  setupFromParams,
+} from '../containers.ts';
+import { DiskStore, ext4NeedsRecovery, parseFilefragExclusive, parseLoopInodes } from '../diskStore.ts';
+import { buildSessions } from '../inventory.ts';
+import { SetupError, validateSpec } from '../../../docker/nim-session-setup.mjs';
+
+const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
+const fail = (stderr = 'no', code = 1): CommandResult => ({ code, stdout: '', stderr });
+const SHA = 'a'.repeat(40);
+
+/** filefrag -v -b1 output: one exclusive extent of `own` bytes and one shared extent of `shared` bytes. */
+function filefrag(file: string, own: number, shared = 0): string {
+  const lines = [
+    'Filesystem type is: 58465342',
+    `File size of ${file} is 68719476736 (68719476736 blocks of 1 bytes)`,
+    ' ext:     logical_offset:        physical_offset: length:   expected: flags:',
+    `   0:        0..  ${own - 1}:  1048576..  ${1048576 + own - 1}:  ${own}:             unwritten`,
+  ];
+  let n = 1;
+  if (shared) {
+    lines.push(`   1: ${own}..  ${own + shared - 1}: 9000000..  ${9000000 + shared - 1}:  ${shared}:    ${1048576 + own}: last,shared,eof`);
+    n++;
+  }
+  lines.push(`${file}: ${n} extents found`);
+  return lines.join('\n');
+}
+
+const dirs: string[] = [];
+afterEach(async () => {
+  for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
+});
+
+interface HarnessOptions {
+  hosts?: Record<string, { state: 'running' | 'exited'; layout?: string }>;
+  volumes?: string[];
+  stuckVolumes?: string[];
+  reflink?: boolean;
+  setup?: (spec: Record<string, unknown>) => CommandResult;
+  devContainers?: string;
+  losetup?: (dir: string) => CommandResult;
+  dumpe2fs?: CommandResult;
+  defaultImage?: string;
+}
+
+async function harness(opts: HarnessOptions = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'nim-store-'));
+  dirs.push(dir);
+  const hosts = new Map(Object.entries(opts.hosts ?? {}).map(([sid, h]) => [sid, { id: h.layout === undefined ? `host-${sid}` : `legacy-${sid}`, state: h.state, layout: h.layout ?? 'disk1' }]));
+  const volumes = new Set(opts.volumes ?? []);
+  const calls: string[][] = [];
+  const setupSpecs: Record<string, unknown>[] = [];
+  const run: CommandRunner = async (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (cmd === 'filefrag') {
+      const file = args.at(-1)!;
+      return ok(filefrag(file, file.endsWith('docker.img') ? 3000 : 1000, 5000));
+    }
+    if (cmd === 'losetup') return opts.losetup ? opts.losetup(dir) : ok('');
+    if (cmd === 'dumpe2fs') return opts.dumpe2fs ?? ok('Filesystem volume name:   <none>\nFilesystem features:      has_journal ext_attr extent 64bit\n');
+    const [a0, a1, a2] = args;
+    const line = args.join(' ');
+    if (a0 === 'ps') return ok([...hosts].map(([sid, h]) => `${h.id}\t${sid}\t${h.state}\t${h.layout}`).join('\n'));
+    if (a0 === 'system' && a1 === 'df') return ok(JSON.stringify({ Volumes: [...volumes].map((Name) => ({ Name, Size: '2MB' })) }));
+    if (a0 === 'volume' && a1 === 'ls') return ok([...volumes].join('\n'));
+    if (a0 === 'volume' && a1 === 'inspect') return volumes.has(args.at(-1)!) ? ok(args.at(-1)) : fail();
+    if (a0 === 'volume' && a1 === 'create') return (volumes.add(args.at(-1)!), ok());
+    if (a0 === 'volume' && a1 === 'rm') {
+      if (opts.stuckVolumes?.includes(a2)) return fail('volume is in use');
+      return volumes.delete(a2) ? ok() : fail('no such volume');
+    }
+    if (a0 === 'rm' && a1 === '-f') {
+      for (const [sid, h] of [...hosts]) if (args.at(-1) === h.id || args.at(-1) === `nim-host-${sid}`) hosts.delete(sid);
+      return ok();
+    }
+    if (a0 === 'run') {
+      const sid = args[args.indexOf('--name') + 1].replace(/^nim-host-/, '');
+      hosts.set(sid, { id: `host-${sid}`, state: 'running', layout: 'disk1' });
+      return ok(`host-${sid}\n`);
+    }
+    if (a0 === 'start') {
+      for (const h of hosts.values()) if (h.id === a1) h.state = 'running';
+      return ok();
+    }
+    if (a0 === 'stop') {
+      for (const h of hosts.values()) if (h.id === args.at(-1)) h.state = 'exited';
+      return ok();
+    }
+    if (a0 === 'exec' && args[2] === '/usr/local/bin/nim-session-setup') {
+      const spec = JSON.parse(args[3]) as Record<string, unknown>;
+      setupSpecs.push(spec);
+      return opts.setup ? opts.setup(spec) : ok('progress line\n{"devId":"dev-1","user":"node","workspaceDir":"/workspaces/project"}\n');
+    }
+    if (a0 === 'exec' && line.includes('docker ps -a') && line.includes('label=nimbalyst.devcontainer=1')) return ok(opts.devContainers ?? '');
+    return ok();
+  };
+  const disks = new DiskStore({
+    dir,
+    dockerDiskBytes: 4096,
+    wsDiskBytes: 2048,
+    run,
+    clone: opts.reflink === false ? async () => { throw new Error('EOPNOTSUPP'); } : (src, dst) => copyFile(src, dst),
+  });
+  await disks.init();
+  const manager = new ContainerManager({
+    run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
+  });
+  const sessionFile = (sid: string, img: string) => posix.join(dir, 'sessions', sid, img);
+  const baseFile = (bid: string, img: string) => posix.join(dir, 'bases', bid, img);
+  /** A base on disk, as base.snapshot would leave it. */
+  const makeBase = async (bid: string) => {
+    await mkdir(posix.join(dir, 'bases', bid), { recursive: true });
+    await writeFile(baseFile(bid, 'docker.img'), 'base-docker');
+    await writeFile(baseFile(bid, 'ws.img'), 'base-ws');
+    await writeFile(baseFile(bid, 'meta.json'), JSON.stringify({ baseId: bid, createdAt: '2026-12-06T01:00:00.000Z', fromSessionId: 'pb' }));
+  };
+  const index = (pred: (args: string[]) => boolean) => calls.findIndex(pred);
+  return { dir, manager, disks, calls, hosts, volumes, setupSpecs, sessionFile, baseFile, makeBase, index };
+}
+
+describe('session host', () => {
+  it('mounts the session\'s disk directory through its labelled volume, never a runner path, and carries the layout label', () => {
+    const args = sessionHostRunArgs({ sessionId: 's1', image: 'nim-session-host:abc', isolation: 'kata', kataRuntime: 'io.containerd.kata.v2', registryMirror: 'http://10.0.0.5:5000' });
+    expect(args).toEqual([
+      'run', '-d', '--init', '--name', 'nim-host-s1',
+      '--runtime', 'io.containerd.kata.v2', '--privileged',
+      '--label', 'nimbalyst.session=s1', '--label', 'nimbalyst.managed=1', '--label', 'nimbalyst.layout=disk1',
+      '--stop-timeout', '30',
+      '--mount', 'type=volume,src=nim-disk-s1,dst=/nim/disks',
+      '-v', 'nim-home-s1:/nim/claude-home',
+      '--mount', 'type=volume,src=nim-mirrors,dst=/mirrors,readonly',
+      '-e', 'NIM_REGISTRY_MIRROR=http://10.0.0.5:5000',
+      'nim-session-host:abc',
+    ]);
+    expect(sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k' })).not.toContain('--runtime');
+  });
+});
+
+describe('setup spec', () => {
+  it('fills the default image and its Dockerfile, and host facts win over anything the spec says', () => {
+    const arg = buildSetupArg({ repo: { repoId: SHA, baseSha: SHA, branch: 'b' }, workspaceDir: '/etc', idLabel: 'x=y' } as never, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: true });
+    expect(arg).toMatchObject({
+      repo: { repoId: SHA, baseSha: SHA, branch: 'b' },
+      defaultImage: BUILTIN_DEFAULT_IMAGE,
+      defaultDockerfile: DEFAULT_DEV_DOCKERFILE,
+      retarget: true,
+      workspaceDir: '/workspaces/project',
+      idLabel: 'nimbalyst.devcontainer=1',
+      mirrorsDir: '/mirrors',
+      claudeHome: '/nim/claude-home',
+      claudeHomeMount: '/opt/nimbalyst/claude-home',
+      cliBinary: '/opt/claude/claude',
+      cliInContainer: '/usr/local/bin/claude',
+    });
+    expect(DEFAULT_DEV_DOCKERFILE).toMatch(/install .*\bgit\b/);
+    // An operator-chosen image is used as is: nothing to build.
+    expect(buildSetupArg({}, { defaultImage: 'ops/dev:1', retarget: false })).not.toHaveProperty('defaultDockerfile');
+    expect(buildSetupArg({ defaultImage: 'ops/dev:2' }, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }).defaultImage).toBe('ops/dev:2');
+  });
+
+  it('the setup script accepts what the daemon builds and refuses repo fields and paths that could reach git or docker as options', () => {
+    const arg = buildSetupArg({ repo: { repoId: SHA, baseSha: SHA, branch: 'runner/fix-1', checkpointSha: SHA } }, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: true });
+    expect(validateSpec(arg)).toMatchObject({ retarget: true, repo: { branch: 'runner/fix-1', checkpointSha: SHA }, workspaceDir: '/workspaces/project', idLabel: 'nimbalyst.devcontainer=1' });
+    expect(validateSpec(buildSetupArg({}, { defaultImage: 'ops/dev:1', retarget: false })).repo).toBeUndefined();
+    const refused = (patch: Record<string, unknown>) => {
+      try {
+        validateSpec({ ...arg, ...patch });
+        return null;
+      } catch (err) {
+        return err instanceof SetupError ? err.exitCode : -1;
+      }
+    };
+    for (const branch of ['-x', 'a..b', 'a b', 'x.lock', 'a//b', 'a/', 'a@{1}', '']) expect(refused({ repo: { repoId: SHA, baseSha: SHA, branch } })).toBe(2);
+    expect(refused({ repo: { repoId: 'HEAD', baseSha: SHA, branch: 'b' } })).toBe(2);
+    expect(refused({ repo: { repoId: SHA, baseSha: SHA, branch: 'b', checkpointSha: '--all' } })).toBe(2);
+    expect(refused({ defaultImage: '--privileged' })).toBe(2);
+    expect(refused({ workspaceDir: '/workspaces/../etc' })).toBe(2);
+    expect(refused({ idLabel: '--rm' })).toBe(2);
+  });
+
+  it('passes a rev 3 control server\'s repo and image on as the spec and refuses a non-object setup', () => {
+    const repo = { repoId: SHA, baseSha: SHA, branch: 'b' };
+    expect(setupFromParams({ sessionId: 's', repo, image: 'img' } as never)).toEqual({ repo, defaultImage: 'img' });
+    expect(setupFromParams({ sessionId: 's', setup: { repo } })).toEqual({ repo });
+    expect(() => setupFromParams({ sessionId: 's', setup: 'x' } as never)).toThrow(/setup must be an object/);
+  });
+});
+
+describe('session.create', () => {
+  it('creates both disks sparse at their configured sizes, binds the session dir as nim-disk and runs setup', async () => {
+    const h = await harness();
+    const rec = await h.manager.create({ sessionId: 's1', setup: { repo: { repoId: SHA, baseSha: SHA, branch: 'runner/x' } } });
+
+    expect(rec).toMatchObject({ freshWorkspace: true, devId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project', state: 'running' });
+    expect(rec.fromBase).toBeUndefined();
+    expect((await stat(h.sessionFile('s1', 'docker.img'))).size).toBe(4096);
+    expect((await stat(h.sessionFile('s1', 'ws.img'))).size).toBe(2048);
+    const volCreate = h.calls.find((c) => c[1] === 'volume' && c[2] === 'create' && c.at(-1) === 'nim-disk-s1')!;
+    expect(volCreate).toContain(`device=${posix.join(h.dir, 'sessions', 's1')}`);
+    expect(volCreate).toContain('o=bind');
+    expect(h.setupSpecs).toHaveLength(1);
+    expect(h.setupSpecs[0]).toMatchObject({ retarget: false, repo: { branch: 'runner/x' }, defaultImage: BUILTIN_DEFAULT_IMAGE });
+    expect(h.manager.execTarget('s1')).toEqual({ hostId: 'host-s1', containerId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project' });
+  });
+
+  it('clones both disks from a base, retargets the workspace once and reports the base it used', async () => {
+    const h = await harness();
+    await h.makeBase('b1');
+    const rec = await h.manager.create({ sessionId: 's2', fromBase: 'b1', setup: { repo: { repoId: SHA, baseSha: SHA, branch: 'runner/y' } } });
+
+    expect(rec).toMatchObject({ freshWorkspace: true, fromBase: 'b1' });
+    expect(await readFile(h.sessionFile('s2', 'ws.img'), 'utf8')).toBe('base-ws');
+    expect(await readFile(h.sessionFile('s2', 'docker.img'), 'utf8')).toBe('base-docker');
+    expect(h.setupSpecs[0]).toMatchObject({ retarget: true });
+    expect(existsSync(h.sessionFile('s2', 'retarget'))).toBe(false);
+  });
+
+  it('keeps the retarget pending when setup fails after the clone, so the retry still retargets', async () => {
+    let failSetup = true;
+    const h = await harness({ setup: () => (failSetup ? fail('devcontainer up failed') : ok('{"devId":"dev-2","user":"node"}')) });
+    await h.makeBase('b1');
+    const params = { sessionId: 's2', fromBase: 'b1', setup: { repo: { repoId: SHA, baseSha: SHA, branch: 'runner/y' } } };
+    await expect(h.manager.create(params)).rejects.toMatchObject({ code: 'internal' });
+    expect(h.hosts.has('s2')).toBe(false);
+    failSetup = false;
+    const rec = await h.manager.create(params);
+    expect(h.setupSpecs.map((s) => s.retarget)).toEqual([true, true]);
+    expect(rec.freshWorkspace).toBe(false);
+    expect(existsSync(h.sessionFile('s2', 'retarget'))).toBe(false);
+  });
+
+  it('retargets a host left running by an interrupted create even though the base\'s dev container is there', async () => {
+    const h = await harness({ hosts: { s2: { state: 'running' } }, devContainers: 'dev-base\trunning\n' });
+    await mkdir(posix.join(h.dir, 'sessions', 's2'), { recursive: true });
+    await writeFile(h.sessionFile('s2', 'retarget'), 'b1\n');
+    const rec = await h.manager.create({ sessionId: 's2', setup: { repo: { repoId: SHA, baseSha: SHA, branch: 'runner/y' } } });
+    expect(h.setupSpecs.map((s) => s.retarget)).toEqual([true]);
+    expect(rec).toMatchObject({ devId: 'dev-1', freshWorkspace: false });
+    expect(existsSync(h.sessionFile('s2', 'retarget'))).toBe(false);
+  });
+
+  it('refuses fromBase when the base is missing or the store has no reflink, before making anything', async () => {
+    const h = await harness();
+    await expect(h.manager.create({ sessionId: 's1', fromBase: 'nope' })).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/base nope does not exist/) });
+    const flat = await harness({ reflink: false });
+    await flat.makeBase('b1');
+    await expect(flat.manager.create({ sessionId: 's1', fromBase: 'b1' })).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/no reflink/) });
+    expect(existsSync(flat.sessionFile('s1', 'ws.img'))).toBe(false);
+    await expect(h.manager.create({ sessionId: 's1', fromBase: '../x' })).rejects.toMatchObject({ code: 'bad_request' });
+  });
+
+  it('a slim session clones only its docker disk from the base and keeps its own workspace', async () => {
+    const h = await harness();
+    await h.makeBase('b1');
+    await mkdir(posix.join(h.dir, 'sessions', 's3'), { recursive: true });
+    await writeFile(h.sessionFile('s3', 'ws.img'), 'own-ws');
+    const rec = await h.manager.create({ sessionId: 's3', fromBase: 'b1' });
+    expect(rec).toMatchObject({ freshWorkspace: false, fromBase: 'b1' });
+    expect(await readFile(h.sessionFile('s3', 'ws.img'), 'utf8')).toBe('own-ws');
+    expect(await readFile(h.sessionFile('s3', 'docker.img'), 'utf8')).toBe('base-docker');
+    expect(h.setupSpecs[0]).toMatchObject({ retarget: false });
+  });
+
+  it('restarts a stopped session as it is, ignoring fromBase', async () => {
+    const h = await harness({ hosts: { s1: { state: 'exited' } }, devContainers: 'dev-9\texited\n' });
+    const rec = await h.manager.create({ sessionId: 's1', fromBase: 'missing-base' });
+    expect(rec).toMatchObject({ freshWorkspace: false, devId: 'dev-9', state: 'running' });
+    expect(rec.fromBase).toBeUndefined();
+    expect(h.setupSpecs).toHaveLength(0);
+    expect(h.calls.some((c) => c[1] === 'start' && c[2] === 'host-s1')).toBe(true);
+  });
+
+  it('maps the setup script\'s exit 2 to bad_request and exit 3 to not_found', async () => {
+    const bad = await harness({ setup: () => fail('repo.branch is not a valid branch name', 2) });
+    await expect(bad.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'bad_request', message: 'repo.branch is not a valid branch name' });
+    const missing = await harness({ setup: () => fail('the mirror lacks abc; git.push it first', 3) });
+    await expect(missing.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('replaces a rev 3 host of the same session and leaves its volumes for purge', async () => {
+    const h = await harness({ hosts: { s1: { state: 'exited', layout: '' } }, volumes: ['nim-ws-s1', 'nim-docker-s1', 'nim-home-s1'] });
+    expect(await h.manager.get('s1')).toBeNull();
+    await h.manager.create({ sessionId: 's1' });
+    expect(h.hosts.get('s1')).toMatchObject({ id: 'host-s1', layout: 'disk1' });
+    expect([...h.volumes]).toEqual(expect.arrayContaining(['nim-ws-s1', 'nim-docker-s1']));
+  });
+});
+
+describe('stop, slim, purge', () => {
+  it('stops with a 30 s timeout for the clean shutdown', async () => {
+    const h = await harness({ hosts: { s1: { state: 'running' } } });
+    expect(await h.manager.stop('s1')).toBe(true);
+    expect(h.calls).toContainEqual(['docker', 'stop', '-t', '30', 'host-s1']);
+  });
+
+  it('slim refuses a running host; on a stopped one it removes the host (with -v) before docker.img and keeps ws.img', async () => {
+    const running = await harness({ hosts: { s1: { state: 'running' } } });
+    await expect(running.manager.slim('s1')).rejects.toMatchObject({ code: 'bad_request' });
+
+    const h = await harness();
+    await h.manager.create({ sessionId: 's1' });
+    await h.manager.stop('s1');
+    expect(await h.manager.slim('s1')).toBe(3000);
+    expect(h.calls).toContainEqual(['docker', 'rm', '-f', '-v', 'host-s1']);
+    expect(existsSync(h.sessionFile('s1', 'docker.img'))).toBe(false);
+    expect(existsSync(h.sessionFile('s1', 'ws.img'))).toBe(true);
+    expect(h.index((c) => c[0] === 'docker' && c[1] === 'rm')).toBeLessThan(h.index((c) => c[0] === 'filefrag' && c.at(-1)!.endsWith('docker.img')));
+  });
+
+  it('purge removes the host, both disks, nim-disk, nim-home and rev 3 volumes, and reports the bytes', async () => {
+    const h = await harness({ volumes: ['nim-ws-s1', 'nim-docker-s1', 'nim-home-other'] });
+    await h.manager.create({ sessionId: 's1' });
+    // home and the two rev 3 volumes at 2 MB each (nim-disk is the disks' bind), disks 3000 + 1000 exclusive.
+    expect(await h.manager.purge('s1')).toBe(3 * 2_000_000 + 4000);
+    expect([...h.volumes]).toEqual(['nim-home-other', 'nim-mirrors']);
+    expect(existsSync(posix.join(h.dir, 'sessions', 's1'))).toBe(false);
+    expect(h.hosts.has('s1')).toBe(false);
+  });
+
+  it('purge removes a rev 3 host too', async () => {
+    const h = await harness({ hosts: { s1: { state: 'exited', layout: '' } }, volumes: ['nim-ws-s1', 'nim-docker-s1', 'nim-home-s1'] });
+    await h.manager.purge('s1');
+    expect(h.calls).toContainEqual(['docker', 'rm', '-f', '-v', 'legacy-s1']);
+    expect(h.volumes.size).toBe(0);
+  });
+
+  it('retries a volume that will not go away, then fails instead of reporting it removed', async () => {
+    const h = await harness({ volumes: ['nim-home-s1'], stuckVolumes: ['nim-home-s1'] });
+    await expect(h.manager.purge('s1')).rejects.toThrow(/nim-home-s1 could not be removed: volume is in use/);
+    expect(h.calls.filter((c) => c[1] === 'volume' && c[2] === 'rm' && c[3] === 'nim-home-s1').length).toBe(5);
+  });
+});
+
+describe('bases', () => {
+  async function stoppedSession() {
+    const h = await harness();
+    await h.manager.create({ sessionId: 's1' });
+    await h.manager.stop('s1');
+    await writeFile(h.sessionFile('s1', 'ws.img'), 'session-ws');
+    return h;
+  }
+
+  it('snapshots a stopped session into a complete base and deletes it again', async () => {
+    const h = await stoppedSession();
+    const { bytes } = await h.manager.snapshot('s1', 'b1');
+    expect(bytes).toBeGreaterThan(0);
+    expect(await readFile(h.baseFile('b1', 'ws.img'), 'utf8')).toBe('session-ws');
+    expect(JSON.parse(await readFile(h.baseFile('b1', 'meta.json'), 'utf8'))).toMatchObject({ baseId: 'b1', fromSessionId: 's1' });
+    const inv = await h.manager.inventory(() => 0);
+    expect(inv.bases).toEqual([{ baseId: 'b1', createdAt: expect.any(String), bytes: 4000 }]);
+    await expect(h.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/already exists/) });
+
+    expect(await h.manager.deleteBase('b1')).toBe(4000);
+    expect(existsSync(posix.join(h.dir, 'bases', 'b1'))).toBe(false);
+    expect(await h.manager.deleteBase('b1')).toBe(0);
+  });
+
+  it('refuses a running host, an image still attached to a loop, an unreadable losetup and an unclean journal', async () => {
+    const running = await harness({ hosts: { s1: { state: 'running' } } });
+    await expect(running.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/stop it/) });
+
+    const attached = await harness({
+      losetup: (dir) => ok(`/dev/loop3: [2049]:${statSync(posix.join(dir, 'sessions', 's1', 'docker.img')).ino} (/nim/disks/docker.img)\n`),
+    });
+    await attached.manager.create({ sessionId: 's1' });
+    await attached.manager.stop('s1');
+    await expect(attached.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/attached to a loop/) });
+
+    const busybox = await harness({ losetup: () => ok('/dev/loop0: 0 /nim/disks/docker.img\n') });
+    await busybox.manager.create({ sessionId: 's1' });
+    await busybox.manager.stop('s1');
+    await expect(busybox.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'internal' });
+
+    const dirty = await harness({ dumpe2fs: ok('Filesystem features:      has_journal ext_attr needs_recovery extent\n') });
+    await dirty.manager.create({ sessionId: 's1' });
+    await dirty.manager.stop('s1');
+    await expect(dirty.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/needs_recovery/) });
+    for (const h of [attached, busybox, dirty]) expect(existsSync(posix.join(h.dir, 'bases', 'b1'))).toBe(false);
+  });
+
+  it('refuses a snapshot without reflink and a slim session', async () => {
+    const flat = await harness({ reflink: false });
+    await flat.manager.create({ sessionId: 's1' });
+    await flat.manager.stop('s1');
+    await expect(flat.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/no reflink/) });
+
+    const h = await stoppedSession();
+    await h.manager.slim('s1');
+    await expect(h.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/no docker.img/) });
+  });
+});
+
+describe('inventory', () => {
+  it('reports the store, session disks by exclusive bytes, home volumes, and rev 3 sessions as absent with zero bytes', async () => {
+    const h = await harness({ hosts: { old: { state: 'running', layout: '' } }, volumes: ['nim-ws-gone', 'nim-home-gone', 'nim-home-orphan'] });
+    await h.manager.create({ sessionId: 's1' });
+    const inv = await h.manager.inventory((sid) => (sid === 's1' ? 2 : 0));
+    expect(inv.store).toMatchObject({ reflink: true });
+    expect(inv.store!.total).toBeGreaterThan(0);
+    expect(inv.sessions).toEqual([
+      { sessionId: 'gone', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 },
+      { sessionId: 'old', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 },
+      { sessionId: 'orphan', hostState: 'absent', bytes: { ws: 0, home: 2_000_000, docker: 0 }, processes: 0 },
+      { sessionId: 's1', hostState: 'running', bytes: { ws: 1000, home: 2_000_000, docker: 3000 }, processes: 2 },
+    ]);
+  });
+
+  it('builds sessions from disks, hosts and volumes', () => {
+    const sessions = buildSessions({
+      volumes: ['nim-home-a', 'nim-disk-a', 'nim-docker-b', 'nim-mirrors'],
+      volumeSizes: new Map([['nim-home-a', 7], ['nim-docker-b', 9]]),
+      disks: new Map([['a', { ws: 1, docker: 2 }]]),
+      hosts: new Map([['a', 'stopped'], ['c', 'running']]),
+      legacyHosts: new Set(),
+      processes: (id) => (id === 'c' ? 1 : 0),
+    });
+    expect(sessions).toEqual([
+      { sessionId: 'a', hostState: 'stopped', bytes: { ws: 1, home: 7, docker: 2 }, processes: 0 },
+      { sessionId: 'b', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 },
+      { sessionId: 'c', hostState: 'running', bytes: { ws: 0, home: 0, docker: 0 }, processes: 1 },
+    ]);
+  });
+});
+
+describe('disk usage parsing', () => {
+  it('counts unwritten extents and excludes shared ones from filefrag output', () => {
+    expect(parseFilefragExclusive(filefrag('/s/docker.img', 4096, 1_048_576))).toBe(4096);
+    const real = [
+      'Filesystem type is: 58465342',
+      'File size of /store/b/docker.img is 68719476736 (68719476736 blocks of 1 bytes)',
+      ' ext:     logical_offset:        physical_offset: length:   expected: flags:',
+      '   0:        0..    4095: 2621878272..2621882367:   4096:             shared',
+      '   1:     4096.. 1048575: 2621882368..2622926847: 1044480:             unwritten,shared',
+      '   2:  1048576.. 2097151:   10485760..  11534335: 1048576: 2622926848: unwritten',
+      '   3: 68718428160..68719476735:   20971520..  22020095: 1048576:   11534336: last,eof',
+      '/store/b/docker.img: 4 extents found',
+    ].join('\n');
+    expect(parseFilefragExclusive(real)).toBe(2 * 1048576);
+    // Physically contiguous extents are printed apart but counted once in the footer.
+    expect(parseFilefragExclusive(real.replace('4 extents found', '3 extents found'))).toBe(2 * 1048576);
+    expect(parseFilefragExclusive('/store/x.img: 0 extents found\n')).toBe(0);
+    expect(parseFilefragExclusive('filefrag: Operation not supported\n')).toBeNull();
+    // A listing that lost lines must not under-report.
+    expect(parseFilefragExclusive(real.replace(/\n {3}2:.*\n/, '\n'))).toBeNull();
+  });
+
+  it('reads inodes from util-linux losetup -a and rejects listings it cannot read', () => {
+    expect(parseLoopInodes('/dev/loop0: [2049]:131 (/nim/disks/docker.img)\n/dev/loop1: [0066]:77 (/nim/disks/ws.img), offset 512\n')).toEqual(new Set([131, 77]));
+    expect(parseLoopInodes('')).toEqual(new Set());
+    expect(parseLoopInodes('/dev/loop0: 0 /nim/disks/docker.img\n')).toBeNull();
+  });
+
+  it('detects an unclean ext4 journal', () => {
+    expect(ext4NeedsRecovery('Filesystem features:      has_journal ext_attr needs_recovery extent\n')).toBe(true);
+    expect(ext4NeedsRecovery('Filesystem features:      has_journal ext_attr extent\n')).toBe(false);
+    expect(ext4NeedsRecovery('dumpe2fs: Bad magic number in super-block\n')).toBeNull();
+  });
+});
+
+describe('old session host images', () => {
+  it('are removed after a purge, keeping the current one and any still in use', async () => {
+    const calls: string[][] = [];
+    const run: CommandRunner = async (cmd, args) => {
+      calls.push(args);
+      const line = args.join(' ');
+      if (cmd !== 'docker') return ok('');
+      if (line.startsWith('ps -a')) return ok('host-a\ts1\texited\tdisk1\n');
+      if (line.startsWith('image ls')) return ok('nim-session-host:new\nnim-session-host:old1\nnim-session-host:old2\n');
+      if (line === 'image rm nim-session-host:old2') return { code: 1, stdout: '', stderr: 'image is being used by a stopped container' };
+      return ok();
+    };
+    const dir = await mkdtemp(join(tmpdir(), 'nim-store-'));
+    dirs.push(dir);
+    const disks = new DiskStore({ dir, dockerDiskBytes: 1, wsDiskBytes: 1, run });
+    const manager = new ContainerManager({ run, disks, defaultImage: 'x', isolation: 'runc', sessionHostImage: 'nim-session-host:new', retryDelayMs: 0 });
+    await manager.purge('s1');
+    expect(calls.filter(a => a[0] === 'image' && a[1] === 'rm').map(a => a[2])).toEqual(['nim-session-host:old1', 'nim-session-host:old2']);
+
+    calls.length = 0;
+    const untagged = new ContainerManager({
+      run: async (cmd, args) => (args[0] === 'image' && args[1] === 'ls' ? ok('ops/session-host:latest\nops/session-host:v1\n') : run(cmd, args)),
+      disks, defaultImage: 'x', isolation: 'runc', sessionHostImage: 'ops/session-host', retryDelayMs: 0,
+    });
+    await untagged.purge('s1');
+    expect(calls.filter(a => a[0] === 'image' && a[1] === 'rm').map(a => a[2])).toEqual(['ops/session-host:v1']);
+  });
+});

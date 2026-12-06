@@ -1,0 +1,134 @@
+// @vitest-environment node
+import { describe, expect, it, vi } from 'vitest';
+import { describeRunnersForAgent, guardRunnerMetadataUpdate, readRunnerIdFromMetadata, runnerBranchName } from '../runnerMetadata';
+import { RunnerSettingsStore, type RunnerSettingsBackend } from '../runnerSettings';
+
+describe('runner metadata', () => {
+  it('reads the runner id from parsed or JSON-text metadata', () => {
+    expect(readRunnerIdFromMetadata({ runner: { runnerId: 'r1' } })).toBe('r1');
+    expect(readRunnerIdFromMetadata(JSON.stringify({ runner: { runnerId: 'r1' } }))).toBe('r1');
+    expect(readRunnerIdFromMetadata({ runner: JSON.stringify({ runnerId: 'r1' }) })).toBe('r1');
+    expect(readRunnerIdFromMetadata({ runner: { runnerId: ' ' } })).toBeUndefined();
+    expect(readRunnerIdFromMetadata(null)).toBeUndefined();
+  });
+
+  it('lets the runner change before the first turn and refuses it after', () => {
+    const fresh = { metadata: {}, providerSessionId: null };
+    expect(guardRunnerMetadataUpdate(fresh, { runner: { runnerId: 'r1' } })).toEqual({ runner: { runnerId: 'r1' } });
+
+    const started = { metadata: { runner: { runnerId: 'r1' } }, providerSessionId: 'conv-1' };
+    expect(() => guardRunnerMetadataUpdate(started, { runner: null })).toThrow(/cannot change after its first turn/);
+    expect(() => guardRunnerMetadataUpdate({ metadata: {}, providerSessionId: 'conv-1' }, { runner: { runnerId: 'r1' } }))
+      .toThrow(/cannot change after its first turn/);
+    // Rewriting the same binding, or other keys, stays allowed.
+    expect(guardRunnerMetadataUpdate(started, { runner: { runnerId: 'r1' }, phase: 'x' })).toEqual({ runner: { runnerId: 'r1' }, phase: 'x' });
+  });
+
+  it('drops main-owned sync state from renderer writes', () => {
+    expect(guardRunnerMetadataUpdate({}, { runnerSync: { kitSeq: 99 }, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
+  });
+
+  it('tells an agent the runner ids it can pass and where it runs itself', () => {
+    const state = { configured: true, runners: [{ runnerId: 'sim-runner-1', name: 'Sim', online: true, nimBytes: 25, budgetBytes: 100 }] };
+    expect(describeRunnersForAgent(state, { runner: { runnerId: 'sim-runner-1' } })).toMatchObject({
+      youRunOn: 'sim-runner-1',
+      runners: [{ runnerId: 'sim-runner-1', name: 'Sim', online: true, diskUsedPercent: 25 }],
+    });
+    expect(describeRunnersForAgent({ configured: false, runners: [] }, null)).toMatchObject({ configured: false, youRunOn: 'local', runners: [] });
+  });
+
+  it('names the session branch from the title plus an id fragment, or the fragment alone', () => {
+    expect(runnerBranchName('3f2a9c1e-77', 'Fix the parser: edge cases!')).toBe('runner/fix-the-parser-edge-cases-3f2a9c1e');
+    expect(runnerBranchName('3f2a9c1e-77', 'Untitled Session')).toBe('runner/3f2a9c1e');
+    expect(runnerBranchName('3f2a9c1e-77', null)).toBe('runner/3f2a9c1e');
+  });
+});
+
+describe('RunnerSettingsStore', () => {
+  function backend(files: Record<string, string> = {}): RunnerSettingsBackend & { secrets: Map<string, string>; values: Map<string, unknown> } {
+    const secrets = new Map<string, string>();
+    const values = new Map<string, unknown>();
+    return {
+      secrets,
+      values,
+      getSetting: (k) => values.get(k),
+      setSetting: (k, v) => { values.set(k, v); },
+      readSecret: (k) => secrets.get(k) ?? null,
+      writeSecret: (k, v) => { secrets.set(k, v); },
+      deleteSecret: (k) => { secrets.delete(k); },
+      readFile: (p) => {
+        if (!(p in files)) throw new Error('ENOENT');
+        return files[p];
+      },
+      homeDir: () => '/home/u',
+    };
+  }
+
+  it('reads a token from a file path (home-relative) and stores only the path', () => {
+    const b = backend({ '/home/u/.proof/oauth-token': 'from-file\n' });
+    const store = new RunnerSettingsStore(b);
+
+    const view = store.update({ claudeTokenFile: ' $HOME/.proof/oauth-token ' });
+
+    expect(view.hasClaudeToken).toBe(true);
+    expect(view.claudeTokenSource).toBe('file');
+    expect(view.claudeTokenFile).toBe('$HOME/.proof/oauth-token');
+    expect(JSON.stringify(view)).not.toContain('from-file');
+    expect(b.secrets.size).toBe(0);
+    expect(store.get().claudeToken).toBe('from-file');
+  });
+
+  it('keeps one source per token: storing a token clears the file path, and saving a path deletes the stored token', () => {
+    const b = backend({ '/tok': 'from-file' });
+    const store = new RunnerSettingsStore(b);
+
+    store.update({ clientTokenFile: '/tok' });
+    let view = store.update({ clientToken: 'pasted' });
+    expect(view).toMatchObject({ clientTokenSource: 'stored', clientTokenFile: '' });
+    expect(store.get().clientToken).toBe('pasted');
+
+    view = store.update({ clientTokenFile: '/tok' });
+    expect(view).toMatchObject({ clientTokenSource: 'file', clientTokenFile: '/tok' });
+    expect(b.secrets.has('runner-client-token')).toBe(false);
+    expect(store.get().clientToken).toBe('from-file');
+  });
+
+  it('reports an unreadable token file instead of a token', () => {
+    const store = new RunnerSettingsStore(backend());
+    const view = store.update({ clientTokenFile: '~/missing' });
+    expect(view.hasClientToken).toBe(false);
+    expect(view.clientTokenSource).toBe('file');
+    expect(view.clientTokenFileError).toMatch(/Cannot read ~\/missing/);
+    expect(store.isConfigured()).toBe(false);
+  });
+
+  it('stores tokens as secrets, exposes only whether they are saved, and clears them on empty input', () => {
+    const b = backend();
+    const store = new RunnerSettingsStore(b);
+    const changed = vi.fn();
+    store.onChange(changed);
+
+    const view = store.update({ controlUrl: ' ws://control:8787 ', clientToken: 'client-secret', claudeToken: 'oauth' });
+
+    expect(view).toEqual({
+      controlUrl: 'ws://control:8787',
+      hasClientToken: true,
+      hasClaudeToken: true,
+      clientTokenSource: 'stored',
+      claudeTokenSource: 'stored',
+      clientTokenFile: '',
+      claudeTokenFile: '',
+    });
+    expect(JSON.stringify(view)).not.toContain('secret');
+    expect(store.get()).toEqual({ controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth' });
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    store.update({ claudeToken: '' });
+    expect(store.view().hasClaudeToken).toBe(false);
+    expect(store.view().hasClientToken).toBe(true);
+  });
+
+  it('rejects a URL that is not a WebSocket URL', () => {
+    expect(() => new RunnerSettingsStore(backend()).update({ controlUrl: 'http://control' })).toThrow(/ws:\/\//);
+  });
+});

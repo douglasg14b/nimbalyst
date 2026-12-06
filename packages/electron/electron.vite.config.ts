@@ -127,6 +127,9 @@ const trackerSchemaSrcDir = resolve(__dirname, '../tracker-schema/src');
 const trackerEngineSrcDir = resolve(__dirname, '../tracker-engine/src');
 const trackerCoreSrcDir = resolve(__dirname, '../tracker-core/src');
 const collabProtocolSrcDir = resolve(__dirname, '../collab-protocol/src');
+// Remote container sessions: the desktop client for the relay, bundled from source.
+const runnerClientEntry = resolve(__dirname, '../runner/src/client/index.ts');
+const runnerProtocolEntry = resolve(__dirname, '../runner/src/protocol/index.ts');
 const localWikiEntry = resolve(__dirname, '../local-wiki/src/index.ts');
 const runtimeSrcDir = resolve(__dirname, '../runtime/src');
 const configRequire = createRequire(resolve(__dirname, 'package.json'));
@@ -343,6 +346,8 @@ const config = {
         { find: '@nimbalyst/tracker-schema', replacement: trackerSchemaSrcDir },
         { find: '@nimbalyst/tracker-engine', replacement: trackerEngineSrcDir },
         { find: '@nimbalyst/collab-protocol', replacement: collabProtocolSrcDir },
+        { find: /^@nimbalyst\/runner\/client$/, replacement: runnerClientEntry },
+        { find: /^@nimbalyst\/runner\/protocol$/, replacement: runnerProtocolEntry },
         // The Local wiki library, from source like the other workspace packages.
         { find: /^@nimbalyst\/local-wiki$/, replacement: localWikiEntry },
         // The public SDK barrel includes renderer hooks which import the public

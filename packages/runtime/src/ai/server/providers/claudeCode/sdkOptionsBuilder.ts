@@ -22,6 +22,7 @@ import { INTERNAL_MCP_TOOLS } from './toolPolicy';
 import { wantsPromptSuggestion } from './promptSuggestionWait';
 import { resolveClaudeAgentCliPath } from './cliPathResolver';
 import { hasEnterpriseManagedMcpConfig } from './enterpriseMcpConfig';
+import { loadRunnerExecution, type RunnerExecution } from './runnerExecution';
 import { canDisableClaudeThinking } from '../../../modelConstants';
 import { behavesAsVariantForModelId } from '../../../claudeCustomModels';
 import { type ThinkingMode } from '../../effortLevels';
@@ -80,6 +81,11 @@ export interface BuildSdkOptionsParams {
   permissionsPath?: string;
   mcpConfigWorkspacePath?: string;
   isMetaAgent?: boolean;
+  /**
+   * Where the CLI runs. Undefined: ask `ClaudeCodeDeps.runnerExecutionLoader`.
+   * Null: local. The turn prologue resolves it once and passes it here.
+   */
+  runnerExecution?: RunnerExecution | null;
 }
 
 /**
@@ -244,11 +250,19 @@ export async function buildSdkOptions(
     settingSources = ['user', 'project', 'local'];
   }
 
+  const remote = params.runnerExecution !== undefined
+    ? params.runnerExecution
+    : await loadRunnerExecution({ sessionId, workspacePath, sessions, documentContext });
+
   const enhancedPath = ClaudeCodeDeps.enhancedPathLoader?.() || undefined;
-  const customPath = ClaudeCodeDeps.customClaudeCodePathLoader?.(workspacePath) || '';
+  // A runner session never runs a local binary, so neither the custom path nor
+  // the bundled one is resolved (resolution throws on a broken packaged install).
+  const customPath = remote ? '' : ClaudeCodeDeps.customClaudeCodePathLoader?.(workspacePath) || '';
   let resolvedBinaryPath: string | undefined;
   try {
-    resolvedBinaryPath = await resolveClaudeAgentCliPath(enhancedPath);
+    // The SDK requires an executable path; a bare `claude` is treated as a
+    // native binary (no script argument) and the runner spawner ignores it.
+    resolvedBinaryPath = remote ? 'claude' : await resolveClaudeAgentCliPath(enhancedPath);
   } catch (err) {
     // NIM-1573: In packaged builds there is no SDK self-resolve fallback --
     // letting pathToClaudeCodeExecutable become undefined makes the native SDK
@@ -310,14 +324,22 @@ export async function buildSdkOptions(
     // Under an enterprise MCP lockdown the binary rejects ANY dynamically-passed
     // server (the SDK serializes this map into `--mcp-config`), so we pass none
     // and the session runs on the enterprise's servers alone.
-    mcpServers: mcpLockdown
+    //
+    // Runner: Nimbalyst's servers listen on 127.0.0.1 here, which the
+    // container cannot reach; the host maps them to proxies (RunnerExecution.mcpServers).
+    mcpServers: mcpLockdown || (remote && !remote.mcpServers)
       ? {}
       : await getMcpServersSnapshot({
           sessionId,
           workspacePath: mcpConfigWorkspacePath || workspacePath,
           profile: isMetaAgent ? 'meta-agent' : 'standard',
-        }),
-    cwd: workspacePath,
+        }).then((servers) => (remote?.mcpServers ? remote.mcpServers(servers) : servers)),
+    cwd: remote ? remote.cwd : workspacePath,
+    ...(remote && {
+      spawnClaudeCodeProcess: remote.spawnClaudeCodeProcess,
+      // Servers go over stdin, never onto a runner command line.
+      mcpServersDelivery: 'initialize' as const,
+    }),
     abortController,
     model: resolvedModel,
     // IMPORTANT: Do NOT add manual tool restrictions or prompt injections for plan mode here.
@@ -390,8 +412,15 @@ export async function buildSdkOptions(
   teammateManager.lastUsedSessionId = sessionId;
   teammateManager.lastUsedPermissionsPath = permissionsPath;
 
+  // Plugins and additional directories are local paths the container cannot see.
+  if (remote) {
+    options.plugins = [];
+    options.additionalDirectories = [];
+    console.log(`[CLAUDE-CODE] Runner execution on ${remote.describe}, cwd ${remote.cwd}`);
+  }
+
   // Load extension plugins
-  if (!explicitOnly && ClaudeCodeDeps.extensionPluginsLoader) {
+  if (!remote && !explicitOnly && ClaudeCodeDeps.extensionPluginsLoader) {
     try {
       const extensionPlugins = await ClaudeCodeDeps.extensionPluginsLoader(workspacePath);
       if (extensionPlugins.length > 0) {
@@ -403,7 +432,7 @@ export async function buildSdkOptions(
   }
 
   // Add additional directories based on workspace context
-  if (ClaudeCodeDeps.additionalDirectoriesLoader) {
+  if (!remote && ClaudeCodeDeps.additionalDirectoriesLoader) {
     try {
       const additionalDirs = ClaudeCodeDeps.additionalDirectoriesLoader(workspacePath);
       if (additionalDirs.length > 0) {
@@ -560,7 +589,7 @@ export async function buildSdkOptions(
   // find ~/.claude/. We no longer overlay setupClaudeCodeEnvironment() because
   // it was designed for the old Node.js execution path and its Object.assign
   // clobbered our sanitized env.
-  if (getHostEnvironment().isPackaged()) {
+  if (!remote && getHostEnvironment().isPackaged()) {
     if (customPath) {
       helperMethod = 'custom';
     } else {

@@ -1,0 +1,313 @@
+# @nimbalyst/runner
+
+Run Claude Code sessions in dev containers on runners (other machines), driven from the Nimbalyst desktop as if they were local.
+
+```
+desktop (Nimbalyst, SDK query)  --wss-->  control server  <--wss--  runner daemon  --docker-->  dev container (claude CLI)
+```
+
+- **Control server** (`src/control/`): the only thing anyone connects to. Authenticates desktops and runners, keeps a registry of runners, forwards RPCs, and forwards byte channels by channel id. No session logic, no transcript storage, no buffering beyond socket buffers.
+- **Runner daemon** (`src/daemon/`): runs on each runner (a container host, such as an Ubuntu VM) and dials **out** to the control server. Owns the containers and the Claude Code processes, their stdio, and the replay buffer. Talks to the runner's Docker engine. Runners never accept inbound connections and are never reached over SSH.
+- **Client** (`src/client/`): desktop-side library. A reconnecting control server connection, plus a `spawnClaudeCodeProcess` implementation whose `SpawnedProcess` is backed by a control server channel.
+
+The session protocol is Claude Code's own stream-json control protocol (what the Agent SDK speaks over stdio): prompts, `can_use_tool`, hooks, `sdk` MCP servers, subagents, interrupts and reattach (`initialize` returns `pending_permission_requests` to a client joining a running CLI; `Query.reinitialize()` re-sends it after a gap). This package only moves those bytes and manages lifecycle. It never parses the stream.
+
+Wire types: [src/protocol/messages.ts](src/protocol/messages.ts). Binary framing: [src/protocol/frames.ts](src/protocol/frames.ts).
+
+## Connections
+
+- One WebSocket per peer: `GET /v1/connect` with `Authorization: Bearer <token>`. Peers accept either a base URL (`ws://host:8787`), to which they append `/v1/connect`, or the full URL.
+  - The control server maps the token to a role and, for runners, to a fixed `runnerId`.
+  - A bad or missing token gets HTTP 401 before the upgrade.
+- **Control server config** comes from a JSON file whose path is in `CONTROL_CONFIG`:
+
+  ```json
+  {
+    "port": 8787,
+    "clientTokens": ["..."],
+    "runnerTokens": { "<token>": { "runnerId": "runner-1" } }
+  }
+  ```
+
+- **Frames.**
+  - Text frames carry one JSON control message each.
+  - Binary frames carry process bytes: `[u32 channelId BE][u8 stream][payload]`, where stream is 0 stdin, 1 stdout, 2 stderr.
+- **Handshake.**
+  - The control server sends `welcome` first.
+  - A runner then sends `hello` with its name, version and the processes it is still running, so a control server that restarted relearns them.
+- **Ping.** Both sides use WebSocket ping every 15 s, and a peer with no pong for 45 s is dropped.
+
+## Channels
+
+- **Opening.**
+  - A client sends `open {id, runnerId, sessionId, args, env, cwd?, attachProcessId?}`.
+  - The control server allocates a `channelId` (a u32 that is never reused while the control server process lives) and forwards `open {channelId, ...}` to the runner.
+  - The runner answers `opened {channelId, processId, replayedBytes}` or `open_failed`, and the control server relays it to the client with the client's `id`.
+- **Spawn vs attach.**
+  - **Spawn** (no `attachProcessId`): the runner runs `claude <args>` inside the session's container, with exactly `env` (nothing inherited from the runner) and `cwd` (default: the session's workspace directory).
+  - **Attach** (`attachProcessId`): the runner binds the channel to that live process.
+    - **Replacement:** if another channel is already attached, the runner silently unbinds it and drops that channel's stdin frames. The control server infers the replacement when `opened` names a `processId` already bound to another live channel, sends that channel's client `detached {reason: 'replaced'}`, and removes it. There is no runner-side `detached` message.
+    - **Ordering:** the runner sends `opened` before any replayed or live stdout frames for the new channel. The control server keeps per-socket order, so clients always see `opened` first.
+    - **Replay:** the runner sends the stdout buffered while detached, then live output.
+    - **Exit while detached:** the runner sends `exit {channelId: null}`, which the control server does not forward. A later attach gets `open_failed {code: 'not_found'}`.
+- **Data.**
+  - Stdin flows client to runner, and stdout and stderr flow runner to client.
+  - The control server forwards binary frames by channel id without reading the payload. A frame for an unknown channel is dropped.
+
+### The disconnect rule
+
+These are three different events, and they must never be confused.
+
+| Event | Trigger | Runner action |
+| --- | --- | --- |
+| Session ended | Client sends `eof` (the SDK closed stdin) | Close the process's stdin. The CLI exits by itself. |
+| Client went away | Client socket closes, client sends `detach`, or the control server sends `detach` | Keep the process. Buffer its stdout. |
+| Kill | `process.kill` RPC | SIGTERM to the CLI's PID inside the container. SIGKILL after `graceMs` (default 5000). |
+
+- **Control server disconnects.** When the control server loses a runner, every channel to that runner is removed, and each client gets `detached {reason: 'runner_offline'}`. When the control server loses a client, it sends `detach` to the runner for each of that client's channels.
+- **Runner processes outlive the control server connection.** After reconnecting, the runner re-sends `hello` with its live processes, and clients reattach by `processId`.
+
+### Replay and resume (protocol revision 2)
+
+There are no acknowledgements, so a socket drop can lose stdout that was in flight, or leave the client holding half a line. Offsets make reattach exact.
+
+- **Runner: offsets and retention.** Each process counts its stdout bytes from 0. The runner always retains the most recent stdout, attached or not, capped at `REPLAY_BUFFER_BYTES` (default 8 MiB).
+  - Eviction drops entries from the front.
+  - A partial line that keeps growing is sealed into continuation chunks of at most cap/16 bytes, which can also be evicted, so memory stays bounded.
+  - Each entry records whether it starts a line, and a gap replay starts at the oldest retained line start.
+  - Known limitation: if everything retained is the tail of one line longer than the cap, a gap replay starts mid-line.
+  - Stderr is neither counted nor retained.
+- **Client: counting.** The client counts the stdout payload bytes it receives for each process. On reattach it sends `open {attachProcessId, resumeFromOffset: <bytes received>}`.
+- **Runner: answering an attach.**
+
+  | Request | Replay | `opened` reports |
+  | --- | --- | --- |
+  | `resumeFromOffset` still retained | exactly from that offset (may start mid-line), then live | `replayFromOffset` = the requested offset, `gap: false` |
+  | `resumeFromOffset` already evicted | from the oldest retained line boundary, then live | `gap: true` |
+  | no `resumeFromOffset` | the stdout produced since the last detach, starting at the beginning of the line in progress at detach, then live | `gap: true` only if part of that output was evicted |
+
+  In every case, `replayedBytes` reports how much was replayed.
+- **Client: line gating.** The client passes stdout to the SDK in complete lines only, holding a partial trailing line back until its newline arrives. On `gap: true` it drops any partial line it holds, so the SDK never sees a spliced line.
+- **Recovery after a gap.** Evicted output is not an error for control flow, because the SDK's `reinitialize()` recovers pending prompts. Transcript messages inside the gap are lost.
+- **Stdin has no resume.** Bytes written into a socket that has silently died, before the 45 s ping timeout notices, can be lost. A lost permission answer is recovered by `reinitialize()`, which re-asks.
+
+### Process lifetime (runner)
+
+- **Normal end:** the process ends when the CLI exits after `eof`, or through `process.kill` or `session.destroy`. On exit the runner sends `exit {channelId|null, processId, code, signal}`.
+- **Detached reaper:** a process detached for longer than `DETACHED_TTL_MS` (default 30 min) is killed.
+- **Killing:** the runner runs the CLI as `sh -c 'echo $$ > /tmp/nim-claude-<processId>.pid; exec claude "$@"' sh <args>` and kills that PID inside the container. Killing the local `docker exec` does not stop the process inside the container. This was measured: it kept running for over a minute.
+
+## RPCs (client to control server to runner)
+
+`rpc {id, runnerId, method, params}` is answered by `rpc_result {id, ok, result | error}`. The control server times out an unanswered RPC after 120 s with `timeout`, and answers `runner_offline` at once for a runner that is not connected.
+
+| Method | Behavior |
+| --- | --- |
+| `session.create` | Start a dev container for `sessionId`. If one already exists for that id, return it unchanged (idempotent). See "Containers". |
+| `session.get` / `session.list` | Report sessions and their processes. |
+| `session.destroy` | Kill the session's processes, then remove its container. Keep its named volumes unless the daemon is configured otherwise. |
+| `process.kill` | As in the table above. |
+
+Revision 3 adds `session.stop`, `session.slim`, `session.purge` and `git.mirrorHas`. See below.
+
+## Revision 3: state, lifecycle and the desktop-owned kit (decided 2026-12-05)
+
+Shapes: `RunnerRpcMethods`, `ControlRpcMethods`, `Control*Record`, `ChannelOp` and the `inventory`/`event` messages in [messages.ts](src/protocol/messages.ts).
+
+**Who owns what.**
+- **The desktop owns the session's state.**
+  - The transcript, in its database.
+  - The conversation folder (`~/.claude/projects/<cwd-key>/`), copied back after every turn: the "kit".
+  - The session branch and the checkpoint ref, fetched into the project repo.
+- **The runner is a cache.** It holds the VM, the volumes, the dev container image and the dependencies. A session evicted on the runner is rebuilt from the kit, and the conversation continues with `--resume`. This was proven in the sim's `rebuild` phase: a 134 KB kit, all volumes deleted, and the same conversation resumed.
+- **The control server holds the authority and the record.**
+  - It persists runners, sessions and an append-only event log in SQLite (`node:sqlite`), at the path given by `statePath` in its config.
+  - It decides start, stop, slim and purge. A runner daemon executes and reports (`inventory` every 60 s and after changes, plus `event`), and decides nothing on its own except the detached-process reaper.
+
+**Tiers and policy.** The control server ticks every 30 s.
+
+| Tier | Meaning | Entered when |
+| --- | --- | --- |
+| running | VM up | `session.ensure` |
+| stopped | VM down, all volumes | No live process, and `lastActiveAt` older than `idleStopMs` (default 15 min) |
+| slim | VM down, `nim-docker-<id>` dropped (images can be re-pulled from the runner's mirror) | Over budget, least recently used `stopped` first. No desktop confirmation needed |
+| evicted | All volumes dropped | Still over budget, least recently used among kit-confirmed sessions (`kitConfirmedAt >= lastActiveAt`) |
+| purged | All volumes dropped | `session.purge` from the desktop (archive or delete) |
+
+- **Budget.** Each runner has a `budgetBytes`. The default is sized for a runner with about 60 GB usable. Eviction runs until usage is below `lowWater` (0.85) × budget.
+- **Admission.** `session.ensure` fails with `runner_full` while the runner stays over budget after eviction. The message names the bytes used, the budget, and the number of unconfirmed sessions.
+- **Safety.** Unconfirmed state is never evicted.
+- **Activity.** `lastActiveAt` comes from the channel opens, traffic and exits the control server already sees.
+
+**Introspection.**
+- `control_rpc` methods `state.runners`, `state.sessions` and `state.events`.
+- HTTP `GET /v1/state`, `/v1/state/sessions?state=` and `/v1/state/events?limit=`, all with a client bearer token.
+- A CLI: `node src/control/cli.ts status|sessions|events`.
+
+**Channel ops.** `open.op` selects what the channel runs. A non-`claude` op ends with `exit`: code 0 means success, and a failure is a non-zero code with the reason on stderr. A stdin op (`kit.import`, `git.push`) finishes only after the client ends stdin.
+- **`claude`:** as before.
+- **`kit.export`:** stdout is a tar of the conversation folder.
+- **`kit.import`:** stdin is that tar.
+- **`git.push`:** stdin is a bundle fetched into the mirror for `opArgs.repoId`.
+- **`git.export`:** writes the checkpoint ref `refs/nimbalyst/checkpoints/<sessionId>`, then stdout is a bundle whose ref names are exactly `refs/heads/<branch>` (the `SessionRepoSpec.branch` given at create, for example `runner/<slug>`) and `refs/nimbalyst/checkpoints/<sessionId>`, excluding `opArgs.since`. The desktop reads the new checkpoint sha with `git bundle list-heads`. The checkpoint captures uncommitted files using a temporary index (`add -A`, `write-tree`, `commit-tree` on HEAD), and HEAD and the branch don't move.
+
+**Repo.**
+- `repoId` is the root commit sha.
+- Each runner keeps a bare mirror per repo at `/mirrors/<repoId>.git` in the daemon-owned Docker volume `nim-mirrors`. `git.push` and `git.mirrorHas` run in a short-lived helper container (the session host image, no network) with that volume, so they need no session and the daemon never runs git on the runner itself.
+- The desktop asks `git.mirrorHas`, then sends only the missing history with `git.push`: a bundle of named refs only, built incrementally as `<tip> ^<have>`, where the haves are the commits `git.mirrorHas` reported present. The refs are `refs/nimbalyst/bases/<sessionId>` (the `baseSha`) and, on a rebuild, also `refs/heads/<branch>` (the session branch as last fetched) and `refs/nimbalyst/checkpoints/<sessionId>`. `git.push` fetches every `refs/*` in the bundle into the mirror (a bundle whose only head is `HEAD` lands at `refs/nimbalyst/pushed-head`), after `git bundle verify` checks its prerequisites.
+- `session.create {repo}` clones from the mirror, which every session host mounts read-only at `/mirrors`, and checks out `branch`, at the branch head in the mirror or at `baseSha` for a new branch. The clone copies the objects (no `objects/info/alternates`), so git inside the dev container never needs the mirror. Exit code 3 inside the clone means the mirror lacks a commit and is reported as `not_found`: `git.push` it first. A half-made clone is removed so the next create clones again.
+- On a rebuild (only when the workspace was cloned just now) it restores `checkpointSha` into the worktree with `git restore --source=<cp> --worktree -- .`. HEAD stays at the branch head. An existing workspace is never overwritten.
+- The clone runs as root in the session host and is then handed to the dev container user. `git.export` runs as the workspace's uid:gid (from `stat`), with `safe.directory`. The runner never holds git credentials.
+- The session branch is recorded in the workspace as `git config nimbalyst.branch`; `git.export` exports that branch.
+
+**Op details (as built).**
+- **`kit.export`:** a tar whose entries are relative to `~/.claude/projects/` (every `<cwd-key>/` folder, which covers subagent and nested-cwd conversations). An empty folder gives an empty tar.
+- **`kit.import`:** extracts into a temporary folder, checks tar's exit code, swaps it in as `projects/` (the previous copy is kept as `projects.prev`), then hands it to the home's owner.
+- **`git.export`:** if the desktop already has everything (`since` covers the branch and the new checkpoint), stdout is empty and the exit code is 0. A ref whose tip is in `since` is left out of the bundle by git, so the desktop must read the refs from `git bundle list-heads`. Shas in `since` that the workspace lacks (for example after a rebuild) are dropped with `git cat-file -e <sha>^{commit}` before the `^sha` exclusions are built, and never fail the export.
+- **Stdin ops (`kit.import`, `git.push`):** stdin has no resume, so a detach before the input ended kills the op. The client sees `exit` with a signal, or loses the channel; it re-runs the op.
+- **Output ops on the client:** stdout is passed through raw, without line gating. If a reattach reports `gap: true`, the `RunnerProcess` fails with `output_gap` and the op must be re-run.
+- An unknown `op` is refused with `bad_request` by the control server and by the daemon.
+- `kit.export`, `kit.import` and `git.export` need the session's VM running (`not_found` otherwise): after an idle stop, call `session.ensure` first. `git.push` needs no session.
+
+**Control server (as built).** `src/control/lifecycle.ts` holds the authority; `src/control/policy.ts` is the pure plan.
+- **Config:** `statePath`, `idleStopMs` (15 min), `tickIntervalMs` (30 s), `lowWater` (0.85), `defaultBudgetBytes` (48 GB), `createTimeoutMs` (30 min), and `budgetBytes` per entry of `runnerTokens`. Environment overrides for the sim: `CONTROL_STATE_PATH`, `CONTROL_IDLE_STOP_MS`, `CONTROL_TICK_MS`, `CONTROL_BUDGET_BYTES`, `CONTROL_LOW_WATER`.
+- **Activity** counts only `claude` channels (open, bytes in either direction, exit) and `session.ensure`. It is written at most every 2 s per session, except that activity after a kit confirmation is written at once. After a control server restart every `running` or `creating` session counts as active at that moment, so an older confirmation cannot make it evictable.
+- **Kit confirmation:** `kitConfirmedAt` is the open time of the session's last `kit.export` channel that exited 0, or the time of the call when there was none. A confirmation never moves backwards, and an older `kitSeq` is ignored.
+- **`session.ensure`** holds a per-session lock, as does every policy step. Admission applies when the session is new to the runner, was evicted or purged, or failed with no volumes left. `rebuilt` is true once a session that had existed comes back with fresh volumes (it was evicted, purged or lost, or the runner reports `freshWorkspace: true`, an additive `SessionInfo` field), and it stays true on every later `session.ensure`, across a failed create, a lost reply or a retry, until a `kit.import` channel for the session exits 0 (event `kit.imported`). A desktop with no kit to import keeps seeing `rebuilt: true`. A timed-out create stays `creating` until the inventory settles it; any other failure marks it `failed` with `lastError`.
+- **Inventory reconciliation:** sessions the control server does not know (made with a raw `session.create`, or leftovers) are adopted as unconfirmed. Host states map to `running`, `stopped`, and, for a session with volumes but no VM, `stopped` (docker volume present) or `slim`. An evicted or purged record changes only when the session runs again. A session with volumes recorded that disappears from the inventory becomes `failed` ("no longer on the runner").
+- **Policy safety:** a destructive step is planned only for an online runner with no step in flight whose inventory arrived after its last step, and is re-checked under the session's lock right before it runs (still stopped or slim, no process, no open channel, still confirmed for eviction). The intent event (`session.stopping`, `session.slimming`, `session.evicting`, `session.purging`) is written before the runner RPC, the state changes only on success, and a failure writes `*_failed` and `lastError`.
+- **Events:** `runner.online`, `runner.offline`, `session.adopted`, `session.observed`, `session.vanished`, `session.created`, `session.started`, `session.rebuilt`, `session.create_failed`, `session.stopping`/`stopped`/`stop_failed`, `session.slimming`/`slimmed`/`slim_failed`, `session.evicting`/`evicted`/`evict_failed`, `session.purging`/`purged`/`purge_failed`, `kit.confirmed`, `admission.refused`, and `runner.<kind>` for a runner's own `event` messages.
+- **`GET /v1/state`** returns `{runners, sessions: {byState, openChannels, active}, totals: {purged, evicted, slimmed, stopped, admissionRefused}, recentEvents}`. `/v1/state/sessions` also takes `runnerId`, and `/v1/state/events` also takes `sessionId`. The CLI reads `CONTROL_URL` and `CONTROL_TOKEN` or `CONTROL_TOKEN_FILE`, and `--json` prints raw output.
+
+**Runner daemon (as built).**
+- `session.stop` kills the session's processes, then stops the VM. `session.slim` refuses a running VM or live processes, removes the VM and then `nim-docker-<id>` (a stopped container still pins its volumes). `session.purge` kills processes and removes the VM and all three volumes. Volume removal retries five times and verifies the volume is gone. Freed bytes come from the cached sizes.
+- **Inventory:** sessions are enumerated from `nim-(ws|home|docker)-<id>` volumes and session hosts, sizes from `docker system df -v` (cached for `SIZE_CACHE_MS`, default 60 s; removed volumes are dropped at once), and disk totals from `statfs(DISK_PATH)`. It is sent after `hello`, every `INVENTORY_INTERVAL_MS` (60 s), and 1 s after a lifecycle RPC or a process start or exit. Stop, slim, purge, destroy and inventory share one lock, so an inventory never mixes sizes from before and after a removal.
+- `REGISTRY_MIRROR` is passed to each session host as `NIM_REGISTRY_MIRROR`, which its entrypoint turns into `dockerd --registry-mirror` (plus `--insecure-registry` for an `http://` mirror).
+
+**Client API** (`ControlClient`, rev 3 additions):
+- `controlRpc<M extends ControlRpcMethod>(method, params, options?: { timeoutMs?: number }): Promise<ControlRpcMethods[M]['result']>`. The default timeout is the client's `requestTimeoutMs` (130 s); pass a longer one for `session.ensure`, which may build a dev container (the control server allows 30 min).
+- Stdin writes are sent in binary frames of at most 1 MiB (`STDIN_FRAME_BYTES`), so a large kit or bundle never exceeds a peer's message size limit. There is no flow control: a bulk op is held in memory along the way.
+- `openProcess({ ..., op?, opArgs? })`, where non-`claude` ops use the same `RunnerProcess` streams and `exit`. `args` and `env` are optional (default `[]` and `{}`) and are never sent for an op. `RunnerProcess.op` tells them apart.
+- `rpc()` is typed by `RunnerRpcMethods`.
+
+**Runner host.**
+- Ubuntu Server 26.04 VM, with nested virtualization (`/dev/kvm`).
+- The installer (`installer/`) sets up Docker, Kata (`privileged_without_host_devices`), the daemon as a systemd service, and a pull-through registry mirror.
+- Runners install and update from signed releases (`release/build-bundle.mjs`, `.github/workflows/runner-release.yml`). A systemd timer applies a newer release only while the daemon reports no running processes, and rolls back if the new daemon does not reconnect. The daemon reports its state for this in `STATUS_FILE` (`/run/nimbalyst-runner/status.json`, `src/daemon/status.ts`). See [installer/README.md](installer/README.md), "Releases and auto-update".
+- Each session VM's dockerd uses `--registry-mirror` pointing at that mirror. The mirror saves pull time and bandwidth. It does not save disk, because each VM's dockerd still keeps its own copy, which is why the slim tier exists.
+
+## Revision 4: runner bases (daemon side, decided 2026-12-06)
+
+A base is a copy-on-write snapshot of a prebuilt session's disks (dev container built, images pulled, setup commands run). A new session is a clone of it, so `devcontainer up` starts the base's container instead of building one. The control server decides which bases exist and when sessions use them; the daemon knows nothing about repos or dev containers. Shapes: `SessionCreateParams`, `SessionSetupSpec`, `RunnerBaseInfo` and the `inventory` message in [messages.ts](src/protocol/messages.ts).
+
+**Disk store.**
+- `STORE_DIR` (default `/var/lib/nimbalyst-runner/store`) on XFS with `reflink=1` (or btrfs). `sessions/<sessionId>/docker.img` and `ws.img` are sparse raw files with ext4 inside, apparent size `DOCKER_DISK_BYTES` (64 GiB) and `WS_DISK_BYTES` (32 GiB); `bases/<baseId>/` holds the same two files plus `meta.json` (`{ baseId, createdAt, fromSessionId }`).
+- Clones use `FICLONE` (`copyFile` with `COPYFILE_FICLONE_FORCE`) and never fall back to a byte copy. The daemon probes reflink at startup with a small temp file; without it the inventory says `store.reflink: false` and `fromBase` and `base.snapshot` fail with `bad_request`.
+- Sizes: exclusive bytes per image from `filefrag -v -b1` (extents flagged `shared` excluded, `unwritten` counted), else allocated bytes; cached for `SIZE_CACHE_MS`. Store totals from `statfs(STORE_DIR)`.
+
+**Session host.**
+- Mounts: `nim-disk-<id>` (a labelled local volume binding `sessions/<id>/`) at `/nim/disks`, `nim-home-<id>` at `/nim/claude-home`, `nim-mirrors` read-only at `/mirrors`. Labels `nimbalyst.session`, `nimbalyst.managed`, `nimbalyst.layout=disk1`. Removed with `docker rm -f -v` (docker:dind declares an anonymous `/var/lib/docker` volume).
+- Entrypoint: creates loop nodes 0..63, formats each disk ext4 when `blkid` finds none, mounts `docker.img` at `/var/lib/docker` and `ws.img` at `/workspaces` with `-o loop,discard`, then starts dockerd. On TERM it stops the inner containers, stops dockerd and waits, syncs and unmounts both, so a stopped host's disks are clean. `session.stop` uses `docker stop -t 30`.
+- Setup: the daemon runs `nim-session-setup '<json>'` ([docker/nim-session-setup.mjs](docker/nim-session-setup.mjs)) in the host. The JSON is the control server's `setup` spec with the daemon's defaults (`defaultImage` from `DEFAULT_IMAGE`, the built-in Dockerfile for the built-in image) and host facts that the spec cannot override: `workspaceDir` `/workspaces/project`, `mirrorsDir`, `claudeHome`, `claudeHomeMount`, `cliBinary`, `cliInContainer`, `idLabel` `nimbalyst.devcontainer=1`, `retarget`. The script validates repoId, shas and branch (same rules as rev 3), runs every child with an argv array, and prints `{"devId","user","workspaceDir"}` last. Exit 2 is `bad_request`, exit 3 `not_found` (the mirror lacks a commit).
+  - Workspace missing: the rev 3 clone (mirror branch head, else `baseSha`; checkpoint restored into the worktree).
+  - `retarget` (a workspace cloned from a base, not yet set up): fetch every mirror ref into `refs/nim-mirror/*`, `checkout -f -B <branch>` at the mirror's branch head or `baseSha` (the clone's rule), `reset --hard`, `clean -fd` (ignored files such as `node_modules` stay), record the branch, delete the base's own branch, apply the checkpoint, then delete `refs/nim-mirror/*`. The daemon keeps a `retarget` marker in the session directory from the clone until setup succeeds, so a failed or interrupted create retargets on the retry.
+  - Dev container: `devcontainer up --id-label nimbalyst.devcontainer=1` for `.devcontainer/devcontainer.json` or `.devcontainer.json`; otherwise the default image (built from `defaultDockerfile` when missing) as `nim-dev` with the same label. An existing container with the label is reused either way, then the prepare step picks the non-root user and links `~/.claude`.
+- The daemon finds the dev container by the label `nimbalyst.devcontainer=1`.
+
+**RPCs.**
+- `session.create { sessionId, setup?, fromBase? }`: an existing host is restarted as before and `fromBase` is ignored. Otherwise the missing disks are made: cloned from `fromBase` (both for a new session, only `docker.img` for a slim one), else created empty. `fromBase` is checked only when a disk will be cloned. The result adds `fromBase` (the base actually cloned from) and `freshWorkspace` (`ws.img` did not exist before the call). A rev 3 control server's `repo` and `image` are accepted as `setup.repo` and `setup.defaultImage`.
+- `session.slim`: host stopped; removes the host and `docker.img`; returns its exclusive bytes.
+- `session.purge`: removes the host (rev 4 or rev 3), the session directory, `nim-disk-<id>`, `nim-home-<id>`, and rev 3 `nim-ws-<id>`/`nim-docker-<id>` when present.
+- `base.snapshot { sessionId, baseId }`: the host must be stopped and the session must have no live process; refused unless the store has reflink, both disks exist, neither is attached to a loop device (inode match in `losetup -a`, which needs util-linux) and neither ext4 journal has `needs_recovery` (`dumpe2fs -h`). Built in a temp directory and renamed. Result `{ bytes }`: allocated bytes of the base (shared with the session at that moment). `baseId` follows the session id rule.
+- `base.delete { baseId }`: removes the base; `{ freedBytes }` is its exclusive bytes. Clones are independent files.
+- Inventory adds `store { total, free, used, reflink }` and `bases [{ baseId, createdAt, bytes }]` (exclusive bytes). Session `ws` and `docker` are the images' exclusive bytes, `home` the volume. Rev 3 sessions (a host without the layout label, or `nim-ws`/`nim-docker` volumes, and no disks) are reported `absent` with zero bytes and are not migrated; `session.create` replaces a rev 3 host and leaves its volumes for purge.
+
+**Control server (rev 4, as built).** It is the brain: environment registry, prebuild scheduling, placement on bases, and base purge. Shapes: `ControlEnvironmentRecord`, `ControlBaseRecord`, the `env.observe`, `state.environments` and `state.bases` entries of `ControlRpcMethods`, and `SessionRepoSpec.envKey` in [messages.ts](src/protocol/messages.ts).
+- **State.** SQLite tables `environments (repoId, envKey, lastCommit, firstSeenAt, lastSeenAt)` and `bases (baseId, runnerId, repoId, envKey, commit, state, createdAt, readyAt, lastUsedAt, useCount, bytes, exclusiveBytes, lastError, failedAt, deletedAt)`, base state `building | ready | failed | deleted`. Session records add `envKey` and `baseId`; runner records add `store { total, free, used, reflink }`. Columns are added to an older state file on start.
+- **`env.observe { runnerId, repoId, envKey, commit }`** upserts the environment and returns `{ base }`: the runner's ready base for it, else the one building, else a new prebuild. A failed one is returned as is (no new build) for the same commit within an hour of `failedAt`. No prebuild starts unless the runner is online and its store has reflink; then `base` is null (or the failed one). The mirror must already hold `commit`.
+- **Prebuild.** One at a time per runner; others queue (each is `building` from the start). `baseId` is `b-<12 hex>`, the builder session `pb-<baseId>`: `session.create { setup: { repo: { repoId, baseSha: commit, branch: "nimbalyst/prebuild" } } }` (create timeout), `session.stop`, `base.snapshot`, then `session.purge` of the builder whatever happened. Success: `ready` with `readyAt` and `bytes` (allocated bytes from the snapshot: the environment's size), event `base.ready`. Failure: `failed` with `lastError` and `failedAt`, event `base.failed`. The snapshot is never retried. Builders get no session record, never appear in `state.sessions`, and are exempt from idle stop, slim, eviction and admission; `session.ensure` refuses ids starting with `pb-`.
+- **`session.ensure` with `repo.envKey`.** The control server sends `setup` (`repo` without `envKey`; the desktop's `image` as `setup.defaultImage`), never the rev 3 `repo`/`image` params. When the runner has a ready base for (repoId, envKey) it passes `fromBase`, which the daemon uses only for missing disks (all of a new session, `docker.img` of a slim one). A new session (no record, evicted, purged, or failed with nothing left) with no ready base observes the environment at `baseSha` (starting a prebuild if needed) and waits for a base in `building`, up to the create timeout, then clones from it if it became ready, else creates cold. A slim session restarting takes the ready base if there is one and never waits. Admission is checked before any wait. When the result's `fromBase` is set the record gets `baseId` and the base `lastUsedAt` and `useCount + 1`. A base is pinned while an ensure is about to clone from it, so the policy cannot delete it underneath. Events `session.waiting_for_base`, `session.waited_for_base`; `session.created` carries `fromBase`.
+- **Usage and admission.** For a runner that reports a store, `nimBytes` = `store.used` + the home volumes (shared extents are in nobody's exclusive count). Admission also refuses when the store's free space, after every possible slim, base deletion and eviction, would stay under `storeFloor` (default 10%) of the store; the budget plan also runs when free space is under the floor. Rev 3 runners (no `store`) are unchanged.
+- **Base purge** (policy tick, pure rules in `policy.ts`), ready bases only, never one that is building or pinned: never used for `baseUnusedTtlMs` (24 h) after `readyAt`; `lastUsedAt` older than `baseIdleTtlMs` (7 days); superseded by a newer ready base of the same repo on the same runner and unused for `baseUnusedTtlMs`. Under budget pressure, after slimming and before eviction, ready bases not used in the last hour are deleted least recently used first (only those whose exclusive bytes are above 0, since deleting a base shared by its clones frees nothing). Executed with `base.delete`: event `base.deleting` before the RPC, then the base is `deleted` with `deletedAt` and event `base.deleted { reason, freedBytes }`, or `base.delete_failed`.
+- **Reconciliation** against each rev 4 inventory, skipping bases this process is building, queuing or deleting: a `building` base becomes `ready` if `bases[]` lists it, else `failed` (the control server restarted mid-prebuild); a `failed` base listed in `bases[]` becomes `ready` (a lost snapshot reply); a `ready` base missing for more than 5 min after `readyAt` becomes `deleted` (`base.vanished`); `exclusiveBytes` follows the inventory. Unknown bases named like the control server's own (`b-<12 hex>`) are deleted, and leftover builders (`pb-b-<12 hex>`) purged; other ids are left alone.
+- **Legacy rev 3 sessions.** A session a rev 4 runner reports `absent` with zero bytes holds only rev 3 volumes. When it is kit-confirmed the tick purges it (`session.purge`, which removes `nim-ws`/`nim-docker`) and records it `evicted`; the next turn rebuilds it from the kit. An unconfirmed one is left alone and reported once (`session.legacy_unconfirmed`).
+- **Introspection.** `state.environments { repoId? }`, `state.bases { runnerId?, includeDeleted? }`; HTTP `/v1/state/bases?runnerId=&includeDeleted=1` and `/v1/state/environments?repoId=`; `/v1/state` adds `bases.byState` and `basesReady`/`basesFailed`/`basesDeleted` totals. CLI `bases [runnerId] [--all]` and `environments`; `status` shows each runner's store.
+- **Config.** `baseUnusedTtlMs`, `baseIdleTtlMs`, `storeFloor`; env `CONTROL_BASE_UNUSED_TTL_MS`, `CONTROL_BASE_IDLE_TTL_MS`, `CONTROL_STORE_FLOOR` (the two TTLs are also in the Coolify compose).
+
+**Conversation kit.** The CLI keys its conversation folder by cwd (`/workspaces/project` is `-workspaces-project`). `kit.export` stays rooted at `projects/`; `kit.import` moves the entries of every other top-level folder (for example a rev 3 kit's `-workspaces-<sessionId>`) into the session's folder unless the name is taken.
+
+**Runner host.** The installer formats `--store-device` as XFS with reflink and mounts it through fstab, or creates a sparse XFS image (`--store-size`, default 56G) mounted by a systemd mount unit ordered before docker; it installs xfsprogs and e2fsprogs and writes `STORE_DIR`. The sim runner image mounts a sparse XFS file (`STORE_BYTES`, default 200G) at `STORE_DIR` before dockerd starts; see `sim/compose.bases.yaml`.
+
+## Isolation: one microVM per session (decided 2026-12-05)
+
+Each session runs in its own throwaway VM, which is the GitHub Codespaces model. The runner is an Ubuntu VM with nested virtualization, and it hands out microVMs through [Kata Containers](https://katacontainers.io/), so the daemon keeps driving Docker.
+
+- **Two layers per session.**
+  - **Session host:** a container started by the daemon with `--runtime` set by `ISOLATION` (`kata` in production). It runs its own `dockerd`. Under Kata it is a microVM, `--privileged` is safe inside it because Kata is configured with `privileged_without_host_devices = true`, and nothing from the runner filesystem is mounted into it except daemon-owned named volumes.
+  - **Dev container:** created by `devcontainer up` inside the session host, against the session host's `dockerd`. Every `devcontainer.json` option (`initializeCommand`, `runArgs`, `privileged`, mounts, features, Docker-in-Docker for builds and tests) acts only inside the session's VM. **There is no devcontainer option refusal list.** That earlier proposal is withdrawn.
+- **Where things run.**
+  - **Claude Code:** runs in the dev container, through two levels of exec: `docker exec <session-host> docker exec <devcontainer> sh -c '<pidfile wrapper>'`.
+  - **Kill and descendant cleanup:** run at the innermost level.
+  - **Without a `.devcontainer`:** the dev container is the default image, still started inside the session host.
+- **`ISOLATION` values.**
+  - **`kata`:** production. It needs `/dev/kvm` on the runner, so a Proxmox VM must have CPU type `host` and nesting enabled.
+  - **`runc`:** local development only. The session host is a plain privileged container, which is root on the runner, so `runc` must never face untrusted code. This PC has no `/dev/kvm`, so the local simulation uses `runc` and exercises the same daemon code paths.
+- **Persistence.** Named volumes owned by the daemon are mounted into the session host: `nim-ws-<id>` holds `/workspaces`, `nim-home-<id>` holds Claude Code state, and `nim-docker-<id>` holds the inner `/var/lib/docker`. Inside the session host they are bind-mounted into the dev container, which is safe because those are VM paths.
+- **Known cost.** Each session's inner `dockerd` pulls and stores its own images. The runner's pull-through registry mirror (set up by the installer) saves the download, not the disk; the slim tier reclaims the disk.
+
+## Containers (runner)
+
+> Superseded where it conflicts with "Isolation" above: dev containers are now created inside the session host, not on the runner's engine.
+
+- **Workspace.** Each session gets a named volume, `nim-ws-<sessionId>`, mounted at `/workspaces/<sessionId>`. With `repo`, the workspace is cloned from the runner's mirror (see "Repo" under Revision 3).
+- **Container start.**
+  - **With `.devcontainer/devcontainer.json`:** the daemon runs `devcontainer up` (`@devcontainers/cli`).
+  - **Otherwise:** it runs `docker run -d` with `image`, defaulting to `node:24-bookworm-slim`.
+  - **Labels:** both get `nimbalyst.session=<sessionId>` and `nimbalyst.managed=1`, so a restarted daemon can rediscover its containers.
+- **Claude Code state.** A named volume, `nim-home-<sessionId>`, is mounted at `/opt/nimbalyst/claude-home`, and the container user's `~/.claude` is a symlink to it. The user is only known once the container is running. This keeps `resume` working across process and daemon restarts.
+- **The CLI.** The runner image carries the pinned native binary (`@anthropic-ai/claude-agent-sdk-linux-x64@<sdk version>`, which is 0.3.329 now). The daemon copies it into the container as `/usr/local/bin/claude` on create, instead of installing it per session.
+- **Environment.** It is only what the client sent in `open.env`. The desktop is responsible for the allowlist and for passing `CLAUDE_CODE_OAUTH_TOKEN`.
+
+## Client
+
+- **Connection.**
+  - `ControlClient` keeps one reconnecting socket, with backoff from 0.5 s doubling to a 10 s cap.
+  - It exposes `listRunners()`, `rpc()` and `openProcess()`, and emits `runner_status`.
+- **The process object.**
+  - `openProcess()` returns a `RunnerProcess` that satisfies the SDK's `SpawnedProcess`: `stdin` (Writable), `stdout` (Readable), `killed`, `exitCode`, `signalCode`, `kill(signal)`, and `on`/`once`/`off` for `exit` and `error`.
+  - Writes to stdin while the channel is down are queued, and flushed after reattach.
+  - **Ending stdin** sends `eof`.
+  - **`kill()`** sends the `process.kill` RPC and marks the process killed. It does not wait for the RPC to finish.
+- **Reattach.** When the socket drops, or the control server reports `detached` (`runner_offline`), the `RunnerProcess` stays alive. After reconnecting, the client reopens with `attachProcessId` and emits `reattached {replayedBytes}`, which the caller uses to run `query.reinitialize()`. `exit` from the runner ends the `RunnerProcess`.
+- **The spawner.** `createRunnerSpawner({ client, runnerId, sessionId, envAllowlist, extraEnv, cwd })` returns a `spawnClaudeCodeProcess` function.
+  - **Ignores** the SDK's local `command`.
+  - **Passes** the SDK's `args` unchanged.
+  - **Builds the environment** from only the allowlisted variables in the SDK's `env`, plus `extraEnv`.
+  - **Wires the abort:** when the SDK's forwarded `signal` aborts, it calls `kill()`.
+
+## Logging
+
+Both programs log through one module, `src/log/logger.ts`: `logger.debug|info|warn|error(msg, fields)` and `logger.child(fields)`. Components take an optional `logger` and default to a no-op one. Failures carry the error message in an `err` field; identifiers in scope (`sessionId`, `processId`, `channelId`, `runnerId`, `baseId`, `method`, `signal`, `code`, byte counts, durations) are fields as well as part of the message.
+
+- **`LOG_LEVEL`** (both programs): `debug`, `info` (default), `warn` or `error`. An unknown value logs a warning and uses `info`.
+- **Control server: JSON lines on stdout.** Every line is one JSON object, for Coolify's log drain: `{"time":"<ISO>","level":"info","service":"nimbalyst-control","msg":"runner proxmox-1 hello (proxmox-1)","runnerId":"proxmox-1",...}`. A field named `time`, `level`, `service` or `msg` is written as `_<name>`. Startup errors, Node's own warnings (the `node:sqlite` ExperimentalWarning) and uncaught exceptions use the same format.
+- **Daemon: readable lines on stdout** (journald, `docker logs` in the sim): `2026-12-06T20:30:39.439Z INFO  connected to control server as proxmox-1 runnerId=proxmox-1`.
+- **Daemon: OTLP shipping.** With `LOG_OTLP_URL` set, every record is also sent to that OTLP/HTTP logs endpoint, JSON encoded, in batches (every 5 s or 200 records). For OpenObserve the URL is `https://<host>/api/<org>/v1/logs`.
+  - `LOG_OTLP_AUTH_FILE`: a file whose content is the whole `Authorization` header value, e.g. `Basic <base64 of email:token>`. It is never logged. Without it no `Authorization` header is sent. An unreadable or empty file turns shipping off (logged at startup); the daemon still starts.
+  - `LOG_OTLP_STREAM`: sent as the `stream-name` header (default `nimbalyst_runner`).
+  - Resource attributes `service.name=nimbalyst-runner`, `service.version`, `host.name`, `runner.name`; scope `nimbalyst-runner`. Each record has `severityNumber` (debug 5, info 9, warn 13, error 17), `severityText`, the message as `body`, and attributes `level` plus the fields.
+  - Shipping never blocks the daemon. At most 5000 records wait; when that overflows the oldest are dropped and the next batch starts with a warn record giving the count. A failed POST (10 s timeout) keeps its records for the next flush. On SIGTERM/SIGINT, and after a fatal error or uncaught exception, the daemon flushes for at most 2 s before exiting. Exits during config validation (exit code 2) happen before anything is shipped.
+  - The shipper's own failures go to stdout only, at most one line a minute, with a count of the suppressed ones, and one `log shipping recovered` line when it works again.
+- The installer sets these through `--log-otlp-url`, `--log-otlp-auth-file` and `--log-otlp-stream` (see [installer/README.md](installer/README.md)).
+
+## Local simulation
+
+`sim/compose.yaml` starts:
+- **`control`:** the control server container.
+- **`runner`:** a privileged `docker:dind` container that stands in for a VM. It runs its own Docker engine and the daemon, so dev containers nest inside it.
+
+The desktop side runs on the host against `ws://localhost:8787`. In production the daemon runs as a systemd service on the runner VM (see [installer/README.md](installer/README.md)).
+
+- The control server keeps its state in the `control-state` volume. The lifecycle knobs (`CONTROL_IDLE_STOP_MS`, `CONTROL_TICK_MS`, `CONTROL_BUDGET_BYTES`, `INVENTORY_INTERVAL_MS`, `SIZE_CACHE_MS`) are read from the environment of `docker compose up`.
+- `node sim/e2e.mjs lifecycle` recreates the sim with tiny values and purges every session on the sim runner first. `node sim/e2e.mjs gitkit` needs `git` on the host.
+- `CONTROL_TOKEN_FILE=sim/.secrets/client.token node src/control/cli.ts status` shows the sim's state.

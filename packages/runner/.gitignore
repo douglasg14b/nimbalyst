@@ -1,0 +1,3 @@
+# The repository ignores every `release/` directory (desktop build output); this one
+# holds the runner's release tooling. Its build output (release/dist/) stays ignored.
+!/release/

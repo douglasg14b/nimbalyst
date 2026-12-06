@@ -9,8 +9,11 @@ import { ContextUsageDisplay } from './ContextUsageDisplay';
 import { ActionPromptsDropdown } from './ActionPromptsDropdown';
 import type { ActionPickerSettings } from '../../store/atoms/actionPrompts';
 import { HelpTooltip } from '../../help';
+import { RunnerSelector } from './RunnerSelector';
+import { useAtomValue } from 'jotai';
+import { runnersConfiguredAtom } from '../../store/atoms/runners';
 
-type MenuName = 'model' | 'effort' | 'actions';
+type MenuName = 'model' | 'effort' | 'runner' | 'actions';
 
 interface AIInputControlsProps
   extends Pick<
@@ -38,6 +41,8 @@ interface AIInputControlsProps
     | 'thinkingMode'
     | 'onLaunchActionInNewSession'
     | 'tokenUsage'
+    | 'runnerId'
+    | 'onRunnerChange'
   > {
   modelPickerOpenRequest: number;
   focusInput: () => void;
@@ -68,11 +73,14 @@ export function AIInputControls({
   thinkingMode,
   onLaunchActionInNewSession,
   tokenUsage,
+  runnerId = null,
+  onRunnerChange,
   modelPickerOpenRequest,
   focusInput,
   onActionInsert,
 }: AIInputControlsProps) {
   const [activeMenu, setActiveMenu] = useState<MenuName | null>(null);
+  const runnersConfigured = useAtomValue(runnersConfiguredAtom);
   const menus: MenuName[] = [];
   if (onModelChange && !readOnlyModel && currentProvider !== 'openai-realtime')
     menus.push('model');
@@ -83,6 +91,9 @@ export function AIInputControls({
     !reasoningControlsDisabled
   )
     menus.push('effort');
+  // Runner sessions are Claude Agent sessions; the picker appears once a control server is set up.
+  const showRunner = !!onRunnerChange && (currentProvider ?? provider) === 'claude-code' && (runnersConfigured || !!runnerId);
+  if (showRunner) menus.push('runner');
   if (workspacePath) menus.push('actions');
 
   const menuProps = (name: MenuName) => ({
@@ -173,6 +184,16 @@ export function AIInputControls({
           disabled={reasoningControlsDisabled}
           disabledTitle={reasoningControlsDisabledTitle}
           modelId={currentModel}
+        />
+      )}
+      {showRunner && onRunnerChange && (
+        <RunnerSelector
+          {...menuProps('runner')}
+          runnerId={runnerId}
+          onRunnerChange={(next) => {
+            onRunnerChange(next);
+            focusInput();
+          }}
         />
       )}
       {showThinkingToggle && onThinkingModeChange && thinkingMode && (

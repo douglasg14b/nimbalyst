@@ -45,6 +45,7 @@ import { DictationPanel } from './DictationPanel';
 import { MCPServersPanel } from '../GlobalSettings/panels/MCPServersPanel';
 import { ToolsMcpPanel } from './panels/ToolsMcpPanel';
 import { CloudflareSandboxesPanel } from './panels/CloudflareSandboxesPanel';
+import { RunnersPanel } from './panels/RunnersPanel';
 import { ClaudeCodePluginsPanel } from '../GlobalSettings/panels/ClaudeCodePluginsPanel';
 import { ProjectPermissionsPanel } from './panels/ProjectPermissionsPanel';
 import { ProviderOverrideWrapper } from './panels/ProviderOverrideWrapper';
@@ -959,6 +960,9 @@ export function SettingsView({
       case 'cloudflare-sandboxes':
         // Self-contained; talks to the `cloudflare-sandbox:*` handlers directly.
         return <CloudflareSandboxesPanel workspacePath={workspacePath ?? undefined} />;
+      case 'runners':
+        // Self-contained; talks to the `runner:*` handlers and reads runner atoms.
+        return <RunnersPanel />;
       case 'beta-features':
         return <BetaFeaturesPanel />;
       case 'notifications':

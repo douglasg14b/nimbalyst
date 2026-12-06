@@ -68,6 +68,9 @@ import {
 import { MessageStreamingHandler } from './MessageStreamingHandler';
 import { shouldForceIdleOnCancel } from './sessionSettlePolicy';
 import { HooklessAgentFileWatcher } from './HooklessAgentFileWatcher';
+import { runnerExecutionLoader } from '../runner/runnerRegistration';
+import { setRunnerGitEnv } from '../runner/runnerGit';
+import { getGitSubprocessEnv } from '../gitEnv';
 import { MobileSyncHandler } from './MobileSyncHandler';
 import type { AIServiceContext } from './ipc/AIServiceContext';
 import { scheduleMobileSettingsSync } from './mobileSettingsSync';
@@ -254,6 +257,10 @@ export class AIService {
       }
       return (this.getSettingsStore().get('customClaudeCodePath', '') as string) || '';
     });
+
+    // Runner sessions: the CLI runs on the runner named in the session's metadata; other sessions stay local.
+    ClaudeCodeProvider.setRunnerExecutionLoader(runnerExecutionLoader);
+    setRunnerGitEnv(getGitSubprocessEnv);
 
     // Read fresh each query so the Agent Features toggle applies on the next turn.
     ClaudeCodeProvider.setPromptSuggestionsEnabledLoader(

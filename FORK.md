@@ -78,6 +78,7 @@ Merging only release tags keeps versions moving forward exactly as upstream's do
 | `fork/self-managed-install` | The fork flag, update notice, scripts and this file. Fork-only. |
 | `fork/worktree-auto-commit` | Retired. Its second setting for auto-approving commits into other worktrees was removed from `fork/main` when merging `v0.84.5`, because upstream #1968 made "Auto-approve Commits" cover those commits on its own. The branch is kept for history only. |
 | `fork/remote-control` | Claude Code Remote Control in SDK sessions. Kept clean for an upstream PR. |
+| `fork/remote-containers` | Runner sessions: Claude Agent sessions that run their CLI in a microVM on a self-hosted runner (`packages/runner`: control server, runner daemon, installer, signed releases via `.github/workflows/runner-release.yml`), plus the desktop side under `services/runner/`. Fork-only. |
 
 Integrate with merge, never rebase. Feature-branch commits carry a DCO sign-off (`git commit -s`).
 

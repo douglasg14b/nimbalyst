@@ -111,6 +111,7 @@ import {
 import { streamCompletionSignalAtom } from '../../store/atoms/sessionTranscript';
 import { sessionBackgroundTasksAtom } from '../../store/atoms/sessionBackgroundTasks';
 import { sessionPromptAdditionsAtom, sessionLastSubmitAtAtom, sessionDraftLocalModifiedAtAtom, nextOptimisticId } from '../../store/atoms/sessions';
+import { sessionRunnerIdAtom } from '../../store/atoms/runners';
 import { sessionViewRetention } from '../../store/sessionViewRetention';
 import { clearAIInputHistoryAtom } from '../../store/atoms/aiInputUndo';
 import {
@@ -437,6 +438,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   const rawEffortLevel = useAtomValue(sessionEffortLevelRawAtom(sessionId));
   const rawThinkingMode = useAtomValue(sessionThinkingModeRawAtom(sessionId));
   const openCodeRole = useAtomValue(sessionOpenCodeRoleAtom(sessionId));
+  const sessionRunnerId = useAtomValue(sessionRunnerIdAtom(sessionId));
   const loadSessionData = useSetAtom(loadSessionDataAtom);
   const reloadSessionData = useSetAtom(reloadSessionDataAtom);
   const updateSessionStore = useSetAtom(updateSessionStoreAtom);
@@ -1652,6 +1654,11 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     });
   }, [sessionId, updateSessionStore, setAgentModeSettings, effortLevel, posthog]);
 
+  // Before the first turn only; main refuses a change once a conversation exists.
+  const handleRunnerChange = useCallback(async (nextRunnerId: string | null) => {
+    await updateSessionMetadataField(sessionId, 'runner', nextRunnerId ? { runnerId: nextRunnerId } : null, null, updateSessionStore);
+  }, [sessionId, updateSessionStore]);
+
   const handleThinkingModeChange = useCallback(async (mode: ThinkingMode) => {
     const previousMode = thinkingMode;
     await updateSessionMetadataField(sessionId, 'thinkingMode', mode, null, updateSessionStore);
@@ -2842,6 +2849,8 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         showThinkingToggle={isClaudeCliTerminalSession(provider) && cliSessionCommitted ? false : showThinkingToggle}
         openCodeRole={openCodeRole}
         onOpenCodeRoleChange={provider === 'opencode' ? handleOpenCodeRoleChange : undefined}
+        runnerId={sessionRunnerId}
+        onRunnerChange={sessionHasMessages ? undefined : handleRunnerChange}
         tokenUsage={tokenUsage}
         provider={provider}
         onQueue={handleQueue}

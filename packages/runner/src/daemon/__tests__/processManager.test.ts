@@ -1,0 +1,470 @@
+// @vitest-environment node
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { STREAM_STDERR, STREAM_STDOUT } from '../../protocol/messages.ts';
+import { DaemonError } from '../errors.ts';
+import type { CommandRunner } from '../command.ts';
+import { DockerExecBackend, buildDockerExec, parseProcStats } from '../exec.ts';
+import { parseDockerSize } from '../inventory.ts';
+import { KIT_IMPORT_SCRIPT, cwdProjectKey, missingFrom, opHandle, validateShas } from '../ops.ts';
+import { ProcessManager } from '../processManager.ts';
+import { FakeBackend, FakeHandle, NodeBackend, RecordingSink, TARGET, flush, waitUntil } from './fakes.ts';
+
+function setup(opts: { ttlMs?: number; cap?: number } = {}) {
+  const backend = new FakeBackend();
+  const sink = new RecordingSink();
+  const pm = new ProcessManager({
+    backend,
+    sink,
+    replayBufferBytes: opts.cap ?? 1024,
+    detachedTtlMs: opts.ttlMs ?? 60_000,
+  });
+  const spawn = (channelId = 1) =>
+    pm.spawn({ channelId, sessionId: 's1', target: TARGET, args: ['-p'], env: { A: '1' }, cwd: TARGET.workspaceDir });
+  return { backend, sink, pm, spawn };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('ProcessManager with real local processes', () => {
+  it('eof closes stdin, the process exits by itself, and exit follows its last stdout', async () => {
+    const sink = new RecordingSink();
+    // Upper-cases stdin; on stdin end prints a final line and exits 7.
+    const script = `process.stdin.on('data', d => process.stdout.write(String(d).toUpperCase()));
+      process.stdin.on('end', () => { process.stdout.write('BYE\\n'); process.exit(7); });`;
+    const pm = new ProcessManager({ backend: new NodeBackend(script), sink, replayBufferBytes: 1024, detachedTtlMs: 60_000 });
+    const pid = pm.spawn({ channelId: 4, sessionId: 's1', target: TARGET, args: [], env: {}, cwd: '/' });
+    pm.stdin(4, Buffer.from('hello\n'));
+    await waitUntil(() => sink.data(4).map(d => d.text).join('') === 'HELLO\n');
+    expect(pm.list()[0]).toMatchObject({ processId: pid, attached: true });
+
+    pm.eof(4);
+    await waitUntil(() => sink.messages('exit').length === 1);
+    expect(sink.messages('exit')[0]).toEqual({ type: 'exit', channelId: 4, processId: pid, code: 7, signal: null });
+    const lastData = sink.events.findLastIndex(e => e.kind === 'data');
+    const exitAt = sink.events.findIndex(e => e.kind === 'msg' && e.msg.type === 'exit');
+    expect(sink.data(4).map(d => d.text).join('')).toBe('HELLO\nBYE\n');
+    expect(lastData).toBeLessThan(exitAt);
+    expect(pm.list()).toEqual([]);
+  });
+});
+
+describe('ProcessManager channel semantics', () => {
+  it('sends opened before any output and forwards stdout and stderr while attached', async () => {
+    const { backend, sink, spawn } = setup();
+    const pid = spawn(1);
+    const h = backend.handle(pid);
+    h.stdout.write('{"a":1}\n');
+    h.stderr.write('warn\n');
+    await flush();
+    expect(sink.events[0]).toEqual({ kind: 'msg', msg: { type: 'opened', channelId: 1, processId: pid, replayFromOffset: 0, replayedBytes: 0, gap: false } });
+    expect(sink.data(1)).toEqual([
+      { channelId: 1, stream: STREAM_STDOUT, text: '{"a":1}\n' },
+      { channelId: 1, stream: STREAM_STDERR, text: 'warn\n' },
+    ]);
+  });
+
+  /** Events from the `opened` for `channelId` onward. */
+  const fromOpened = (sink: RecordingSink, channelId: number) =>
+    sink.events.slice(sink.events.findIndex(e => e.kind === 'msg' && e.msg.type === 'opened' && e.msg.channelId === channelId));
+
+  it('detach keeps the process and sends nothing; attach without an offset replays from the line in progress at detach, then live', async () => {
+    const { backend, sink, pm, spawn } = setup();
+    const pid = spawn(1);
+    const h = backend.handle(pid);
+    h.stdout.write('{"a":1}\n{"he');
+    await flush();
+    pm.detach(1);
+    h.stdout.write('ad":2}\n{"b":3}\n');
+    h.stderr.write('lost\n');
+    pm.stdin(1, Buffer.from('dropped'));
+    await flush();
+    expect(sink.data().map(d => d.text)).toEqual(['{"a":1}\n{"he']);
+    expect(h.stdinText).toBe('');
+    expect(pm.list()).toEqual([expect.objectContaining({ processId: pid, attached: false })]);
+    expect(backend.signals).toEqual([]);
+
+    const info = pm.attach(2, pid, 's1');
+    h.stdout.write('{"c":4}\n');
+    await flush();
+    expect(info).toEqual({ replayFromOffset: 8, replayedBytes: 19, gap: false });
+    expect(fromOpened(sink, 2)).toEqual([
+      { kind: 'msg', msg: { type: 'opened', channelId: 2, processId: pid, ...info } },
+      { kind: 'data', channelId: 2, stream: STREAM_STDOUT, text: '{"head":2}\n{"b":3}\n' },
+      { kind: 'data', channelId: 2, stream: STREAM_STDOUT, text: '{"c":4}\n' },
+    ]);
+    pm.stdin(2, Buffer.from('live'));
+    await flush();
+    expect(h.stdinText).toBe('live');
+  });
+
+  it('resumeFromOffset continues exactly where the client stopped, even mid-line', async () => {
+    const { backend, sink, pm, spawn } = setup();
+    const pid = spawn(1);
+    const h = backend.handle(pid);
+    h.stdout.write('{"a":1}\n{"b":2}\n');
+    await flush();
+    pm.detach(1);
+    h.stdout.write('{"c":3}\n');
+    await flush();
+    expect(pm.attach(2, pid, 's1', 11)).toEqual({ replayFromOffset: 11, replayedBytes: 13, gap: false });
+    expect(sink.data(2).map(d => d.text).join('')).toBe('":2}\n{"c":3}\n');
+  });
+
+  it('reports a gap and starts on the oldest retained line when the wanted output was evicted', async () => {
+    const { backend, sink, pm, spawn } = setup({ cap: 20 });
+    const a = spawn(1);
+    const b = spawn(2);
+    pm.detach(1);
+    pm.detach(2);
+    for (const pid of [a, b]) backend.handle(pid).stdout.write('{"n":1}\n{"n":2}\n{"n":3}\n');
+    await flush();
+    expect(() => pm.attach(3, a, 's1', 25)).toThrow(expect.objectContaining({ code: 'bad_request' }));
+    expect(pm.attach(3, a, 's1', 4)).toEqual({ replayFromOffset: 8, replayedBytes: 16, gap: true });
+    expect(sink.data(3).map(d => d.text).join('')).toBe('{"n":2}\n{"n":3}\n');
+    // Without an offset: the output since the detach (offset 0) was partly evicted too.
+    expect(pm.attach(4, b, 's1')).toEqual({ replayFromOffset: 8, replayedBytes: 16, gap: true });
+  });
+
+  it('attach to a process bound to another channel silently replaces it and starts on a line boundary', async () => {
+    const { backend, sink, pm, spawn } = setup();
+    const pid = spawn(1);
+    const h = backend.handle(pid);
+    h.stdout.write('{"x":');
+    await flush();
+    expect(pm.attach(2, pid)).toEqual({ replayFromOffset: 0, replayedBytes: 5, gap: false });
+    pm.stdin(1, Buffer.from('old'));
+    pm.stdin(2, Buffer.from('new'));
+    h.stdout.write('1}\n');
+    await flush();
+    expect(h.stdinText).toBe('new');
+    expect(sink.data(2).map(d => d.text).join('')).toBe('{"x":1}\n');
+    expect(sink.data(1).map(d => d.text).join('')).toBe('{"x":');
+    expect(sink.messages().filter(m => m.type !== 'opened')).toEqual([]);
+  });
+
+  it('rejects attach to an unknown process or one from another session', () => {
+    const { pm, spawn } = setup();
+    const pid = spawn(1);
+    expect(() => pm.attach(2, 'nope')).toThrow(expect.objectContaining({ code: 'not_found' }));
+    expect(() => pm.attach(2, pid, 'other-session')).toThrow(expect.objectContaining({ code: 'not_found' }));
+  });
+
+  it('reports exit with a null channel for a detached process', async () => {
+    const { backend, sink, pm, spawn } = setup();
+    const pid = spawn(1);
+    pm.detach(1);
+    backend.handle(pid).exit(0);
+    await waitUntil(() => sink.messages('exit').length === 1);
+    expect(sink.messages('exit')[0]).toEqual({ type: 'exit', channelId: null, processId: pid, code: 0, signal: null });
+    expect(backend.cleaned).toEqual([pid]);
+  });
+
+  it('detachAll releases every channel when the control server connection drops', async () => {
+    const { backend, sink, pm, spawn } = setup();
+    const a = spawn(1);
+    const b = spawn(2);
+    pm.detachAll();
+    backend.handle(a).stdout.write('a\n');
+    backend.handle(b).stdout.write('b\n');
+    await flush();
+    expect(sink.data()).toEqual([]);
+    expect(pm.list().map(p => p.attached)).toEqual([false, false]);
+    expect(pm.attach(7, b)).toEqual({ replayFromOffset: 0, replayedBytes: 2, gap: false });
+  });
+
+  it('refuses an invalid environment variable name without starting anything', () => {
+    const { backend, pm } = setup();
+    expect(() => pm.spawn({ channelId: 1, sessionId: 's1', target: TARGET, args: [], env: { 'A;rm': 'x' }, cwd: '/' })).toThrow(DaemonError);
+    expect(backend.handles).toEqual([]);
+    expect(pm.list()).toEqual([]);
+  });
+});
+
+describe('ProcessManager kill and the detached reaper', () => {
+  it('sends SIGTERM, escalates to SIGKILL after graceMs, and reports the signal', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { backend, sink, pm, spawn } = setup();
+    backend.ignoreTerm = true;
+    const pid = spawn(1);
+    expect(pm.kill(pid, 'SIGTERM', 2000)).toBe(true);
+    await flush();
+    expect(backend.signals).toEqual([{ processId: pid, signal: 'SIGTERM' }]);
+    vi.advanceTimersByTime(1999);
+    expect(backend.signals).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    await waitUntil(() => sink.messages('exit').length === 1);
+    expect(backend.signals.map(s => s.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(sink.messages('exit')[0]).toMatchObject({ channelId: 1, processId: pid, code: null, signal: 'SIGKILL' });
+  });
+
+  it('does not escalate when the process exits on SIGTERM', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { backend, sink, pm, spawn } = setup();
+    const pid = spawn(1);
+    pm.kill(pid);
+    await waitUntil(() => sink.messages('exit').length === 1);
+    vi.advanceTimersByTime(60_000);
+    expect(backend.signals.map(s => s.signal)).toEqual(['SIGTERM']);
+    expect(sink.messages('exit')[0]).toMatchObject({ signal: 'SIGTERM', code: null });
+    expect(pm.kill(pid)).toBe(false);
+  });
+
+  it('kills a process left detached past the TTL, and reattaching cancels the TTL', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { backend, sink, pm, spawn } = setup({ ttlMs: 10_000 });
+    const kept = spawn(1);
+    const reaped = spawn(2);
+    pm.detach(1);
+    pm.detach(2);
+    vi.advanceTimersByTime(5_000);
+    pm.attach(3, kept);
+    vi.advanceTimersByTime(4_999);
+    expect(backend.signals).toEqual([]);
+    vi.advanceTimersByTime(1);
+    await waitUntil(() => sink.messages('exit').length === 1);
+    expect(backend.signals).toEqual([{ processId: reaped, signal: 'SIGTERM' }]);
+    expect(sink.messages('exit')[0]).toMatchObject({ channelId: null, processId: reaped });
+    vi.advanceTimersByTime(60_000);
+    expect(pm.list()).toEqual([expect.objectContaining({ processId: kept, attached: true })]);
+  });
+});
+
+describe('docker exec invocation', () => {
+  it('keeps env values off argv and never lets a client variable steer the docker CLI', () => {
+    const { args, env } = buildDockerExec(
+      { target: TARGET, processId: 'p-1', args: ['--resume', 'x'], env: { DOCKER_HOST: 'tcp://evil:2375', CLAUDE_CODE_OAUTH_TOKEN: 'sekret' }, cwd: '/w' },
+      { DOCKER_HOST: 'unix:///var/run/docker.sock', PATH: '/usr/bin' },
+    );
+    expect(args.join(' ')).not.toContain('sekret');
+    expect(args.join(' ')).not.toContain('evil');
+    expect(env.DOCKER_HOST).toBe('unix:///var/run/docker.sock');
+    expect(env.NIMENV_DOCKER_HOST).toBe('tcp://evil:2375');
+    expect(env.NIMENV_CLAUDE_CODE_OAUTH_TOKEN).toBe('sekret');
+    // runner -> session host -> dev container; the env names are passed at both levels.
+    const env2 = ['-e', 'NIMENV_DOCKER_HOST', '-e', 'NIMENV_CLAUDE_CODE_OAUTH_TOKEN'];
+    const script = args[args.indexOf('-c') + 1];
+    expect(args).toEqual([
+      'exec', '-i', ...env2, 'host-1',
+      'docker', 'exec', '-i', '-u', 'node', '-w', '/w', ...env2, 'ctr-1',
+      'sh', '-c', script, 'sh', '--resume', 'x',
+    ]);
+    expect(script).toBe(
+      'export DOCKER_HOST="$NIMENV_DOCKER_HOST"; unset NIMENV_DOCKER_HOST; '
+      + 'export CLAUDE_CODE_OAUTH_TOKEN="$NIMENV_CLAUDE_CODE_OAUTH_TOKEN"; unset NIMENV_CLAUDE_CODE_OAUTH_TOKEN; '
+      + 'export DISABLE_AUTOUPDATER=1; echo $$ > /tmp/nim-claude-p-1.pid; exec claude "$@"',
+    );
+  });
+});
+
+describe('killing the CLI process tree inside the container', () => {
+  // A real stat line: pid (comm) state ppid pgrp session ... with starttime as field 22.
+  const stat = (pid: number, comm: string, state: string, ppid: number, sid: number, start = pid * 10) =>
+    `${pid} (${comm}) ${state} ${ppid} ${sid} ${sid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${start} 0 0`;
+
+  /** A docker CLI stand-in: answers the snapshot script with `tables[n]` and records every kill. */
+  function fakeDocker(tables: string[][], cliPid: number) {
+    const kills: string[][] = [];
+    let snapshots = 0;
+    const run: CommandRunner = async (_cmd, args) => {
+      // Every snapshot and kill runs inside the dev container, through the session host.
+      expect(args.slice(0, args.indexOf('sh'))).toEqual(['exec', 'host-1', 'docker', 'exec', '-u', 'root', 'ctr-1']);
+      const script = args[args.indexOf('-c') + 1];
+      const argv = args.slice(args.indexOf('-c') + 3);
+      if (script.includes('/proc/[0-9]*/stat')) {
+        const rows = tables[Math.min(snapshots++, tables.length - 1)];
+        return { code: 0, stdout: `${script.startsWith('rm') ? '' : cliPid}\n${rows.join('\n')}\n`, stderr: '' };
+      }
+      kills.push(argv);
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    return { run, kills };
+  }
+
+  it('parses stat lines whose command name contains spaces and parentheses', () => {
+    expect(parseProcStats(`${stat(7, 'node (x) y', 'S', 3, 3, 555)}\n\n${stat(1, 'docker-init', 'S', 0, 1, 2)}`)).toEqual([
+      { pid: 7, ppid: 3, sid: 3, state: 'S', startTime: 555 },
+      { pid: 1, ppid: 0, sid: 1, state: 'S', startTime: 2 },
+    ]);
+  });
+
+  const running = [
+    stat(1, 'docker-init', 'S', 0, 1),
+    stat(520, 'claude', 'S', 0, 520),
+    stat(791, 'bash', 'S', 520, 791), // Bash tool: its own session
+    stat(792, 'node', 'S', 791, 791),
+    stat(793, 'node', 'S', 792, 791),
+    stat(800, 'sleep', 'S', 0, 800), // another exec, unrelated
+  ];
+  const afterExit = [
+    stat(1, 'docker-init', 'S', 0, 1),
+    stat(792, 'node', 'S', 1, 791), // re-parented to PID 1: only the snapshot still knows it
+    stat(793, 'node', 'Z', 1, 791), // already dead
+    stat(791, 'other', 'S', 1, 900, 99_999), // pid reused by an unrelated process
+    stat(800, 'sleep', 'S', 0, 800),
+  ];
+
+  it('SIGTERM goes to the CLI alone; afterwards snapshot survivors are killed, never a reused pid', async () => {
+    const { run, kills } = fakeDocker([running, afterExit], 520);
+    const backend = new DockerExecBackend({ run });
+    await backend.signal(TARGET, 'p-1', 'SIGTERM');
+    expect(kills).toEqual([['TERM', '520']]);
+
+    backend.cleanup(TARGET, 'p-1');
+    await waitUntil(() => kills.length === 2);
+    expect(kills[1]).toEqual(['792']);
+  });
+
+  it('SIGKILL goes to the CLI and every descendant', async () => {
+    const { run, kills } = fakeDocker([running], 520);
+    await new DockerExecBackend({ run }).signal(TARGET, 'p-1', 'SIGKILL');
+    expect(kills).toEqual([['KILL', '520', '791', '792', '793']]);
+  });
+
+  it('sweeps nothing after exit for a CLI that was never signalled', async () => {
+    const { run, kills } = fakeDocker([[stat(792, 'node', 'S', 1, 791)]], 520);
+    const backend = new DockerExecBackend({ run });
+    backend.cleanup(TARGET, 'p-2');
+    await flush();
+    await flush();
+    expect(kills).toEqual([]);
+  });
+});
+
+describe('channel ops in the process manager (rev 3)', () => {
+  const opHandleFor = () => new FakeHandle({ target: TARGET, processId: 'op', args: [], env: {}, cwd: '/' });
+
+  it('kills a stdin op that detaches before its input ended, and keeps one whose input was complete', async () => {
+    const { pm, sink, backend } = setup();
+    const partial = opHandleFor();
+    pm.spawnOp({ channelId: 1, sessionId: 's1', op: 'kit.import', handle: partial });
+    pm.stdin(1, Buffer.from('half a tar'));
+    pm.detach(1);
+    expect(partial.localKilled).toBe(true);
+
+    const complete = opHandleFor();
+    pm.spawnOp({ channelId: 2, sessionId: 's1', op: 'git.push', handle: complete });
+    pm.stdin(2, Buffer.from('bundle'));
+    pm.eof(2);
+    pm.detach(2);
+    expect(complete.localKilled).toBe(false);
+    expect(backend.signals).toEqual([]); // ops are never signalled inside a container
+    complete.exit(0);
+    await waitUntil(() => sink.messages('exit').length === 1);
+    expect(backend.cleaned).toEqual([]);
+  });
+
+  it('kill() on an op stops its local handle', () => {
+    const { pm } = setup();
+    const h = opHandleFor();
+    const id = pm.spawnOp({ channelId: 1, sessionId: 's1', op: 'kit.export', handle: h });
+    expect(pm.kill(id, 'SIGTERM')).toBe(true);
+    expect(h.localKilled).toBe(true);
+  });
+
+  it('reports each start and exit through onChange', async () => {
+    let changes = 0;
+    const pm = new ProcessManager({ backend: new FakeBackend(), sink: new RecordingSink(), replayBufferBytes: 1024, detachedTtlMs: 60_000, onChange: () => changes++ });
+    const h = opHandleFor();
+    pm.spawnOp({ channelId: 1, sessionId: 's1', op: 'kit.export', handle: h });
+    expect(changes).toBe(1);
+    h.exit(0);
+    await waitUntil(() => changes === 2);
+  });
+});
+
+describe('opHandle', () => {
+  it('drains stdout before closing and reports the body\'s exit code', async () => {
+    const h = opHandle(async (io) => {
+      io.stdout.write('a');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      io.stdout.write('b');
+      return 3;
+    });
+    let out = '';
+    h.stdout.on('data', (d: Buffer) => (out += d.toString()));
+    h.stderr.resume();
+    expect(await h.closed).toEqual({ code: 3, signal: null });
+    expect(out).toBe('ab');
+  });
+
+  it('turns a thrown error into exit 1 with the message on stderr, and killLocal into SIGKILL', async () => {
+    const failing = opHandle(async () => {
+      throw new Error('no owner');
+    });
+    let err = '';
+    failing.stdout.resume();
+    failing.stderr.on('data', (d: Buffer) => (err += d.toString()));
+    expect(await failing.closed).toEqual({ code: 1, signal: null });
+    expect(err).toBe('no owner\n');
+
+    const killed = opHandle((io) => new Promise((resolve) => io.signal.addEventListener('abort', () => resolve(0))));
+    killed.stdout.resume();
+    killed.stderr.resume();
+    killed.killLocal();
+    expect(await killed.closed).toEqual({ code: null, signal: 'SIGKILL' });
+  });
+});
+
+describe('kit.import re-keying', () => {
+  const hasShell = spawnSync('sh', ['-c', 'command -v tar mktemp stat chown >/dev/null'], { windowsHide: true }).status === 0;
+
+  it('keys a conversation folder by cwd the way the CLI does', () => {
+    expect(cwdProjectKey('/workspaces/project')).toBe('-workspaces-project');
+    expect(cwdProjectKey('/workspaces/e2e.gitkit_1')).toBe('-workspaces-e2e-gitkit-1');
+  });
+
+  it.skipIf(!hasShell)('moves a kit made under another cwd into the session\'s folder and keeps the previous copy', () => {
+    const root = mkdtempSync(join(tmpdir(), 'nim-kit-'));
+    try {
+      const src = join(root, 'src');
+      const home = join(root, 'home');
+      // A rev 3 kit: the conversation lives under /workspaces/<sessionId>'s key.
+      mkdirSync(join(src, '-workspaces-s1', 'conv-1', 'subagents'), { recursive: true });
+      writeFileSync(join(src, '-workspaces-s1', 'conv-1.jsonl'), 'old cwd\n');
+      writeFileSync(join(src, '-workspaces-s1', 'conv-1', 'subagents', 'a.jsonl'), 'sub\n');
+      mkdirSync(join(home, 'projects', '-workspaces-project'), { recursive: true });
+      writeFileSync(join(home, 'projects', '-workspaces-project', 'before.jsonl'), 'before\n');
+      const sh = (script: string, args: string[], input?: Buffer) => spawnSync('sh', ['-c', script, 'sh', ...args], { input, windowsHide: true });
+      const posixPath = (p: string) => p.replace(/\\/g, '/');
+      const tar = sh('cd "$1" && tar -cf - .', [posixPath(src)]);
+      expect(tar.status).toBe(0);
+
+      const r = sh(KIT_IMPORT_SCRIPT, [posixPath(home), cwdProjectKey('/workspaces/project')], tar.stdout);
+      expect(r.stderr.toString()).toBe('');
+      expect(r.status).toBe(0);
+      const key = join(home, 'projects', '-workspaces-project');
+      expect(readFileSync(join(key, 'conv-1.jsonl'), 'utf8')).toBe('old cwd\n');
+      expect(readFileSync(join(key, 'conv-1', 'subagents', 'a.jsonl'), 'utf8')).toBe('sub\n');
+      expect(existsSync(join(home, 'projects', '-workspaces-s1'))).toBe(false);
+      expect(readFileSync(join(home, 'projects.prev', '-workspaces-project', 'before.jsonl'), 'utf8')).toBe('before\n');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('inventory and repo input parsing', () => {
+  it('parses docker\'s decimal human sizes', () => {
+    expect(parseDockerSize('31B')).toBe(31);
+    expect(parseDockerSize('299.4kB')).toBe(299_400);
+    expect(parseDockerSize('1.12GB')).toBe(1_120_000_000);
+    expect(parseDockerSize('N/A')).toBe(0);
+  });
+
+  it('reads mirror lookups: only shas reported as commits are present', () => {
+    const [a, b, c] = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)];
+    expect(missingFrom([a, b, c], `${a} commit\n${b} missing\n${c} tree\n`)).toEqual([b, c]);
+  });
+
+  it('refuses shas that could reach git as options', () => {
+    expect(() => validateShas(['--all'], 'since')).toThrow(DaemonError);
+    expect(validateShas(undefined, 'since')).toEqual([]);
+  });
+});

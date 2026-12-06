@@ -15,6 +15,7 @@ import { SessionContextMenu } from './SessionContextMenu';
 import { errorNotificationService } from '../../services/ErrorNotificationService';
 import { FullTitleTooltip } from './FullTitleTooltip';
 import { settingAtom } from '../../store/atoms/settingAtomFamily';
+import { runnerNameAtom, sessionListRunnerIdAtom } from '../../store/atoms/runners';
 import { sessionAgentWakePendingAtom } from '../../store/atoms/teamInbox';
 import { sessionBackgroundTasksAtom, describeBackgroundWait } from '../../store/atoms/sessionBackgroundTasks';
 
@@ -128,6 +129,25 @@ const SessionExternalMarker = memo(function SessionExternalMarker({ sessionId }:
     </span>
   );
 });
+
+/** Runner sessions: their Claude Code runs on a runner, not this computer. */
+const SessionRunnerMarker = memo(function SessionRunnerMarker({ sessionId, isActive }: { sessionId: string; isActive: boolean }) {
+  const runnerId = useAtomValue(sessionListRunnerIdAtom(sessionId));
+  if (!runnerId) return null;
+  return <SessionRunnerGlyph runnerId={runnerId} isActive={isActive} />;
+});
+
+function SessionRunnerGlyph({ runnerId, isActive }: { runnerId: string; isActive: boolean }) {
+  const name = useAtomValue(runnerNameAtom(runnerId));
+  return (
+    <MaterialSymbol
+      icon="developer_board"
+      size={12}
+      className={`session-list-item-runner-icon shrink-0 -ml-1 opacity-70 ${isActive ? 'text-[var(--nim-primary)]' : 'text-[var(--nim-text-faint)]'}`}
+      title={`Runs on runner ${name}`}
+    />
+  );
+}
 
 const PHASE_STYLES: Record<string, { label: string; color: string; bg: string }> = {
   backlog: { label: 'Backlog', color: 'var(--nim-text-faint)', bg: 'rgba(128,128,128,0.12)' },
@@ -433,6 +453,7 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
       {isPinned && (
         <MaterialSymbol icon="push_pin" size={12} className={`session-list-item-pin-icon shrink-0 -ml-1 opacity-70 ${isActive ? 'text-[var(--nim-primary)] opacity-80' : 'text-[var(--nim-text-faint)]'}`} />
       )}
+      <SessionRunnerMarker sessionId={id} isActive={isActive} />
       {branchedAt && (
         <MaterialSymbol icon="fork_right" size={12} className={`session-list-item-branch-icon shrink-0 -ml-1 opacity-60 ${isActive ? 'text-[var(--nim-primary)] opacity-70' : 'text-[var(--nim-text-faint)]'}`} title="Branched conversation" />
       )}

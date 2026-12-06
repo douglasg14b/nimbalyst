@@ -54,6 +54,7 @@ import { ChatSidebar } from '../ChatSidebar/ChatSidebar';
 import { LayoutControls } from '../UnifiedAI/LayoutControls';
 import { ActiveSessionMcpStatusChip } from '../AgenticCoding/McpSessionStatusChip';
 import { ActiveSessionRemoteControlChip } from '../AgenticCoding/RemoteControlChip';
+import { ActiveSessionRunnerChip } from './RunnerSessionChip';
 import { WorktreeIcon } from '../common/WorktreeIcon';
 import { toggleWorkstreamHeaderPin } from './workstreamHeaderPin';
 import {
@@ -737,6 +738,9 @@ const WorkstreamHeader: React.FC<{
         {/* Remote Control for the session in view (Claude Agent sessions only;
             hidden for Codex and the claude-code-cli terminal mode). */}
         {activeSessionId && <ActiveSessionRemoteControlChip sessionId={activeSessionId} />}
+
+        {/* Runner sessions: runner name and VM state from the control server. */}
+        {activeSessionId && <ActiveSessionRunnerChip sessionId={activeSessionId} />}
 
         {/* Terminal button - only show for worktree sessions, positioned before layout controls */}
         {worktreeId && onOpenTerminal && (

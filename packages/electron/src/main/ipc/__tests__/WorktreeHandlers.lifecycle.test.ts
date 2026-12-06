@@ -10,7 +10,9 @@ const mocks = vi.hoisted(() => ({
   store: { create: vi.fn().mockResolvedValue(undefined), getByPath: vi.fn() },
   start: vi.fn().mockResolvedValue(undefined),
   inUse: true,
+  purgeSessionIds: vi.fn(async () => {}),
 }));
+vi.mock('../../services/runner/runnerRegistration', () => ({ getRunnerService: () => ({ purgeSessionIds: mocks.purgeSessionIds }) }));
 vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: (...args: any[]) => Promise<any>) => mocks.handlers.set(name, fn) },
   BrowserWindow: { getAllWindows: () => [] },
@@ -21,7 +23,7 @@ vi.mock('simple-git', () => ({ simpleGit: () => ({ fetch: mocks.fetch, raw: mock
 vi.mock('../../utils/ipcRegistry', () => ({ safeHandle: (name: string, fn: (...args: any[]) => Promise<any>) => mocks.handlers.set(name, fn) }));
 vi.mock('../../utils/store', () => ({ getWorktreeDefaultBase: vi.fn(), setWorktreeDefaultBase: vi.fn() }));
 vi.mock('../../services/WorktreeStore', () => ({ createWorktreeStore: () => mocks.store }));
-vi.mock('../../services/SuperLoopStore', () => ({ createSuperLoopStore: vi.fn() }));
+vi.mock('../../services/SuperLoopStore', () => ({ createSuperLoopStore: () => ({ getLoopByWorktreeId: async () => null }) }));
 vi.mock('../../database/initialize', () => ({ getDatabase: () => ({}) }));
 vi.mock('../../services/ArchiveProgressManager', () => ({ archiveProgressManager: {} }));
 vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({ AISessionsRepository: {} }));
@@ -34,8 +36,8 @@ vi.mock('../../file/GitRefWatcher', () => ({ gitRefWatcher: { start: mocks.start
 vi.mock('../../file/GitWatcherLifecycle', () => ({ isGitRepositoryInUse: () => mocks.inUse }));
 vi.mock('../../services/workspaceRepos', () => ({ listReposForRoot: () => [], resolveDefaultRepo: () => null }));
 vi.mock('../../services/GitOperationLock', () => ({ gitOperationLock: {} }));
-vi.mock('../../services/ai/archiveSessionProviderLifecycle', () => ({ archiveSessionsAndDestroyProviders: vi.fn() }));
-import { registerWorktreeHandlers } from '../WorktreeHandlers';
+vi.mock('../../services/ai/archiveSessionProviderLifecycle', () => ({ archiveSessionsAndDestroyProviders: vi.fn(async () => ({ archiveFailures: 0, providerCleanupFailures: 0 })) }));
+import { archiveWorktree, registerWorktreeHandlers } from '../WorktreeHandlers';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -88,4 +90,13 @@ it('fetches the remote branch, not the remote ref, for a remote-ref base', async
   await mocks.handlers.get('worktree:get-status')!({}, '/project_worktrees/branch', { fetchFirst: true });
 
   expect(mocks.fetch).toHaveBeenCalledWith(['--', 'origin', 'main']);
+});
+
+it('frees the runner copies of the sessions it archives with a worktree', async () => {
+  Object.assign(mocks.store, {
+    get: vi.fn(async () => ({ id: 'wt', path: '/project_worktrees/gone', projectPath: '/project', isArchived: true })),
+    getWorktreeSessions: vi.fn(async () => ['s-1', 's-2']),
+  });
+  expect(await archiveWorktree('wt', '/project')).toEqual({ success: true });
+  expect(mocks.purgeSessionIds).toHaveBeenCalledWith(['s-1', 's-2'], 'archived');
 });

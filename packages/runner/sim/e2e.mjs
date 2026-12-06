@@ -1,0 +1,900 @@
+// End-to-end check against the running simulation (node sim/up.mjs first).
+// Drives a real Agent SDK query() whose Claude Code CLI runs in a dev container
+// nested inside the sim runner, reached only through the control server.
+//
+//   node sim/e2e.mjs                 all phases
+//   node sim/e2e.mjs basic reattach  chosen phases
+//
+// Revision 3 phases:
+//   lifecycle  recreates the sim with tiny idle/tick/size-cache values, PURGES every
+//              session on the sim runner, then checks idle stop, slim, eviction of a
+//              kit-confirmed session, survival of an unconfirmed one over budget and
+//              runner_full admission. It restores the default knobs at the end.
+//   gitkit     git.push of a local repo, session.ensure with the repo, an agent edit
+//              left uncommitted, kit.export + git.export, purge, rebuild with the
+//              checkpoint, kit.import, and a resumed turn.
+//   devcontainer  a repo with a real .devcontainer (typescript-node + docker-in-docker):
+//              times the cold ensure, runs docker inside it from an agent turn, measures
+//              the session's disk, then stops, slims and times the rebuild. Purges only itself.
+//
+// Revision 4 phases (run against the bases sim: `node sim/up.mjs --bases`, then
+// `node sim/e2e.mjs --bases basesquick bases`; --bases selects compose.bases.yaml,
+// port 8788 and sim/.secrets-bases/, and never touches the nim-runner-sim project):
+//   basesquick  a session without a repo (default image): create, stop, base.snapshot,
+//              a second session fromBase reusing the dev container, purge, base.delete.
+//   bases      a repo with a real .devcontainer (typescript-node + docker-in-docker):
+//              cold create of S1 (timed), stop, base.snapshot, S2 fromBase on another
+//              branch and commit (timed), container reuse and workspace checks, a short
+//              claude turn in S2 when a token is present, a kit.import made under another
+//              cwd, exclusive bytes per disk and base, then purges everything.
+//   envflow    the desktop's path through the CONTROL SERVER: env.observe of a repo with a
+//              real .devcontainer (prebuild timed via state.bases), session.ensure with
+//              repo.envKey (timed, must clone from the base), a short claude turn when a
+//              token is present, a second never-used base (repo without a devcontainer), then
+//              the control server is recreated with tiny base TTLs (a restart, so reconciliation
+//              runs too) and the policy must delete the unused base and, once idle, the used one.
+//              Purges its session and restores the default knobs.
+//
+// Needs a `claude setup-token` token in ~/.nimbalyst-remote-proof/oauth-token for the claude turns.
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
+import { DEFAULT_ENV_ALLOWLIST, ControlClient, createRunnerSpawner } from '../src/client/index.ts';
+
+const simDir = dirname(fileURLToPath(import.meta.url));
+const BASES_SIM = process.argv.includes('--bases');
+const SIM = BASES_SIM
+  ? { compose: join(simDir, 'compose.bases.yaml'), secrets: '.secrets-bases', port: 8788, runnerId: 'sim-bases-runner-1', runnerContainer: 'nim-runner-bases-runner-1' }
+  : { compose: join(simDir, 'compose.yaml'), secrets: '.secrets', port: 8787, runnerId: 'sim-runner-1', runnerContainer: 'nim-runner-sim-runner-1' };
+const CONTROL_URL = process.env.CONTROL_URL ?? `ws://localhost:${SIM.port}`;
+const RUNNER_ID = SIM.runnerId;
+const argPhases = process.argv.slice(2).filter(a => a !== '--bases');
+const phases = argPhases.length ? argPhases : ['basic', 'reattach'];
+const t0 = Date.now();
+const log = (tag, ...rest) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s ${tag}]`, ...rest);
+const results = {};
+
+const clientToken = readFileSync(join(simDir, SIM.secrets, 'client.token'), 'utf8').trim();
+let oauthToken = null;
+try {
+  oauthToken = readFileSync(join(homedir(), '.nimbalyst-remote-proof', 'oauth-token'), 'utf8').trim();
+} catch {
+  log('setup', 'no oauth token file; phases that run claude turns will skip them');
+}
+
+// Raw session.create through the rpc passthrough may build a dev container for minutes.
+const client = new ControlClient(BASES_SIM ? { requestTimeoutMs: 40 * 60_000 } : {});
+client.on('disconnected', () => log('client', 'disconnected'));
+client.on('connected', () => log('client', 'connected'));
+await client.connect(CONTROL_URL, clientToken);
+const runners = await client.listRunners();
+log('runners', JSON.stringify(runners.map(r => ({ id: r.runnerId, online: r.online }))));
+if (!runners.some(r => r.runnerId === RUNNER_ID && r.online)) throw new Error(`${RUNNER_ID} is not online`);
+
+async function createSession(sessionId) {
+  const info = await client.rpc(RUNNER_ID, 'session.create', { sessionId });
+  log('session', `${sessionId} container=${info.containerId.slice(0, 12)} cwd=${info.workspaceDir}`);
+  return info;
+}
+
+let currentQuery = null;
+
+function runnerExec(script) {
+  return execFileSync('docker', ['compose', '-f', SIM.compose, 'exec', '-T', 'runner', 'sh', '-c', script], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
+}
+function sessionContainerPs(sessionId) {
+  // Slim images have no ps; read /proc directly.
+  const script = 'for p in /proc/[0-9]*; do cat $p/cmdline 2>/dev/null | tr "\\000" " "; echo; done';
+  const out = runnerExec(`docker exec $(docker ps -q --filter label=nimbalyst.session=${sessionId}) sh -c '${script}'`);
+  log('ps', `${out.split('\n').filter(Boolean).length} processes in container`);
+  return out.split('\n').filter(l => /claude|setTimeout/.test(l) && !/proc/.test(l));
+}
+function restartControl() {
+  execFileSync('docker', ['compose', '-f', SIM.compose, 'restart', 'control'], { stdio: 'ignore' });
+}
+
+function optionsFor(info, extra = {}) {
+  let proc;
+  const spawner = createRunnerSpawner({
+    client,
+    runnerId: RUNNER_ID,
+    sessionId: info.sessionId,
+    envAllowlist: DEFAULT_ENV_ALLOWLIST,
+    extraEnv: oauthToken ? { CLAUDE_CODE_OAUTH_TOKEN: oauthToken } : {},
+    cwd: info.workspaceDir,
+    onProcess: p => {
+      proc = p;
+      p.on('opened', o => log('proc', `opened ${o.processId} replayed=${o.replayedBytes}`));
+      p.on('detached', d => log('proc', `detached ${d.reason}`));
+      p.on('reattached', r => log('proc', `reattached replayed=${r.replayedBytes}`));
+      p.on('gap', g => {
+        log('proc', `GAP ${JSON.stringify(g)}; calling reinitialize()`);
+        results.gaps = (results.gaps ?? 0) + 1;
+        currentQuery?.reinitialize()
+          .then(r => { log('proc', `reinitialize ok, pending=${r.pending_permission_requests?.length ?? 'n/a'}`); results.reinitialized = true; })
+          .catch(e => { log('proc', `reinitialize failed ${e.message}`); results.reinitializeError = e.message; });
+      });
+      p.on('error', e => log('proc', `error ${e.code ?? ''} ${e.message}`));
+      p.stderr?.on('data', d => process.stderr.write(`[cli-stderr] ${d}`));
+    },
+  });
+  return {
+    get proc() { return proc; },
+    options: {
+      cwd: info.workspaceDir,
+      spawnClaudeCodeProcess: spawner,
+      mcpServersDelivery: 'initialize',
+      settingSources: [],
+      permissionMode: 'default',
+      maxTurns: 12,
+      ...extra,
+    },
+  };
+}
+
+async function drive(label, prompt, options, onMessage = () => {}) {
+  log('turn', `---- ${label} ----`);
+  const q = query({ prompt, options });
+  currentQuery = q;
+  let result;
+  try {
+    for await (const m of q) {
+      onMessage(m, q);
+      const who = m.parent_tool_use_id ? 'subagent' : 'main';
+      if (m.type === 'system' && m.subtype === 'init') log('init', `cwd=${m.cwd} cli=${m.claude_code_version} mcp=${JSON.stringify(m.mcp_servers)}`);
+      else if (m.type === 'assistant') {
+        for (const b of m.message.content) {
+          if (b.type === 'tool_use') log(who, `tool_use ${b.name}`);
+          if (b.type === 'text') log(who, `text ${b.text.slice(0, 160)}`);
+        }
+      } else if (m.type === 'result') {
+        result = m;
+        log('result', `${m.subtype} is_error=${m.is_error} ${(m.result ?? '').slice(0, 200)}`);
+      }
+    }
+  } catch (err) {
+    log('error', `${label}: ${err?.message ?? err}`);
+    results[`${label}:error`] = err?.message ?? String(err);
+  }
+  return result;
+}
+
+// Phase basic: permissions, hooks, sdk MCP, subagent, AskUserQuestion, file write.
+if (phases.includes('basic')) {
+  const info = await createSession('e2e-basic');
+  const seen = { canUseTool: [], hooks: [], mcp: [], ask: 0, subagentMessages: 0 };
+  const echo = createSdkMcpServer({
+    name: 'desk',
+    version: '0.0.1',
+    tools: [tool('desk_echo', 'Echo text back from the desktop.', { text: z.string() }, async ({ text }) => {
+      seen.mcp.push(text);
+      return { content: [{ type: 'text', text: `desktop got ${text.length} chars` }] };
+    })],
+  });
+  const { options } = optionsFor(info, {
+    mcpServers: { desk: echo },
+    canUseTool: async (name, input) => {
+      if (name === 'AskUserQuestion') {
+        seen.ask++;
+        return { behavior: 'allow', updatedInput: { ...input, answers: Object.fromEntries(input.questions.map(q => [q.question, 'Blue'])) } };
+      }
+      seen.canUseTool.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+    hooks: { PreToolUse: [{ hooks: [async i => { seen.hooks.push(i.tool_name); return { continue: true }; }] }] },
+  });
+  const r = await drive('basic', [
+    'Connectivity test. Do exactly these steps:',
+    '1. Use the Agent tool (subagent_type "general-purpose") to have a subagent run `uname -a && node --version` with Bash and report back.',
+    '2. Write hello.txt in the current directory containing "hello from the nested container".',
+    '3. Call mcp__desk__desk_echo with the uname output.',
+    '4. Use AskUserQuestion to ask "Which color do you prefer?" with options Red and Blue.',
+    '5. Reply with one line: "<node version> / <my color>".',
+  ].join('\n'), options, m => { if (m.parent_tool_use_id) seen.subagentMessages++; });
+  results.basic = { result: r?.result, isError: r?.is_error, ...seen };
+
+  // Phase resume (needs basic): a second CLI process resumes the conversation through the control server.
+  if (phases.includes('resume') && r?.session_id) {
+    const { options: o2 } = optionsFor(info, { resume: r.session_id, canUseTool: async (_n, i) => ({ behavior: 'allow', updatedInput: i }) });
+    const r2 = await drive('resume', 'Which color did I pick earlier? Answer with one word.', o2);
+    results.resume = { result: r2?.result, isError: r2?.is_error };
+  }
+}
+
+// Phase rebuild: the conversation folder alone must be enough to resume in a brand-new VM.
+// Turn 1, export projects/ from the home volume, destroy the session and ALL its volumes,
+// create it again (fresh VM, empty volumes), restore only projects/, then resume.
+if (phases.includes('rebuild')) {
+  const sid = 'e2e-rebuild';
+  const allow = { canUseTool: async (_n, i) => ({ behavior: 'allow', updatedInput: i }) };
+  const info = await createSession(sid);
+  const r1 = await drive('rebuild:turn1', 'Remember this codeword for later: FALCON-SEVEN. Reply with just OK.', optionsFor(info, allow).options);
+  const kit = `/tmp/kit-${sid}.tar`;
+  runnerExec(`docker run --rm -v nim-home-${sid}:/h alpine tar -C /h/projects -cf - . > ${kit}`);
+  const kitBytes = Number(runnerExec(`wc -c < ${kit}`));
+  await client.rpc(RUNNER_ID, 'session.destroy', { sessionId: sid });
+  runnerExec(`docker volume rm nim-ws-${sid} nim-home-${sid} nim-docker-${sid}`);
+  const volsLeft = runnerExec(`docker volume ls -q --filter name=-${sid} | wc -l`);
+  log('rebuild', `kit ${kitBytes} bytes; volumes left after purge: ${volsLeft}`);
+  const info2 = await createSession(sid);
+  runnerExec(`docker run --rm -i -v nim-home-${sid}:/h alpine sh -c 'mkdir -p /h/projects && tar -C /h/projects -xf -' < ${kit}`);
+  const r2 = await drive('rebuild:resume', 'What was the codeword I gave you? Reply with just the codeword.', optionsFor(info2, { ...allow, resume: r1?.session_id }).options);
+  results.rebuild = { kitBytes, volsLeft: Number(volsLeft), conversation: r1?.session_id, resumed: r2?.session_id, result: r2?.result, isError: r2?.is_error };
+}
+
+// Phase stop: abort mid-command; nothing may be left running in the nested container.
+if (phases.includes('stop')) {
+  const info = await createSession('e2e-stop');
+  const ac = new AbortController();
+  const { options } = optionsFor(info, { abortController: ac, canUseTool: async (_n, i) => ({ behavior: 'allow', updatedInput: i }) });
+  await drive('stop', 'Run exactly `node -e "setTimeout(()=>{},120000)"` with the Bash tool in the foreground, then say done.', options, m => {
+    if (m.type === 'assistant' && m.message.content.some(b => b.type === 'tool_use' && b.name === 'Bash')) {
+      setTimeout(() => { log('test', 'aborting'); ac.abort(); }, 4000);
+    }
+  });
+  await new Promise(res => setTimeout(res, 6000));
+  results.stopLeftover = sessionContainerPs('e2e-stop');
+}
+
+// Phases replay / gap: restart the control server while the CLI streams partial messages.
+// gap needs the runner started with a tiny REPLAY_BUFFER_BYTES.
+for (const phase of ['replay', 'gap']) {
+  if (!phases.includes(phase)) continue;
+  const info = await createSession(`e2e-${phase}`);
+  const ctx = optionsFor(info, { includePartialMessages: true });
+  let partials = 0;
+  let restarted = false;
+  const reattached = [];
+  const r = await drive(phase, 'Write a 700-word story about a lighthouse keeper. Plain prose, no tools.', ctx.options, m => {
+    if (m.type === 'stream_event' && ++partials === 25 && !restarted) {
+      restarted = true;
+      ctx.proc.on('reattached', x => reattached.push(x));
+      log('test', `restarting control server mid-stream (partials so far ${partials})`);
+      restartControl();
+    }
+  });
+  results[phase] = { isError: r?.is_error, subtype: r?.subtype, resultChars: r?.result?.length, partials, reattached };
+}
+
+// Phase bypass: Nimbalyst's bypass mode against the default (root) container image.
+if (phases.includes('bypass')) {
+  const info = await createSession('e2e-bypass');
+  const { options } = optionsFor(info, { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true });
+  const r = await drive('bypass', 'Run `id -u` with the Bash tool and reply with only its output.', options);
+  results.bypass = { result: r?.result, isError: r?.is_error };
+}
+
+// Phase reattach: restart the control server while a permission prompt is pending.
+if (phases.includes('reattach')) {
+  const info = await createSession('e2e-reattach');
+  const ctx = optionsFor(info);
+  let restarted = false;
+  const r = await drive('reattach', 'Write the file reattach.txt in the current directory containing "survived a control server restart", then reply DONE.', {
+    ...ctx.options,
+    canUseTool: async (name, input) => {
+      if (name === 'Write' && !restarted) {
+        restarted = true;
+        const pid = ctx.proc?.processId;
+        log('test', `pending permission for Write; restarting control server (process ${pid})`);
+        const reattached = new Promise(res => ctx.proc.once('reattached', res));
+        restartControl();
+        const info2 = await reattached;
+        log('test', `reattached to ${info2.processId} (same process: ${info2.processId === pid})`);
+        results.reattachSameProcess = info2.processId === pid;
+      }
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  results.reattach = { result: r?.result, isError: r?.is_error, restarted };
+  results.reattachFile = execFileSync('docker', ['compose', '-f', SIM.compose, 'exec', '-T', 'runner',
+    'sh', '-c', `docker exec $(docker ps -q --filter label=nimbalyst.session=e2e-reattach) cat ${info.workspaceDir}/reattach.txt`], { encoding: 'utf8' }).trim();
+}
+
+// ---------- revision 3 helpers ----------
+
+const sleep = ms => new Promise(res => setTimeout(res, ms));
+async function until(label, fn, timeoutMs = 120_000, everyMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await fn().catch(err => { log('until', `${label}: ${err.message}`); return undefined; });
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await sleep(everyMs);
+  }
+}
+const sessionsById = async () => new Map((await client.controlRpc('state.sessions', {})).map(s => [s.sessionId, s]));
+const total = s => s.bytes.ws + s.bytes.home + s.bytes.docker;
+
+/** Runs a channel op; resolves with its stdout, rejects on a non-zero exit. */
+async function runOp(sessionId, op, opArgs = {}, input) {
+  const proc = client.openProcess({ runnerId: RUNNER_ID, sessionId, op, opArgs });
+  const chunks = [];
+  let stderr = '';
+  proc.stdout.on('data', c => chunks.push(c));
+  proc.stderr.on('data', d => { stderr += d; });
+  const ended = new Promise(res => proc.stdout.once('end', res));
+  const exited = new Promise((res, rej) => { proc.once('exit', (code, signal) => res({ code, signal })); proc.once('error', rej); });
+  proc.stdin.end(input ?? Buffer.alloc(0));
+  const { code, signal } = await exited;
+  await ended;
+  if (code !== 0) throw new Error(`${op} on ${sessionId} ended with ${code ?? signal}: ${stderr.trim()}`);
+  return Buffer.concat(chunks);
+}
+
+/** Recreates the sim containers whose environment changed, then waits for the runner and an inventory. */
+async function reconfigure(env) {
+  log('sim', `reconfigure ${JSON.stringify(env)}`);
+  execFileSync('docker', ['compose', '-f', SIM.compose, 'up', '-d'], { stdio: 'ignore', env: { ...process.env, ...env } });
+  await until('runner online after reconfigure', async () => {
+    const runners = await client.controlRpc('state.runners', {});
+    return runners.some(r => r.runnerId === RUNNER_ID && r.online) ? true : undefined;
+  }, 180_000);
+  await sleep(4000); // one inventory interval
+}
+
+function git(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+function inHost(sessionId, script) {
+  return runnerExec(`docker exec nim-host-${sessionId} sh -c '${script}'`);
+}
+
+// Phase lifecycle: idle stop -> slim -> evict of a confirmed session; an unconfirmed one survives; runner_full.
+if (phases.includes('lifecycle')) {
+  const knobs = { CONTROL_IDLE_STOP_MS: '30000', CONTROL_TICK_MS: '2000', INVENTORY_INTERVAL_MS: '3000', SIZE_CACHE_MS: '2000' };
+  await reconfigure(knobs);
+  // Leftovers from other phases count toward the budget: purge everything first.
+  for (const s of (await sessionsById()).values()) {
+    if (s.state !== 'purged' && s.state !== 'evicted') await client.controlRpc('session.purge', { sessionId: s.sessionId, reason: 'e2e lifecycle cleanup' });
+  }
+  const [A, B, C] = ['lc-confirmed', 'lc-unconfirmed', 'lc-admission'];
+  for (const sid of [A, B]) {
+    const out = await client.controlRpc('session.ensure', { sessionId: sid, runnerId: RUNNER_ID });
+    log('lifecycle', `${sid} ensured: ${out.record.state} rebuilt=${out.rebuilt}`);
+    // Workspace data that slimming cannot free.
+    inHost(sid, `dd if=/dev/urandom of=/workspaces/${sid}/payload bs=1M count=40 2>/dev/null`);
+    if (sid === A) {
+      // Export and confirm while A still runs (it idle-stops while B is being created).
+      const kitTar = await runOp(A, 'kit.export');
+      const confirmed = await client.controlRpc('session.kitConfirmed', { sessionId: A, kitSeq: 1 });
+      log('lifecycle', `kit.export ${kitTar.length} bytes; ${A} confirmed at ${confirmed.record.kitConfirmedAt}`);
+    }
+  }
+
+  const stopped = await until('idle stop of both sessions', async () => {
+    const m = await sessionsById();
+    return m.get(A)?.state === 'stopped' && m.get(B)?.state === 'stopped' && m.get(A).bytes.docker > 0 && m.get(B).bytes.ws > 30e6 ? m : undefined;
+  }, 120_000);
+  const restA = stopped.get(A).bytes.ws + stopped.get(A).bytes.home;
+  const restB = stopped.get(B).bytes.ws + stopped.get(B).bytes.home;
+  log('lifecycle', `stopped; A ${total(stopped.get(A))} B ${total(stopped.get(B))} bytes; rest A ${restA} B ${restB}`);
+
+  // Over budget even after slimming both; evicting A alone gets below 0.85 x budget.
+  const budget = Math.floor((restB + restA / 2) / 0.85);
+  await reconfigure({ ...knobs, CONTROL_BUDGET_BYTES: String(budget) });
+  const settled = await until('slim of B and eviction of A', async () => {
+    const m = await sessionsById();
+    return m.get(A)?.state === 'evicted' && m.get(B)?.state === 'slim' ? m : undefined;
+  }, 120_000);
+  const volumesA = runnerExec(`docker volume ls -q | grep -- "-${A}\\$" | wc -l`);
+  const volumesB = runnerExec(`docker volume ls -q | grep -- "-${B}\\$" || true`).split('\n').filter(Boolean);
+
+  await reconfigure({ ...knobs, CONTROL_BUDGET_BYTES: String(Math.floor(restB / 2)) });
+  const refused = await client.controlRpc('session.ensure', { sessionId: C, runnerId: RUNNER_ID }).then(() => null, e => ({ code: e.code, message: e.message }));
+  const events = (await client.controlRpc('state.events', { limit: 200 })).filter(e => [A, B, C].includes(e.sessionId)).reverse().map(e => `${e.sessionId}:${e.kind}`);
+
+  // Coming back: from slim (new VM, kept workspace and home), then from stopped (same VM restarted).
+  await reconfigure(knobs); // default budget: nothing more is slimmed or evicted
+  const allow = { canUseTool: async (_n, i) => ({ behavior: 'allow', updatedInput: i }) };
+  const fromSlim = await client.controlRpc('session.ensure', { sessionId: B, runnerId: RUNNER_ID }, { timeoutMs: 15 * 60_000 });
+  const slimPayload = Number(inHost(B, `stat -c %s /workspaces/${B}/payload`));
+  const slimTurn = await drive('lifecycle:from-slim', 'Reply with just OK.', optionsFor(fromSlim.session, allow).options);
+  await until('idle stop after the slim restart', async () => ((await sessionsById()).get(B)?.state === 'stopped' ? true : undefined), 120_000);
+  const fromStopped = await client.controlRpc('session.ensure', { sessionId: B, runnerId: RUNNER_ID }, { timeoutMs: 15 * 60_000 });
+  const stoppedTurn = await drive('lifecycle:from-stopped', 'Reply with just OK.', optionsFor(fromStopped.session, allow).options);
+  const stoppedPayload = Number(inHost(B, `stat -c %s /workspaces/${B}/payload`));
+
+  await reconfigure({});
+  for (const sid of [A, B]) await client.controlRpc('session.purge', { sessionId: sid, reason: 'e2e lifecycle done' });
+  results.lifecycle = {
+    budget,
+    finalStates: { [A]: settled.get(A).state, [B]: settled.get(B).state },
+    unconfirmedKitConfirmedAt: settled.get(B).kitConfirmedAt ?? null,
+    volumesLeftA: Number(volumesA),
+    volumesLeftB: volumesB,
+    admission: refused,
+    events,
+    fromSlim: { rebuilt: fromSlim.rebuilt, payloadBytes: slimPayload, turn: slimTurn?.result, isError: slimTurn?.is_error },
+    fromStopped: { rebuilt: fromStopped.rebuilt, payloadBytes: stoppedPayload, turn: stoppedTurn?.result, isError: stoppedTurn?.is_error },
+  };
+}
+
+// Phase gitkit: repo through the mirror, uncommitted work through the checkpoint, conversation through the kit.
+if (phases.includes('gitkit')) {
+  const sid = 'e2e-gitkit';
+  const branch = 'runner/gitkit';
+  const repo = mkdtempSync(join(tmpdir(), 'nim-gitkit-'));
+  const allow = { canUseTool: async (_n, i) => ({ behavior: 'allow', updatedInput: i }) };
+  try {
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'config', 'user.email', 'e2e@example.invalid');
+    git(repo, 'config', 'user.name', 'e2e');
+    writeFileSync(join(repo, 'a.txt'), 'one\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'first');
+    writeFileSync(join(repo, 'b.txt'), 'bee\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'second');
+    const repoId = git(repo, 'rev-list', '--max-parents=0', 'HEAD');
+    const baseSha = git(repo, 'rev-parse', 'HEAD');
+    await client.controlRpc('session.purge', { sessionId: sid, reason: 'e2e gitkit fresh start' }).catch(() => undefined);
+
+    const before = await client.rpc(RUNNER_ID, 'git.mirrorHas', { repoId, shas: [baseSha] });
+    // As the desktop does: named refs only, the base at refs/nimbalyst/bases/<sessionId>.
+    git(repo, 'update-ref', `refs/nimbalyst/bases/${sid}`, baseSha);
+    git(repo, 'bundle', 'create', '-q', 'base.bundle', `refs/nimbalyst/bases/${sid}`);
+    await runOp(sid, 'git.push', { repoId }, readFileSync(join(repo, 'base.bundle')));
+    const after = await client.rpc(RUNNER_ID, 'git.mirrorHas', { repoId, shas: [baseSha] });
+    log('gitkit', `mirror missing before ${before.missing.length}, after ${after.missing.length}`);
+
+    const spec = { repoId, baseSha, branch };
+    const first = await client.controlRpc('session.ensure', { sessionId: sid, runnerId: RUNNER_ID, repo: spec });
+    const ws = first.session.workspaceDir;
+    const alternates = inHost(sid, `test -e ${ws}/.git/objects/info/alternates && echo yes || echo no`);
+    const r1 = await drive('gitkit:edit', [
+      'In the current directory: replace the contents of a.txt with exactly "two", and create new.txt containing exactly "fresh".',
+      'Do NOT run git and do not commit. Then reply with just DONE.',
+    ].join('\n'), optionsFor(first.session, allow).options);
+
+    const kit = await runOp(sid, 'kit.export');
+    const bundle = await runOp(sid, 'git.export', { since: [baseSha] });
+    writeFileSync(join(repo, 'export.bundle'), bundle);
+    const heads = git(repo, 'bundle', 'list-heads', 'export.bundle').split('\n').filter(Boolean).map(l => l.split(' ')[1]);
+    git(repo, 'fetch', '-q', 'export.bundle', ...heads.map(h => `+${h}:${h}`));
+    const checkpoint = git(repo, 'rev-parse', `refs/nimbalyst/checkpoints/${sid}`);
+    const exported = {
+      kitBytes: kit.length,
+      bundleBytes: bundle.length,
+      heads,
+      checkpointParentIsBase: git(repo, 'rev-parse', `${checkpoint}^`) === baseSha,
+      aAtCheckpoint: git(repo, 'show', `${checkpoint}:a.txt`),
+      newAtCheckpoint: git(repo, 'show', `${checkpoint}:new.txt`),
+      runnerHeadUnmoved: inHost(sid, `git -c safe.directory=* -C ${ws} rev-parse HEAD`) === baseSha,
+    };
+    log('gitkit', `exported ${JSON.stringify(exported)}`);
+    await client.controlRpc('session.kitConfirmed', { sessionId: sid, kitSeq: 1, checkpointSha: checkpoint });
+
+    const purged = await client.controlRpc('session.purge', { sessionId: sid, reason: 'e2e gitkit rebuild' });
+    const volsLeft = Number(runnerExec(`docker volume ls -q | grep -- "-${sid}\\$" | wc -l`));
+
+    // Rebuild: send the mirror what it lacks (the checkpoint), fresh VM, restore the kit, resume.
+    const lacks = await client.rpc(RUNNER_ID, 'git.mirrorHas', { repoId, shas: [checkpoint] });
+    if (lacks.missing.length) {
+      // The branch as last fetched (git.export left it out because its tip was in `since`) plus the checkpoint, minus what the mirror has.
+      if (!heads.includes(`refs/heads/${branch}`)) git(repo, 'update-ref', `refs/heads/${branch}`, baseSha);
+      git(repo, 'bundle', 'create', '-q', 'cp.bundle', `refs/heads/${branch}`, `refs/nimbalyst/checkpoints/${sid}`, `^${baseSha}`);
+      await runOp(sid, 'git.push', { repoId }, readFileSync(join(repo, 'cp.bundle')));
+    }
+    const second = await client.controlRpc('session.ensure', { sessionId: sid, runnerId: RUNNER_ID, repo: { ...spec, checkpointSha: checkpoint } });
+    await runOp(sid, 'kit.import', {}, kit);
+    const restored = {
+      a: inHost(sid, `cat ${ws}/a.txt`),
+      new: inHost(sid, `cat ${ws}/new.txt`),
+      head: inHost(sid, `git -c safe.directory=* -C ${ws} rev-parse HEAD`) === baseSha,
+      branch: inHost(sid, `git -c safe.directory=* -C ${ws} symbolic-ref --short HEAD`),
+      status: inHost(sid, `git -c safe.directory=* -C ${ws} status --short`).split('\n'),
+      owner: inHost(sid, `stat -c %u ${ws}/.git/HEAD ${ws}/a.txt`).split('\n'),
+    };
+    // A `since` sha the workspace has never seen must not fail the export.
+    const reexport = await runOp(sid, 'git.export', { since: [checkpoint, 'deadbeef'.repeat(5)] });
+    writeFileSync(join(repo, 'reexport.bundle'), reexport);
+    restored.reexportHeads = reexport.length ? git(repo, 'bundle', 'list-heads', 'reexport.bundle').split('\n').filter(Boolean).map(l => l.split(' ')[1]) : [];
+    const r2 = await drive('gitkit:resume', 'Without reading any file: what exact text did you write into a.txt in your previous turn? Reply with just that text.',
+      optionsFor(second.session, { ...allow, resume: r1?.session_id }).options);
+    // A bundle larger than ws's default 100 MiB message limit must travel as many stdin frames.
+    git(repo, 'checkout', '-q', '-b', 'big');
+    writeFileSync(join(repo, 'big.bin'), randomBytes(110 * 1024 * 1024));
+    git(repo, 'add', 'big.bin');
+    git(repo, 'commit', '-q', '-m', 'big');
+    const bigSha = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'bundle', 'create', '-q', 'big.bundle', 'big', '^main');
+    const bigBundle = readFileSync(join(repo, 'big.bundle'));
+    const bigStarted = Date.now();
+    await runOp(sid, 'git.push', { repoId }, bigBundle);
+    const bigPush = { bytes: bigBundle.length, seconds: Math.round((Date.now() - bigStarted) / 1000), missingAfter: (await client.rpc(RUNNER_ID, 'git.mirrorHas', { repoId, shas: [bigSha] })).missing.length };
+    log('gitkit', `big push ${JSON.stringify(bigPush)}`);
+    results.gitkit = {
+      bigPush,
+      mirrorMissingBefore: before.missing.length, mirrorMissingAfter: after.missing.length, alternates,
+      firstRebuilt: first.rebuilt, edit: r1?.result, exported, purgedState: purged.record.state, volsLeft,
+      pushedCheckpoint: lacks.missing.length > 0, rebuilt: second.rebuilt, restored,
+      resumed: r2?.session_id === r1?.session_id, resumeAnswer: r2?.result, resumeError: r2?.is_error,
+    };
+    await client.controlRpc('session.purge', { sessionId: sid, reason: 'e2e gitkit done' });
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+// Phase devcontainer: disk use and start time of a session whose repo has a dev container that needs Docker.
+if (phases.includes('devcontainer')) {
+  const sid = 'e2e-devcontainer';
+  const repo = mkdtempSync(join(tmpdir(), 'nim-devc-'));
+  const allow = { canUseTool: async (_n, i) => ({ behavior: 'allow', updatedInput: i }) };
+  const ensureTimeout = { timeoutMs: 25 * 60_000 };
+  const out = (results.devcontainer = {});
+  const tryRun = (label, fn) => { try { return fn(); } catch (err) { return `${label} failed: ${err.message}`; } };
+  const measure = label => {
+    const m = {
+      volumes: tryRun('runner df', () => runnerExec(`docker system df -v | grep -E -- "nim-(ws|home|docker)-${sid}" || true`)),
+    };
+    log('devcontainer', `${label} volumes:\n${m.volumes}`);
+    return m;
+  };
+  const measureHost = label => {
+    const devId = tryRun('devId', () => inHost(sid, `docker ps -q --filter label=nimbalyst.session=${sid}`));
+    const m = {
+      ...measure(label),
+      hostDriver: tryRun('driver', () => inHost(sid, 'docker info --format "{{.Driver}}"')),
+      hostImages: tryRun('images', () => inHost(sid, 'docker images')),
+      hostPs: tryRun('ps', () => inHost(sid, 'docker ps -s')),
+      hostVolumes: tryRun('volumes', () => inHost(sid, 'docker volume ls')),
+      hostDf: tryRun('host df', () => inHost(sid, 'docker system df -v')),
+      devId,
+      innerDriver: tryRun('inner driver', () => inHost(sid, `docker exec -u root ${devId} docker info --format "{{.Driver}}"`)),
+      innerDf: tryRun('inner df', () => inHost(sid, `docker exec -u root ${devId} docker system df -v`)),
+    };
+    for (const [k, v] of Object.entries(m)) if (k !== 'volumes') log('devcontainer', `${label} ${k}:\n${v}`);
+    return m;
+  };
+  try {
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'config', 'user.email', 'e2e@example.invalid');
+    git(repo, 'config', 'user.name', 'e2e');
+    mkdirSync(join(repo, '.devcontainer'));
+    writeFileSync(join(repo, '.devcontainer', 'devcontainer.json'), JSON.stringify({
+      name: 'e2e-devcontainer',
+      image: 'mcr.microsoft.com/devcontainers/typescript-node:1-22-bookworm',
+      features: { 'ghcr.io/devcontainers/features/docker-in-docker:2': {} },
+    }, null, 2));
+    writeFileSync(join(repo, 'README.md'), 'devcontainer e2e\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'devcontainer');
+    const repoId = git(repo, 'rev-list', '--max-parents=0', 'HEAD');
+    const baseSha = git(repo, 'rev-parse', 'HEAD');
+    await client.controlRpc('session.purge', { sessionId: sid, reason: 'e2e devcontainer fresh start' }).catch(() => undefined);
+    git(repo, 'update-ref', `refs/nimbalyst/bases/${sid}`, baseSha);
+    git(repo, 'bundle', 'create', '-q', 'base.bundle', `refs/nimbalyst/bases/${sid}`);
+    await runOp(sid, 'git.push', { repoId }, readFileSync(join(repo, 'base.bundle')));
+    const spec = { repoId, baseSha, branch: 'runner/devcontainer' };
+
+    let started = Date.now();
+    const first = await client.controlRpc('session.ensure', { sessionId: sid, runnerId: RUNNER_ID, repo: spec }, ensureTimeout);
+    out.coldEnsureSeconds = Math.round((Date.now() - started) / 1000);
+    log('devcontainer', `cold ensure ${out.coldEnsureSeconds}s state=${first.record.state} rebuilt=${first.rebuilt} cwd=${first.session.workspaceDir}`);
+
+    const r = await drive('devcontainer:turn', [
+      'Run exactly this one command with the Bash tool:',
+      '`which claude && claude --version && docker run --rm hello-world && git --version`',
+      'Then reply with its full output verbatim, followed by one line saying whether every step succeeded.',
+    ].join('\n'), optionsFor(first.session, allow).options);
+    out.turn = { result: r?.result, isError: r?.is_error };
+    log('devcontainer', `agent result:\n${r?.result}`);
+
+    out.afterTurn = measureHost('after-turn');
+
+    await client.rpc(RUNNER_ID, 'session.stop', { sessionId: sid });
+    const slim = await client.rpc(RUNNER_ID, 'session.slim', { sessionId: sid });
+    out.slimFreedBytes = slim.freedBytes;
+    log('devcontainer', `slim freed ${slim.freedBytes} bytes`);
+    out.afterSlim = measure('after-slim');
+
+    started = Date.now();
+    const second = await client.controlRpc('session.ensure', { sessionId: sid, runnerId: RUNNER_ID, repo: spec }, ensureTimeout);
+    out.rebuildEnsureSeconds = Math.round((Date.now() - started) / 1000);
+    log('devcontainer', `rebuild ensure ${out.rebuildEnsureSeconds}s state=${second.record.state} rebuilt=${second.rebuilt}`);
+    out.afterRebuild = measure('after-rebuild');
+  } catch (err) {
+    out.error = err?.message ?? String(err);
+    log('devcontainer', `FAILED: ${out.error}`);
+    out.diagHostPs = tryRun('diag ps', () => inHost(sid, 'docker ps -a'));
+    out.diagRunnerLogs = tryRun('diag logs', () => execFileSync('docker', ['logs', '--tail', '80', SIM.runnerContainer], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+    log('devcontainer', `diag host ps:\n${out.diagHostPs}\nrunner logs:\n${out.diagRunnerLogs}`);
+  } finally {
+    await client.controlRpc('session.purge', { sessionId: sid, reason: 'e2e devcontainer done' }).catch(e => log('devcontainer', `purge failed ${e.message}`));
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+// ---------- revision 4 helpers ----------
+
+const STORE = '/var/lib/nimbalyst-runner/store';
+const seconds = since => Math.round((Date.now() - since) / 100) / 10;
+/** Apparent, allocated and exclusive (non-shared extents, as the daemon counts them) bytes of every disk and base image, plus the store's statfs. */
+function measureStore(label) {
+  const script = String.raw`sync; for f in ${STORE}/sessions/*/*.img ${STORE}/bases/*/*.img; do [ -f "$f" ] || continue; excl=$(filefrag -v -b1 "$f" | sed 's/\.\. */../g' | awk '$1 ~ /^[0-9]+:$/ { l=$4; sub(":","",l); if ($0 !~ /shared/) s+=l } END { printf "%.0f", s+0 }'); echo "$f $(stat -c %s "$f") $(( $(stat -c %b "$f") * 512 )) $excl"; done; echo "store $(df -B1 --output=used,size ${STORE} | tail -n1)"`;
+  const lines = runnerExec(script).split('\n');
+  const files = {};
+  for (const line of lines.filter(l => l.startsWith('/'))) {
+    const [path, apparent, allocated, exclusive] = line.split(' ');
+    files[path.slice(STORE.length + 1)] = { apparentMiB: Math.round(Number(apparent) / 2 ** 20), allocatedMiB: Math.round(Number(allocated) / 2 ** 20), exclusiveMiB: Math.round(Number(exclusive) / 2 ** 20) };
+  }
+  const [used, size] = (lines.find(l => l.startsWith('store ')) ?? 'store 0 0').slice(6).trim().split(/\s+/).map(Number);
+  const m = { files, storeUsedMiB: Math.round(used / 2 ** 20), storeSizeGiB: Math.round(size / 2 ** 30) };
+  log('store', `${label}: ${JSON.stringify(m)}`);
+  return m;
+}
+const devIdIn = sid => inHost(sid, 'docker ps -a -q --no-trunc --filter label=nimbalyst.devcontainer=1');
+
+// Phase basesquick: the disk mechanics without a repo (default image, no devcontainer build).
+if (phases.includes('basesquick')) {
+  const [Q1, Q2, QB] = ['e2e-bq-1', 'e2e-bq-2', `e2e-bq-${randomBytes(4).toString('hex')}`];
+  const out = (results.basesquick = {});
+  try {
+    for (const sid of [Q1, Q2]) await client.rpc(RUNNER_ID, 'session.purge', { sessionId: sid }).catch(() => undefined);
+    let started = Date.now();
+    const q1 = await client.rpc(RUNNER_ID, 'session.create', { sessionId: Q1, setup: {} });
+    out.q1 = { seconds: seconds(started), freshWorkspace: q1.freshWorkspace, workspaceDir: q1.workspaceDir };
+    const q1Dev = devIdIn(Q1);
+    inHost(Q1, 'echo from-q1 > /workspaces/project/marker.txt; mount | grep -E " /workspaces | /var/lib/docker "');
+    started = Date.now();
+    await client.rpc(RUNNER_ID, 'session.stop', { sessionId: Q1 });
+    out.stopSeconds = seconds(started);
+    started = Date.now();
+    out.snapshot = { ...(await client.rpc(RUNNER_ID, 'base.snapshot', { sessionId: Q1, baseId: QB })), seconds: seconds(started) };
+    started = Date.now();
+    const q2 = await client.rpc(RUNNER_ID, 'session.create', { sessionId: Q2, fromBase: QB, setup: {} });
+    out.q2 = { seconds: seconds(started), freshWorkspace: q2.freshWorkspace, fromBase: q2.fromBase };
+    out.sameDevContainer = devIdIn(Q2) === q1Dev;
+    out.markerInQ2 = inHost(Q2, 'cat /workspaces/project/marker.txt');
+    inHost(Q2, 'echo from-q2 > /workspaces/project/q2.txt');
+    out.measure = measureStore('basesquick');
+    // Slim, then restart from the base: only docker.img is cloned; the session's own workspace stays.
+    await client.rpc(RUNNER_ID, 'session.stop', { sessionId: Q2 });
+    out.slimFreed = (await client.rpc(RUNNER_ID, 'session.slim', { sessionId: Q2 })).freedBytes;
+    started = Date.now();
+    const q2b = await client.rpc(RUNNER_ID, 'session.create', { sessionId: Q2, fromBase: QB, setup: {} });
+    out.q2FromSlim = { seconds: seconds(started), freshWorkspace: q2b.freshWorkspace, fromBase: q2b.fromBase, sameDevContainer: devIdIn(Q2) === q1Dev, q2File: inHost(Q2, 'cat /workspaces/project/q2.txt') };
+  } catch (err) {
+    out.error = err?.message ?? String(err);
+    log('basesquick', `FAILED: ${out.error}`);
+  } finally {
+    for (const sid of [Q1, Q2]) out[`purge:${sid}`] = await client.rpc(RUNNER_ID, 'session.purge', { sessionId: sid }).then(r => r.freedBytes, e => e.message);
+    out.baseDelete = await client.rpc(RUNNER_ID, 'base.delete', { baseId: QB }).then(r => r.freedBytes, e => e.message);
+    log('basesquick', JSON.stringify(out));
+  }
+}
+
+// Phase bases: a prebuilt dev container cloned into a second session on another branch.
+if (phases.includes('bases')) {
+  const [S1, S2, B1] = ['e2e-bases-s1', 'e2e-bases-s2', `e2e-b-${randomBytes(6).toString('hex')}`];
+  const repo = mkdtempSync(join(tmpdir(), 'nim-bases-'));
+  const allow = { canUseTool: async (_n, i) => ({ behavior: 'allow', updatedInput: i }) };
+  const out = (results.bases = {});
+  const tryRun = (label, fn) => { try { return fn(); } catch (err) { return `${label} failed: ${err.message}`; } };
+  try {
+    for (const sid of [S1, S2]) await client.rpc(RUNNER_ID, 'session.purge', { sessionId: sid }).catch(() => undefined);
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'config', 'user.email', 'e2e@example.invalid');
+    git(repo, 'config', 'user.name', 'e2e');
+    mkdirSync(join(repo, '.devcontainer'));
+    writeFileSync(join(repo, '.devcontainer', 'devcontainer.json'), JSON.stringify({
+      name: 'e2e-bases',
+      image: 'mcr.microsoft.com/devcontainers/typescript-node:1-22-bookworm',
+      features: { 'ghcr.io/devcontainers/features/docker-in-docker:2': {} },
+      onCreateCommand: 'echo oncreate >> /tmp/lifecycle.log',
+      postStartCommand: 'echo poststart >> /tmp/lifecycle.log',
+    }, null, 2));
+    writeFileSync(join(repo, 'README.md'), 'base commit\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'devcontainer');
+    const c1 = git(repo, 'rev-parse', 'HEAD');
+    writeFileSync(join(repo, 'README.md'), 'session two commit\n');
+    writeFileSync(join(repo, 'two.txt'), 'only on the second commit\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'second');
+    const c2 = git(repo, 'rev-parse', 'HEAD');
+    const repoId = git(repo, 'rev-list', '--max-parents=0', 'HEAD');
+    git(repo, 'update-ref', `refs/nimbalyst/bases/${S1}`, c1);
+    git(repo, 'update-ref', `refs/nimbalyst/bases/${S2}`, c2);
+    git(repo, 'bundle', 'create', '-q', 'push.bundle', `refs/nimbalyst/bases/${S1}`, `refs/nimbalyst/bases/${S2}`);
+    await runOp(S1, 'git.push', { repoId }, readFileSync(join(repo, 'push.bundle')));
+
+    let started = Date.now();
+    const s1 = await client.rpc(RUNNER_ID, 'session.create', { sessionId: S1, setup: { repo: { repoId, baseSha: c1, branch: 'nimbalyst/prebuild' } } });
+    out.s1ColdSeconds = seconds(started);
+    out.s1 = { freshWorkspace: s1.freshWorkspace, fromBase: s1.fromBase ?? null, workspaceDir: s1.workspaceDir };
+    log('bases', `S1 cold create ${out.s1ColdSeconds}s`);
+    const s1Dev = devIdIn(S1);
+    const s1Created = inHost(S1, `docker inspect --format {{.Created}} ${s1Dev}`);
+    out.s1Lifecycle = tryRun('lifecycle', () => inHost(S1, `docker exec ${s1Dev} cat /tmp/lifecycle.log`)).split('\n');
+    out.afterS1 = measureStore('after S1 cold');
+
+    started = Date.now();
+    await client.rpc(RUNNER_ID, 'session.stop', { sessionId: S1 });
+    out.stopSeconds = seconds(started);
+    started = Date.now();
+    const snap = await client.rpc(RUNNER_ID, 'base.snapshot', { sessionId: S1, baseId: B1 });
+    out.snapshot = { bytes: snap.bytes, seconds: seconds(started) };
+    log('bases', `snapshot ${JSON.stringify(out.snapshot)} after a ${out.stopSeconds}s stop`);
+
+    started = Date.now();
+    const s2 = await client.rpc(RUNNER_ID, 'session.create', { sessionId: S2, fromBase: B1, setup: { repo: { repoId, baseSha: c2, branch: 'runner/bases-s2' } } });
+    out.s2CloneSeconds = seconds(started);
+    log('bases', `S2 create from base ${out.s2CloneSeconds}s`);
+    const s2Dev = devIdIn(S2);
+    const ws = s2.workspaceDir;
+    const g = cmd => inHost(S2, `git -c safe.directory=* -C ${ws} ${cmd}`);
+    out.s2 = {
+      freshWorkspace: s2.freshWorkspace,
+      fromBase: s2.fromBase ?? null,
+      reusedContainer: s2Dev === s1Dev && inHost(S2, `docker inspect --format {{.Created}} ${s2Dev}`) === s1Created,
+      lifecycle: tryRun('lifecycle', () => inHost(S2, `docker exec ${s2Dev} cat /tmp/lifecycle.log`)).split('\n'),
+      branch: g('symbolic-ref --short HEAD'),
+      headIsC2: g('rev-parse HEAD') === c2,
+      recordedBranch: g('config --get nimbalyst.branch'),
+      branches: g('branch "--format=%(refname:short)"').split('\n'),
+      mirrorRefsLeft: Number(inHost(S2, `git -c safe.directory=* -C ${ws} for-each-ref refs/nim-mirror | wc -l`)),
+      status: g('status --short'),
+      readme: inHost(S2, `cat ${ws}/README.md`),
+      alternates: inHost(S2, `test -e ${ws}/.git/objects/info/alternates && echo yes || echo no`),
+    };
+    log('bases', `S2 ${JSON.stringify(out.s2)}`);
+
+    if (oauthToken) {
+      const r = await drive('bases:turn', 'Run `git branch --show-current && cat README.md && docker info --format {{.ServerVersion}}` with the Bash tool and reply with its output verbatim.', optionsFor(s2, allow).options);
+      out.turn = { result: r?.result, isError: r?.is_error };
+      out.projects = inHost(S2, 'ls /nim/claude-home/projects').split('\n');
+    } else {
+      out.turn = 'skipped: no oauth token file';
+    }
+
+    // A kit made under a rev 3 cwd must land under this session's cwd key.
+    const kitDir = mkdtempSync(join(tmpdir(), 'nim-kit-'));
+    try {
+      mkdirSync(join(kitDir, '-workspaces-e2e-old-session'));
+      writeFileSync(join(kitDir, '-workspaces-e2e-old-session', 'conv-old.jsonl'), '{"type":"user"}\n');
+      // No path arguments: GNU tar on Windows reads "C:" as a remote host.
+      const kitTar = execFileSync('tar', ['-cf', '-', '.'], { cwd: kitDir, maxBuffer: 16 * 1024 * 1024 });
+      await runOp(S2, 'kit.import', {}, kitTar);
+      out.kitImport = inHost(S2, 'ls -A /nim/claude-home/projects; ls -A /nim/claude-home/projects/-workspaces-project').split('\n');
+    } finally {
+      rmSync(kitDir, { recursive: true, force: true });
+    }
+
+    await client.rpc(RUNNER_ID, 'session.stop', { sessionId: S2 });
+    out.afterS2 = measureStore('after S2 (stopped)');
+    await sleep(6000); // past SIZE_CACHE_MS, then an inventory
+    const sessions = await sessionsById();
+    out.inventoryBytes = Object.fromEntries([S1, S2].map(sid => [sid, sessions.get(sid)?.bytes ?? null]));
+    log('bases', `inventory bytes ${JSON.stringify(out.inventoryBytes)}`);
+  } catch (err) {
+    out.error = err?.message ?? String(err);
+    log('bases', `FAILED: ${out.error}`);
+    out.diagRunnerLogs = tryRun('diag logs', () => execFileSync('docker', ['logs', '--tail', '60', SIM.runnerContainer], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+    log('bases', `runner logs:\n${out.diagRunnerLogs}`);
+  } finally {
+    for (const sid of [S1, S2]) out[`purge:${sid}`] = await client.rpc(RUNNER_ID, 'session.purge', { sessionId: sid }).then(r => r.freedBytes, e => e.message);
+    out.baseDelete = await client.rpc(RUNNER_ID, 'base.delete', { baseId: B1 }).then(r => r.freedBytes, e => e.message);
+    out.leftover = tryRun('leftover', () => runnerExec(`ls ${STORE}/sessions ${STORE}/bases; docker volume ls -q | grep e2e-bases || true; docker ps -a -q --filter label=nimbalyst.session=${S1} --filter label=nimbalyst.session=${S2} | wc -l`));
+    out.afterPurge = tryRun('measure', () => measureStore('after purge'));
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+// Phase envflow: prebuild ahead of time, a session cloned from the base, and base purge, all through the control server.
+if (phases.includes('envflow')) {
+  const S = 'e2e-envflow-s1';
+  const out = (results.envflow = {});
+  const repos = [];
+  const allow = { canUseTool: async (_n, i) => ({ behavior: 'allow', updatedInput: i }) };
+  const tryRun = (label, fn) => { try { return fn(); } catch (err) { return `${label} failed: ${err.message}`; } };
+  const baseById = async (baseId, includeDeleted = false) => (await client.controlRpc('state.bases', { runnerId: RUNNER_ID, includeDeleted })).find(b => b.baseId === baseId);
+  /** A temp repo pushed to the runner's mirror; envKey computed the way the desktop does. */
+  const makeRepo = async (label, devcontainer) => {
+    const dir = mkdtempSync(join(tmpdir(), `nim-${label}-`));
+    repos.push(dir);
+    git(dir, 'init', '-q', '-b', 'main');
+    git(dir, 'config', 'user.email', 'e2e@example.invalid');
+    git(dir, 'config', 'user.name', 'e2e');
+    if (devcontainer) {
+      mkdirSync(join(dir, '.devcontainer'));
+      writeFileSync(join(dir, '.devcontainer', 'devcontainer.json'), JSON.stringify(devcontainer, null, 2));
+    }
+    writeFileSync(join(dir, 'README.md'), `${label} ${randomBytes(4).toString('hex')}\n`);
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-q', '-m', label);
+    const commit = git(dir, 'rev-parse', 'HEAD');
+    const repoId = git(dir, 'rev-list', '--max-parents=0', 'HEAD');
+    const envKey = devcontainer ? `dc1:${git(dir, 'rev-parse', 'HEAD:.devcontainer')}` : 'default1';
+    git(dir, 'update-ref', `refs/nimbalyst/bases/${label}`, commit);
+    git(dir, 'bundle', 'create', '-q', 'push.bundle', `refs/nimbalyst/bases/${label}`);
+    await runOp(S, 'git.push', { repoId }, readFileSync(join(dir, 'push.bundle')));
+    return { repoId, commit, envKey };
+  };
+  /** As the desktop does when a runner is picked: observe, then poll state.bases until the prebuild ends. */
+  const prebuild = async (label, env) => {
+    const started = Date.now();
+    const { base } = await client.controlRpc('env.observe', { runnerId: RUNNER_ID, repoId: env.repoId, envKey: env.envKey, commit: env.commit });
+    log('envflow', `${label}: observe -> ${base ? `${base.baseId} ${base.state}` : 'null'}`);
+    if (!base) throw new Error(`${label}: env.observe started no prebuild`);
+    const done = await until(`${label} prebuild`, async () => {
+      const b = await baseById(base.baseId, true);
+      return b && b.state !== 'building' ? b : undefined;
+    }, 25 * 60_000, 5000);
+    const seconds = Math.round((Date.now() - started) / 1000);
+    log('envflow', `${label}: base ${done.baseId} ${done.state} after ${seconds}s ${done.lastError ?? ''}`);
+    if (done.state !== 'ready') throw new Error(`${label}: prebuild ended ${done.state}: ${done.lastError}`);
+    return { base: done, seconds };
+  };
+  try {
+    await client.controlRpc('session.purge', { sessionId: S, reason: 'e2e envflow fresh start' }).catch(() => undefined);
+    const env = await makeRepo('envflow', {
+      name: 'e2e-envflow',
+      image: 'mcr.microsoft.com/devcontainers/typescript-node:1-22-bookworm',
+      features: { 'ghcr.io/devcontainers/features/docker-in-docker:2': {} },
+    });
+    out.envKey = env.envKey;
+    const built = await prebuild('devcontainer', env);
+    out.prebuildSeconds = built.seconds;
+    out.base = { baseId: built.base.baseId, bytes: built.base.bytes };
+    out.builderHidden = !(await client.controlRpc('state.sessions', {})).some(s => s.sessionId.startsWith('pb-'));
+    out.builderGone = tryRun('builder', () => runnerExec(`ls ${STORE}/sessions`)).split('\n').filter(Boolean);
+
+    let started = Date.now();
+    const ensured = await client.controlRpc('session.ensure', { sessionId: S, runnerId: RUNNER_ID, repo: { repoId: env.repoId, baseSha: env.commit, branch: 'runner/envflow', envKey: env.envKey } }, { timeoutMs: 30 * 60_000 });
+    out.ensureSeconds = seconds(started);
+    out.session = { fromBase: ensured.session.fromBase ?? null, recordBaseId: ensured.record.baseId ?? null, envKey: ensured.record.envKey ?? null, rebuilt: ensured.rebuilt, workspaceDir: ensured.session.workspaceDir };
+    out.baseAfterEnsure = await baseById(built.base.baseId).then(b => b && { useCount: b.useCount, lastUsedAt: b.lastUsedAt });
+    log('envflow', `ensure from base ${out.ensureSeconds}s ${JSON.stringify(out.session)}`);
+    if (oauthToken) {
+      const r = await drive('envflow:turn', 'Run `git branch --show-current && docker info --format {{.ServerVersion}}` with the Bash tool and reply with its output verbatim.', optionsFor(ensured.session, allow).options);
+      out.turn = { result: r?.result, isError: r?.is_error };
+    } else {
+      out.turn = 'skipped: no oauth token file';
+    }
+
+    // A second environment nobody uses: a repo without a dev container (default image).
+    const plain = await makeRepo('envflow-plain', null);
+    const unused = await prebuild('default', plain);
+    out.unusedBase = { baseId: unused.base.baseId, seconds: unused.seconds, bytes: unused.base.bytes };
+
+    // Tiny TTLs: the never-used base must go (unused rule), then the used one once idle (idle rule).
+    // The idle TTL is counted from the ensure above, a few minutes back by now.
+    const knobs = { CONTROL_TICK_MS: '3000', CONTROL_BASE_UNUSED_TTL_MS: '30000', CONTROL_BASE_IDLE_TTL_MS: '420000' };
+    const ttlStart = Date.now();
+    await reconfigure(knobs);
+    await until('unused base deleted', async () => ((await baseById(unused.base.baseId, true))?.state === 'deleted' ? true : undefined), 5 * 60_000, 3000);
+    out.unusedDeletedAfterSeconds = Math.round((Date.now() - ttlStart) / 1000);
+    out.usedBaseWhenUnusedDeleted = (await baseById(built.base.baseId, true))?.state;
+    await until('idle base deleted', async () => ((await baseById(built.base.baseId, true))?.state === 'deleted' ? true : undefined), 10 * 60_000, 3000);
+    out.idleDeletedAfterSeconds = Math.round((Date.now() - ttlStart) / 1000);
+    out.deleteEvents = (await client.controlRpc('state.events', { limit: 200 })).filter(e => e.kind.startsWith('base.delet')).map(e => `${e.kind} ${e.detail?.baseId} ${e.detail?.reason ?? ''}`).reverse();
+    out.storeBasesLeft = tryRun('bases', () => runnerExec(`ls ${STORE}/bases`)).split('\n').filter(Boolean);
+    out.sessionStillRuns = (await sessionsById()).get(S)?.state;
+  } catch (err) {
+    out.error = err?.message ?? String(err);
+    log('envflow', `FAILED: ${out.error}`);
+    out.events = (await client.controlRpc('state.events', { limit: 40 }).catch(() => [])).map(e => `${e.kind} ${e.sessionId ?? ''} ${JSON.stringify(e.detail ?? {})}`).reverse();
+    out.diagRunnerLogs = tryRun('diag logs', () => execFileSync('docker', ['logs', '--tail', '60', SIM.runnerContainer], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+    log('envflow', `events:\n${out.events.join('\n')}\nrunner logs:\n${out.diagRunnerLogs}`);
+  } finally {
+    out.purge = await client.controlRpc('session.purge', { sessionId: S, reason: 'e2e envflow done' }).then(r => r.record.state, e => e.message);
+    await reconfigure({}).catch(e => log('envflow', `restore failed ${e.message}`));
+    // Anything the TTLs did not reach (a failed run): delete through the runner; the control server marks it vanished later.
+    for (const b of await client.controlRpc('state.bases', { runnerId: RUNNER_ID }).catch(() => [])) {
+      out[`cleanup:${b.baseId}`] = await client.rpc(RUNNER_ID, 'base.delete', { baseId: b.baseId }).then(r => r.freedBytes, e => e.message);
+    }
+    out.leftover = tryRun('leftover', () => runnerExec(`ls ${STORE}/sessions ${STORE}/bases`));
+    out.afterPurge = tryRun('measure', () => measureStore('after envflow'));
+    for (const dir of repos) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+log('summary', JSON.stringify(results, null, 2));
+await client.close();

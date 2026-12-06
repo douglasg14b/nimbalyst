@@ -1,0 +1,86 @@
+/**
+ * Runner state from the control server, pushed by main on `runner:state`
+ * (see store/listeners/runnerListeners.ts). Components read these atoms only.
+ */
+import { atom } from 'jotai';
+import { atomFamily } from '../debug/atomFamilyRegistry';
+import type { ControlBaseRecord, ControlRunnerRecord, ControlSessionRecord } from '@nimbalyst/runner/protocol';
+import { sessionRegistryAtom, sessionStoreAtom } from './sessions';
+
+export type RunnerRecord = ControlRunnerRecord;
+export type RunnerSessionRecord = ControlSessionRecord;
+export type RunnerBaseRecord = ControlBaseRecord;
+
+/** Mirrors main's RunnerStateSnapshot. */
+export interface RunnerStateSnapshot {
+  configured: boolean;
+  runners: RunnerRecord[];
+  sessions: RunnerSessionRecord[];
+  /** Prebuilt environments, newest first; deleted ones are left out by main. */
+  bases: RunnerBaseRecord[];
+  error?: string;
+  at: string;
+}
+
+/** Null until main answers the first `runner:get-state`. */
+export const runnerStateAtom = atom<RunnerStateSnapshot | null>(null);
+
+/** True when a control server is set up, so runner choices are offered at all. */
+export const runnersConfiguredAtom = atom((get) => get(runnerStateAtom)?.configured === true);
+
+export const runnerListAtom = atom((get) => get(runnerStateAtom)?.runners ?? []);
+
+/** The control server's record of one session (VM state, disk, activity), if any. */
+export const runnerSessionRecordAtom = atomFamily((sessionId: string) =>
+  atom((get) => get(runnerStateAtom)?.sessions.find((s) => s.sessionId === sessionId) ?? null)
+);
+
+/** One runner's prebuilt environments (building, ready, failed), newest first. */
+export const runnerBasesAtom = atomFamily((runnerId: string) =>
+  atom((get) => (get(runnerStateAtom)?.bases ?? []).filter((b) => b.runnerId === runnerId && b.state !== 'deleted'))
+);
+
+function runnerIdFromMetadata(metadata: unknown): string | null {
+  const runner = (metadata as { runner?: unknown } | null | undefined)?.runner;
+  const parsed = typeof runner === 'string' ? (() => { try { return JSON.parse(runner); } catch { return null; } })() : runner;
+  const runnerId = (parsed as { runnerId?: unknown } | null)?.runnerId;
+  return typeof runnerId === 'string' && runnerId.trim() ? runnerId.trim() : null;
+}
+
+function runnerSyncField(metadata: unknown, key: 'branch' | 'uncommitted'): unknown {
+  const raw = (metadata as { runnerSync?: unknown } | null | undefined)?.runnerSync;
+  const sync = typeof raw === 'string' ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : raw;
+  return (sync as Record<string, unknown> | null | undefined)?.[key];
+}
+
+/** The session branch (`runner/<slug>`) of a loaded runner session, once its first turn ended. */
+export const sessionRunnerBranchAtom = atomFamily((sessionId: string) =>
+  atom((get) => {
+    const branch = runnerSyncField(get(sessionStoreAtom(sessionId))?.metadata, 'branch');
+    return typeof branch === 'string' ? branch : null;
+  })
+);
+
+/** The runner workspace holds changes the agent has not committed (as of the last turn's copy-back). */
+export const sessionRunnerUncommittedAtom = atomFamily((sessionId: string) =>
+  atom((get) => runnerSyncField(get(sessionStoreAtom(sessionId))?.metadata, 'uncommitted') === true)
+);
+
+/** The runner a session is bound to (loaded session metadata first, else the list row); null when local. */
+export const sessionRunnerIdAtom = atomFamily((sessionId: string) =>
+  atom((get) => {
+    const loaded = get(sessionStoreAtom(sessionId));
+    if (loaded) return runnerIdFromMetadata(loaded.metadata);
+    return get(sessionRegistryAtom).get(sessionId)?.runnerId ?? null;
+  })
+);
+
+/** The runner of a session as the session list knows it (for list rows). */
+export const sessionListRunnerIdAtom = atomFamily((sessionId: string) =>
+  atom((get) => get(sessionRegistryAtom).get(sessionId)?.runnerId ?? null)
+);
+
+/** Display name for a runner id; the id itself when the control server does not list it. */
+export const runnerNameAtom = atomFamily((runnerId: string) =>
+  atom((get) => get(runnerListAtom).find((r) => r.runnerId === runnerId)?.name || runnerId)
+);

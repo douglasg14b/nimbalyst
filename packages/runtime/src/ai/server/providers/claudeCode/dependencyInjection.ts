@@ -6,6 +6,8 @@
  * creating a direct dependency on Electron code.
  */
 
+import type { RunnerExecutionLoader } from './runnerExecution';
+
 // ---- Type Definitions ----
 
 export type McpConfigLoader = (workspacePath?: string) => Promise<Record<string, any>>;
@@ -87,6 +89,10 @@ export const ClaudeCodeDeps = {
   // Whether to start the CLI with --chrome so the Claude in Chrome extension's
   // browser tools are available. Off when no host wires it. Re-read on each query.
   claudeInChromeEnabledLoader: null as (() => boolean) | null,
+
+  // Decides per session whether the CLI runs in a dev container on a runner and, if
+  // so, supplies the SDK spawner for it. Null (no host wiring) means always local.
+  runnerExecutionLoader: null as RunnerExecutionLoader | null,
 
   // ---- Internal MCP server enablement ----
   // Ports, kill-switches, extension/tracker loaders, and the per-launch bearer
@@ -195,6 +201,10 @@ export const ClaudeCodeDeps = {
 
   setClaudeInChromeEnabledLoader(loader: (() => boolean) | null): void {
     this.claudeInChromeEnabledLoader = loader;
+  },
+
+  setRunnerExecutionLoader(loader: RunnerExecutionLoader | null): void {
+    this.runnerExecutionLoader = loader;
   },
 
   setMCPConfigLoader(loader: McpConfigLoader | null): void {

@@ -1,0 +1,4 @@
+sim/.secrets
+sim/.secrets-bases
+node_modules
+**/__tests__

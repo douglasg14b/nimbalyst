@@ -11,6 +11,8 @@ export interface SessionLaunchDraft {
   effortLevel: EffortLevel | null;
   /** null means "use the app-wide default" (GitHub #1034). */
   thinkingMode: ThinkingMode | null;
+  /** Runner for the session's CLI; null runs it on this computer. */
+  runnerId: string | null;
   pendingSessionId: string | null;
 }
 
@@ -22,6 +24,7 @@ export function createEmptySessionLaunchDraft(): SessionLaunchDraft {
     mode: 'agent',
     effortLevel: null,
     thinkingMode: null,
+    runnerId: null,
     pendingSessionId: null,
   };
 }

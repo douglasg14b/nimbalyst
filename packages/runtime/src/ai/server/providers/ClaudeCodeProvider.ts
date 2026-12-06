@@ -108,6 +108,8 @@ import {
   type ToolPermissionOptions,
 } from './claudeCode/toolAuthorization';
 import { ClaudeCodeDeps, type HistoryManagerPort } from './claudeCode/dependencyInjection';
+import type { RunnerExecution, RunnerExecutionLoader } from './claudeCode/runnerExecution';
+import type { Query as SdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import {
   buildSdkOptions,
   createPersistentPromptStream,
@@ -501,6 +503,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
   public static setCustomClaudeCodePathLoader(loader: ((workspacePath: string) => string) | null): void { ClaudeCodeDeps.setCustomClaudeCodePathLoader(loader); }
   public static setPromptSuggestionsEnabledLoader(loader: (() => boolean) | null): void { ClaudeCodeDeps.setPromptSuggestionsEnabledLoader(loader); }
   public static setClaudeInChromeEnabledLoader(loader: (() => boolean) | null): void { ClaudeCodeDeps.setClaudeInChromeEnabledLoader(loader); }
+  public static setRunnerExecutionLoader(loader: RunnerExecutionLoader | null): void { ClaudeCodeDeps.setRunnerExecutionLoader(loader); }
 
   constructor() {
     super();
@@ -909,6 +912,8 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
     const turnRemotePreamble: unknown[] = [];
     let turnErrored = false;
     let turnRetried = false;
+    // Set once this turn's CLI is placed on a runner; the finally tells it the turn ended.
+    let turnRunnerExecution: RunnerExecution | null = null;
 
     // Clear edited files tracker for new turn
     this.toolHooksService.clearEditedFiles();
@@ -933,6 +938,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
         queryStartTime,
         isMetaAgent,
         sdkOptionsParams,
+        runnerExecution,
       } = await buildTurnQuery(
         {
           getAgentRole: (sid) => this.getAgentRole(sid),
@@ -960,6 +966,8 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
             this.helperMethod = result.helperMethod;
             this.promptController = adopted ? adopted.promptController : result.promptController;
           },
+          // Container paths cannot be read here; keep the permission hooks, drop local edit tracking.
+          useRunnerExecution: () => { this.toolHooksService?.disableLocalFileTracking(); },
         },
         state,
         { documentContext, sessionId, workspacePath, attachments, paths, prepared },
@@ -972,6 +980,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
         return;
       }
       turnPromptController = adopted ? adopted.promptController : builtPromptController;
+      turnRunnerExecution = runnerExecution;
 
       const queryCallStart = Date.now();
 
@@ -983,7 +992,11 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
           prompt: promptInput as any,
           options
         });
-      if (!adopted) this.liveQueryModelVariant = this.resolveModelVariant();
+      if (!adopted) {
+        this.liveQueryModelVariant = this.resolveModelVariant();
+        // Lets the host reinitialize() this query after a control server gap.
+        runnerExecution?.onQuery?.(leadQuery as unknown as SdkQuery);
+      }
       if (sessionId && workspacePath && !adoptedForRemoteTurn) {
         // What a Remote Control warm query is rebuilt from while the session is
         // idle (not from a phone turn, whose bare wake context lacks the spawn
@@ -1983,6 +1996,15 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
         });
         this.endTurn(sessionId, hideMessages, parked);
         if (this.rcDesired && !parked && !turnRetried) this.afterUnparkedRemoteControlTurn(turnQuery);
+        // After endTurn ended the prompt stream, so the runner CLI is exiting.
+        // A retried turn's own finally already reported its end.
+        if (turnRunnerExecution && !turnRetried) {
+          try {
+            turnRunnerExecution.onTurnEnd?.();
+          } catch (error) {
+            console.error('[CLAUDE-CODE] Runner turn-end hook failed:', error);
+          }
+        }
       }
     }
   }

@@ -150,6 +150,10 @@ export interface AIInputProps {
    * fall back to inserting into the current draft.
    */
   onLaunchActionInNewSession?: (action: ActionPrompt) => void | Promise<void>;
+  /** Runner the session's CLI runs on (null: local). The picker shows only with onRunnerChange. */
+  runnerId?: string | null;
+  /** Omit once the runner choice is locked (after the first turn). */
+  onRunnerChange?: (runnerId: string | null) => void;
 }
 
 /**
@@ -217,6 +221,8 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
     currentFileName,
     testId,
     onLaunchActionInNewSession,
+    runnerId,
+    onRunnerChange,
   }, ref) => {
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const [typeaheadMatch, setTypeaheadMatch] = useState<TriggerMatch | null>(null);
@@ -1558,6 +1564,8 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
             onThinkingModeChange={onThinkingModeChange}
             thinkingMode={thinkingMode}
             onLaunchActionInNewSession={onLaunchActionInNewSession}
+            runnerId={runnerId}
+            onRunnerChange={onRunnerChange}
             tokenUsage={tokenUsage}
             modelPickerOpenRequest={modelPickerOpenRequest}
             focusInput={() => textareaRef.current?.focus()}

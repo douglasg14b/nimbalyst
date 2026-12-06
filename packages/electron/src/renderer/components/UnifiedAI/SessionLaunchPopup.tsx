@@ -180,6 +180,10 @@ export const SessionLaunchPopup: React.FC<SessionLaunchPopupProps> = ({ workspac
     setAgentModeSettings({ defaultThinkingMode: nextThinkingMode });
   }, [setDraft, setAgentModeSettings]);
 
+  const handleRunnerChange = useCallback((runnerId: string | null) => {
+    setDraft((current) => ({ ...current, runnerId }));
+  }, [setDraft]);
+
   const handleSend = useCallback(async () => {
     let prompt = draft.value.trim();
 
@@ -238,6 +242,8 @@ export const SessionLaunchPopup: React.FC<SessionLaunchPopupProps> = ({ workspac
           metadata: {
             effortLevel,
             thinkingMode,
+            // Runner sessions are Claude Agent sessions; another provider never gets the binding.
+            ...(draft.runnerId && provider === 'claude-code' ? { runner: { runnerId: draft.runnerId } } : {}),
           },
         }) ?? null;
         if (!sessionId) throw new Error('Failed to create the session.');
@@ -326,6 +332,8 @@ export const SessionLaunchPopup: React.FC<SessionLaunchPopupProps> = ({ workspac
         thinkingMode={thinkingMode}
         onThinkingModeChange={handleThinkingModeChange}
         showThinkingToggle={developerMode && supportsThinkingToggle(selectedModel)}
+        runnerId={draft.runnerId}
+        onRunnerChange={createdSessionId ? undefined : handleRunnerChange}
         provider={provider}
         testId="session-launch-popup-input"
       />

@@ -44,6 +44,7 @@ import {
 } from './sdkOptionsBuilder';
 import { BUILTIN_TOOL_NAMES } from '@anthropic-ai/claude-agent-sdk';
 import { metaAgentBlockedNativeTools } from './toolPolicy';
+import { loadRunnerExecution, type RunnerExecution } from './runnerExecution';
 import type { TurnState } from './turnState';
 
 /** Text attachments above this go to a file on disk instead of inline in the prompt. */
@@ -236,6 +237,8 @@ export interface TurnQueryHost {
    * controller visible across that await.
    */
   publishSdkResult(result: BuildSdkOptionsResult): void;
+  /** Called before the SDK options are built when this turn's CLI runs on a runner. */
+  useRunnerExecution(runner: RunnerExecution): void;
 }
 
 export interface BuildTurnQueryParams {
@@ -256,6 +259,8 @@ export interface TurnQuerySetup extends BuildSdkOptionsResult {
   isMetaAgent: boolean;
   /** The inputs `buildSdkOptions` ran with; Remote Control rebuilds a warm query from them. */
   sdkOptionsParams: BuildSdkOptionsParams;
+  /** Non-null when this turn's CLI runs in a runner container. */
+  runnerExecution: RunnerExecution | null;
 }
 
 /**
@@ -311,6 +316,16 @@ export async function buildTurnQuery(
     }
   }
 
+  // Inside the caller's try: a control server or runner failure fails this turn as an
+  // error chunk. It never falls back to running the CLI locally.
+  const runnerExecution = await loadRunnerExecution({
+    sessionId,
+    workspacePath,
+    sessions: host.sessions,
+    documentContext,
+  });
+  if (runnerExecution) host.useRunnerExecution(runnerExecution);
+
   // Build system prompt (no longer contains document context)
   const enableAgentTeams = settingsEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === '1';
   const isMetaAgent = (await host.getAgentRole(sessionId)) === 'meta-agent';
@@ -319,8 +334,9 @@ export async function buildTurnQuery(
   // build. First turn pays the git call; every later turn reads the frozen
   // value, which is what keeps the prompt byte-stable (#1177).
   // workspacePath is the CLI's cwd (see buildSdkOptions), so it is also the
-  // repo the suppressed CLI block would have described.
-  await host.ensureGitContext(workspacePath);
+  // repo the suppressed CLI block would have described. A runner CLI's repo
+  // is in the container, so the local one would describe the wrong tree.
+  if (!runnerExecution) await host.ensureGitContext(workspacePath);
   await host.ensureSessionDirective(sessionId);
   const systemPrompt = host.buildSystemPrompt(documentContext, enableAgentTeams, isMetaAgent, workflowPreset);
 
@@ -352,8 +368,9 @@ export async function buildTurnQuery(
 
   // Require a workspace path that still exists on disk. Without this the
   // Agent SDK spawns into a dead cwd and misreports the ENOENT as a
-  // libc/musl mismatch on the bundled binary.
-  const unusableWorkspace = describeUnusableWorkspacePath(workspacePath);
+  // libc/musl mismatch on the bundled binary. A runner CLI's cwd is in its
+  // container, so the local folder is not a precondition there.
+  const unusableWorkspace = runnerExecution ? null : describeUnusableWorkspacePath(workspacePath);
   if (unusableWorkspace || !workspacePath) {
     throw new Error(unusableWorkspace ?? 'No project folder is set for this session.');
   }
@@ -373,6 +390,7 @@ export async function buildTurnQuery(
     permissionsPath: paths.permissionsPath,
     mcpConfigWorkspacePath: paths.mcpConfigWorkspacePath,
     isMetaAgent,
+    runnerExecution,
   };
   const sdkResult = await buildSdkOptions(
     {
@@ -389,7 +407,10 @@ export async function buildTurnQuery(
   );
   host.publishSdkResult(sdkResult);
   const { options } = sdkResult;
-  state.spawnDiagContext = { binaryPath: options.pathToClaudeCodeExecutable, cwd: options.cwd };
+  // Spawn-crash diagnostics stat these paths locally; a runner session's are not local.
+  state.spawnDiagContext = runnerExecution
+    ? {}
+    : { binaryPath: options.pathToClaudeCodeExecutable, cwd: options.cwd };
 
   // Meta-agent: the profile-specific MCP map was frozen by buildSdkOptions
   // through getMcpServersSnapshot; only native-tool restrictions remain here.
@@ -475,7 +496,7 @@ export async function buildTurnQuery(
     }
   };
 
-  return { ...sdkResult, transcriptAdapter, queryStartTime, isMetaAgent, sdkOptionsParams };
+  return { ...sdkResult, transcriptAdapter, queryStartTime, isMetaAgent, sdkOptionsParams, runnerExecution };
 }
 
 /** The meta-agent's native-tool restrictions, applied to a built options object. */

@@ -15,6 +15,7 @@ import {
   sessionRegistryAtom,
   sessionChildrenAtom,
   sessionParentIdAtom,
+  sessionStoreAtom,
 } from '../atoms/sessions';
 import { workstreamStateAtom } from '../atoms/workstreamState';
 import { sessionRefMapAtom, type SessionRefMeta } from '@nimbalyst/runtime/ui/AgentTranscript/session/sessionRefAtoms';
@@ -65,6 +66,15 @@ export function initSessionListListeners(): () => void {
     // Live-only drain state; it is not a registry field, so a list refresh cannot drop it.
     if (Array.isArray(updates.backgroundTasks)) {
       store.set(sessionBackgroundTasksAtom(sessionId), updates.backgroundTasks as BackgroundTaskSummary[]);
+      if (Object.keys(updates).length === 1) return;
+    }
+    // Runner sync state (branch, uncommitted work), written by main after each runner turn.
+    if (updates.runnerSync !== undefined) {
+      const loaded = store.get(sessionStoreAtom(sessionId));
+      if (loaded) {
+        const metadata = (loaded.metadata && typeof loaded.metadata === 'object' ? loaded.metadata : {}) as Record<string, unknown>;
+        store.set(sessionStoreAtom(sessionId), { ...loaded, metadata: { ...metadata, runnerSync: updates.runnerSync } });
+      }
       if (Object.keys(updates).length === 1) return;
     }
     const registry = new Map(store.get(sessionRegistryAtom));

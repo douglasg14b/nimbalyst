@@ -1,0 +1,161 @@
+name: Runner release
+
+# Mints a signed Nimbalyst runner release on this fork (packages/runner):
+#   runner-v<version>  the versioned release: bundle, manifest, signature, install.sh
+#   runner-latest      a rolling prerelease whose assets are overwritten with the same files;
+#                      runners and install.sh read the manifest from here
+#
+# Runners only install manifests signed by the key pinned at install time
+# (packages/runner/installer/release-signers). The private key is the RUNNER_SIGNING_KEY
+# secret of the `runner-release` environment, which requires the maintainer's approval,
+# so a pushed workflow or a leaked token cannot sign a release without it. Merging
+# upstream into the fork never reaches runners until this workflow is run.
+#
+# Both releases are created with --latest=false (and runner-latest as a prerelease), so
+# they never take the repository's "latest" spot. They do still appear in the
+# repository's releases.atom feed; publish-cli.yml notes that electron-updater's GitHub
+# provider reads that feed's topmost entry, so check how this fork's desktop builds find
+# their updates before minting a runner release.
+#
+# Manual only. Setup: packages/runner/installer/README.md, "Releases and auto-update".
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Runner version, X.Y.Z, newer than every existing runner-v* release'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: runner-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: Build, sign and publish runner ${{ inputs.version }}
+    if: github.repository == 'douglasg14b/nimbalyst'
+    runs-on: ubuntu-24.04
+    environment: runner-release
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Validate the version
+        run: |
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::version must be X.Y.Z (digits only, no pre-release suffix), got '$VERSION'"
+            exit 1
+          fi
+          echo "DIST=$RUNNER_TEMP/runner-dist" >> "$GITHUB_ENV"
+
+      - name: Check out the commit to release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Refuse an existing or older version
+        run: |
+          if gh release view "runner-v$VERSION" >/dev/null 2>&1; then
+            echo "::error::release runner-v$VERSION already exists"; exit 1
+          fi
+          if git ls-remote --exit-code --tags "https://github.com/$GH_REPO" "refs/tags/runner-v$VERSION" >/dev/null; then
+            echo "::error::tag runner-v$VERSION already exists"; exit 1
+          fi
+          newest="$(gh release list --limit 1000 --json tagName --jq '.[].tagName' | sed -n 's/^runner-v//p' | sort -V | tail -n1)"
+          if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then
+            echo "::error::$VERSION is not newer than the latest runner release $newest; runners would refuse it"; exit 1
+          fi
+          echo "releasing $VERSION (previous: ${newest:-none})"
+
+      - name: Check the committed release key
+        run: |
+          signers=packages/runner/installer/release-signers
+          if grep -q '^PLACEHOLDER' "$signers"; then
+            echo "::error file=$signers::$signers still holds the placeholder. Generate the release key and commit its public half there first; see packages/runner/installer/README.md, 'Releases and auto-update'."
+            exit 1
+          fi
+
+      - name: Build the bundle
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node packages/runner/release/build-bundle.mjs --version "$VERSION" --commit "$GITHUB_SHA" --out "$DIST" --verify-pins
+
+      - name: Sign the manifest
+        env:
+          RUNNER_SIGNING_KEY: ${{ secrets.RUNNER_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RUNNER_SIGNING_KEY" ]; then
+            echo "::error::the runner-release environment has no RUNNER_SIGNING_KEY secret"; exit 1
+          fi
+          umask 077
+          keydir="$(mktemp -d)"
+          trap 'shred -u "$keydir/key" 2>/dev/null || true; rm -rf "$keydir"' EXIT
+          printf '%s\n' "$RUNNER_SIGNING_KEY" > "$keydir/key"
+          chmod 0600 "$keydir/key"
+          ssh-keygen -Y sign -f "$keydir/key" -n nimbalyst-runner-release "$DIST/runner-manifest.json" </dev/null
+          test -s "$DIST/runner-manifest.json.sig"
+
+      - name: Verify before publishing
+        run: |
+          set -euo pipefail
+          signers=packages/runner/installer/release-signers
+          if ! ssh-keygen -Y verify -f "$signers" -I runner-release -n nimbalyst-runner-release \
+               -s "$DIST/runner-manifest.json.sig" < "$DIST/runner-manifest.json"; then
+            echo "::error::the signature does not verify against $signers: RUNNER_SIGNING_KEY is not the key committed there"
+            exit 1
+          fi
+          key_line="$(grep -v '^#' "$signers" | grep -v '^[[:space:]]*$')"
+          grep -Fxq "$key_line" "$DIST/install.sh" || { echo "::error::install.sh does not embed the committed release key"; exit 1; }
+          bundle="nimbalyst-runner-$VERSION.tar.gz"
+          tar -xzOf "$DIST/$bundle" "nimbalyst-runner-$VERSION/installer/release-signers" | grep -Fxq "$key_line" \
+            || { echo "::error::the bundle does not carry the committed release key"; exit 1; }
+          [ "$(jq -r .version "$DIST/runner-manifest.json")" = "$VERSION" ]
+          [ "$(jq -r .commit "$DIST/runner-manifest.json")" = "$GITHUB_SHA" ]
+          [ "$(jq -r .bundle.url "$DIST/runner-manifest.json")" = "https://github.com/$GH_REPO/releases/download/runner-v$VERSION/$bundle" ]
+          [ "$(jq -r .bundle.sha256 "$DIST/runner-manifest.json")" = "$(sha256sum "$DIST/$bundle" | cut -d' ' -f1)" ]
+          echo "signature, key, install.sh and bundle checked"
+
+      - name: Publish runner-v${{ inputs.version }}
+        run: |
+          gh release create "runner-v$VERSION" \
+            --target "$GITHUB_SHA" \
+            --latest=false \
+            --title "Nimbalyst runner $VERSION" \
+            --notes "Nimbalyst runner $VERSION, built from $GITHUB_SHA. Install: see packages/runner/installer/README.md." \
+            "$DIST/nimbalyst-runner-$VERSION.tar.gz" \
+            "$DIST/runner-manifest.json" \
+            "$DIST/runner-manifest.json.sig" \
+            "$DIST/install.sh"
+
+      - name: Point runner-latest at ${{ inputs.version }}
+        run: |
+          if ! gh release view runner-latest >/dev/null 2>&1; then
+            gh release create runner-latest --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Nimbalyst runner (latest)" --notes "Rolling channel for Nimbalyst runners."
+          fi
+          # The bundle first, then the manifest and its signature, so a runner never sees
+          # a manifest whose bundle is not there yet (a manifest/signature mismatch in
+          # between is refused and retried on the next timer run).
+          gh release upload runner-latest "$DIST/nimbalyst-runner-$VERSION.tar.gz" --clobber
+          gh release upload runner-latest "$DIST/install.sh" "$DIST/runner-manifest.json" "$DIST/runner-manifest.json.sig" --clobber
+          # Older bundles stay on their runner-v* releases; the rolling one carries only the current.
+          old_bundles="$(gh release view runner-latest --json assets --jq '.assets[].name' \
+            | grep -E '^nimbalyst-runner-[0-9.]+\.tar\.gz$' | grep -vxF "nimbalyst-runner-$VERSION.tar.gz" || true)"
+          for old in $old_bundles; do gh release delete-asset runner-latest "$old" --yes; done
+          gh release edit runner-latest --prerelease --latest=false \
+            --notes "Rolling channel for Nimbalyst runners. Currently runner $VERSION (runner-v$VERSION, $GITHUB_SHA)."

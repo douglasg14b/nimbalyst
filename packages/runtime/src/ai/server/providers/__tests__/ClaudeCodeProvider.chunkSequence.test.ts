@@ -1224,6 +1224,48 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
     expect((options.settings as Record<string, unknown>).askUserQuestionTimeout).toBe('never');
   });
 
+  it('tells a runner execution once that its turn ended, after complete, and spawns through it', async () => {
+    const { provider } = await makeProvider();
+    const order: string[] = [];
+    const spawn = vi.fn();
+    const runner = {
+      cwd: '/workspaces/nimbalyst-session-1',
+      spawnClaudeCodeProcess: spawn as never,
+      describe: 'runner test',
+      onQuery: vi.fn(),
+      onTurnEnd: vi.fn(() => { order.push('turn-end'); }),
+    };
+    ClaudeCodeProvider.setRunnerExecutionLoader(async () => runner);
+    queryMock.mockImplementation(() =>
+      scriptQuery([INIT_CHUNK, { type: 'result', subtype: 'success', is_error: false, num_turns: 1 }]),
+    );
+
+    try {
+      await runTurn(provider, 'hi', (chunk) => { if (chunk.type === 'complete') order.push('complete'); });
+    } finally {
+      ClaudeCodeProvider.setRunnerExecutionLoader(null);
+    }
+
+    const { options } = queryMock.mock.calls[0][0] as { options: Record<string, unknown> };
+    expect(options.spawnClaudeCodeProcess).toBe(spawn);
+    expect(options.cwd).toBe('/workspaces/nimbalyst-session-1');
+    expect(runner.onQuery).toHaveBeenCalledTimes(1);
+    expect(runner.onTurnEnd).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['complete', 'turn-end']);
+  });
+
+  it('yields the runner failure as an error and starts no local query', async () => {
+    const { provider } = await makeProvider();
+    ClaudeCodeProvider.setRunnerExecutionLoader(async () => { throw new Error('control server unreachable'); });
+    try {
+      const chunks = await runTurn(provider, 'hi');
+      expect(chunks.some((c) => c.type === 'error' && String((c as { error?: unknown }).error).includes('control server unreachable'))).toBe(true);
+    } finally {
+      ClaudeCodeProvider.setRunnerExecutionLoader(null);
+    }
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
   // The appended system prompt heads the prompt-cache prefix on every resumed
   // turn (NIM-1988), so `metadata.sessionDirective` is read on the first turn
   // and frozen: a mid-session edit must not reach the second turn.

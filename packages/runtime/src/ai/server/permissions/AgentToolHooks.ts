@@ -209,6 +209,12 @@ export class AgentToolHooks {
   private readonly editedFilesThisTurn: Set<string> = new Set();
 
   /**
+   * False when the session's CLI runs in a runner container: its tool paths
+   * are container paths, so reading them here would record empty baselines.
+   */
+  private localFileTracking = true;
+
+  /**
    * Exact calls (tool name + input) the user approved after the auto-mode
    * classifier blocked them. The model's retry is a new tool_use that the
    * classifier would block again, so the matching PreToolUse returns `allow`
@@ -246,6 +252,11 @@ export class AgentToolHooks {
    */
   clearEditedFiles(): void {
     this.editedFilesThisTurn.clear();
+  }
+
+  /** Stop pre-edit tags and turn-end snapshots; permission handling is unchanged. */
+  disableLocalFileTracking(): void {
+    this.localFileTracking = false;
   }
 
   /**
@@ -618,7 +629,7 @@ export class AgentToolHooks {
         // With hook windows, the turn-end snapshot list comes from the files
         // the tracker actually linked (ClaudeCodeProvider merges them in), not
         // from parsing the command text.
-        if (isClaudeShellTrackingActive(this.sessionId)) return {};
+        if (isClaudeShellTrackingActive(this.sessionId) || !this.localFileTracking) return {};
         const command = (toolInput?.command as string) || '';
         const cwd = this.workspacePath || process.cwd();
 
@@ -670,6 +681,7 @@ export class AgentToolHooks {
 
   /** 'ai-edit' snapshots of the given files' current content, attributed to this session. */
   async createSnapshotsForFiles(files: Iterable<string>): Promise<void> {
+    if (!this.localFileTracking) return;
     for (const filePath of files) {
       try {
         // Read the final content after all edits this turn
@@ -917,6 +929,7 @@ export class AgentToolHooks {
     toolUseID: string | undefined,
     options: { signal: AbortSignal }
   ): Promise<any> {
+    if (!this.localFileTracking) return {};
     try {
       // Extract file paths from tool arguments
       const filePaths: string[] = [];

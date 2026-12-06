@@ -52,6 +52,8 @@ export interface SessionMeta {
    * their only child in the sidebar; marked ones always show.
    */
   userWorkstream?: boolean;
+  /** `metadata.runner.runnerId`: this session's CLI runs on that runner, never locally. */
+  runnerId?: string;
   // Kanban board phase and tags (from metadata JSONB)
   phase?: string;
   tags?: string[];

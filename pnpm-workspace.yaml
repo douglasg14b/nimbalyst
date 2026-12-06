@@ -5,6 +5,7 @@ packages:
   - packages/runtime
   - packages/cli
   - packages/node
+  - packages/runner
   - packages/tracker-core
   - packages/tracker-schema
   - packages/tracker-engine

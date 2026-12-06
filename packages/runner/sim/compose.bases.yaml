@@ -1,0 +1,55 @@
+# Revision 4 simulation (runner bases), separate from compose.yaml so it never
+# touches the nim-runner-sim project: its own project name, port 8788, secrets in
+# sim/.secrets-bases/ and volumes. The runner mounts a sparse XFS store with
+# reflink (runner-entrypoint.sh) on the runner-store volume.
+# Start with `node sim/up.mjs --bases`; e2e with `node sim/e2e.mjs --bases bases`.
+name: nim-runner-bases
+
+services:
+  control:
+    build:
+      context: ..
+      dockerfile: docker/control.Dockerfile
+    environment:
+      CONTROL_CONFIG: /config/control.json
+      CONTROL_STATE_PATH: /var/lib/nimbalyst-control/state.sqlite
+      CONTROL_IDLE_STOP_MS: ${CONTROL_IDLE_STOP_MS:-900000}
+      CONTROL_TICK_MS: ${CONTROL_TICK_MS:-30000}
+      CONTROL_BUDGET_BYTES: ${CONTROL_BUDGET_BYTES:-48000000000}
+      # Overridable so e2e phases can shorten them (envflow shortens the base TTLs).
+      CONTROL_SLIM_AFTER_MS: ${CONTROL_SLIM_AFTER_MS:-86400000}
+      CONTROL_BASE_UNUSED_TTL_MS: ${CONTROL_BASE_UNUSED_TTL_MS:-86400000}
+      CONTROL_BASE_IDLE_TTL_MS: ${CONTROL_BASE_IDLE_TTL_MS:-604800000}
+    volumes:
+      - ./.secrets-bases/control.json:/config/control.json:ro
+      - control-state:/var/lib/nimbalyst-control
+    ports:
+      # Loopback only: the sim runner is privileged.
+      - "127.0.0.1:8788:8787"
+    restart: unless-stopped
+
+  runner:
+    build:
+      context: ..
+      dockerfile: docker/runner.Dockerfile
+    privileged: true
+    environment:
+      CONTROL_URL: ws://control:8787/v1/connect
+      RUNNER_NAME: sim-bases-runner-1
+      INVENTORY_INTERVAL_MS: ${INVENTORY_INTERVAL_MS:-60000}
+      SIZE_CACHE_MS: ${SIZE_CACHE_MS:-5000}
+      STORE_BYTES: ${STORE_BYTES:-200G}
+    env_file:
+      - ./.secrets-bases/runner.env
+    volumes:
+      - runner-docker:/var/lib/docker
+      # The disk store image and its mount point; sessions and bases survive runner restarts.
+      - runner-store:/var/lib/nimbalyst-runner
+    depends_on:
+      - control
+    restart: unless-stopped
+
+volumes:
+  runner-docker:
+  runner-store:
+  control-state:

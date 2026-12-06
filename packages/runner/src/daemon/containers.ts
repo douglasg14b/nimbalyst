@@ -1,0 +1,681 @@
+// Sessions on this runner: one session host per session, and the dev container
+// inside it (README "Isolation: one microVM per session").
+//
+// - The session host is a container on the runner's engine, started with the
+//   runtime chosen by ISOLATION (Kata in production, so it is a microVM) and
+//   --privileged, running its own dockerd. It mounts only daemon-owned named
+//   volumes: nim-disk-<id> (a bind of the session's directory in the disk
+//   store) at /nim/disks, nim-home-<id> at HOST_CLAUDE_HOME and nim-mirrors
+//   read-only at /mirrors. Its entrypoint loop-mounts the two raw disks
+//   (docker.img at /var/lib/docker, ws.img at /workspaces). It carries the labels
+//   nimbalyst.session=<id>, nimbalyst.managed=1 and nimbalyst.layout=disk1 so a
+//   restarted daemon rediscovers it.
+// - The clone, `devcontainer up` (or `docker run` of the default image) and the
+//   dev container all live inside the session host and are driven by its setup
+//   script (docker/nim-session-setup.mjs) from a spec the control server builds.
+//   The daemon only adds host facts; it does not interpret repo or image fields.
+// - The workspace path is the same in every session (/workspaces/project), and
+//   the dev container carries the stable label nimbalyst.devcontainer=1, so a
+//   session cloned from a base (revision 4) finds and reuses the base's dev
+//   container instead of building one.
+//
+// The daemon never reads workspace files and never runs git or the devcontainer
+// CLI on the runner, so neither a planted symlink nor a ${localEnv:...} reference
+// in a definition can reach runner files or daemon secrets.
+//
+// stop/slim/purge/snapshot/base deletion, disk preparation and the inventory
+// hold one exclusive lock, so an inventory never mixes sizes from before and
+// after a removal and a base is never deleted while a session clones it.
+import { statfs } from 'node:fs/promises';
+import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
+import type { RunnerBaseInfo, RunnerInventorySession, SessionCreateParams, SessionInfo, SessionSetupSpec } from '../protocol/messages.ts';
+import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
+import { DOCKER_IMG, type DiskStore, type StoreTotals } from './diskStore.ts';
+import { DaemonError } from './errors.ts';
+import { inHost, type ExecTarget } from './exec.ts';
+import { buildSessions, Mutex, parseVolumeSizes } from './inventory.ts';
+
+export const LABEL_SESSION = 'nimbalyst.session';
+export const LABEL_MANAGED = 'nimbalyst.managed';
+/** Rev 4 session hosts; hosts without it are rev 3 (volume layout) and are not used. */
+export const LABEL_LAYOUT = 'nimbalyst.layout';
+export const LAYOUT = 'disk1';
+/** The dev container inside a session host; one per host, so the label alone finds it in a clone. */
+export const DEV_LABEL = 'nimbalyst.devcontainer=1';
+/** Bare mirrors, one per repoId: /mirrors/<repoId>.git inside session hosts and git helpers. */
+export const MIRRORS_VOLUME = 'nim-mirrors';
+export const HOST_MIRRORS = '/mirrors';
+/** Claude state inside the dev container; ~/.claude links here. */
+export const CLAUDE_HOME_MOUNT = '/opt/nimbalyst/claude-home';
+export const CLAUDE_IN_CONTAINER = '/usr/local/bin/claude';
+/** Session-host paths (inside the session host image). */
+export const HOST_DISKS = '/nim/disks';
+export const HOST_CLAUDE_HOME = '/nim/claude-home';
+export const HOST_CLAUDE_BINARY = '/opt/claude/claude';
+export const SETUP_COMMAND = '/usr/local/bin/nim-session-setup';
+/** Every session's workspace, so a base's dev container matches every clone of it. */
+export const WORKSPACE_DIR = '/workspaces/project';
+
+export type Isolation = 'kata' | 'runc';
+
+/**
+ * Dev container image for workspaces without a devcontainer definition (unless
+ * DEFAULT_IMAGE or the setup spec overrides it): Node 24 slim plus git, so
+ * agents can commit. Built inside the session host on first use from
+ * DEFAULT_DEV_DOCKERFILE.
+ */
+export const BUILTIN_DEFAULT_IMAGE = 'nim-default-dev:node24-git-1';
+export const DEFAULT_DEV_DOCKERFILE = [
+  'FROM node:24-bookworm-slim',
+  'RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssh-client && rm -rf /var/lib/apt/lists/*',
+  '',
+].join('\n');
+
+export interface SessionRecord {
+  sessionId: string;
+  /** The session host, on the runner's engine. */
+  containerId: string;
+  /** The dev container, on the session host's engine; empty until known. */
+  devId: string;
+  workspaceDir: string;
+  state: SessionInfo['state'];
+  /** Non-root user the CLI runs as; empty until known. */
+  user: string;
+  /** Only on the record create() returns: that call created the workspace disk. */
+  freshWorkspace?: boolean;
+  /** Only on the record create() returns: the base that call cloned disks from. */
+  fromBase?: string;
+}
+
+export interface StoreInventory {
+  disk: { total: number; free: number };
+  sessions: RunnerInventorySession[];
+  store?: StoreTotals;
+  bases?: RunnerBaseInfo[];
+}
+
+/** What the daemon needs from the container side; the tests substitute a fake. */
+export interface SessionStore {
+  create(params: SessionCreateParams): Promise<SessionRecord>;
+  get(sessionId: string): Promise<SessionRecord | null>;
+  list(): Promise<SessionRecord[]>;
+  destroy(sessionId: string): Promise<boolean>;
+  /** Stops the session host; disks kept. False when there is none. */
+  stop(sessionId: string): Promise<boolean>;
+  /** Host must not be running. Removes the host and docker.img; returns the bytes it held. */
+  slim(sessionId: string): Promise<number>;
+  /** Removes the host, the session's disks and volumes; returns the bytes they held. */
+  purge(sessionId: string): Promise<number>;
+  /** Host must be stopped. Copy-on-write snapshot of the session's disks as a base. */
+  snapshot(sessionId: string, baseId: string): Promise<{ bytes: number }>;
+  /** Removes a base; returns its exclusive bytes. */
+  deleteBase(baseId: string): Promise<number>;
+  /** Disk totals and per-session state and sizes. */
+  inventory(processes: (sessionId: string) => number): Promise<StoreInventory>;
+  /** Cached exec target for a running session, without a docker round trip. */
+  execTarget(sessionId: string): ExecTarget | null;
+}
+
+export interface ContainerManagerOptions {
+  run: CommandRunner;
+  /** The disk store holding every session's docker.img and ws.img, and the bases. */
+  disks: DiskStore;
+  /** Dev container image when the spec names none and the workspace has no .devcontainer definition. */
+  defaultImage: string;
+  isolation: Isolation;
+  /** Docker runtime name for ISOLATION=kata. */
+  kataRuntime?: string;
+  /** Session host image; built from `sessionHostContext` when the runner's engine lacks it. */
+  sessionHostImage: string;
+  sessionHostContext?: string;
+  docker?: string;
+  /** Remove the session's disks and volumes on session.destroy (default: keep them). */
+  destroyVolumes?: boolean;
+  /** How long to wait for a session host's dockerd. */
+  hostReadyTimeoutMs?: number;
+  /** Pull-through registry mirror URL handed to every session host's dockerd. */
+  registryMirror?: string;
+  /** Path whose filesystem holds the runner's Docker data, for the disk totals. */
+  diskPath?: string;
+  /** `docker system df -v` is slow; its sizes are reused for this long. Default 60 s. */
+  sizeCacheMs?: number;
+  /** Pause between volume removal attempts. Default 1 s. */
+  retryDelayMs?: number;
+  logger?: Logger;
+}
+
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+export const COMMIT_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const MAX_SETUP_BYTES = 64 * 1024;
+
+export function sessionVolumes(sessionId: string): { disk: string; home: string } {
+  return { disk: `nim-disk-${sessionId}`, home: `nim-home-${sessionId}` };
+}
+/** Rev 3 volumes; never created any more, removed by purge. */
+export function legacyVolumes(sessionId: string): { workspace: string; docker: string } {
+  return { workspace: `nim-ws-${sessionId}`, docker: `nim-docker-${sessionId}` };
+}
+
+export function validateSessionId(sessionId: unknown): string {
+  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) {
+    throw new DaemonError('bad_request', 'sessionId must match [A-Za-z0-9][A-Za-z0-9_.-]{0,62}');
+  }
+  return sessionId;
+}
+
+/** Base ids are opaque to the daemon but name a directory, so they follow the session id rule. */
+export function validateBaseId(baseId: unknown): string {
+  if (typeof baseId !== 'string' || !SESSION_ID.test(baseId)) {
+    throw new DaemonError('bad_request', 'baseId must match [A-Za-z0-9][A-Za-z0-9_.-]{0,62}');
+  }
+  return baseId;
+}
+
+/**
+ * The setup spec from session.create params. A rev 3 control server sends
+ * `repo` and `image` instead of `setup`; they are passed on unchanged as the
+ * spec's repo and defaultImage, and the setup script validates them.
+ */
+export function setupFromParams(params: SessionCreateParams): SessionSetupSpec {
+  const raw = params as unknown as Record<string, unknown>;
+  let setup: unknown = raw.setup;
+  if (setup === undefined) {
+    setup = {
+      ...(raw.repo !== undefined ? { repo: raw.repo } : {}),
+      ...(raw.image !== undefined ? { defaultImage: raw.image } : {}),
+    };
+  }
+  if (!setup || typeof setup !== 'object' || Array.isArray(setup)) throw new DaemonError('bad_request', 'setup must be an object');
+  if (JSON.stringify(setup).length > MAX_SETUP_BYTES) throw new DaemonError('bad_request', 'setup is too large');
+  return setup as SessionSetupSpec;
+}
+
+/**
+ * The setup script's argument: the spec with the daemon's defaults filled in,
+ * then the host facts, which a spec can never override.
+ */
+export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: string; retarget: boolean }): Record<string, unknown> {
+  const defaultImage = setup.defaultImage ?? opts.defaultImage;
+  const defaultDockerfile = setup.defaultDockerfile ?? (defaultImage === BUILTIN_DEFAULT_IMAGE ? DEFAULT_DEV_DOCKERFILE : undefined);
+  return {
+    ...setup,
+    defaultImage,
+    ...(defaultDockerfile !== undefined ? { defaultDockerfile } : {}),
+    retarget: opts.retarget,
+    workspaceDir: WORKSPACE_DIR,
+    mirrorsDir: HOST_MIRRORS,
+    claudeHome: HOST_CLAUDE_HOME,
+    claudeHomeMount: CLAUDE_HOME_MOUNT,
+    cliBinary: HOST_CLAUDE_BINARY,
+    cliInContainer: CLAUDE_IN_CONTAINER,
+    idLabel: DEV_LABEL,
+  };
+}
+
+/** `docker run` argv for a session host. Only named volumes; never a runner path. */
+export function sessionHostRunArgs(opts: { sessionId: string; image: string; isolation: Isolation; kataRuntime: string; registryMirror?: string }): string[] {
+  const vols = sessionVolumes(opts.sessionId);
+  return [
+    'run', '-d', '--init',
+    '--name', `nim-host-${opts.sessionId}`,
+    ...(opts.isolation === 'kata' ? ['--runtime', opts.kataRuntime] : []),
+    // Inside a Kata microVM this is the VM's own root (privileged_without_host_devices).
+    '--privileged',
+    '--label', `${LABEL_SESSION}=${opts.sessionId}`,
+    '--label', `${LABEL_MANAGED}=1`,
+    '--label', `${LABEL_LAYOUT}=${LAYOUT}`,
+    // The entrypoint stops containers, dockerd and both mounts on TERM.
+    '--stop-timeout', '30',
+    '--mount', `type=volume,src=${vols.disk},dst=${HOST_DISKS}`,
+    '-v', `${vols.home}:${HOST_CLAUDE_HOME}`,
+    '--mount', `type=volume,src=${MIRRORS_VOLUME},dst=${HOST_MIRRORS},readonly`,
+    ...(opts.registryMirror ? ['-e', `NIM_REGISTRY_MIRROR=${opts.registryMirror}`] : []),
+    opts.image,
+  ];
+}
+
+/** Last stdout line that parses as a JSON object with `key`. */
+export function lastJsonLine(stdout: string, key: string): Record<string, unknown> | null {
+  const lines = stdout.trim().split('\n').reverse();
+  for (const line of lines) {
+    try {
+      const value: unknown = JSON.parse(line);
+      if (value && typeof value === 'object' && key in value) return value as Record<string, unknown>;
+    } catch {
+      // not the result line
+    }
+  }
+  return null;
+}
+
+export class ContainerManager implements SessionStore {
+  private readonly records = new Map<string, SessionRecord>();
+  /** Rev 3 session hosts (no layout label): reported absent, removed by purge. */
+  private readonly legacyHosts = new Map<string, string>();
+  private readonly inflight = new Map<string, Promise<SessionRecord>>();
+  private readonly opts: Required<ContainerManagerOptions>;
+  private readonly disks: DiskStore;
+  private imageReady: Promise<void> | null = null;
+  private readonly exclusive = new Mutex();
+  private sizeCache: { at: number; sizes: Map<string, number> } | null = null;
+
+  constructor(opts: ContainerManagerOptions) {
+    this.opts = {
+      docker: 'docker',
+      destroyVolumes: false,
+      kataRuntime: 'io.containerd.kata.v2',
+      sessionHostContext: '',
+      hostReadyTimeoutMs: 120_000,
+      registryMirror: '',
+      diskPath: '/var/lib/docker',
+      sizeCacheMs: 60_000,
+      retryDelayMs: 1000,
+      logger: noopLogger,
+      ...opts,
+    };
+    this.disks = opts.disks;
+  }
+
+  get sessionHostImage(): string {
+    return this.opts.sessionHostImage;
+  }
+
+  /** Makes sure the session host image exists, building it once if needed. */
+  ensureSessionHostImage(): Promise<void> {
+    if (!this.imageReady) {
+      this.imageReady = this.buildImageIfMissing().catch(err => {
+        this.imageReady = null;
+        throw err;
+      });
+    }
+    return this.imageReady;
+  }
+
+  /** On daemon start: relearn session hosts, their dev containers and users. */
+  async rediscover(): Promise<SessionRecord[]> {
+    await this.refresh();
+    for (const rec of this.records.values()) {
+      if (rec.state !== 'running') continue;
+      try {
+        await this.locateDev(rec);
+      } catch (err) {
+        this.opts.logger.warn(`rediscover ${rec.sessionId}: ${errorMessage(err)}`, { sessionId: rec.sessionId, err: errorMessage(err) });
+      }
+    }
+    const found = [...this.records.values()];
+    this.opts.logger.info(`rediscovered ${found.length} session host(s)${this.legacyHosts.size ? `, ${this.legacyHosts.size} rev 3 host(s) left unused` : ''}`, {
+      sessions: found.length,
+      legacyHosts: this.legacyHosts.size,
+    });
+    return found;
+  }
+
+  execTarget(sessionId: string): ExecTarget | null {
+    const rec = this.records.get(sessionId);
+    if (!rec || rec.state !== 'running' || !rec.user || !rec.devId) return null;
+    return { hostId: rec.containerId, containerId: rec.devId, user: rec.user, workspaceDir: rec.workspaceDir };
+  }
+
+  async get(sessionId: string): Promise<SessionRecord | null> {
+    validateSessionId(sessionId);
+    await this.refresh();
+    return this.records.get(sessionId) ?? null;
+  }
+
+  async list(): Promise<SessionRecord[]> {
+    await this.refresh();
+    return [...this.records.values()];
+  }
+
+  /** Idempotent: an existing session host is returned (restarted if it was stopped). */
+  create(params: SessionCreateParams): Promise<SessionRecord> {
+    let sessionId: string, fromBase: string | undefined, setup: SessionSetupSpec;
+    try {
+      sessionId = validateSessionId(params?.sessionId);
+      fromBase = params.fromBase === undefined ? undefined : validateBaseId(params.fromBase);
+      setup = setupFromParams(params);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const pending = this.inflight.get(sessionId);
+    if (pending) return pending;
+    const promise = this.createOrReuse(sessionId, setup, fromBase).finally(() => this.inflight.delete(sessionId));
+    this.inflight.set(sessionId, promise);
+    return promise;
+  }
+
+  async destroy(sessionId: string): Promise<boolean> {
+    validateSessionId(sessionId);
+    await this.inflight.get(sessionId)?.catch(() => undefined);
+    return this.exclusive.run(async () => {
+      await this.refresh();
+      const rec = this.records.get(sessionId);
+      if (!rec) return false;
+      // The dev container lives inside the session host and goes with it.
+      await this.removeHost(rec.containerId);
+      this.records.delete(sessionId);
+      await this.pruneOldHostImages();
+      if (this.opts.destroyVolumes) {
+        for (const vol of Object.values(sessionVolumes(sessionId))) {
+          const r = await this.docker(['volume', 'rm', vol]);
+          if (r.code !== 0) this.opts.logger.warn(`volume rm ${vol} failed: ${r.stderr.trim()}`, { sessionId, volume: vol, code: r.code, err: r.stderr.trim() });
+          else this.sizeCache?.sizes.delete(vol);
+        }
+        await this.disks.removeSession(sessionId);
+      }
+      this.opts.logger.info(`destroyed session ${sessionId}`, { sessionId });
+      return true;
+    });
+  }
+
+  async stop(sessionId: string): Promise<boolean> {
+    validateSessionId(sessionId);
+    if (this.inflight.has(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is being created`);
+    return this.exclusive.run(async () => {
+      await this.refresh();
+      const rec = this.records.get(sessionId);
+      if (!rec) return false;
+      // 30 s: the entrypoint stops the dev container and dockerd and unmounts both disks.
+      if (rec.state === 'running') ensureOk(await this.docker(['stop', '-t', '30', rec.containerId], 90_000), 'docker stop (session host)');
+      rec.state = 'stopped';
+      this.opts.logger.info(`stopped session ${sessionId}`, { sessionId });
+      return true;
+    });
+  }
+
+  async slim(sessionId: string): Promise<number> {
+    validateSessionId(sessionId);
+    if (this.inflight.has(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is being created`);
+    return this.exclusive.run(async () => {
+      await this.refresh();
+      const rec = this.records.get(sessionId);
+      if (rec?.state === 'running') throw new DaemonError('bad_request', `session ${sessionId} is running; stop it before slimming`);
+      // A stopped host still has the disk directory mounted: the host goes first.
+      if (rec) {
+        await this.removeHost(rec.containerId);
+        this.records.delete(sessionId);
+      }
+      const freed = await this.disks.dropImage(sessionId, DOCKER_IMG);
+      if (rec) await this.pruneOldHostImages();
+      this.opts.logger.info(`slimmed session ${sessionId}: dropped ${DOCKER_IMG} (${freed} bytes)`, { sessionId, freedBytes: freed });
+      return freed;
+    });
+  }
+
+  async purge(sessionId: string): Promise<number> {
+    validateSessionId(sessionId);
+    await this.inflight.get(sessionId)?.catch(() => undefined);
+    return this.exclusive.run(async () => {
+      await this.refresh();
+      const rec = this.records.get(sessionId);
+      const legacyHost = this.legacyHosts.get(sessionId);
+      const sizes = await this.volumeSizes();
+      const volumes = [...Object.values(sessionVolumes(sessionId)), ...Object.values(legacyVolumes(sessionId))];
+      // nim-disk is a bind of the session's store directory: its bytes are the disks', counted below.
+      let freed = volumes.filter((v) => v !== sessionVolumes(sessionId).disk).reduce((n, v) => n + (sizes.get(v) ?? 0), 0);
+      for (const host of [rec?.containerId, legacyHost]) if (host) await this.removeHost(host);
+      this.records.delete(sessionId);
+      this.legacyHosts.delete(sessionId);
+      for (const volume of volumes) await this.removeVolume(volume);
+      freed += await this.disks.removeSession(sessionId);
+      if (rec || legacyHost) await this.pruneOldHostImages();
+      this.opts.logger.info(`purged session ${sessionId} (${freed} bytes)`, { sessionId, freedBytes: freed });
+      return freed;
+    });
+  }
+
+  async snapshot(sessionId: string, baseId: string): Promise<{ bytes: number }> {
+    validateSessionId(sessionId);
+    validateBaseId(baseId);
+    if (this.inflight.has(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is being created`);
+    return this.exclusive.run(async () => {
+      await this.refresh();
+      const rec = this.records.get(sessionId);
+      if (rec && rec.state !== 'stopped') throw new DaemonError('bad_request', `session ${sessionId} is ${rec.state}; stop it before a snapshot`);
+      return this.disks.snapshot(sessionId, baseId);
+    });
+  }
+
+  async deleteBase(baseId: string): Promise<number> {
+    validateBaseId(baseId);
+    return this.exclusive.run(() => this.disks.deleteBase(baseId));
+  }
+
+  async inventory(processes: (sessionId: string) => number): Promise<StoreInventory> {
+    return this.exclusive.run(async () => {
+      await this.refresh();
+      const listed = ensureOk(await this.docker(['volume', 'ls', '-q', '--filter', 'name=nim-']), 'docker volume ls');
+      const volumes = listed.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+      const sizes = await this.volumeSizes();
+      const hosts = new Map<string, 'running' | 'stopped'>();
+      for (const rec of this.records.values()) hosts.set(rec.sessionId, rec.state === 'stopped' ? 'stopped' : 'running');
+      const disks = new Map<string, { ws: number; docker: number }>();
+      for (const sessionId of await this.disks.sessionIds()) disks.set(sessionId, await this.disks.sessionBytes(sessionId));
+      let disk = { total: 0, free: 0 };
+      try {
+        const s = await statfs(this.opts.diskPath);
+        disk = { total: s.blocks * s.bsize, free: s.bavail * s.bsize };
+      } catch (err) {
+        this.opts.logger.warn(`statfs ${this.opts.diskPath}: ${errorMessage(err)}`, { path: this.opts.diskPath, err: errorMessage(err) });
+      }
+      return {
+        disk,
+        sessions: buildSessions({ volumes, volumeSizes: sizes, disks, hosts, legacyHosts: new Set(this.legacyHosts.keys()), processes }),
+        store: await this.disks.totals(),
+        bases: await this.disks.bases(),
+      };
+    });
+  }
+
+  /** Cached volume sizes from `docker system df -v`; entries for removed volumes are dropped at once. */
+  private async volumeSizes(): Promise<Map<string, number>> {
+    if (this.sizeCache && Date.now() - this.sizeCache.at < this.opts.sizeCacheMs) return this.sizeCache.sizes;
+    const r = await this.docker(['system', 'df', '-v', '--format', '{{json .}}'], 5 * 60_000);
+    if (r.code !== 0) {
+      this.opts.logger.warn(`docker system df failed: ${r.stderr.trim()}`, { code: r.code, err: r.stderr.trim() });
+      return this.sizeCache?.sizes ?? new Map();
+    }
+    this.sizeCache = { at: Date.now(), sizes: parseVolumeSizes(r.stdout) };
+    return this.sizeCache.sizes;
+  }
+
+  /** Removes a session host and its anonymous volumes (docker:dind declares one for /var/lib/docker). */
+  private async removeHost(containerId: string): Promise<void> {
+    ensureOk(await this.docker(['rm', '-f', '-v', containerId]), 'docker rm (session host)');
+  }
+
+  /** Retries, then verifies the volume is really gone; throws if it is not. */
+  private async removeVolume(volume: string): Promise<void> {
+    let last = '';
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const r = await this.docker(['volume', 'rm', volume]);
+      if (r.code === 0 || !(await this.volumeExists(volume))) {
+        this.sizeCache?.sizes.delete(volume);
+        return;
+      }
+      last = r.stderr.trim();
+      await new Promise((resolve) => setTimeout(resolve, this.opts.retryDelayMs));
+    }
+    throw new DaemonError('internal', `volume ${volume} could not be removed: ${last}`);
+  }
+
+  private async volumeExists(volume: string): Promise<boolean> {
+    return (await this.docker(['volume', 'inspect', '--format', '{{.Name}}', volume])).code === 0;
+  }
+
+  private async createOrReuse(sessionId: string, setup: SessionSetupSpec, fromBase: string | undefined): Promise<SessionRecord> {
+    await this.refresh();
+    const existing = this.records.get(sessionId);
+    if (existing && existing.state !== 'starting') {
+      if (existing.state === 'stopped') {
+        ensureOk(await this.docker(['start', existing.containerId]), 'docker start (session host)');
+        existing.state = 'running';
+      }
+      await this.waitForHostDocker(existing.containerId);
+      // A base clone carries the base's dev container, so a host left by an interrupted create still needs its retarget.
+      const retarget = await this.disks.retargetPending(sessionId);
+      if (retarget || !(await this.locateDev(existing))) {
+        // Otherwise: the session host survived but its dev container did not; make a new one.
+        await this.runSetup(existing, setup, retarget);
+        if (retarget) await this.disks.clearRetarget(sessionId);
+      }
+      return { ...existing, freshWorkspace: false };
+    }
+    await this.ensureSessionHostImage();
+    const rec: SessionRecord = { sessionId, containerId: '', devId: '', workspaceDir: WORKSPACE_DIR, state: 'starting', user: '' };
+    this.records.set(sessionId, rec);
+    try {
+      const prepared = await this.exclusive.run(() => this.disks.prepareSession(sessionId, fromBase));
+      const vols = sessionVolumes(sessionId);
+      const labels = ['--label', `${LABEL_SESSION}=${sessionId}`, '--label', `${LABEL_MANAGED}=1`];
+      ensureOk(await this.docker(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${this.disks.sessionDir(sessionId)}`, ...labels, vols.disk]), 'docker volume create (disks)');
+      ensureOk(await this.docker(['volume', 'create', ...labels, vols.home]), 'docker volume create (home)');
+      ensureOk(await this.docker(['volume', 'create', '--label', `${LABEL_MANAGED}=1`, MIRRORS_VOLUME]), 'docker volume create (mirrors)');
+      // A leftover without labels, or a rev 3 host of this session, would block the name. Rev 3 volumes stay until purge.
+      await this.docker(['rm', '-f', '-v', `nim-host-${sessionId}`]);
+      this.legacyHosts.delete(sessionId);
+      rec.containerId = ensureOk(await this.docker(sessionHostRunArgs({
+        sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime,
+        ...(this.opts.registryMirror ? { registryMirror: this.opts.registryMirror } : {}),
+      }), 5 * 60_000), 'docker run (session host)').stdout.trim();
+      try {
+        await this.waitForHostDocker(rec.containerId);
+        await this.runSetup(rec, setup, prepared.retarget);
+        if (prepared.retarget) await this.disks.clearRetarget(sessionId);
+      } catch (err) {
+        await this.docker(['rm', '-f', '-v', rec.containerId]);
+        throw err;
+      }
+      rec.state = 'running';
+      this.opts.logger.info(`session ${sessionId} running: host ${rec.containerId.slice(0, 12)} (${this.opts.isolation}), dev ${rec.devId.slice(0, 12)} as ${rec.user}${prepared.freshWorkspace ? ', fresh workspace' : ''}${prepared.clonedFrom ? `, cloned from base ${prepared.clonedFrom}` : ''}`, {
+        sessionId,
+        hostId: rec.containerId.slice(0, 12),
+        devId: rec.devId.slice(0, 12),
+        isolation: this.opts.isolation,
+        user: rec.user,
+        freshWorkspace: prepared.freshWorkspace,
+        baseId: prepared.clonedFrom,
+      });
+      return { ...rec, freshWorkspace: prepared.freshWorkspace, ...(prepared.clonedFrom ? { fromBase: prepared.clonedFrom } : {}) };
+    } catch (err) {
+      this.records.delete(sessionId);
+      throw err;
+    }
+  }
+
+  /**
+   * Runs the session host's setup script: workspace, dev container and its
+   * user. Exit 2 is a bad spec, exit 3 a commit the mirror lacks (git.push it).
+   */
+  private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<void> {
+    const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget }));
+    const r = await this.docker(['exec', rec.containerId, SETUP_COMMAND, arg], 45 * 60_000);
+    const reason = r.stderr.trim().split('\n').pop() ?? '';
+    if (r.code === 2) throw new DaemonError('bad_request', reason || 'invalid setup spec');
+    if (r.code === 3) throw new DaemonError('not_found', reason || 'the mirror lacks a commit');
+    ensureOk(r, 'session setup');
+    const out = lastJsonLine(r.stdout, 'devId');
+    if (!out || typeof out.devId !== 'string' || !out.devId || typeof out.user !== 'string' || !out.user) {
+      throw new DaemonError('internal', `session setup did not report a dev container: ${r.stdout.trim().split('\n').pop() ?? ''}`);
+    }
+    rec.devId = out.devId;
+    rec.user = out.user;
+    if (typeof out.workspaceDir === 'string' && out.workspaceDir) rec.workspaceDir = out.workspaceDir;
+  }
+
+  /** Finds the dev container inside a running session host (starting it if stopped) and its user. */
+  private async locateDev(rec: SessionRecord): Promise<boolean> {
+    const r = await this.docker(inHost(rec.containerId, ['ps', '-a', '--no-trunc', '--filter', `label=${DEV_LABEL}`, '--format', '{{.ID}}\t{{.State}}']));
+    if (r.code !== 0) throw new Error(`listing dev containers failed: ${r.stderr.trim()}`);
+    const rows = r.stdout.split('\n').map(l => l.trim().split('\t')).filter(([id]) => id);
+    const row = rows.find(([, state]) => state === 'running') ?? rows[0];
+    if (!row) {
+      rec.devId = '';
+      return false;
+    }
+    rec.devId = row[0];
+    if (row[1] !== 'running') ensureOk(await this.docker(inHost(rec.containerId, ['start', rec.devId])), 'docker start (dev container)');
+    if (!rec.user) {
+      const owner = await this.docker(inHost(rec.containerId, ['exec', rec.devId, 'stat', '-c', '%U', CLAUDE_HOME_MOUNT]));
+      rec.user = owner.code === 0 ? owner.stdout.trim() : '';
+    }
+    return true;
+  }
+
+  private async waitForHostDocker(host: string): Promise<void> {
+    const deadline = Date.now() + this.opts.hostReadyTimeoutMs;
+    for (;;) {
+      const r = await this.docker(['exec', host, 'docker', 'info', '--format', '{{.ServerVersion}}']);
+      if (r.code === 0) return;
+      if (Date.now() > deadline) throw new DaemonError('internal', `session host dockerd did not start: ${r.stderr.trim().split('\n').pop() ?? ''}`);
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+
+  private async buildImageIfMissing(): Promise<void> {
+    const image = this.opts.sessionHostImage;
+    if ((await this.docker(['image', 'inspect', '--format', '{{.Id}}', image])).code === 0) return;
+    if (!this.opts.sessionHostContext) throw new DaemonError('internal', `session host image ${image} is missing and no build context is configured`);
+    this.opts.logger.info(`building session host image ${image} from ${this.opts.sessionHostContext}`, { image, context: this.opts.sessionHostContext });
+    const started = Date.now();
+    ensureOk(await this.docker(['build', '-t', image, '-f', `${this.opts.sessionHostContext}/session-host.Dockerfile`, this.opts.sessionHostContext], 30 * 60_000), 'docker build (session host)');
+    const seconds = Math.round((Date.now() - started) / 1000);
+    this.opts.logger.info(`built ${image} in ${seconds}s`, { image, seconds });
+    await this.pruneOldHostImages();
+  }
+
+  /**
+   * Removes session host images from earlier daemon versions (about 1 GB each).
+   * An image a remaining session host still uses is refused by docker and kept
+   * until that session is slimmed or purged.
+   */
+  private async pruneOldHostImages(): Promise<void> {
+    // `docker image ls` prints an untagged name as name:latest.
+    const current = /:[^:/]*$/.test(this.opts.sessionHostImage) ? this.opts.sessionHostImage : `${this.opts.sessionHostImage}:latest`;
+    const repo = current.replace(/:[^:/]*$/, '');
+    const r = await this.docker(['image', 'ls', '--format', '{{.Repository}}:{{.Tag}}', repo]);
+    if (r.code !== 0) return;
+    for (const tag of r.stdout.split('\n').map(l => l.trim())) {
+      if (!tag || tag === current) continue;
+      if ((await this.docker(['image', 'rm', tag])).code === 0) this.opts.logger.info(`removed old session host image ${tag}`, { image: tag });
+    }
+  }
+
+  /** Re-reads session hosts from docker. Records still starting are left alone; rev 3 hosts are kept apart. */
+  private async refresh(): Promise<void> {
+    const r = ensureOk(await this.docker([
+      'ps', '-a', '--no-trunc',
+      '--filter', `label=${LABEL_MANAGED}=1`,
+      '--format', `{{.ID}}\t{{.Label "${LABEL_SESSION}"}}\t{{.State}}\t{{.Label "${LABEL_LAYOUT}"}}`,
+    ]), 'docker ps');
+    const seen = new Map<string, { containerId: string; state: SessionRecord['state'] }>();
+    this.legacyHosts.clear();
+    for (const line of r.stdout.split('\n')) {
+      const [containerId, sessionId, dockerState, layout] = line.trim().split('\t');
+      if (!containerId || !sessionId || !SESSION_ID.test(sessionId)) continue;
+      if (layout !== LAYOUT) {
+        this.legacyHosts.set(sessionId, containerId);
+        continue;
+      }
+      const state: SessionRecord['state'] = dockerState === 'running' ? 'running' : 'stopped';
+      const prior = seen.get(sessionId);
+      if (!prior || (prior.state !== 'running' && state === 'running')) seen.set(sessionId, { containerId, state });
+    }
+    for (const [sessionId, rec] of this.records) {
+      if (rec.state !== 'starting' && !seen.has(sessionId)) this.records.delete(sessionId);
+    }
+    for (const [sessionId, found] of seen) {
+      const rec = this.records.get(sessionId);
+      if (rec?.state === 'starting') continue;
+      if (rec && rec.containerId === found.containerId) {
+        rec.state = found.state;
+      } else {
+        this.records.set(sessionId, { sessionId, containerId: found.containerId, devId: '', workspaceDir: WORKSPACE_DIR, state: found.state, user: '' });
+      }
+    }
+  }
+
+  private docker(args: string[], timeoutMs?: number): Promise<CommandResult> {
+    return this.opts.run(this.opts.docker, args, timeoutMs === undefined ? undefined : { timeoutMs });
+  }
+}

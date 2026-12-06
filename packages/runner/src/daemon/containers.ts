@@ -212,15 +212,29 @@ export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: str
   };
 }
 
+/**
+ * What a session host needs to run its own dockerd and loop-mount its disks, granted inside
+ * its Kata microVM instead of `--privileged`. Docker gives a privileged container every host
+ * device and ignores containerd's privileged_without_host_devices, so under Kata
+ * `--privileged` would hand the runner's disks to the session VM (and Kata refuses it
+ * anyway: EEXIST creating /dev/full). These flags act only on the VM's own kernel.
+ */
+export const KATA_HOST_PRIVILEGES = [
+  '--cap-add', 'ALL',
+  '--security-opt', 'seccomp=unconfined',
+  '--security-opt', 'apparmor=unconfined',
+  '--security-opt', 'systempaths=unconfined',
+  '--device-cgroup-rule', 'b *:* rwm',
+  '--device-cgroup-rule', 'c *:* rwm',
+];
+
 /** `docker run` argv for a session host. Only named volumes; never a runner path. */
 export function sessionHostRunArgs(opts: { sessionId: string; image: string; isolation: Isolation; kataRuntime: string; registryMirror?: string }): string[] {
   const vols = sessionVolumes(opts.sessionId);
   return [
     'run', '-d', '--init',
     '--name', `nim-host-${opts.sessionId}`,
-    ...(opts.isolation === 'kata' ? ['--runtime', opts.kataRuntime] : []),
-    // Inside a Kata microVM this is the VM's own root (privileged_without_host_devices).
-    '--privileged',
+    ...(opts.isolation === 'kata' ? ['--runtime', opts.kataRuntime, ...KATA_HOST_PRIVILEGES] : ['--privileged']),
     '--label', `${LABEL_SESSION}=${opts.sessionId}`,
     '--label', `${LABEL_MANAGED}=1`,
     '--label', `${LABEL_LAYOUT}=${LAYOUT}`,

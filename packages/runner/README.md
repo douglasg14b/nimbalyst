@@ -194,7 +194,7 @@ Shapes: `RunnerRpcMethods`, `ControlRpcMethods`, `Control*Record`, `ChannelOp` a
 
 **Runner host.**
 - Ubuntu Server 26.04 VM, with nested virtualization (`/dev/kvm`).
-- The installer (`installer/`) sets up Docker, Kata (`privileged_without_host_devices`), the daemon as a systemd service, and a pull-through registry mirror.
+- The installer (`installer/`) sets up Docker, Kata, the daemon as a systemd service, and a pull-through registry mirror.
 - Runners install and update from signed releases (`release/build-bundle.mjs`, `.github/workflows/runner-release.yml`). A systemd timer applies a newer release only while the daemon reports no running processes, and rolls back if the new daemon does not reconnect. The daemon reports its state for this in `STATUS_FILE` (`/run/nimbalyst-runner/status.json`, `src/daemon/status.ts`). See [installer/README.md](installer/README.md), "Releases and auto-update".
 - Each session VM's dockerd uses `--registry-mirror` pointing at that mirror. The mirror saves pull time and bandwidth. It does not save disk, because each VM's dockerd still keeps its own copy, which is why the slim tier exists.
 
@@ -245,7 +245,7 @@ A base is a copy-on-write snapshot of a prebuilt session's disks (dev container 
 Each session runs in its own throwaway VM, which is the GitHub Codespaces model. The runner is an Ubuntu VM with nested virtualization, and it hands out microVMs through [Kata Containers](https://katacontainers.io/), so the daemon keeps driving Docker.
 
 - **Two layers per session.**
-  - **Session host:** a container started by the daemon with `--runtime` set by `ISOLATION` (`kata` in production). It runs its own `dockerd`. Under Kata it is a microVM, `--privileged` is safe inside it because Kata is configured with `privileged_without_host_devices = true`, and nothing from the runner filesystem is mounted into it except daemon-owned named volumes.
+  - **Session host:** a container started by the daemon with `--runtime` set by `ISOLATION` (`kata` in production). It runs its own `dockerd`. Under Kata it is a microVM started without `--privileged`: Docker would pass every runner device into a privileged container (it ignores containerd's `privileged_without_host_devices`), and Kata refuses that anyway (`EEXIST` on `/dev/full`). Instead it gets all capabilities, unconfined seccomp, AppArmor and system paths, and device-cgroup access (`KATA_HOST_PRIVILEGES` in `containers.ts`), all of which act only on the VM's own kernel; its entrypoint remounts the VM's cgroup tree writable for the inner `dockerd`. Nothing from the runner filesystem is mounted into it except daemon-owned named volumes.
   - **Dev container:** created by `devcontainer up` inside the session host, against the session host's `dockerd`. Every `devcontainer.json` option (`initializeCommand`, `runArgs`, `privileged`, mounts, features, Docker-in-Docker for builds and tests) acts only inside the session's VM. **There is no devcontainer option refusal list.** That earlier proposal is withdrawn.
 - **Where things run.**
   - **Claude Code:** runs in the dev container, through two levels of exec: `docker exec <session-host> docker exec <devcontainer> sh -c '<pidfile wrapper>'`.

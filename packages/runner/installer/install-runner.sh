@@ -427,7 +427,8 @@ install_kata() {
   ln -sfn /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
   ln -sfn /opt/kata/bin/kata-runtime /usr/local/bin/kata-runtime
 
-  # --privileged inside a session microVM must mean the VM's own devices, never the runner's.
+  # For containerd's CRI clients only: dockerd ignores this setting, which is why session
+  # hosts never use --privileged under Kata (see the smoke test below).
   mkdir -p /etc/containerd
   if [ ! -f /etc/containerd/config.toml ]; then containerd config default > /etc/containerd/config.toml; fi
   if ! grep -q 'runtimes.kata\]' /etc/containerd/config.toml; then
@@ -448,13 +449,19 @@ EOF
   if ! /usr/local/bin/kata-runtime check --no-network-checks >/dev/null 2>&1; then
     log "warning: 'kata-runtime check' reported problems; run it by hand to see them"
   fi
-  # Smoke test: a Kata container must boot and must not see the runner's block devices.
+  # Smoke test: a Kata container started with the session host's flags (KATA_HOST_PRIVILEGES
+  # in src/daemon/containers.ts; never --privileged, which makes Docker pass every runner
+  # device in) must boot and must not see the runner's block devices.
   local host_disks
   host_disks="$(lsblk -dn -o NAME | tr '\n' ' ')"
   local seen
-  seen="$(docker run --rm --runtime io.containerd.kata.v2 --privileged alpine:3 ls /dev 2>&1 | tr '\n' ' ')" || die "a Kata container failed to start: $seen"
+  seen="$(docker run --rm --runtime io.containerd.kata.v2 \
+    --cap-add ALL \
+    --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
+    --device-cgroup-rule 'b *:* rwm' --device-cgroup-rule 'c *:* rwm' \
+    alpine:3 ls /dev 2>&1 | tr '\n' ' ')" || die "a Kata container failed to start: $seen"
   for disk in $host_disks; do
-    case " $seen " in *" $disk "*) log "warning: runner device /dev/$disk is visible inside a privileged Kata container; check privileged_without_host_devices" ;; esac
+    case " $seen " in *" $disk "*) log "warning: runner device /dev/$disk is visible inside a Kata container; session VMs must never see the runner's disks" ;; esac
   done
   log "kata smoke test passed"
 }

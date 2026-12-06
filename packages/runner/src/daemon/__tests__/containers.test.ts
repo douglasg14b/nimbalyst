@@ -136,7 +136,11 @@ describe('session host', () => {
     const args = sessionHostRunArgs({ sessionId: 's1', image: 'nim-session-host:abc', isolation: 'kata', kataRuntime: 'io.containerd.kata.v2', registryMirror: 'http://10.0.0.5:5000' });
     expect(args).toEqual([
       'run', '-d', '--init', '--name', 'nim-host-s1',
-      '--runtime', 'io.containerd.kata.v2', '--privileged',
+      // Never --privileged under Kata: Docker would pass the runner's devices into the VM.
+      '--runtime', 'io.containerd.kata.v2',
+      '--cap-add', 'ALL',
+      '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined', '--security-opt', 'systempaths=unconfined',
+      '--device-cgroup-rule', 'b *:* rwm', '--device-cgroup-rule', 'c *:* rwm',
       '--label', 'nimbalyst.session=s1', '--label', 'nimbalyst.managed=1', '--label', 'nimbalyst.layout=disk1',
       '--stop-timeout', '30',
       '--mount', 'type=volume,src=nim-disk-s1,dst=/nim/disks',
@@ -145,7 +149,9 @@ describe('session host', () => {
       '-e', 'NIM_REGISTRY_MIRROR=http://10.0.0.5:5000',
       'nim-session-host:abc',
     ]);
-    expect(sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k' })).not.toContain('--runtime');
+    const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k' });
+    expect(runc).not.toContain('--runtime');
+    expect(runc).toContain('--privileged');
   });
 });
 

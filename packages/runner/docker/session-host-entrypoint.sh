@@ -20,6 +20,13 @@ set -eu
 # loops the kernel adds later have no node.
 for n in $(seq 0 63); do [ -e "/dev/loop$n" ] || mknod "/dev/loop$n" b 7 "$n"; done
 
+# Under Kata the host is not --privileged (see KATA_HOST_PRIVILEGES in containers.ts), so
+# Docker mounts the cgroup tree read-only; the inner dockerd needs it writable. This is
+# the session VM's own cgroup tree.
+if grep -q ' /sys/fs/cgroup cgroup2 ro[ ,]' /proc/mounts; then
+  mount -o remount,rw /sys/fs/cgroup
+fi
+
 mount_disk() {
   img="/nim/disks/$1"; dir="$2"
   [ -f "$img" ] || { echo "[session-host] $img is missing" >&2; exit 1; }

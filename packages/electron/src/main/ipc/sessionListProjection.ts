@@ -57,6 +57,7 @@ export function projectSessionList(
       branchPointMessageId: entry.branchPointMessageId,
       branchedAt: entry.branchedAt,
       ...(entry.userWorkstream === true && { userWorkstream: true }),
+      ...(entry.runnerId && { runnerId: entry.runnerId }),
       // Kanban board phase and tags
       phase: (entry as any).phase || undefined,
       tags: (entry as any).tags || undefined,

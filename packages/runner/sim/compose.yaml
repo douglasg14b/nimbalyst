@@ -1,0 +1,49 @@
+# Local simulation: one control server, one runner standing in for a VM.
+# The runner is privileged docker:dind running its own engine plus the daemon, so
+# dev containers nest inside it, isolated from this machine's Docker.
+# Start with `node sim/up.mjs` (generates tokens into sim/.secrets/ first).
+name: nim-runner-sim
+
+services:
+  control:
+    build:
+      context: ..
+      dockerfile: docker/control.Dockerfile
+    environment:
+      CONTROL_CONFIG: /config/control.json
+      CONTROL_STATE_PATH: /var/lib/nimbalyst-control/state.sqlite
+      # Lifecycle knobs; the e2e lifecycle phase sets tiny values (see sim/e2e.mjs).
+      CONTROL_IDLE_STOP_MS: ${CONTROL_IDLE_STOP_MS:-900000}
+      CONTROL_TICK_MS: ${CONTROL_TICK_MS:-30000}
+      CONTROL_BUDGET_BYTES: ${CONTROL_BUDGET_BYTES:-48000000000}
+    volumes:
+      - ./.secrets/control.json:/config/control.json:ro
+      - control-state:/var/lib/nimbalyst-control
+    ports:
+      # Loopback only: the sim runner is privileged.
+      - "127.0.0.1:8787:8787"
+    restart: unless-stopped
+
+  runner:
+    build:
+      context: ..
+      dockerfile: docker/runner.Dockerfile
+    privileged: true
+    environment:
+      CONTROL_URL: ws://control:8787/v1/connect
+      RUNNER_NAME: sim-runner-1
+      REPLAY_BUFFER_BYTES: ${REPLAY_BUFFER_BYTES:-8388608}
+      INVENTORY_INTERVAL_MS: ${INVENTORY_INTERVAL_MS:-60000}
+      SIZE_CACHE_MS: ${SIZE_CACHE_MS:-60000}
+    env_file:
+      - ./.secrets/runner.env
+    volumes:
+      # Nested images, containers and session volumes survive runner restarts.
+      - runner-docker:/var/lib/docker
+    depends_on:
+      - control
+    restart: unless-stopped
+
+volumes:
+  runner-docker:
+  control-state:

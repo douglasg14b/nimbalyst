@@ -1,0 +1,290 @@
+// Runner daemon entry point: `node src/daemon/main.ts`.
+//
+// Env: CONTROL_URL, RUNNER_TOKEN (required); RUNNER_NAME, REPLAY_BUFFER_BYTES (8 MiB),
+// DETACHED_TTL_MS (30 min), DEFAULT_IMAGE (default: Node 24 slim plus git, built per session host),
+// DESTROY_VOLUMES=1 to drop named volumes on destroy.
+// Isolation: ISOLATION (`kata` | `runc`, default runc), KATA_RUNTIME
+// (io.containerd.kata.v2), SESSION_HOST_CONTEXT (build context for the session
+// host image, /opt/session-host in the runner image), SESSION_HOST_IMAGE (default
+// nim-session-host:<hash of the build context>; built on first use if missing).
+// Revision 3: REGISTRY_MIRROR (pull-through mirror URL for session hosts' dockerd),
+// DISK_PATH (filesystem of the Docker data, default /var/lib/docker),
+// INVENTORY_INTERVAL_MS (60 s), SIZE_CACHE_MS (`docker system df -v` and filefrag cache, 60 s).
+// Revision 4: STORE_DIR (disk store on a reflink filesystem, default
+// /var/lib/nimbalyst-runner/store), DOCKER_DISK_BYTES (64 GiB) and WS_DISK_BYTES
+// (32 GiB), the apparent sizes of each session's sparse disks.
+// Logging: readable lines on stdout (journald, `docker logs`). LOG_LEVEL (debug, info
+// (default), warn, error). LOG_OTLP_URL (full OTLP/HTTP logs endpoint, e.g.
+// https://logs.example/api/<org>/v1/logs) also ships every record there; LOG_OTLP_AUTH_FILE
+// holds the Authorization header value, LOG_OTLP_STREAM the stream (nimbalyst_runner).
+// Updates: STATUS_FILE (default /run/nimbalyst-runner/status.json) is where the daemon
+// reports version, connection and running processes for the updater; see status.ts.
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
+import { cpus, hostname, totalmem } from 'node:os';
+import { join } from 'node:path';
+
+import { createLogger, errorMessage, fanOutSink, isLogLevel, OtlpLogShipper, prettySink } from '../log/logger.ts';
+import { encodeDataFrame } from '../protocol/frames.ts';
+import { runCommand } from './command.ts';
+import { BUILTIN_DEFAULT_IMAGE, ContainerManager, type Isolation } from './containers.ts';
+import { ControlConnection } from './controlConnection.ts';
+import { RunnerDaemon } from './daemon.ts';
+import { DiskStore } from './diskStore.ts';
+import { DockerExecBackend } from './exec.ts';
+import { InventoryReporter } from './inventory.ts';
+import { DockerOps } from './ops.ts';
+import { ProcessManager } from './processManager.ts';
+import { DEFAULT_STATUS_FILE, readReleaseVersion, StatusFile } from './status.ts';
+
+/** The release this daemon belongs to (the bundle's VERSION file), or `dev` for a source checkout. */
+const releaseVersion = readReleaseVersion(new URL('../../VERSION', import.meta.url));
+
+function daemonVersion(): string {
+  if (releaseVersion !== 'dev') return releaseVersion;
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version?: string };
+    return pkg.version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/** A tag that changes whenever the session host build context does, so a stale image is never reused. */
+function contextTag(dir: string): string {
+  const hash = createHash('sha256');
+  for (const file of readdirSync(dir).sort()) {
+    hash.update(file);
+    hash.update(readFileSync(join(dir, file)));
+  }
+  return `nim-session-host:${hash.digest('hex').slice(0, 12)}`;
+}
+
+// ---------- logging ----------
+
+const name = process.env.RUNNER_NAME || hostname();
+const rawLevel = process.env.LOG_LEVEL || 'info';
+const pretty = prettySink();
+/** Stdout only: the shipper's own problems must never be fed back into it. */
+const stdoutLogger = createLogger({ sink: pretty });
+
+function createShipper(): OtlpLogShipper | null {
+  const url = process.env.LOG_OTLP_URL;
+  if (!url) return null;
+  try {
+    new URL(url);
+  } catch {
+    stdoutLogger.error('LOG_OTLP_URL is not a URL; remote log shipping is off', { url });
+    return null;
+  }
+  const authFile = process.env.LOG_OTLP_AUTH_FILE;
+  let authorization: string | undefined;
+  if (authFile) {
+    try {
+      authorization = readFileSync(authFile, 'utf8').trim();
+    } catch (err) {
+      stdoutLogger.error(`cannot read LOG_OTLP_AUTH_FILE: ${errorMessage(err)}; remote log shipping is off`, { file: authFile, err: errorMessage(err) });
+      return null;
+    }
+    if (!authorization) {
+      stdoutLogger.error('LOG_OTLP_AUTH_FILE is empty; remote log shipping is off', { file: authFile });
+      return null;
+    }
+  } else {
+    stdoutLogger.warn('LOG_OTLP_AUTH_FILE is not set; shipping logs without an Authorization header');
+  }
+  const shipper = new OtlpLogShipper({
+    url,
+    authorization,
+    stream: process.env.LOG_OTLP_STREAM || 'nimbalyst_runner',
+    resource: { 'service.name': 'nimbalyst-runner', 'service.version': daemonVersion(), 'host.name': hostname(), 'runner.name': name },
+    scopeName: 'nimbalyst-runner',
+    onError: (msg, fields) => stdoutLogger.warn(msg, fields),
+  });
+  shipper.start();
+  return shipper;
+}
+
+const shipper = createShipper();
+const logger = createLogger({ sink: shipper ? fanOutSink(pretty, shipper) : pretty, level: isLogLevel(rawLevel) ? rawLevel : 'info' });
+if (!isLogLevel(rawLevel)) logger.warn(`LOG_LEVEL must be debug, info, warn or error, got ${rawLevel}; using info`, { logLevel: rawLevel });
+if (shipper) logger.info(`shipping logs to ${process.env.LOG_OTLP_URL}`, { url: process.env.LOG_OTLP_URL, stream: process.env.LOG_OTLP_STREAM || 'nimbalyst_runner' });
+
+/** Last records out before the process ends; bounded so a dead endpoint cannot hold up an exit. */
+function flushLogs(): Promise<void> {
+  return shipper ? shipper.close(2000) : Promise.resolve();
+}
+
+process.on('uncaughtException', (err) => {
+  logger.error(`uncaught exception: ${errorMessage(err)}`, { err: errorMessage(err), stack: err instanceof Error ? err.stack : undefined });
+  void flushLogs().finally(() => process.exit(1));
+});
+
+function required(key: string): string {
+  const value = process.env[key];
+  if (!value) {
+    logger.error(`${key} is required`, { name: key });
+    process.exit(2);
+  }
+  return value;
+}
+
+function positiveInt(key: string, fallback: number): number {
+  const raw = process.env[key];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    logger.error(`${key} must be a positive integer, got ${raw}`, { name: key, value: raw });
+    process.exit(2);
+  }
+  return value;
+}
+
+async function main(): Promise<void> {
+  const controlUrl = required('CONTROL_URL');
+  const token = required('RUNNER_TOKEN');
+  const replayBufferBytes = positiveInt('REPLAY_BUFFER_BYTES', 8 * 1024 * 1024);
+  const detachedTtlMs = positiveInt('DETACHED_TTL_MS', 30 * 60 * 1000);
+  const defaultImage = process.env.DEFAULT_IMAGE || BUILTIN_DEFAULT_IMAGE;
+  const isolation = (process.env.ISOLATION || 'runc') as Isolation;
+  if (isolation !== 'kata' && isolation !== 'runc') {
+    logger.error(`ISOLATION must be kata or runc, got ${isolation}`, { isolation });
+    process.exit(2);
+  }
+  const sessionHostContext = process.env.SESSION_HOST_CONTEXT || '';
+  const sessionHostImage = process.env.SESSION_HOST_IMAGE || (sessionHostContext ? contextTag(sessionHostContext) : '');
+  if (!sessionHostImage) {
+    logger.error('SESSION_HOST_IMAGE or SESSION_HOST_CONTEXT is required');
+    process.exit(2);
+  }
+  if (isolation === 'runc') logger.warn('ISOLATION=runc: session hosts are privileged containers on this runner; never run untrusted code like this', { isolation });
+
+  let control: ControlConnection | null = null;
+  let status: StatusFile | null = null;
+  const sizeCacheMs = positiveInt('SIZE_CACHE_MS', 60_000);
+  const disks = new DiskStore({
+    dir: process.env.STORE_DIR || '/var/lib/nimbalyst-runner/store',
+    dockerDiskBytes: positiveInt('DOCKER_DISK_BYTES', 64 * 1024 ** 3),
+    wsDiskBytes: positiveInt('WS_DISK_BYTES', 32 * 1024 ** 3),
+    run: runCommand,
+    sizeCacheMs,
+    logger,
+  });
+  // Without the store no session can start; fail loudly instead of reporting an empty runner.
+  await disks.init();
+  const containers = new ContainerManager({
+    run: runCommand,
+    disks,
+    defaultImage,
+    isolation,
+    kataRuntime: process.env.KATA_RUNTIME || 'io.containerd.kata.v2',
+    sessionHostImage,
+    sessionHostContext,
+    destroyVolumes: process.env.DESTROY_VOLUMES === '1',
+    registryMirror: process.env.REGISTRY_MIRROR || '',
+    diskPath: process.env.DISK_PATH || '/var/lib/docker',
+    sizeCacheMs,
+    logger,
+  });
+  let reporter: InventoryReporter | null = null;
+  const processes = new ProcessManager({
+    backend: new DockerExecBackend({ run: runCommand, logger }),
+    sink: {
+      send: msg => {
+        control?.send(msg);
+      },
+      sendData: (channelId, stream, payload) => {
+        control?.sendFrame(encodeDataFrame(channelId, stream, payload));
+      },
+    },
+    replayBufferBytes,
+    detachedTtlMs,
+    onChange: () => {
+      reporter?.poke();
+      status?.write();
+    },
+    logger,
+  });
+  const ops = new DockerOps({
+    run: runCommand,
+    helperImage: async () => {
+      await containers.ensureSessionHostImage();
+      return containers.sessionHostImage;
+    },
+    logger,
+  });
+  const daemon = new RunnerDaemon({
+    store: containers,
+    processes,
+    ops,
+    send: msg => {
+      control?.send(msg);
+    },
+    name,
+    daemonVersion: daemonVersion(),
+    capacity: () => ({ cpus: cpus().length, memoryMb: Math.round(totalmem() / 1024 / 1024), processes: processes.list().length }),
+    changed: () => reporter?.poke(),
+    onActivity: () => status?.write(),
+    logger,
+  });
+  reporter = new InventoryReporter({
+    build: () => daemon.inventory(),
+    send: msg => {
+      control?.send(msg);
+    },
+    intervalMs: positiveInt('INVENTORY_INTERVAL_MS', 60_000),
+    logger,
+  });
+
+  try {
+    await containers.rediscover();
+  } catch (err) {
+    logger.error(`container rediscovery failed: ${errorMessage(err)}`, { err: errorMessage(err) });
+  }
+  // Build the session host image now so the first session.create does not wait for it.
+  containers.ensureSessionHostImage().catch(err => logger.error(`session host image: ${errorMessage(err)}`, { image: sessionHostImage, err: errorMessage(err) }));
+
+  control = new ControlConnection({
+    url: controlUrl,
+    token,
+    hello: () => daemon.hello(),
+    onMessage: msg => daemon.handleMessage(msg),
+    onBinary: frame => daemon.handleBinary(frame),
+    onDisconnect: () => {
+      daemon.handleDisconnect();
+      status?.write();
+    },
+    onReady: () => {
+      void reporter?.report();
+      status?.write();
+    },
+    logger,
+  });
+  status = new StatusFile({
+    path: process.env.STATUS_FILE || DEFAULT_STATUS_FILE,
+    version: releaseVersion,
+    state: () => ({ connected: control?.connected ?? false, runningProcesses: processes.list().length, activeRpcs: daemon.activeRpcs }),
+    logger,
+  });
+  status.start();
+  control.start();
+  reporter.start();
+  logger.info(`runner ${name} dialing ${controlUrl}`, { runnerName: name, controlUrl, isolation });
+
+  const shutdown = (signal: string) => {
+    logger.info(`${signal}: closing control server connection`, { signal });
+    reporter?.stop();
+    status?.stop();
+    control?.stop();
+    // At least 500 ms for the socket to close; the log flush has its own 2 s deadline.
+    void Promise.all([new Promise(resolve => setTimeout(resolve, 500)), flushLogs()]).finally(() => process.exit(0));
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+main().catch(err => {
+  logger.error(`fatal: ${errorMessage(err)}`, { err: errorMessage(err), stack: err instanceof Error ? err.stack : undefined });
+  process.exitCode = 1;
+  void flushLogs();
+});

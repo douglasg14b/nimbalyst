@@ -1,0 +1,460 @@
+// @vitest-environment node
+// The daemon against a tiny in-test control server: handshake, RPCs, channels, and the
+// disconnect rule across a dropped control server connection.
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { WebSocketServer, type WebSocket } from 'ws';
+
+import { noopLogger, type Logger } from '../../log/logger.ts';
+import { decodeDataFrame, encodeDataFrame, toBuffer } from '../../protocol/frames.ts';
+import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT, type ControlToRunner, type RunnerToControl } from '../../protocol/messages.ts';
+import { ControlConnection } from '../controlConnection.ts';
+import { RunnerDaemon } from '../daemon.ts';
+import { ProcessManager } from '../processManager.ts';
+import { readReleaseVersion, StatusFile, type DaemonStatus } from '../status.ts';
+import { FakeBackend, FakeOps, FakeStore, waitUntil } from './fakes.ts';
+
+type Received = { kind: 'msg'; msg: RunnerToControl } | { kind: 'data'; channelId: number; stream: number; text: string };
+
+/** One accepted runner socket and everything it sent. */
+class RunnerPeer {
+  readonly received: Received[] = [];
+  readonly socket: WebSocket;
+  readonly authorization: string | undefined;
+  readonly path: string | undefined;
+
+  constructor(socket: WebSocket, authorization: string | undefined, path: string | undefined) {
+    this.socket = socket;
+    this.authorization = authorization;
+    this.path = path;
+    socket.on('message', (data, isBinary) => {
+      const buf = toBuffer(data as Buffer);
+      if (isBinary) {
+        const f = decodeDataFrame(buf)!;
+        this.received.push({ kind: 'data', channelId: f.channelId, stream: f.stream, text: f.payload.toString('utf8') });
+      } else {
+        this.received.push({ kind: 'msg', msg: JSON.parse(buf.toString('utf8')) as RunnerToControl });
+      }
+    });
+  }
+
+  send(msg: ControlToRunner): void {
+    this.socket.send(JSON.stringify(msg));
+  }
+
+  async next<T extends RunnerToControl['type']>(type: T, pred: (m: Extract<RunnerToControl, { type: T }>) => boolean = () => true) {
+    let found: Extract<RunnerToControl, { type: T }> | undefined;
+    await waitUntil(() => {
+      for (const r of this.received) {
+        if (r.kind === 'msg' && r.msg.type === type && pred(r.msg as Extract<RunnerToControl, { type: T }>)) {
+          found = r.msg as Extract<RunnerToControl, { type: T }>;
+          return true;
+        }
+      }
+      return false;
+    });
+    return found!;
+  }
+
+  dataText(channelId: number): string {
+    return this.received.flatMap(r => (r.kind === 'data' && r.channelId === channelId ? [r.text] : [])).join('');
+  }
+
+  async rpc(id: string, method: string, params: unknown) {
+    this.send({ type: 'rpc', id, method: method as never, params });
+    return this.next('rpc_result', m => m.id === id);
+  }
+}
+
+const cleanups: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+async function startRig() {
+  const wss = new WebSocketServer({ port: 0 });
+  await new Promise<void>(resolve => wss.once('listening', () => resolve()));
+  const peers: RunnerPeer[] = [];
+  wss.on('connection', (socket, req) => peers.push(new RunnerPeer(socket, req.headers.authorization, req.url)));
+
+  const backend = new FakeBackend();
+  const store = new FakeStore();
+  let control: ControlConnection | null = null;
+  const processes = new ProcessManager({
+    backend,
+    sink: {
+      send: msg => {
+        control?.send(msg);
+      },
+      sendData: (ch, stream, payload) => {
+        control?.sendFrame(encodeDataFrame(ch, stream, payload));
+      },
+    },
+    replayBufferBytes: 1024,
+    detachedTtlMs: 60_000,
+  });
+  const ops = new FakeOps();
+  let changes = 0;
+  const daemon = new RunnerDaemon({ store, processes, ops, send: m => control?.send(m), name: 'test-runner', daemonVersion: '9.9.9', changed: () => changes++ });
+  control = new ControlConnection({
+    url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}`,
+    token: 'runner-token',
+    hello: () => daemon.hello(),
+    onMessage: m => daemon.handleMessage(m),
+    onBinary: f => daemon.handleBinary(f),
+    onDisconnect: () => daemon.handleDisconnect(),
+    initialBackoffMs: 10,
+    maxBackoffMs: 20,
+  });
+  control.start();
+  cleanups.push(() => {
+    control!.stop();
+    for (const c of wss.clients) c.terminate();
+    return new Promise<void>(resolve => wss.close(() => resolve()));
+  });
+
+  const accept = async (index: number) => {
+    await waitUntil(() => peers.length > index);
+    const peer = peers[index];
+    peer.send({ type: 'welcome', protocolVersion: PROTOCOL_VERSION, role: 'runner', runnerId: 'runner-1' });
+    return peer;
+  };
+  return { backend, store, processes, control, accept, ops, daemon, changes: () => changes };
+}
+
+describe('daemon <-> control server', () => {
+  it('dials /v1/connect with the runner token and answers welcome with hello', async () => {
+    const { accept } = await startRig();
+    const peer = await accept(0);
+    expect(peer.authorization).toBe('Bearer runner-token');
+    expect(peer.path).toBe('/v1/connect');
+    expect(await peer.next('hello')).toEqual({ type: 'hello', name: 'test-runner', daemonVersion: '9.9.9', processes: [] });
+  });
+
+  it('answers session RPCs, including idempotent create and typed errors', async () => {
+    const { accept, store } = await startRig();
+    const peer = await accept(0);
+    const first = await peer.rpc('r1', 'session.create', { sessionId: 's1' });
+    expect(first).toEqual({
+      type: 'rpc_result', id: 'r1', ok: true,
+      result: { sessionId: 's1', containerId: 'ctr-s1', workspaceDir: '/workspaces/s1', state: 'running', processes: [] },
+    });
+    const again = await peer.rpc('r2', 'session.create', { sessionId: 's1' });
+    expect(again).toMatchObject({ ok: true, result: { containerId: 'ctr-s1' } });
+    expect(store.records.size).toBe(1);
+
+    expect(await peer.rpc('r3', 'session.get', { sessionId: 'missing' })).toMatchObject({ ok: true, result: null });
+    expect(await peer.rpc('r4', 'session.list', {})).toMatchObject({ ok: true, result: [{ sessionId: 's1' }] });
+    expect(await peer.rpc('r5', 'session.get', { sessionId: '../etc' })).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+    expect(await peer.rpc('r6', 'session.reboot', {})).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+    expect(await peer.rpc('r7', 'process.kill', { processId: 'nope' })).toMatchObject({ ok: true, result: { killed: false } });
+  });
+
+  it('spawns on open, moves stdin and stdout, and fails open for an unknown session', async () => {
+    const { accept, backend } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+
+    peer.send({ type: 'open', channelId: 3, sessionId: 'nope', args: [], env: {} });
+    expect(await peer.next('open_failed')).toMatchObject({ channelId: 3, error: { code: 'not_found' } });
+
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: ['--print'], env: { TOKEN: 't' } });
+    const opened = await peer.next('opened', m => m.channelId === 5);
+    const h = backend.handle(opened.processId);
+    expect(h.spec).toMatchObject({ args: ['--print'], env: { TOKEN: 't' }, cwd: '/workspaces/s1', target: { hostId: 'ctr-s1', containerId: 'dev-s1', user: 'node' } });
+
+    peer.socket.send(encodeDataFrame(5, STREAM_STDIN, Buffer.from('{"q":1}\n')));
+    await waitUntil(() => h.stdinText === '{"q":1}\n');
+    h.stdout.write('{"r":1}\n');
+    await waitUntil(() => peer.dataText(5) === '{"r":1}\n');
+
+    peer.send({ type: 'eof', channelId: 5 });
+    await waitUntil(() => h.stdinEnded);
+    h.exit(0);
+    expect(await peer.next('exit')).toEqual({ type: 'exit', channelId: 5, processId: opened.processId, code: 0, signal: null });
+  });
+
+  it('keeps processes across a dropped control server connection, re-announces them, and replays on attach', async () => {
+    const { accept, backend } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    const { processId } = await peer.next('opened');
+    const h = backend.handle(processId);
+    h.stdout.write('{"seen":1}\n{"half');
+    await waitUntil(() => peer.dataText(5) === '{"seen":1}\n{"half');
+
+    peer.socket.terminate();
+    const second = await accept(1);
+    h.stdout.write('":2}\n{"while":"away"}\n');
+    const hello = await second.next('hello');
+    expect(hello).toMatchObject({ processes: [{ processId, sessionId: 's1', attached: false }] });
+    expect(backend.signals).toEqual([]);
+    expect(h.stdinEnded).toBe(false);
+
+    // The client received 11 bytes before the drop (it lost the partial line in flight).
+    second.send({ type: 'open', channelId: 9, sessionId: 's1', args: [], env: {}, attachProcessId: processId, resumeFromOffset: 11 });
+    expect(await second.next('opened')).toEqual({ type: 'opened', channelId: 9, processId, replayFromOffset: 11, replayedBytes: 28, gap: false });
+    await waitUntil(() => second.dataText(9) === '{"half":2}\n{"while":"away"}\n');
+    h.stdout.write('{"live":1}\n');
+    await waitUntil(() => second.dataText(9) === '{"half":2}\n{"while":"away"}\n{"live":1}\n');
+    expect(second.received.filter(r => r.kind === 'data').every(r => r.kind === 'data' && r.stream === STREAM_STDOUT)).toBe(true);
+  });
+
+  it('answers open_failed for a bad resume offset or a process that is gone', async () => {
+    const { accept } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    const { processId } = await peer.next('opened');
+    peer.send({ type: 'open', channelId: 6, sessionId: 's1', args: [], env: {}, attachProcessId: processId, resumeFromOffset: 99 });
+    expect(await peer.next('open_failed', m => m.channelId === 6)).toMatchObject({ error: { code: 'bad_request' } });
+    peer.send({ type: 'open', channelId: 7, sessionId: 's1', args: [], env: {}, attachProcessId: 'gone' });
+    expect(await peer.next('open_failed', m => m.channelId === 7)).toMatchObject({ error: { code: 'not_found' } });
+  });
+
+  it('refuses a channel id that does not fit a data frame, for spawn and attach, and keeps running', async () => {
+    const { accept, backend } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 1, sessionId: 's1', args: [], env: {} });
+    const { processId } = await peer.next('opened');
+    const tooBig = 0x1_0000_0000;
+    peer.send({ type: 'open', channelId: tooBig, sessionId: 's1', args: [], env: {} });
+    peer.send({ type: 'open', channelId: tooBig + 1, sessionId: 's1', args: [], env: {}, attachProcessId: processId });
+    peer.send({ type: 'detach', channelId: tooBig });
+    expect(await peer.next('open_failed', m => m.channelId === tooBig)).toMatchObject({ error: { code: 'bad_request' } });
+    expect(await peer.next('open_failed', m => m.channelId === tooBig + 1)).toMatchObject({ error: { code: 'bad_request' } });
+    expect(backend.handles).toHaveLength(1);
+
+    // Output of the existing process still flows on its own channel.
+    backend.handle(processId).stdout.write('{"ok":1}\n');
+    await waitUntil(() => peer.dataText(1) === '{"ok":1}\n');
+    expect(await peer.rpc('l', 'session.get', { sessionId: 's1' })).toMatchObject({ result: { processes: [{ processId, attached: true }] } });
+  });
+
+  it('a control server detach keeps the process; process.kill and session.destroy end it', async () => {
+    const { accept, backend, store } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    const a = await peer.next('opened', m => m.channelId === 5);
+    peer.send({ type: 'open', channelId: 6, sessionId: 's1', args: [], env: {} });
+    const b = await peer.next('opened', m => m.channelId === 6);
+
+    peer.send({ type: 'detach', channelId: 5 });
+    const listed = await peer.rpc('l', 'session.get', { sessionId: 's1' });
+    expect(listed).toMatchObject({ ok: true, result: { processes: [{ processId: a.processId, attached: false }, { processId: b.processId, attached: true }] } });
+
+    expect(await peer.rpc('k', 'process.kill', { processId: a.processId })).toMatchObject({ ok: true, result: { killed: true } });
+    expect(await peer.next('exit', m => m.processId === a.processId)).toMatchObject({ channelId: null, signal: 'SIGTERM' });
+
+    expect(await peer.rpc('d', 'session.destroy', { sessionId: 's1' })).toMatchObject({ ok: true, result: { destroyed: true } });
+    expect(await peer.next('exit', m => m.processId === b.processId)).toMatchObject({ channelId: 6 });
+    expect(backend.signals.map(s => s.processId)).toEqual([a.processId, b.processId]);
+    expect(store.destroyed).toEqual(['s1']);
+  });
+});
+
+describe('daemon rev 3: lifecycle, ops and inventory', () => {
+  it('session.stop kills the processes first, then stops the host, and reports a change', async () => {
+    const { accept, backend, store, changes } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    const { processId } = await peer.next('opened');
+    const before = changes();
+    expect(await peer.rpc('s', 'session.stop', { sessionId: 's1' })).toMatchObject({ ok: true, result: { stopped: true } });
+    expect(backend.signals.map(s => s.processId)).toEqual([processId]);
+    expect(store.lifecycle).toEqual(['stop:s1']);
+    expect(changes()).toBeGreaterThan(before);
+  });
+
+  it('session.slim refuses while a process lives; slim and purge report the bytes freed', async () => {
+    const { accept, store } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    store.volumes.set('s1', { ws: 10, home: 5, docker: 100 });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    await peer.next('opened');
+    expect(await peer.rpc('x', 'session.slim', { sessionId: 's1' })).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+    await peer.rpc('s', 'session.stop', { sessionId: 's1' });
+    expect(await peer.rpc('y', 'session.slim', { sessionId: 's1' })).toMatchObject({ ok: true, result: { freedBytes: 100 } });
+    expect(await peer.rpc('z', 'session.purge', { sessionId: 's1' })).toMatchObject({ ok: true, result: { freedBytes: 15 } });
+    expect(store.lifecycle).toEqual(['stop:s1', 'slim:s1', 'purge:s1']);
+  });
+
+  it('runs a channel op with its args and the session target, streams it and reports its exit code', async () => {
+    const { accept, ops } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 4, sessionId: 's1', op: 'git.export', opArgs: { since: ['a'.repeat(40)] }, args: ['ignored'], env: {} });
+    const opened = await peer.next('opened', m => m.channelId === 4);
+    expect(ops.started[0].req).toMatchObject({ op: 'git.export', sessionId: 's1', opArgs: { since: ['a'.repeat(40)] }, target: { hostId: 'ctr-s1' } });
+    const h = ops.started[0].handle;
+    h.stdout.write('BUNDLE');
+    await waitUntil(() => peer.dataText(4) === 'BUNDLE');
+    h.exit(0);
+    expect(await peer.next('exit', m => m.channelId === 4)).toMatchObject({ processId: opened.processId, code: 0 });
+  });
+
+  it('refuses an unknown op and an op on a session that is not running', async () => {
+    const { accept } = await startRig();
+    const peer = await accept(0);
+    peer.send({ type: 'open', channelId: 1, sessionId: 's1', op: 'shell' as never, args: [], env: {} });
+    expect(await peer.next('open_failed', m => m.channelId === 1)).toMatchObject({ error: { code: 'bad_request' } });
+    peer.send({ type: 'open', channelId: 2, sessionId: 's1', op: 'kit.export', args: [], env: {} });
+    expect(await peer.next('open_failed', m => m.channelId === 2)).toMatchObject({ error: { code: 'not_found' } });
+  });
+
+  it('answers git.mirrorHas and validates its shas', async () => {
+    const { accept, ops } = await startRig();
+    const peer = await accept(0);
+    const [a, b] = ['a'.repeat(40), 'b'.repeat(40)];
+    ops.mirror.add(a);
+    expect(await peer.rpc('m', 'git.mirrorHas', { repoId: a, shas: [a, b] })).toMatchObject({ ok: true, result: { missing: [b] } });
+    expect(await peer.rpc('n', 'git.mirrorHas', { repoId: a, shas: ['--upload-pack=x'] })).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+  });
+
+  it('builds an inventory with each session\'s live process count', async () => {
+    const { accept, store, daemon } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    store.volumes.set('s1', { ws: 1, home: 2, docker: 3 });
+    store.volumes.set('s2', { ws: 4, home: 0, docker: 0 });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    await peer.next('opened');
+    expect(await daemon.inventory()).toEqual({
+      type: 'inventory',
+      disk: { total: 1000, free: 400 },
+      sessions: [
+        { sessionId: 's1', hostState: 'running', bytes: { ws: 1, home: 2, docker: 3 }, processes: 1 },
+        { sessionId: 's2', hostState: 'absent', bytes: { ws: 4, home: 0, docker: 0 }, processes: 0 },
+      ],
+      store: { total: 2000, free: 1500, used: 500, reflink: true },
+      bases: [],
+    });
+  });
+});
+
+describe('daemon rev 4: bases', () => {
+  it('base.snapshot refuses while a process lives, then snapshots and reports; base.delete frees it', async () => {
+    const { accept, store, changes } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    store.volumes.set('s1', { ws: 10, home: 5, docker: 100 });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    await peer.next('opened');
+    expect(await peer.rpc('a', 'base.snapshot', { sessionId: 's1', baseId: 'b-1' })).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+    await peer.rpc('s', 'session.stop', { sessionId: 's1' });
+    const before = changes();
+    expect(await peer.rpc('b', 'base.snapshot', { sessionId: 's1', baseId: 'b-1' })).toMatchObject({ ok: true, result: { bytes: 110 } });
+    expect(changes()).toBeGreaterThan(before);
+    expect(await peer.rpc('d', 'base.snapshot', { sessionId: 's1', baseId: '../b' })).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+    expect(await peer.rpc('e', 'base.delete', { baseId: 'b-1' })).toMatchObject({ ok: true, result: { freedBytes: 110 } });
+    expect(await peer.rpc('f', 'base.delete', { baseId: '' })).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+    expect(store.lifecycle).toEqual(['stop:s1', 'snapshot:s1:b-1', 'deleteBase:b-1']);
+  });
+
+  it('session.create reports the base it cloned from', async () => {
+    const { accept, store } = await startRig();
+    const peer = await accept(0);
+    const create = store.create.bind(store);
+    store.create = async (params) => ({ ...(await create(params)), freshWorkspace: true, fromBase: params.fromBase });
+    expect(await peer.rpc('c', 'session.create', { sessionId: 's1', fromBase: 'b-1', setup: {} })).toMatchObject({ ok: true, result: { fromBase: 'b-1', freshWorkspace: true } });
+  });
+});
+
+describe('status file for the updater', () => {
+  function tempDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'nim-status-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+  const readStatus = (path: string) => JSON.parse(readFileSync(path, 'utf8')) as DaemonStatus;
+
+  it('reports connection, running processes and in-flight RPCs of the live daemon, with no temp file left behind', async () => {
+    const { accept, daemon, processes, control, store } = await startRig();
+    const dir = tempDir();
+    const path = join(dir, 'run', 'status.json');
+    const status = new StatusFile({
+      path,
+      version: '0.2.0',
+      pid: 4242,
+      state: () => ({ connected: control.connected, runningProcesses: processes.list().length, activeRpcs: daemon.activeRpcs }),
+    });
+    status.write();
+    expect(readStatus(path)).toMatchObject({ version: '0.2.0', pid: 4242, connected: false, runningProcesses: 0, activeRpcs: 0 });
+
+    const peer = await accept(0);
+    await peer.next('hello');
+    status.write();
+    expect(readStatus(path)).toMatchObject({ connected: true, runningProcesses: 0 });
+
+    // A session.create that has not finished keeps the runner busy.
+    let release!: () => void;
+    const create = store.create.bind(store);
+    store.create = async params => {
+      await new Promise<void>(resolve => (release = resolve));
+      return create(params);
+    };
+    peer.send({ type: 'rpc', id: 'c', method: 'session.create', params: { sessionId: 's1' } });
+    await waitUntil(() => daemon.activeRpcs === 1);
+    status.write();
+    expect(readStatus(path).activeRpcs).toBe(1);
+    release();
+    await peer.next('rpc_result', m => m.id === 'c');
+    expect(daemon.activeRpcs).toBe(0);
+
+    peer.send({ type: 'open', channelId: 7, sessionId: 's1', args: [], env: {} });
+    await peer.next('opened');
+    status.write();
+    expect(readStatus(path)).toMatchObject({ connected: true, runningProcesses: 1, activeRpcs: 0 });
+    expect(readdirSync(join(dir, 'run'))).toEqual(['status.json']);
+  });
+
+  it('rewrites the file on its interval with a fresh updatedAt', async () => {
+    const path = join(tempDir(), 'status.json');
+    let tick = 0;
+    const status = new StatusFile({
+      path,
+      version: 'dev',
+      intervalMs: 10,
+      now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
+      state: () => ({ connected: false, runningProcesses: 0, activeRpcs: 0 }),
+    });
+    status.start();
+    cleanups.push(() => status.stop());
+    const first = readStatus(path).updatedAt;
+    await waitUntil(() => readStatus(path).updatedAt !== first);
+    expect(Date.parse(readStatus(path).updatedAt)).toBeGreaterThan(Date.parse(first));
+  });
+
+  it('never throws when the file cannot be written, and warns once per failure streak', () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'not-a-dir'), 'x');
+    const warnings: string[] = [];
+    const logger: Logger = { ...noopLogger, warn: (msg: string) => void warnings.push(msg) };
+    const status = new StatusFile({
+      path: join(dir, 'not-a-dir', 'status.json'),
+      version: 'dev',
+      state: () => ({ connected: false, runningProcesses: 0, activeRpcs: 0 }),
+      logger,
+    });
+    expect(() => {
+      status.write();
+      status.write();
+    }).not.toThrow();
+    expect(warnings).toHaveLength(1);
+  });
+
+  it('takes the version from the bundle VERSION file, and dev without one', () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'VERSION'), '0.3.1\n');
+    expect(readReleaseVersion(join(dir, 'VERSION'))).toBe('0.3.1');
+    expect(readReleaseVersion(join(dir, 'missing'))).toBe('dev');
+  });
+});

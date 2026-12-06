@@ -1,0 +1,27 @@
+{
+  "name": "@nimbalyst/runner",
+  "version": "0.0.1",
+  "private": true,
+  "license": "MIT",
+  "description": "Control server, runner daemon and desktop client for running Claude Code sessions in dev containers on runners.",
+  "type": "module",
+  "exports": {
+    "./protocol": "./src/protocol/index.ts",
+    "./client": "./src/client/index.ts"
+  },
+  "scripts": {
+    "control": "node src/control/main.ts",
+    "daemon": "node src/daemon/main.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "ws": "^8.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/ws": "^8.18.1"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

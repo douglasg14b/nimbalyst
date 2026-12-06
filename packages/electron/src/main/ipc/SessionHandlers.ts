@@ -32,6 +32,21 @@ import { isLocalWikiItemId } from '../services/localWiki/localWikiItemIds';
 import { createTrailingSingleFlight } from '../utils/asyncCache';
 import { createUncommittedSessionLookup } from './uncommittedSessionLookup';
 import { forgetRemoteControlForSession, handOffRemoteControlBeforeProviderReplacement } from './RemoteControlHandlers';
+import { guardRunnerMetadataUpdate, runnerPatchForProviderChange } from '../services/runner/runnerMetadata';
+import { getRunnerService } from '../services/runner/runnerRegistration';
+import { registerRunnerHandlers } from './RunnerHandlers';
+
+/** Runner rules for a metadata write to an existing session (see runnerMetadata.ts). */
+async function guardRunnerMetadataForSession(sessionId: string, metadata: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!('runner' in metadata) && !('runnerSync' in metadata)) return metadata;
+    const current = await AISessionsRepository.get(sessionId);
+    return guardRunnerMetadataUpdate(current ?? {}, metadata);
+}
+
+/** Purge the runner copies of these sessions (those bound to a runner). Never throws. */
+function purgeRunnerSessions(sessionIds: string[], reason: string): Promise<void> {
+    return getRunnerService().purgeSessionIds(sessionIds, reason);
+}
 
 // Several listeners refresh the list on one event; eight identical calls in the
 // same millisecond each materialized every session row before the OOM abort.
@@ -125,6 +140,9 @@ export async function registerSessionHandlers() {
     // Initialize session manager
     await sessionManager.initialize();
 
+    // Runner settings/state IPC; the purge paths below use the same service.
+    registerRunnerHandlers();
+
     // Create session
     safeHandle('session:create', async (event, filePath: string, type: string, source?: any) => {
         const documentContext = filePath ? { content: '', filePath } : undefined;
@@ -172,7 +190,7 @@ export async function registerSessionHandlers() {
                 // missing when the first turn reads it. Ownership is assigned
                 // only by the host (extension session broker, spawn inheritance).
                 ...(session.metadata && typeof session.metadata === 'object'
-                    ? { metadata: normalizeSessionPhaseMetadataUpdate(stripOwnerControlledMetadata(session.metadata)) }
+                    ? { metadata: normalizeSessionPhaseMetadataUpdate(stripOwnerControlledMetadata(guardRunnerMetadataUpdate({}, session.metadata))) }
                     : {}),
             };
             // console.log('[SessionHandlers] Creating session with payload:', JSON.stringify(createPayload));
@@ -211,7 +229,10 @@ export async function registerSessionHandlers() {
     safeHandle('session:delete', async (event, sessionId: string) => {
         ProviderFactory.destroyProvider(sessionId);
         forgetRemoteControlForSession(sessionId);
+        // Read before the row is gone: the runner binding lives in its metadata.
+        const session = await AISessionsRepository.get(sessionId).catch(() => null);
         await sessionManager.deleteSession(sessionId);
+        if (session) void getRunnerService().purgeSessions([session], 'deleted');
     });
 
     // Update session title
@@ -229,7 +250,10 @@ export async function registerSessionHandlers() {
 
     // Update session provider and model (when switching between providers)
     safeHandle('sessions:update-provider-and-model', async (event, sessionId: string, provider: string, model: string) => {
+        const current = await AISessionsRepository.get(sessionId);
         await sessionManager.updateSessionProviderAndModel(sessionId, provider, model);
+        const runnerClear = runnerPatchForProviderChange(current?.metadata, provider);
+        if (runnerClear) await AISessionsRepository.updateMetadata(sessionId, { metadata: runnerClear });
     });
 
     // Update session draft input
@@ -285,8 +309,11 @@ export async function registerSessionHandlers() {
                 }
             }
 
+            const runnerClear = runnerPatchForProviderChange(currentSession.metadata, updates.provider);
+            if (runnerClear) updates.metadata = { ...(updates.metadata ?? {}), ...runnerClear };
             if (updates.metadata) {
-                updates.metadata = stripOwnerControlledMetadata(updates.metadata);
+                // Runner binding locks at the first turn; runnerSync is main-owned.
+                updates.metadata = stripOwnerControlledMetadata(guardRunnerMetadataUpdate(currentSession, updates.metadata));
             }
             await AISessionsRepository.updateMetadata(sessionId, updates);
 
@@ -301,6 +328,8 @@ export async function registerSessionHandlers() {
                         console.error(`[SessionHandlers] Failed to destroy provider for archived session ${id}:`, cleanupError);
                     }
                 );
+                // Free runner copies; never blocks or fails the archive.
+                void purgeRunnerSessions(subtree.map((row) => row.id), 'archived');
             }
 
             // Notify renderer windows so session list state stays in sync without waiting for full refresh.
@@ -336,7 +365,9 @@ export async function registerSessionHandlers() {
         try {
             // Extract sessionType and metadata from updates
             const { sessionType, ...rawMetadataFields } = updates;
-            const metadataFields = normalizeSessionPhaseMetadataUpdate(stripOwnerControlledMetadata(rawMetadataFields));
+            const metadataFields = normalizeSessionPhaseMetadataUpdate(stripOwnerControlledMetadata(
+                await guardRunnerMetadataForSession(sessionId, rawMetadataFields)
+            ));
 
             // Build update payload
             const updatePayload: any = {};
@@ -722,6 +753,7 @@ export async function registerSessionHandlers() {
             const external = await externalIdentityForSession(database, sessionId);
             if (external) recordDeletedExternalSession(external.providerId, external.externalId);
             await AISessionsRepository.delete(sessionId);
+            if (session) void getRunnerService().purgeSessions([session], 'deleted');
             if (session?.workspacePath) {
                 for (const window of BrowserWindow.getAllWindows()) {
                     if (!window.isDestroyed()) window.webContents.send('sessions:refresh-list', { workspacePath: session.workspacePath });

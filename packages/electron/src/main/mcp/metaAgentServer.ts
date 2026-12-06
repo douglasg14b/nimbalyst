@@ -25,6 +25,7 @@ type CreateSessionArgs = {
   toolScope?: string;
   effortLevel?: string;
   reporting?: string;
+  runner?: string;
 };
 
 type SpawnSessionArgs = {
@@ -45,7 +46,14 @@ type SpawnSessionArgs = {
   /** Place the new session beside the caller instead of under it. */
   besideCaller?: boolean;
   effortLevel?: string;
+  runner?: string;
 };
+
+const RUNNER_SCHEMA = {
+  type: "string",
+  description:
+    "Optional runner id (Claude Agent sessions only): the new session's Claude Code runs in a VM on that runner instead of this computer. Call list_runners for the ids. Omit to inherit: a child of a runner session runs on the same runner, a child of a local session runs locally. Pass \"local\" to run a child of a runner session locally. A runner child starts from the caller's current commit; uncommitted changes do not travel, and useWorktree creates no local worktree for it.",
+} as const;
 
 type RespondToPromptArgs = {
   sessionId: string;
@@ -155,6 +163,13 @@ export function setMetaAgentToolFns(fns: MetaAgentToolFns): void {
   toolFns = fns;
 }
 
+/** `list_runners`, registered by the runner IPC registration (it owns the control server client). */
+let listRunnersFn: ((callerSessionId: string) => Promise<string>) | null = null;
+
+export function setListRunnersFn(fn: ((callerSessionId: string) => Promise<string>) | null): void {
+  listRunnersFn = fn;
+}
+
 /**
  * OpenAI-shaped tool definition. Mirrors the chat-completions function-calling
  * format that host-supplied tool loops (e.g. the Gemini provider's
@@ -193,6 +208,15 @@ export const META_AGENT_TOOL_DEFS: Array<{
     name: "list_worktrees",
     description:
       "List the available git worktrees for this workspace so you can attach a child session to an existing branch or decide whether to create a fresh worktree.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "list_runners",
+    description:
+      "List the runners (machines on the user's network that run Claude Agent sessions in VMs) with their ids and whether each is online, and say where you run. Use a runnerId as the runner param of spawn_session or create_session.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -244,6 +268,7 @@ export const META_AGENT_TOOL_DEFS: Array<{
             "Optional reasoning effort for the child. Omit to leave it on the app-wide default — an omitted value is NOT inherited from the caller. Levels above the model's ceiling are clamped down (Claude models stop at max; only some Codex models reach ultra). Use a lower level for mechanical work and a higher one for hard reasoning.",
         },
         reporting: REPORTING_SCHEMA,
+        runner: RUNNER_SCHEMA,
       },
     },
   },
@@ -303,6 +328,7 @@ export const META_AGENT_TOOL_DEFS: Array<{
           description:
             "Optional reasoning effort for the new session (e.g. model 'openai-codex:gpt-6-astra' with effortLevel 'medium'). Omit to leave it on the app-wide default — unlike `model` there is no inherit-from-caller mode. Levels above the model's ceiling are clamped down (Claude models stop at max; only some Codex models reach ultra). Use a lower level for mechanical work and a higher one for hard reasoning.",
         },
+        runner: RUNNER_SCHEMA,
       },
       required: ["prompt"],
     },
@@ -600,6 +626,9 @@ export async function dispatchMetaAgentTool(
       return toolFns.respondToPrompt(aiSessionId, effectiveWorkspaceId, (args ?? {}) as RespondToPromptArgs);
     case "list_spawned_sessions":
       return toolFns.listSpawnedSessions(aiSessionId, effectiveWorkspaceId);
+    case "list_runners":
+      if (!listRunnersFn) throw new Error("Runners are not available in this build");
+      return listRunnersFn(aiSessionId);
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

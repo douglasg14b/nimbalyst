@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * NIM-1573: honest failure on the run path when the bundled Claude runtime is
  * missing.
@@ -109,5 +110,79 @@ describe('buildSdkOptions missing bundled runtime (NIM-1573)', () => {
 
     const { options } = await buildSdkOptions(makeDeps(), makeParams());
     expect(options.pathToClaudeCodeExecutable).toBe('/custom/claude');
+  });
+});
+
+describe('buildSdkOptions for a runner session', () => {
+  const spawn = vi.fn();
+  const remote = { cwd: '/workspaces/s-1', spawnClaudeCodeProcess: spawn as any, describe: 'runner test' };
+
+  beforeEach(() => {
+    resolveCliMock.mockReset();
+    // A broken packaged install must not matter: nothing local is resolved.
+    resolveCliMock.mockRejectedValue(new Error(HONEST_MESSAGE));
+    isPackagedRef.value = true;
+    ClaudeCodeDeps.setCustomClaudeCodePathLoader(() => '/custom/claude');
+    ClaudeCodeDeps.setExtensionPluginsLoader(async () => [{ type: 'local', path: '/local/plugin' }]);
+    ClaudeCodeDeps.setAdditionalDirectoriesLoader(() => ['/local/sdk-docs']);
+  });
+
+  afterEach(() => {
+    ClaudeCodeDeps.setCustomClaudeCodePathLoader(null as any);
+    ClaudeCodeDeps.setExtensionPluginsLoader(null);
+    ClaudeCodeDeps.setAdditionalDirectoriesLoader(null);
+    ClaudeCodeDeps.setRunnerExecutionLoader(null);
+  });
+
+  it('spawns through the loader-supplied spawner in the runner cwd, with no local paths or MCP servers', async () => {
+    const loader = vi.fn(async () => remote);
+    ClaudeCodeDeps.setRunnerExecutionLoader(loader);
+    const getMcpServersSnapshot = vi.fn(async () => ({ nimbalyst: { type: 'sse', url: 'http://127.0.0.1:1' } }));
+
+    const { options } = await buildSdkOptions(
+      makeDeps({ getMcpServersSnapshot }),
+      makeParams({ sessionId: 's-1' }),
+    );
+
+    expect(loader).toHaveBeenCalledWith({ sessionId: 's-1', workspacePath: '/tmp/workspace', resumesConversation: false });
+    expect(resolveCliMock).not.toHaveBeenCalled();
+    expect(getMcpServersSnapshot).not.toHaveBeenCalled();
+    expect(options.spawnClaudeCodeProcess).toBe(spawn);
+    expect(options.pathToClaudeCodeExecutable).toBe('claude');
+    expect(options.cwd).toBe('/workspaces/s-1');
+    expect(options.mcpServersDelivery).toBe('initialize');
+    expect(options.mcpServers).toEqual({});
+    expect(options.plugins).toEqual([]);
+    expect(options.additionalDirectories).toEqual([]);
+  });
+
+  it('tells the loader when the turn resumes an existing conversation', async () => {
+    const loader = vi.fn(async () => null);
+    ClaudeCodeDeps.setRunnerExecutionLoader(loader);
+
+    await buildSdkOptions(
+      makeDeps({ sessions: { getSessionId: () => 'claude-conv-1' } }),
+      makeParams({ sessionId: 's-1' }),
+    );
+
+    expect(loader).toHaveBeenCalledWith(expect.objectContaining({ resumesConversation: true }));
+  });
+
+  it('keeps local behavior when the loader returns null', async () => {
+    isPackagedRef.value = false;
+    resolveCliMock.mockReset();
+    resolveCliMock.mockResolvedValue('/bundled/claude');
+    ClaudeCodeDeps.setCustomClaudeCodePathLoader(null as any);
+    ClaudeCodeDeps.setRunnerExecutionLoader(async () => null);
+
+    const { options } = await buildSdkOptions(makeDeps(), makeParams({ sessionId: 's-1' }));
+
+    expect(resolveCliMock).toHaveBeenCalled();
+    expect(options.spawnClaudeCodeProcess).toBeUndefined();
+    expect(options.mcpServersDelivery).toBeUndefined();
+    expect(options.pathToClaudeCodeExecutable).toBe('/bundled/claude');
+    expect(options.cwd).toBe('/tmp/workspace');
+    expect(options.plugins).toEqual([{ type: 'local', path: '/local/plugin' }]);
+    expect(options.additionalDirectories).toEqual(['/local/sdk-docs']);
   });
 });

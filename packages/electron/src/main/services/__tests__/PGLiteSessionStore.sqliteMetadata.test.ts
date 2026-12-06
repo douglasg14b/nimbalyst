@@ -301,6 +301,21 @@ it('carries the user-created workstream marker from stored metadata to the regis
   expect(registry.get('spoofed')?.userWorkstream).toBeUndefined();
 });
 
+it('carries the runner binding from stored metadata to the registry row', async () => {
+  const insert = (id: string, metadata: object) => sqlite.query(
+    `INSERT INTO ai_sessions (id, provider, workspace_id, title, metadata) VALUES ($1, 'claude-code', '/p', $1, $2)`,
+    [id, JSON.stringify(metadata)],
+  );
+  await insert('on-runner', { runner: { runnerId: 'sim-runner-1' }, runnerSync: { kitSeq: 3 } });
+  await insert('local', {});
+  await insert('blank', { runner: { runnerId: '' } });
+  const store = createPGLiteSessionStore(createSQLiteStoreAdapter(sqlite));
+  const registry = new Map(projectSessionList(await store.list('/p'), new Map()).map(s => [s.id, sessionListMetadata(s, '/p')]));
+  expect(registry.get('on-runner')?.runnerId).toBe('sim-runner-1');
+  expect(registry.get('local')?.runnerId).toBeUndefined();
+  expect(registry.get('blank')?.runnerId).toBeUndefined();
+});
+
 it('lists and searches sessions from projected metadata, never the whole blob', async () => {
   await sqlite.query(
     `INSERT INTO ai_sessions (id, provider, workspace_id, title, metadata) VALUES ('s1', 'claude-code', '/p', 'Projection probe', $1)`,

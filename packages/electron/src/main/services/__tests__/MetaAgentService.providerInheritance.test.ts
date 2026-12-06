@@ -86,7 +86,7 @@ vi.mock('../GitWorktreeService', () => ({ GitWorktreeService: class {} }));
 vi.mock('../../database/PGLiteDatabaseWorker', () => ({
   database: { query: vi.fn().mockResolvedValue({ rows: [{ in_flight: '0', total: '0' }] }) },
 }));
-vi.mock('../../database/initialize', () => ({ getDatabase: () => null }));
+vi.mock('../../database/initialize', () => ({ getDatabase: vi.fn(() => null) }));
 vi.mock('../../file/GitRefWatcher', () => ({ gitRefWatcher: {} }));
 vi.mock('./ai/AIService', () => ({ AIService: class {} }));
 vi.mock('../../mcp/metaAgentServer', () => ({
@@ -103,8 +103,13 @@ vi.mock('../ai/claudeCliLauncherSingleton', () => ({
   ClaudeCliLauncherConfig: { setMetaAgentServerPort: vi.fn() },
 }));
 
+const { readHeadShaMock } = vi.hoisted(() => ({ readHeadShaMock: vi.fn(async (_cwd: string) => 'head-sha') }));
+vi.mock('../runner/runnerGit', () => ({ readHeadSha: readHeadShaMock }));
+
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import { database as databaseWorker } from '../../database/PGLiteDatabaseWorker';
+import { getDatabase } from '../../database/initialize';
+import { createWorktreeStore } from '../WorktreeStore';
 import { MetaAgentService } from '../MetaAgentService';
 
 const GEMINI_PARENT = {
@@ -409,6 +414,122 @@ describe('MetaAgentService child-spawn effort level', () => {
       })
     ).rejects.toThrow(/Invalid effortLevel "mid"/);
 
+    expect(AISessionsRepository.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('MetaAgentService runner children', () => {
+  const RUNNER_PARENT = {
+    ...CLAUDE_PARENT,
+    workspacePath: '/workspace/path',
+    worktreeId: 'wt-1',
+    worktreePath: '/workspace/path/.worktrees/wt-1',
+    metadata: { runner: { runnerId: 'runner-a' } },
+  };
+
+  beforeEach(() => {
+    vi.mocked(AISessionsRepository.create).mockReset();
+    vi.mocked(AISessionsRepository.get).mockReset();
+    vi.mocked(databaseWorker.query).mockResolvedValue({ rows: [{ in_flight: '0', total: '0' }] } as any);
+    readHeadShaMock.mockClear();
+  });
+
+  const created = () => vi.mocked(AISessionsRepository.create).mock.calls[0]?.[0] as any;
+  const service = () => {
+    const s = MetaAgentService.getInstance();
+    (s as any).aiService = { queuePromptForSession: vi.fn(), triggerQueuedPromptProcessingForSession: vi.fn() };
+    (s as any).persistSyntheticInputMessage = vi.fn(async () => {});
+    return s as any;
+  };
+
+  it('inherits the caller runner and starts from the caller worktree HEAD', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+
+    const result = await service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { childReporting: 'none' });
+
+    expect(created().metadata.runner).toEqual({ runnerId: 'runner-a' });
+    expect(created().metadata.runnerSync).toEqual({ baseSha: 'head-sha' });
+    expect(readHeadShaMock).toHaveBeenCalledWith('/workspace/path/.worktrees/wt-1');
+    expect(result.runnerId).toBe('runner-a');
+  });
+
+  it('starts a child of a synced runner parent from the parent runner branch, not the local HEAD', async () => {
+    const parent = { ...RUNNER_PARENT, metadata: { runner: { runnerId: 'runner-a' }, runnerSync: { baseSha: 'parent-base', branchSha: 'parent-branch-tip' } } };
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(parent as any);
+
+    await service().createChildSessionInternal(parent.id, '/workspace/path', { runner: 'runner-b', childReporting: 'none' });
+
+    expect(created().metadata.runnerSync).toEqual({ baseSha: 'parent-branch-tip' });
+    expect(readHeadShaMock).not.toHaveBeenCalled();
+  });
+
+  it('lets an explicit runner win, and "local" make a local child of a runner session', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+    await service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { runner: 'runner-b', childReporting: 'none' });
+    expect(created().metadata.runner).toEqual({ runnerId: 'runner-b' });
+
+    vi.mocked(AISessionsRepository.create).mockReset();
+    await service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { runner: 'local', childReporting: 'none' });
+    expect(created().metadata.runner).toBeUndefined();
+    expect(created().metadata.runnerSync).toBeUndefined();
+  });
+
+  it('keeps a child of a local session local', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue({ ...CLAUDE_PARENT, workspacePath: '/workspace/path', metadata: {} } as any);
+    const result = await service().createChildSessionInternal(CLAUDE_PARENT.id, '/workspace/path', { childReporting: 'none' });
+    expect(created().metadata.runner).toBeUndefined();
+    expect(readHeadShaMock).not.toHaveBeenCalled();
+    expect(result.runnerId).toBeNull();
+  });
+
+  it('accepts useWorktree for a runner child without creating a local worktree, keeping it under the caller', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+    vi.mocked(getDatabase).mockReturnValueOnce({} as any);
+    vi.mocked(createWorktreeStore).mockReturnValueOnce({
+      get: async () => ({ id: 'wt-1', path: RUNNER_PARENT.worktreePath, projectPath: '/workspace/path', isArchived: false }),
+    } as any);
+
+    const json = await service().spawnSession(RUNNER_PARENT.id, '/workspace/path', { prompt: 'do it', useWorktree: true });
+    const result = JSON.parse(json);
+
+    expect(result.worktreeMode).toBe('existing');
+    expect(result.worktreeId).toBe('wt-1');
+    expect(result.workstreamId).toBe(RUNNER_PARENT.id);
+    expect(created().metadata.runner).toEqual({ runnerId: 'runner-a' });
+  });
+
+  it('applies a runner only to Claude Agent children: refuses an explicit one for another provider, drops an inherited one', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+    await expect(
+      service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { model: 'openai-codex:gpt-5.5', runner: 'runner-b', childReporting: 'none' })
+    ).rejects.toThrow(/only to Claude Agent/);
+    expect(AISessionsRepository.create).not.toHaveBeenCalled();
+
+    const result = await service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { model: 'openai-codex:gpt-5.5', childReporting: 'none' });
+    expect(created().metadata.runner).toBeUndefined();
+    expect(result.runnerId).toBeNull();
+  });
+
+  it('runs a child launched from a runner session action on the same runner', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+    vi.mocked(getDatabase).mockReturnValueOnce({} as any);
+    vi.mocked(createWorktreeStore).mockReturnValueOnce({
+      get: async () => ({ id: 'wt-1', path: RUNNER_PARENT.worktreePath, projectPath: '/workspace/path', isArchived: false }),
+    } as any);
+
+    const result = await service().launchActionSession(RUNNER_PARENT.id, '/workspace/path', { prompt: 'continue', autoSubmit: false, useWorktree: true });
+
+    expect(created().metadata.runner).toEqual({ runnerId: 'runner-a' });
+    expect(result.worktreeId).toBe('wt-1');
+    expect(result.workstreamId).toBe(RUNNER_PARENT.id);
+  });
+
+  it('refuses a runner child when there is no commit to start from, before creating anything', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+    readHeadShaMock.mockRejectedValueOnce(new Error('not a git repository'));
+    await expect(
+      service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { childReporting: 'none' })
+    ).rejects.toThrow(/runner session needs a git repository/);
     expect(AISessionsRepository.create).not.toHaveBeenCalled();
   });
 });

@@ -197,6 +197,24 @@ describe('AgentToolHooks', () => {
     });
   });
 
+  describe('runner session: no local file tracking', () => {
+    it('neither tags container paths before an edit nor snapshots them at turn end', async () => {
+      const options = createMockOptions();
+      const hooks = new AgentToolHooks(options);
+      hooks.disableLocalFileTracking();
+
+      await hooks.createPreToolUseHook()(
+        { tool_name: 'Write', tool_input: { file_path: '/workspaces/s-1/new.ts', content: 'x' } },
+        'tool-use-runner',
+        { signal: new AbortController().signal }
+      );
+      await hooks.createSnapshotsForFiles(['/workspaces/s-1/new.ts']);
+
+      expect(options.historyManager!.tagFile).not.toHaveBeenCalled();
+      expect(options.historyManager!.createSnapshot).not.toHaveBeenCalled();
+    });
+  });
+
   describe('Edit/Write/MultiEdit: pre-tagging preserved', () => {
     it('still tags files for Edit tool', async () => {
       const options = createMockOptions();

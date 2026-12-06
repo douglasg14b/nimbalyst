@@ -28,6 +28,9 @@ vi.mock('../AIInput', () => ({
           onChange={(event) => props.onChange(event.target.value)}
         />
         <button type="button" onClick={() => props.onSend(props.value)}>Start Session</button>
+        {props.onRunnerChange && (
+          <button type="button" onClick={() => props.onRunnerChange('runner-a')}>Pick runner-a</button>
+        )}
       </div>
     );
   }),
@@ -194,6 +197,34 @@ describe('SessionLaunchPopup', () => {
     });
     const createCall = invoke.mock.calls.find(([channel]) => channel === 'sessions:create');
     expect(createCall?.[1].session.metadata).toMatchObject({ thinkingMode: 'disabled' });
+  });
+
+  it('creates a Claude Agent session bound to the picked runner, and never binds another provider', async () => {
+    const launch = async (defaultModel: string) => {
+      cleanup();
+      invoke.mockClear();
+      const testStore = createStore();
+      testStore.set(activeWorkspacePathAtom, '/workspace');
+      initWorkstreamState('/workspace');
+      testStore.set(agentModeSettingsAtom, { defaultModel, defaultEffortLevel: 'high', defaultThinkingMode: 'enabled' });
+      render(
+        <Provider store={testStore}>
+          <SessionLaunchPopup workspacePath="/workspace" />
+        </Provider>,
+      );
+      act(() => testStore.set(sessionLaunchPopupRequestAtom, 1));
+      const input = await screen.findByTestId('session-launch-popup-input');
+      fireEvent.click(screen.getByRole('button', { name: 'Pick runner-a' }));
+      fireEvent.change(input, { target: { value: 'Build it' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Start Session' }));
+      await waitFor(() => {
+        expect(invoke.mock.calls.some(([channel]) => channel === 'sessions:create')).toBe(true);
+      });
+      return invoke.mock.calls.find(([channel]) => channel === 'sessions:create')?.[1].session.metadata;
+    };
+
+    expect(await launch('claude-code:sonnet')).toMatchObject({ runner: { runnerId: 'runner-a' } });
+    expect(await launch('openai-codex:gpt-5.5')).not.toHaveProperty('runner');
   });
 
   it('moves the popup by dragging its title bar and closes from the title bar', async () => {

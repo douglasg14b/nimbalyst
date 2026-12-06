@@ -19,6 +19,7 @@ import { createWorktreeStore } from '../services/WorktreeStore';
 import { getDatabase } from '../database/initialize';
 import { getQueuedPromptsStore } from '../services/RepositoryManager';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
+import { getRunnerService } from '../services/runner/runnerRegistration';
 import { ModelIdentifier, type AIProviderType } from '@nimbalyst/runtime/ai/server/types';
 import {
   CLAUDE_CODE_VARIANT_VERSIONS,
@@ -482,6 +483,8 @@ export function registerBlitzHandlers(): void {
 
       // Archive the blitz session itself
       await AISessionsRepository.updateMetadata(blitzId, { isArchived: true });
+      // Children were purged by archiveWorktree; this covers the blitz row itself. Never blocks.
+      void getRunnerService().purgeSessionIds([blitzId], 'archived');
       // Children went through archiveWorktree; the blitz session itself keeps no
       // Remote Control hand-off either (GH #1480).
       remoteControlCarryOver.clear(blitzId);

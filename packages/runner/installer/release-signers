@@ -1,0 +1,8 @@
+# Public key that signs Nimbalyst runner releases (ssh-keygen allowed_signers format).
+# Runners pin this key at install (/etc/nimbalyst-runner/release-signers) and refuse any
+# release manifest it did not sign. See installer/README.md, "Releases and auto-update".
+#
+# Replace the placeholder line below with one line:
+#   runner-release namespaces="nimbalyst-runner-release" ssh-ed25519 AAAA... runner-release
+# The release workflow refuses to publish while the placeholder is here.
+PLACEHOLDER-NO-RELEASE-KEY-CONFIGURED

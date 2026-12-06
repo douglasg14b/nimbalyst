@@ -29,6 +29,7 @@ import type {
 } from '@nimbalyst/runtime';
 import { filterSessionsForPersonalSync } from '@nimbalyst/runtime/sync';
 import { readSessionContextUsage } from '@nimbalyst/runtime/ai/sessionContextUsage';
+import { readRunnerIdFromMetadata } from './runner/runnerMetadata';
 
 type PGliteLike = {
   query<T = any>(sql: string, params?: any[]): Promise<{ rows: T[] }>;
@@ -75,7 +76,7 @@ const normalizeJsonObject = parseJsonObjectColumn;
  */
 const SESSION_LIST_METADATA_KEYS = [
   'hasUnread', 'hasPendingPrompt', 'externalSource', 'externalLastActivityAt',
-  'phase', 'tags', 'linkedTrackerItemIds', 'tokenUsage', 'userWorkstream',
+  'phase', 'tags', 'linkedTrackerItemIds', 'tokenUsage', 'userWorkstream', 'runner',
 ] as const;
 function sessionListMetadataSql(): string {
   return `${buildMetadataProjectionSql('s.metadata', SESSION_LIST_METADATA_KEYS, [`'nestedHasUnread', s.metadata->'metadata'->'hasUnread'`])} AS metadata`;
@@ -945,6 +946,7 @@ export function createPGLiteSessionStore(db: PGliteLike, ensureDbReady?: EnsureR
           externalLastActivityAt: typeof metadata.externalLastActivityAt === 'number' && Number.isFinite(metadata.externalLastActivityAt)
             ? metadata.externalLastActivityAt : undefined,
           ...(metadata.userWorkstream === true && { userWorkstream: true }),
+          ...(readRunnerIdFromMetadata(metadata) && { runnerId: readRunnerIdFromMetadata(metadata) }),
           // Kanban board phase and tags from metadata JSONB
           phase: metadata.phase ?? undefined,
           tags: Array.isArray(metadata.tags) ? metadata.tags : undefined,

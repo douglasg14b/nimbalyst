@@ -1,0 +1,27 @@
+# Nimbalyst runner control server behind Caddy.
+#
+# Caddy gets the public certificate and forwards to the control container's port,
+# which the Coolify stack publishes on its host (CONTROL_HOST_PORT, default 8787).
+# That port serves TLS with a self-signed certificate, so the hop is encrypted and
+# Caddy skips verifying it. Replace COOLIFY_HOST with that host's address.
+# Runners and desktops connect to wss://nimbalyst-runners.moochermedia.co/v1/connect.
+# Only the LAN subnets get in; add the runner VM's subnet if it is elsewhere.
+nimbalyst-runners.moochermedia.co {
+	@local_network {
+		remote_ip 192.168.2.0/24 192.168.30.0/24
+	}
+
+	handle @local_network {
+		reverse_proxy COOLIFY_HOST:8787 {
+			transport http {
+				tls
+				tls_insecure_skip_verify
+			}
+			# Runners and desktops hold one WebSocket open for as long as they run.
+			# Keep open streams alive for an hour across Caddy reloads, so a reload
+			# does not cut a session's turn in half.
+			stream_close_delay 1h
+		}
+	}
+	abort
+}

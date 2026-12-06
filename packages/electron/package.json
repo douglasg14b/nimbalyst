@@ -63,6 +63,7 @@
     "@monaco-editor/react": "^4.7.0",
     "@nimbalyst/collab-adapters": "workspace:*",
     "@nimbalyst/collab-protocol": "workspace:*",
+    "@nimbalyst/runner": "workspace:*",
     "@nimbalyst/excalidraw-extension": "workspace:*",
     "@nimbalyst/extension-calc-sheets": "workspace:*",
     "@nimbalyst/extension-csv-spreadsheet": "workspace:*",

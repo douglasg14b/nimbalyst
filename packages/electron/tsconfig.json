@@ -28,6 +28,8 @@
       "@nimbalyst/tracker-engine": ["../tracker-engine/src/index.ts"],
       "@nimbalyst/tracker-engine/*": ["../tracker-engine/src/*"],
       "@nimbalyst/local-wiki": ["../local-wiki/src/index.ts"],
+      "@nimbalyst/runner/client": ["../runner/src/client/index.ts"],
+      "@nimbalyst/runner/protocol": ["../runner/src/protocol/index.ts"],
       "@nimbalyst/runtime": ["../runtime/src/index.ts"],
       "@nimbalyst/runtime/*": ["../runtime/src/*"],
       "@nimbalyst/extension-sdk": ["../extension-sdk/src/index.ts"],

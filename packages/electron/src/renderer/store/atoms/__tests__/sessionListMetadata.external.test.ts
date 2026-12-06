@@ -14,7 +14,9 @@ vi.mock('../../index', async () => {
 });
 vi.mock('../sessions', async () => {
   const { atom } = await import('jotai');
-  return { sessionRegistryAtom: atom(new Map()), sessionListWorkspaceAtom: atom('/parent'), refreshSessionListAtom: atom(null, () => {}), sessionChildrenAtom: () => atom([]), sessionParentIdAtom: () => atom(null) };
+  const stores = new Map<string, any>();
+  const sessionStoreAtom = (id: string) => { if (!stores.has(id)) stores.set(id, atom<any>(null)); return stores.get(id); };
+  return { sessionRegistryAtom: atom(new Map()), sessionListWorkspaceAtom: atom('/parent'), refreshSessionListAtom: atom(null, () => {}), sessionChildrenAtom: () => atom([]), sessionParentIdAtom: () => atom(null), sessionStoreAtom };
 });
 vi.mock('../workstreamState', async () => {
   const { atom } = await import('jotai'); return { workstreamStateAtom: () => atom({}) };
@@ -34,6 +36,21 @@ it('routes targeted external metadata updates into the registry without changing
     handlers.get('sessions:session-updated')!('own', { externalSource: 'claude-code', externalLastActivityAt: 42 });
     expect(store.get(sessionRegistryAtom).get('own')).toMatchObject({ externalSource: 'claude-code', externalLastActivityAt: 42 });
     expect(store.get(sessionRegistryAtom).get('sibling')).toBe(sibling);
+  } finally { dispose(); vi.unstubAllGlobals(); }
+});
+
+import { sessionStoreAtom } from '../sessions';
+it('merges runner sync state into the loaded session without rewriting the registry', () => {
+  const handlers = new Map<string, (...args: any[]) => void>();
+  vi.stubGlobal('window', { electronAPI: { on: (channel: string, handler: any) => { handlers.set(channel, handler); return () => {}; } } });
+  const registry = new Map([['own', sessionListMetadata({ id: 'own', createdAt: 1, updatedAt: 2 }, '/parent')]]);
+  store.set(sessionRegistryAtom, registry);
+  store.set(sessionStoreAtom('own'), { id: 'own', provider: 'claude-code', createdAt: 1, updatedAt: 2, messages: [], metadata: { runner: { runnerId: 'r1' } } } as any);
+  const dispose = initSessionListListeners();
+  try {
+    handlers.get('sessions:session-updated')!('own', { runnerSync: { branch: 'runner/x', uncommitted: true } });
+    expect(store.get(sessionStoreAtom('own'))?.metadata).toEqual({ runner: { runnerId: 'r1' }, runnerSync: { branch: 'runner/x', uncommitted: true } });
+    expect(store.get(sessionRegistryAtom)).toBe(registry);
   } finally { dispose(); vi.unstubAllGlobals(); }
 });
 

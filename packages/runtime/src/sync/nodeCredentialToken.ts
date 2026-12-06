@@ -1,4 +1,4 @@
-import { asPersonalJwt, type PersonalJwt } from '../auth/jwtScopes';
+import { asPersonalJwt, type PersonalJwt } from '../auth/jwtScopes.js';
 
 const PREFIX = 'nimnode_v1~';
 

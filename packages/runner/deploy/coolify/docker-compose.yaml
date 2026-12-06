@@ -1,0 +1,51 @@
+# Nimbalyst runner control server for Coolify (Docker Compose build pack).
+#
+# In Coolify: new resource -> Docker Compose, this repository, base directory
+# `/packages/runner`, compose file `/deploy/coolify/docker-compose.yaml`.
+# The control port is published on the Coolify host (CONTROL_HOST_PORT, default
+# 8787) for an external Caddy proxy (../caddy/Caddyfile), which terminates TLS for
+# nimbalyst-runners.moochermedia.co. The port itself serves TLS with a self-signed
+# certificate made at each start, so the Caddy-to-container hop is encrypted too;
+# Caddy skips verifying it. Do not give the service a Coolify domain as well.
+# See README.md beside this file.
+services:
+  control:
+    build:
+      context: ../..
+      dockerfile: docker/control.Dockerfile
+    environment:
+      # Configure by env (envConfig.ts), not by the image's default config file.
+      CONTROL_CONFIG: ""
+      # Serve https/wss with a fresh self-signed certificate (docker/control-entrypoint.sh).
+      CONTROL_TLS_SELF_SIGNED: "1"
+      # Comma-separated desktop client tokens (Settings > Runners > Client token).
+      # Plain ${VAR}: Coolify seeds a `${VAR:?message}` variable with the message text.
+      CONTROL_CLIENT_TOKENS: ${CONTROL_CLIENT_TOKENS}
+      # Comma-separated runnerId=token pairs, one per runner (install-runner.sh --token-file).
+      CONTROL_RUNNER_TOKENS: ${CONTROL_RUNNER_TOKENS}
+      CONTROL_STATE_PATH: /var/lib/nimbalyst-control/state.sqlite
+      # Lifecycle: stop a session after this long idle (default 15 min).
+      CONTROL_IDLE_STOP_MS: ${CONTROL_IDLE_STOP_MS:-900000}
+      # Free a stopped session's image storage after this long idle (default 24 h; 0 = only when the budget is full).
+      CONTROL_SLIM_AFTER_MS: ${CONTROL_SLIM_AFTER_MS:-86400000}
+      # Disk budget for session volumes per runner, in bytes (default 48 GB).
+      CONTROL_BUDGET_BYTES: ${CONTROL_BUDGET_BYTES:-48000000000}
+      # Prebuilt environments (bases): delete one never used this long after it was built (default 24 h)...
+      CONTROL_BASE_UNUSED_TTL_MS: ${CONTROL_BASE_UNUSED_TTL_MS:-86400000}
+      # ...and one last used longer ago than this (default 7 days).
+      CONTROL_BASE_IDLE_TTL_MS: ${CONTROL_BASE_IDLE_TTL_MS:-604800000}
+      # Log level of the JSON lines on stdout: debug, info, warn or error (default info).
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - control-state:/var/lib/nimbalyst-control
+    ports:
+      - "${CONTROL_HOST_PORT:-8787}:8787"
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('https').get('https://127.0.0.1:8787/healthz',{rejectUnauthorized:false},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  control-state:

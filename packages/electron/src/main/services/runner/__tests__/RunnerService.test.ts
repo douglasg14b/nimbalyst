@@ -1,0 +1,609 @@
+// @vitest-environment node
+/**
+ * RunnerService against real git repos in temp dirs and a fake control client
+ * whose channel ops stream real bytes (tar stand-ins and git bundles).
+ */
+import { EventEmitter } from 'events';
+import { execFileSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { PassThrough, Writable } from 'stream';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RunnerService, type PendingPurge, type RunnerSessionRecord } from '../RunnerService';
+import { RunnerGit } from '../runnerGit';
+import { RunnerKitStore } from '../runnerKitStore';
+
+const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+function makeRepo(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'user.email', 'test@example.invalid');
+  git(dir, 'config', 'user.name', 'Test');
+  git(dir, 'config', 'commit.gpgsign', 'false');
+  git(dir, 'config', 'core.autocrlf', 'false');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'one\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'first');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'two\n');
+  git(dir, 'commit', '-q', '-am', 'second');
+}
+
+class FakeProcess extends EventEmitter {
+  readonly stdout = new PassThrough();
+  readonly received: Buffer[] = [];
+  readonly stdin: Writable;
+  exitCode: number | null = null;
+  signalCode: string | null = null;
+  kill = vi.fn(() => true);
+  constructor(onStdinEnd: (data: Buffer) => void) {
+    super();
+    this.stdin = new Writable({
+      write: (chunk, _enc, cb) => { this.received.push(Buffer.from(chunk)); cb(); },
+      final: (cb) => { cb(); onStdinEnd(Buffer.concat(this.received)); },
+    });
+  }
+  finish(code: number, output?: Buffer): void {
+    this.stdout.end(output);
+    setImmediate(() => { this.exitCode = code; this.emit('exit', code, null); });
+  }
+}
+
+class FakeClient extends EventEmitter {
+  connect = vi.fn(async (_url: string, _token: string) => {});
+  close = vi.fn(async () => {});
+  rebuilt = false;
+  mirror = new Set<string>();
+  kitBytes = Buffer.from('kit-v1');
+  exportBundle: Buffer | null = null;
+  failOps = new Set<string>();
+  purgeError: Error | null = null;
+  pushed: Buffer[] = [];
+  imported: Buffer[] = [];
+  opened: Array<{ options: any; process: FakeProcess }> = [];
+  /** Control RPCs and channel ops in call order. */
+  timeline: string[] = [];
+  bases: any[] = [];
+  basesError: Error | null = null;
+  controlRpc = vi.fn(async (method: string, params: any, _options?: { timeoutMs?: number }) => {
+    this.timeline.push(method);
+    if (method === 'session.ensure') {
+      return { session: { sessionId: params.sessionId, workspaceDir: `/workspaces/${params.sessionId}` }, record: {}, rebuilt: this.rebuilt };
+    }
+    if (method === 'session.purge' && this.purgeError) throw this.purgeError;
+    if (method === 'env.observe') return { base: { baseId: 'b-000000000001', state: 'building' } };
+    if (method === 'state.runners' || method === 'state.sessions') return [];
+    if (method === 'state.bases') {
+      if (this.basesError) throw this.basesError;
+      return this.bases;
+    }
+    return { record: {} };
+  });
+  rpc = vi.fn(async (_runnerId: string, method: string, params: any) => {
+    if (method === 'git.mirrorHas') return { missing: params.shas.filter((s: string) => !this.mirror.has(s)) };
+    throw new Error(`unexpected rpc ${method}`);
+  });
+  /** op -> process error code the next run of that op fails with (channel loss). */
+  interruptOnce = new Map<string, string>();
+  openProcess = vi.fn((options: any) => {
+    const op = options.op ?? 'claude';
+    this.timeline.push(op);
+    const interrupt = this.interruptOnce.get(op);
+    if (interrupt) {
+      this.interruptOnce.delete(op);
+      const lost = new FakeProcess(() => {});
+      this.opened.push({ options, process: lost });
+      setImmediate(() => lost.emit('error', Object.assign(new Error(`channel lost (${interrupt})`), { code: interrupt })));
+      return lost;
+    }
+    const process: FakeProcess = new FakeProcess((data) => {
+      if (op === 'git.push') { this.pushed.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
+      if (op === 'kit.import') { this.imported.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
+    });
+    this.opened.push({ options, process });
+    const fail = this.failOps.has(op);
+    if (op === 'kit.export') setImmediate(() => process.finish(fail ? 1 : 0, this.kitBytes));
+    if (op === 'git.export') setImmediate(() => process.finish(fail ? 1 : 0, this.exportBundle ?? Buffer.alloc(0)));
+    return process;
+  });
+  opsOf(op: string) { return this.opened.filter((o) => (o.options.op ?? 'claude') === op); }
+}
+
+let root: string;
+let project: string;
+let client: FakeClient;
+let sessions: Map<string, RunnerSessionRecord>;
+let pending: PendingPurge[];
+let settings: { controlUrl: string; clientToken: string | null; claudeToken: string | null };
+let service: RunnerService;
+let kits: RunnerKitStore;
+let clock: number;
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-service-'));
+  project = path.join(root, 'project');
+  makeRepo(project);
+  client = new FakeClient();
+  sessions = new Map();
+  pending = [];
+  settings = { controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth-secret' };
+  kits = new RunnerKitStore(() => path.join(root, 'kits'));
+  clock = 1_000_000;
+  service = new RunnerService({
+    now: () => clock,
+    settings: { get: () => settings },
+    createClient: () => client as any,
+    sessions: {
+      get: async (id) => sessions.get(id) ?? null,
+      mergeMetadata: async (id, patch) => {
+        const s = sessions.get(id)!;
+        sessions.set(id, { ...s, metadata: { ...(s.metadata ?? {}), ...patch } });
+      },
+    },
+    git: new RunnerGit(),
+    kits,
+    pendingPurges: { load: () => pending, save: (list) => { pending = list; } },
+    tempDir: () => path.join(root, 'tmp'),
+    log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    exitWaitMs: 50,
+  });
+});
+
+afterEach(() => {
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function addSession(id: string, metadata: Record<string, unknown> = { runner: { runnerId: 'runner-1' } }, title = 'Fix the parser') {
+  sessions.set(id, { id, title, metadata, providerSessionId: null, workspacePath: project, worktreePath: null });
+}
+
+const ctx = (sessionId: string, resumesConversation = false) => ({ sessionId, workspacePath: project, resumesConversation });
+
+function bundleHeads(bundle: Buffer): string {
+  const file = path.join(root, `check-${Math.random()}.bundle`);
+  fs.writeFileSync(file, bundle);
+  return git(project, 'bundle', 'list-heads', file);
+}
+
+/** What the runner's git.export would send: the session branch with one commit, plus a checkpoint. */
+function makeRunnerExport(
+  sessionId: string, branch: string, base: string, uncommitted = false, devcontainer = false,
+): { bundle: Buffer; branchSha: string; checkpointSha: string } {
+  const runnerWs = path.join(root, `runner-${sessionId}`);
+  git(root, 'clone', '-q', '-c', 'core.autocrlf=false', project, runnerWs);
+  git(runnerWs, 'config', 'user.email', 'runner@example.invalid');
+  git(runnerWs, 'config', 'user.name', 'Runner');
+  git(runnerWs, 'checkout', '-q', '-b', branch, base);
+  fs.writeFileSync(path.join(runnerWs, 'b.txt'), 'from runner\n');
+  if (devcontainer) {
+    fs.mkdirSync(path.join(runnerWs, '.devcontainer'));
+    fs.writeFileSync(path.join(runnerWs, '.devcontainer', 'devcontainer.json'), '{"image":"node:24"}\n');
+  }
+  git(runnerWs, 'add', '.');
+  git(runnerWs, 'commit', '-q', '-m', 'runner work');
+  const branchSha = git(runnerWs, 'rev-parse', 'HEAD');
+  if (uncommitted) {
+    fs.writeFileSync(path.join(runnerWs, 'c.txt'), 'not committed\n');
+    git(runnerWs, 'add', '.');
+  }
+  const tree = git(runnerWs, 'write-tree');
+  const checkpointSha = git(runnerWs, 'commit-tree', tree, '-p', branchSha, '-m', 'checkpoint');
+  git(runnerWs, 'update-ref', `refs/nimbalyst/checkpoints/${sessionId}`, checkpointSha);
+  const file = path.join(root, `${sessionId}-export.bundle`);
+  git(runnerWs, 'bundle', 'create', file, `refs/heads/${branch}`, `refs/nimbalyst/checkpoints/${sessionId}`, `^${base}`);
+  return { bundle: fs.readFileSync(file), branchSha, checkpointSha };
+}
+
+describe('RunnerService turn start', () => {
+  it('keeps a session without a runner local and never connects', async () => {
+    addSession('local-1', {});
+    await expect(service.resolve(ctx('local-1'))).resolves.toBeNull();
+    expect(client.connect).not.toHaveBeenCalled();
+  });
+
+  it('fails a runner session visibly when settings are incomplete, never running it locally', async () => {
+    addSession('s-1');
+    settings.claudeToken = null;
+    await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/Claude token for runner sessions/);
+    settings.claudeToken = 'oauth-secret';
+    settings.clientToken = null;
+    await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/Settings > Runners/);
+    expect(client.connect).not.toHaveBeenCalled();
+  });
+
+  it('sends the base history the mirror lacks, ensures the session, and spawns in its workspace with only the allowlisted env', async () => {
+    addSession('s-1');
+    const head = git(project, 'rev-parse', 'HEAD');
+    const rootCommit = git(project, 'rev-list', '--max-parents=0', 'HEAD');
+
+    const execution = await service.resolve(ctx('s-1'));
+
+    expect(client.connect).toHaveBeenCalledWith('ws://control:8787', 'client-secret');
+    expect(client.pushed).toHaveLength(1);
+    expect(bundleHeads(client.pushed[0])).toContain(`${head} refs/nimbalyst/bases/s-1`);
+    expect(client.opsOf('git.push')[0].options.opArgs).toEqual({ repoId: rootCommit });
+    const ensure = client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')!;
+    expect(ensure[1]).toEqual({
+      sessionId: 's-1',
+      runnerId: 'runner-1',
+      // No dev-container config at the base: the runner's default image environment.
+      repo: { repoId: rootCommit, baseSha: head, branch: 'runner/fix-the-parser-s1', envKey: 'default1' },
+    });
+    expect(sessions.get('s-1')!.metadata!.runnerSync).toEqual({ branch: 'runner/fix-the-parser-s1', baseSha: head });
+    expect(execution?.cwd).toBe('/workspaces/s-1');
+    // Up to 30 minutes waiting for a prebuild, then up to 30 for a cold create.
+    expect(ensure[2]).toEqual({ timeoutMs: 65 * 60_000 });
+
+    execution!.spawnClaudeCodeProcess({
+      command: '/local/claude', args: ['--output-format', 'stream-json'], cwd: project,
+      env: { CLAUDE_CODE_ENTRYPOINT: 'cli', ANTHROPIC_API_KEY: 'local-key', HOME: '/home/me' },
+      signal: new AbortController().signal,
+    } as any);
+    const spawn = client.opsOf('claude')[0].options;
+    expect(spawn).toMatchObject({ runnerId: 'runner-1', sessionId: 's-1', cwd: '/workspaces/s-1', args: ['--output-format', 'stream-json'] });
+    // Only allowlisted SDK variables travel, plus the token and the repo's commit identity (a runner clone has none).
+    expect(spawn.env).toEqual({
+      CLAUDE_CODE_ENTRYPOINT: 'cli',
+      CLAUDE_CODE_OAUTH_TOKEN: 'oauth-secret',
+      GIT_AUTHOR_NAME: 'Test', GIT_COMMITTER_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    });
+  });
+
+  it('fails the turn instead of waiting forever when the control server does not answer', async () => {
+    addSession('s-1');
+    client.connect.mockImplementation(() => new Promise(() => {}));
+    (service as any).deps.connectTimeoutMs = 30;
+    await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/Cannot reach the control server/);
+  });
+
+  it('sends nothing when the mirror already has the base', async () => {
+    addSession('s-1');
+    client.mirror.add(git(project, 'rev-parse', 'HEAD'));
+    await service.resolve(ctx('s-1'));
+    expect(client.opsOf('git.push')).toHaveLength(0);
+  });
+
+  it('keeps a recorded base instead of the current HEAD (a child starts from its parent commit)', async () => {
+    const first = git(project, 'rev-parse', 'HEAD~1');
+    addSession('s-1', { runner: { runnerId: 'runner-1' }, runnerSync: { baseSha: first } });
+    await service.resolve(ctx('s-1'));
+    const ensure = client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')!;
+    expect(ensure[1].repo.baseSha).toBe(first);
+    expect(git(project, 'rev-parse', 'refs/nimbalyst/bases/s-1')).toBe(first);
+  });
+
+  it('restores the stored conversation before the CLI starts when the runner rebuilt the session', async () => {
+    addSession('s-1');
+    const stored = await kits.receive('s-1', PassThrough.from([Buffer.from('saved-kit')]) as any);
+    stored.commit();
+    client.rebuilt = true;
+
+    const execution = await service.resolve(ctx('s-1', true));
+
+    expect(execution).not.toBeNull();
+    expect(client.imported.map(String)).toEqual(['saved-kit']);
+    expect(client.opsOf('claude')).toHaveLength(0);
+  });
+
+  it('fails the turn when a rebuilt session must resume but no conversation copy exists', async () => {
+    addSession('s-1');
+    client.rebuilt = true;
+    await expect(service.resolve(ctx('s-1', true))).rejects.toThrow(/no copy of its conversation/);
+  });
+});
+
+describe('RunnerService turn end', () => {
+  it('stores the kit, fetches the branch and checkpoint, confirms kitSeq 1, and the next turn waits for it', async () => {
+    addSession('s-1');
+    const base = git(project, 'rev-parse', 'HEAD');
+    const runnerExport = makeRunnerExport('s-1', 'runner/fix-the-parser-s1', base);
+    client.exportBundle = runnerExport.bundle;
+    client.kitBytes = Buffer.from('kit-after-turn-1');
+
+    const execution = await service.resolve(ctx('s-1'));
+    execution!.onTurnEnd!();
+    const next = service.resolve(ctx('s-1', true));
+    await service.whenSynced('s-1');
+    await next;
+
+    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-after-turn-1');
+    expect(git(project, 'rev-parse', 'refs/heads/runner/fix-the-parser-s1')).toBe(runnerExport.branchSha);
+    expect(git(project, 'rev-parse', 'refs/nimbalyst/checkpoints/s-1')).toBe(runnerExport.checkpointSha);
+    expect(client.opsOf('git.export')[0].options.opArgs).toEqual({ repoId: expect.any(String), since: [base] });
+    const confirms = client.controlRpc.mock.calls.filter(([m]) => m === 'session.kitConfirmed');
+    expect(confirms).toEqual([['session.kitConfirmed', { sessionId: 's-1', kitSeq: 1, checkpointSha: runnerExport.checkpointSha }]]);
+    expect(sessions.get('s-1')!.metadata!.runnerSync).toMatchObject({
+      kitSeq: 1, branchSha: runnerExport.branchSha, checkpointSha: runnerExport.checkpointSha, uncommitted: false,
+    });
+    // The second turn's ensure came after the sync and carries the checkpoint it fetched.
+    const order = client.controlRpc.mock.calls.map(([m]) => m);
+    expect(order.lastIndexOf('session.ensure')).toBeGreaterThan(order.indexOf('session.kitConfirmed'));
+    const ensures = client.controlRpc.mock.calls.filter(([m]) => m === 'session.ensure');
+    expect(ensures[1][1].repo.checkpointSha).toBe(runnerExport.checkpointSha);
+    // The agent did not touch the dev container: nothing to prebuild.
+    expect(client.timeline).not.toContain('env.observe');
+  });
+
+  it('observes the new environment, after sending the branch to the mirror, when the agent changed the dev container', async () => {
+    addSession('s-1');
+    const base = git(project, 'rev-parse', 'HEAD');
+    const runnerExport = makeRunnerExport('s-1', 'runner/fix-the-parser-s1', base, false, true);
+    client.exportBundle = runnerExport.bundle;
+    client.mirror.add(base);
+
+    const execution = await service.resolve(ctx('s-1'));
+    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo.envKey).toBe('default1');
+    execution!.onTurnEnd!();
+    await service.whenSynced('s-1');
+
+    const tree = git(project, 'rev-parse', `${runnerExport.branchSha}:.devcontainer`);
+    const observes = client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p);
+    expect(observes).toEqual([{ runnerId: 'runner-1', repoId: expect.any(String), envKey: `dc1:${tree}`, commit: runnerExport.branchSha }]);
+    // The mirror must hold the commit before the control server builds from it.
+    expect(client.timeline.lastIndexOf('git.push')).toBeGreaterThan(client.timeline.indexOf('session.kitConfirmed'));
+    expect(client.timeline.lastIndexOf('git.push')).toBeLessThan(client.timeline.indexOf('env.observe'));
+    expect(bundleHeads(client.pushed[client.pushed.length - 1])).toContain(`${runnerExport.branchSha} refs/heads/runner/fix-the-parser-s1`);
+
+    // The same environment on the next turn is not observed again.
+    const next = await service.resolve(ctx('s-1', true));
+    next!.onTurnEnd!();
+    await service.whenSynced('s-1');
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe')).toHaveLength(1);
+  });
+
+  it('still stores and confirms the kit when the session branch is checked out locally, fetching the checkpoint alone', async () => {
+    addSession('s-1');
+    const base = git(project, 'rev-parse', 'HEAD');
+    const runnerExport = makeRunnerExport('s-1', 'runner/fix-the-parser-s1', base);
+    client.exportBundle = runnerExport.bundle;
+    git(project, 'checkout', '-q', '-b', 'runner/fix-the-parser-s1');
+
+    const execution = await service.resolve(ctx('s-1'));
+    execution!.onTurnEnd!();
+    await service.whenSynced('s-1');
+
+    expect(git(project, 'rev-parse', 'refs/heads/runner/fix-the-parser-s1')).toBe(base);
+    expect(git(project, 'rev-parse', 'refs/nimbalyst/checkpoints/s-1')).toBe(runnerExport.checkpointSha);
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.kitConfirmed').map(([, p]) => p))
+      .toEqual([{ sessionId: 's-1', kitSeq: 1, checkpointSha: runnerExport.checkpointSha }]);
+    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-v1');
+    // A child takes branchSha as its base, so it must never name a commit this desktop did not fetch.
+    expect((sessions.get('s-1')!.metadata as any).runnerSync.branchSha).toBeUndefined();
+  });
+
+  it('re-runs an op once when its channel is lost, but not after a clean failing exit', async () => {
+    addSession('s-1');
+    client.interruptOnce.set('kit.export', 'output_gap');
+    client.kitBytes = Buffer.from('kit-second-try');
+
+    const execution = await service.resolve(ctx('s-1'));
+    execution!.onTurnEnd!();
+    await service.whenSynced('s-1');
+
+    expect(client.opsOf('kit.export')).toHaveLength(2);
+    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-second-try');
+    expect(client.controlRpc.mock.calls.some(([m]) => m === 'session.kitConfirmed')).toBe(true);
+
+    client.failOps.add('kit.export');
+    const next = await service.resolve(ctx('s-1', true));
+    next!.onTurnEnd!();
+    await service.whenSynced('s-1');
+    expect(client.opsOf('kit.export')).toHaveLength(3);
+  });
+
+  it('confirms the checkpoint it already holds when the runner has nothing new to export', async () => {
+    const base = git(project, 'rev-parse', 'HEAD');
+    addSession('s-1', {
+      runner: { runnerId: 'runner-1' },
+      runnerSync: { branch: 'runner/x-s1', baseSha: base, kitSeq: 4, checkpointSha: base },
+    });
+    client.exportBundle = Buffer.alloc(0);
+
+    const execution = await service.resolve(ctx('s-1', true));
+    execution!.onTurnEnd!();
+    await service.whenSynced('s-1');
+
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.kitConfirmed').map(([, p]) => p))
+      .toEqual([{ sessionId: 's-1', kitSeq: 5, checkpointSha: base }]);
+  });
+
+  it('still confirms the kit, without a checkpoint, when nothing is new and no checkpoint is held yet', async () => {
+    addSession('s-1');
+    client.exportBundle = Buffer.alloc(0);
+    client.kitBytes = Buffer.from('kit-no-change');
+
+    const execution = await service.resolve(ctx('s-1'));
+    execution!.onTurnEnd!();
+    await service.whenSynced('s-1');
+
+    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-no-change');
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.kitConfirmed').map(([, p]) => p))
+      .toEqual([{ sessionId: 's-1', kitSeq: 1 }]);
+    // The session branch is visible from the first turn, at its base until the agent commits.
+    expect(git(project, 'rev-parse', 'refs/heads/runner/fix-the-parser-s1')).toBe(git(project, 'rev-parse', 'HEAD'));
+  });
+
+  it('records uncommitted runner work when the checkpoint differs from the branch head', async () => {
+    addSession('s-1');
+    const base = git(project, 'rev-parse', 'HEAD');
+    client.exportBundle = makeRunnerExport('s-1', 'runner/fix-the-parser-s1', base, true).bundle;
+
+    const execution = await service.resolve(ctx('s-1'));
+    execution!.onTurnEnd!();
+    await service.whenSynced('s-1');
+
+    expect((sessions.get('s-1')!.metadata as any).runnerSync.uncommitted).toBe(true);
+  });
+
+  it('confirms nothing and keeps the previous kit when the git export fails', async () => {
+    addSession('s-1');
+    const previous = await kits.receive('s-1', PassThrough.from([Buffer.from('kit-v0')]) as any);
+    previous.commit();
+    client.failOps.add('git.export');
+
+    const execution = await service.resolve(ctx('s-1'));
+    execution!.onTurnEnd!();
+    await service.whenSynced('s-1');
+
+    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-v0');
+    expect(client.controlRpc.mock.calls.some(([m]) => m === 'session.kitConfirmed')).toBe(false);
+    expect((sessions.get('s-1')!.metadata!.runnerSync as any).kitSeq).toBeUndefined();
+  });
+});
+
+describe('RunnerGit', () => {
+  it('picks the same repo id for a repo with several roots, and reports an empty bundle instead of throwing', async () => {
+    const rg = new RunnerGit();
+    git(project, 'checkout', '-q', '--orphan', 'other');
+    fs.writeFileSync(path.join(project, 'c.txt'), 'other root\n');
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'other root');
+    git(project, 'checkout', '-q', 'main');
+    git(project, 'merge', '-q', '--allow-unrelated-histories', '-m', 'join', 'other');
+    const roots = git(project, 'rev-list', '--max-parents=0', 'HEAD').split(/\s+/).sort();
+    expect(roots).toHaveLength(2);
+    expect(await rg.repoId(project)).toBe(roots[0]);
+
+    const head = git(project, 'rev-parse', 'HEAD');
+    git(project, 'update-ref', 'refs/nimbalyst/bases/x', head);
+    expect(await rg.createBundle(project, path.join(root, 'empty.bundle'), ['refs/nimbalyst/bases/x'], [head])).toBe(false);
+  });
+
+  it('keys the environment by the .devcontainer folder, else .devcontainer.json, else the default image', async () => {
+    const rg = new RunnerGit();
+    const plain = git(project, 'rev-parse', 'HEAD');
+
+    fs.writeFileSync(path.join(project, '.devcontainer.json'), '{"image":"node:24"}\n');
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'json config');
+    const withJson = git(project, 'rev-parse', 'HEAD');
+
+    fs.mkdirSync(path.join(project, '.devcontainer'));
+    fs.writeFileSync(path.join(project, '.devcontainer', 'devcontainer.json'), '{"image":"node:22"}\n');
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'folder config');
+    const withFolder = git(project, 'rev-parse', 'HEAD');
+
+    expect(await rg.envKey(project, plain)).toBe('default1');
+    expect(await rg.envKey(project, withJson)).toBe(`dcj1:${git(project, 'rev-parse', `${withJson}:.devcontainer.json`)}`);
+    expect(await rg.envKey(project, withFolder)).toBe(`dc1:${git(project, 'rev-parse', `${withFolder}:.devcontainer`)}`);
+    // Paths are from the repository root, whatever folder of it the project is.
+    fs.mkdirSync(path.join(project, 'sub'));
+    expect(await rg.envKey(path.join(project, 'sub'), withFolder)).toBe(await rg.envKey(project, withFolder));
+  });
+});
+
+describe('RunnerService prebuilt environments', () => {
+  it('sends HEAD to the mirror, then observes its environment, once per pick window', async () => {
+    const head = git(project, 'rev-parse', 'HEAD');
+    const rootCommit = git(project, 'rev-list', '--max-parents=0', 'HEAD');
+
+    const result = await service.prepareEnvironment(project, 'runner-1');
+
+    expect(result).toEqual({ status: 'observed', envKey: 'default1', base: { baseId: 'b-000000000001', state: 'building' } });
+    expect(client.opsOf('git.push')).toHaveLength(1);
+    expect(client.opsOf('git.push')[0].options).toMatchObject({ runnerId: 'runner-1', sessionId: 'prepare-runner-1', opArgs: { repoId: rootCommit } });
+    expect(bundleHeads(client.pushed[0])).toContain(`${head} refs/nimbalyst/prepare/runner-1`);
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p))
+      .toEqual([{ runnerId: 'runner-1', repoId: rootCommit, envKey: 'default1', commit: head }]);
+    expect(client.timeline.indexOf('git.push')).toBeLessThan(client.timeline.indexOf('env.observe'));
+
+    // Picking it again right away (or twice at once) observes nothing new.
+    const [again, concurrent] = await Promise.all([
+      service.prepareEnvironment(project, 'runner-1'),
+      service.prepareEnvironment(project, 'runner-1'),
+    ]);
+    expect(again).toEqual({ status: 'recent', envKey: 'default1' });
+    expect(concurrent).toEqual({ status: 'recent', envKey: 'default1' });
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe')).toHaveLength(1);
+
+    // Another runner, or the same one later, is observed.
+    await service.prepareEnvironment(project, 'runner-2');
+    clock += 6 * 60_000;
+    client.mirror.add(head);
+    await service.prepareEnvironment(project, 'runner-1');
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p.runnerId)).toEqual(['runner-1', 'runner-2', 'runner-1']);
+    // The mirror already had HEAD the last time: observed without a push.
+    expect(client.opsOf('git.push')).toHaveLength(2);
+  });
+
+  it('shares one observe between concurrent picks', async () => {
+    const results = await Promise.all([service.prepareEnvironment(project, 'runner-1'), service.prepareEnvironment(project, 'runner-1')]);
+    expect(results.map((r) => r.status)).toEqual(['observed', 'observed']);
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe')).toHaveLength(1);
+  });
+
+  it('answers a status instead of throwing for a project without git, an unset control server, or a failing runner', async () => {
+    const plain = path.join(root, 'plain');
+    fs.mkdirSync(plain);
+    expect((await service.prepareEnvironment(plain, 'runner-1')).status).toBe('not-git');
+    expect(client.connect).not.toHaveBeenCalled();
+
+    client.rpc.mockRejectedValueOnce(Object.assign(new Error('runner runner-1 is not connected'), { code: 'runner_offline' }));
+    expect(await service.prepareEnvironment(project, 'runner-1')).toEqual({ status: 'failed', error: 'runner runner-1 is not connected' });
+    // A failure is not remembered: the next pick tries again.
+    expect((await service.prepareEnvironment(project, 'runner-1')).status).toBe('observed');
+
+    settings.clientToken = null;
+    expect(await service.prepareEnvironment(project, 'runner-1')).toEqual({ status: 'not-configured' });
+  });
+
+  it('lists prebuilt environments without the deleted ones, and keeps working against a control server without them', async () => {
+    client.bases = [
+      { baseId: 'b-1', runnerId: 'runner-1', state: 'ready' },
+      { baseId: 'b-2', runnerId: 'runner-1', state: 'deleted' },
+    ];
+    expect((await service.refreshState()).bases.map((b) => b.baseId)).toEqual(['b-1']);
+
+    client.basesError = Object.assign(new Error('unknown method state.bases'), { code: 'bad_request' });
+    const older = await service.refreshState();
+    expect(older.error).toBeUndefined();
+    expect(older.bases).toEqual([]);
+  });
+});
+
+describe('RunnerService purge', () => {
+  it('purges only runner sessions, keeps failures for a retry, and clears them once the retry succeeds', async () => {
+    client.purgeError = new Error('control server unreachable');
+    await service.purgeSessions([
+      { id: 'local-1', metadata: {} },
+      { id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } },
+    ], 'archived');
+
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge').map(([, p]) => p))
+      .toEqual([{ sessionId: 's-1', reason: 'archived' }]);
+    expect(pending).toEqual([{ sessionId: 's-1', reason: 'archived' }]);
+
+    client.purgeError = null;
+    await service.retryPendingPurges();
+    expect(pending).toEqual([]);
+  });
+
+  it('purges by id, reading each session to skip local ones', async () => {
+    addSession('s-1');
+    addSession('local-1', {});
+    await service.purgeSessionIds(['s-1', 'local-1', 'missing'], 'archived');
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge').map(([, p]) => p))
+      .toEqual([{ sessionId: 's-1', reason: 'archived' }]);
+  });
+
+  it('waits for the turn-end sync before purging, so the purge is the last word', async () => {
+    addSession('s-1');
+    const execution = await service.resolve(ctx('s-1'));
+    execution!.onTurnEnd!();
+    await service.purgeSessions([{ id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } }], 'archived');
+
+    const order = client.controlRpc.mock.calls.map(([m]) => m);
+    expect(order.indexOf('session.kitConfirmed')).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf('session.purge')).toBeGreaterThan(order.indexOf('session.kitConfirmed'));
+  });
+
+  it('drops a pending purge when the session is used again (unarchived and continued)', async () => {
+    addSession('s-1');
+    pending = [{ sessionId: 's-1', reason: 'archived' }, { sessionId: 's-2', reason: 'deleted' }];
+    await service.resolve(ctx('s-1'));
+    expect(pending).toEqual([{ sessionId: 's-2', reason: 'deleted' }]);
+  });
+});

@@ -15,6 +15,7 @@ import { createSuperLoopStore } from '../services/SuperLoopStore';
 import { getDatabase } from '../database/initialize';
 import { archiveProgressManager } from '../services/ArchiveProgressManager';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
+import { getRunnerService } from '../services/runner/runnerRegistration';
 import { ProviderFactory } from '@nimbalyst/runtime/ai/server';
 import { AnalyticsService } from '../services/analytics/AnalyticsService';
 import { getTerminalSessionManager } from '../services/TerminalSessionManager';
@@ -111,6 +112,9 @@ async function archiveSessionsForWorktree(
       });
     },
   });
+
+  // Free runner copies of archived runner sessions; never blocks the archive.
+  void getRunnerService().purgeSessionIds(sessionIds, 'archived');
 
   if (result.providerCleanupFailures > 0) {
     archiveLogger.warn('Some archived session providers failed to clean up', {

@@ -164,6 +164,23 @@ describe('buildSdkOptions MCP config (NIM-2372)', () => {
 
     expect(Object.keys(options.mcpServers!)).toEqual(['nimbalyst']);
   });
+
+  it('gives a runner CLI the host-mapped servers, or none without a mapping', async () => {
+    const deps = makeDeps({
+      getMcpServersSnapshot: async () => ({ nimbalyst: { type: 'sse', url: 'http://127.0.0.1:1/mcp' } }),
+      hasEnterpriseMcpLockdown: () => false,
+    } as any);
+    const runner = { cwd: '/workspaces/s1', spawnClaudeCodeProcess: (() => null) as any, describe: 'runner r1' };
+
+    const mapped = await buildSdkOptions(deps, makeParams({
+      sessionId: 's1',
+      runnerExecution: { ...runner, mcpServers: (servers) => ({ proxied: Object.keys(servers) }) },
+    }));
+    expect(mapped.options.mcpServers).toEqual({ proxied: ['nimbalyst'] });
+
+    const unmapped = await buildSdkOptions(deps, makeParams({ sessionId: 's1', runnerExecution: runner }));
+    expect(unmapped.options.mcpServers).toEqual({});
+  });
 });
 
 describe('buildSdkOptions Claude in Chrome', () => {

@@ -38,6 +38,8 @@ import { childReportingMetadata, resolveChildReporting, type ChildReporting } fr
 import { startExtensionSessionService } from './extensionSessions/extensionSessionsService';
 import { broadcastSessionCreated } from './session/broadcastSessionCreated';
 import { extractMessageText, extractUserPrompts } from './metaAgentMessageText';
+import { RUNNER_METADATA_KEY, RUNNER_PROVIDER, RUNNER_SYNC_METADATA_KEY, readRunnerIdFromMetadata, readRunnerSyncState } from './runner/runnerMetadata';
+import { readHeadSha } from './runner/runnerGit';
 import type { NotificationOptions, NotificationResult } from './NotificationService';
 import type { MobilePushResult } from '@nimbalyst/runtime/sync/types';
 import { composeNotificationTitle } from '../../shared/notificationTitle';
@@ -95,6 +97,35 @@ interface CreateChildSessionArgs {
   effortLevel?: string;
   /** none (default) | final | messages; see childReporting.ts. */
   reporting?: string;
+  /** Runner id, or 'local'. Omitted: inherit the caller's runner (see resolveChildRunnerId). */
+  runner?: string;
+}
+
+/**
+ * The runner a child session runs on. An explicit runner id wins; 'local'
+ * forces a local child; omitted, a child of a runner session inherits its
+ * runner and a child of a local session is local.
+ */
+export function resolveChildRunnerId(requested: string | undefined | null, callerMetadata: unknown): string | undefined {
+  const explicit = typeof requested === 'string' ? requested.trim() : '';
+  if (explicit === 'local') return undefined;
+  if (explicit) return explicit;
+  return readRunnerIdFromMetadata(callerMetadata);
+}
+
+/**
+ * Whether a child would run on a runner, decided before the child exists (to
+ * skip a local worktree for it). Mirrors createChildSessionInternal: only a
+ * Claude Agent child runs on a runner; without a model it takes the caller's.
+ */
+function childRunsOnRunner(
+  requested: string | undefined,
+  parent: { metadata?: unknown; provider?: string | null },
+  model: string | undefined,
+): boolean {
+  if (!resolveChildRunnerId(requested, parent.metadata)) return false;
+  const provider = (model && ModelIdentifier.tryParse(model)?.provider) || parent.provider || RUNNER_PROVIDER;
+  return provider === RUNNER_PROVIDER;
 }
 
 /**
@@ -170,6 +201,8 @@ interface SpawnSessionArgs {
    * `model` there is no inherit-from-caller mode.
    */
   effortLevel?: string;
+  /** Runner id, or 'local'. Omitted: inherit the caller's runner. */
+  runner?: string;
 }
 
 interface NotifyUserArgs {
@@ -387,12 +420,14 @@ export class MetaAgentService {
     // canonicalized one the tool dispatcher handed us (#1551).
     const workspaceKey = resolveStoredWorkspaceId(parent.workspacePath, workspaceId);
 
-    const workstreamId = args.useWorktree ? null : parent.id;
-    const inheritedWorktreeId = args.useWorktree ? undefined : parent.worktreeId ?? undefined;
-
     // Explicit model wins; otherwise inherit caller's model (e.g. keep "opus"
     // on "opus") rather than dropping to the global default.
     const effectiveModel = args.model ?? parent.model ?? undefined;
+
+    // A runner child gets no local worktree; it stays with its parent.
+    const useWorktree = !!args.useWorktree && !childRunsOnRunner(undefined, parent, effectiveModel);
+    const workstreamId = useWorktree ? null : parent.id;
+    const inheritedWorktreeId = useWorktree ? undefined : parent.worktreeId ?? undefined;
 
     // Pass prompt only when autoSubmit is true; createChildSessionInternal
     // queues + triggers only when a prompt is supplied. For prefill mode we
@@ -403,7 +438,7 @@ export class MetaAgentService {
       title: args.title,
       provisionalTitle: true,
       prompt: args.autoSubmit ? args.prompt : undefined,
-      useWorktree: !!args.useWorktree,
+      useWorktree,
       worktreeId: inheritedWorktreeId,
       model: effectiveModel,
       effortLevel: args.effortLevel,
@@ -482,12 +517,17 @@ export class MetaAgentService {
     parentSessionId: string | null;
     /** Effort actually applied, after clamping; null when left on the app default. */
     effortLevel: string | null;
+    /** The runner the child's CLI runs on; null for a local child. */
+    runnerId: string | null;
   }> {
     if (!this.aiService) {
       throw new Error('AI service not initialized');
     }
     if (args.useWorktree && args.worktreeId) {
       throw new Error('useWorktree and worktreeId cannot be combined');
+    }
+    if (args.runner !== undefined && args.runner !== null && typeof args.runner !== 'string') {
+      throw new Error('runner must be a runner id or "local"');
     }
 
     // Validate before any side effect, so a bad effortLevel can't leave a
@@ -574,6 +614,17 @@ export class MetaAgentService {
       || (parentModel && parentModelProvider === provider ? parentModel : null)
       || ModelIdentifier.getDefaultModelId(provider);
 
+    // A runner child runs its CLI on the runner and gets no local worktree; it
+    // starts from the caller's checked-out commit. Only Claude Agent sessions
+    // run on runners: an explicit runner for another provider is refused, and an
+    // inherited one does not apply (the child is a plain local session).
+    const explicitRunner = typeof args.runner === 'string' && !!args.runner.trim() && args.runner.trim() !== 'local';
+    if (explicitRunner && provider !== RUNNER_PROVIDER) {
+      throw new Error(`runner applies only to Claude Agent (claude-code) sessions; this child would be a ${provider} session.`);
+    }
+    const childRunnerId = provider === RUNNER_PROVIDER ? resolveChildRunnerId(args.runner, callerMetadata) : undefined;
+    const useWorktree = !!args.useWorktree && !childRunnerId;
+
     const callerProvidedTitle = !!args.title?.trim() && !args.provisionalTitle;
     const title = (args.title || this.deriveTitleFromPrompt(args.prompt) || 'Meta Task').trim();
 
@@ -584,7 +635,7 @@ export class MetaAgentService {
       let worktreePath: string | null = null;
 
       const db = getDatabase();
-      if ((args.useWorktree || args.worktreeId) && !db) {
+      if ((useWorktree || args.worktreeId) && !db) {
         throw new Error('Database not initialized');
       }
       const worktreeStore = db ? createWorktreeStore(db) : null;
@@ -607,7 +658,7 @@ export class MetaAgentService {
 
         worktreeId = existingWorktree.id;
         worktreePath = existingWorktree.path;
-      } else if (args.useWorktree) {
+      } else if (useWorktree) {
         if (!worktreeStore) {
           throw new Error('Worktree store not initialized');
         }
@@ -636,9 +687,23 @@ export class MetaAgentService {
 
       // create_session shares the caller's container just like spawn_session.
       // Explicit isolation or a different worktree keeps the manager but no tree edge.
-      if (!args.useWorktree && !args.worktreeId && parentSession?.worktreeId) {
+      if (!useWorktree && !args.worktreeId && parentSession?.worktreeId) {
         worktreeId = parentSession.worktreeId;
         worktreePath = parentSession.worktreePath ?? null;
+      }
+      // A runner parent's work is on its runner branch (as last fetched); a local
+      // parent's is its HEAD (its worktree's when it has one). Uncommitted changes do not travel.
+      let childRunnerBaseSha: string | undefined;
+      const parentRunnerSync = readRunnerIdFromMetadata(callerMetadata) ? readRunnerSyncState(callerMetadata) : null;
+      if (childRunnerId && parentRunnerSync && (parentRunnerSync.branchSha || parentRunnerSync.baseSha)) {
+        childRunnerBaseSha = parentRunnerSync.branchSha ?? parentRunnerSync.baseSha;
+      } else if (childRunnerId) {
+        const baseCwd = worktreePath || parentSession?.worktreePath || workspaceKey;
+        try {
+          childRunnerBaseSha = await readHeadSha(baseCwd);
+        } catch (error) {
+          throw new Error(`A runner session needs a git repository with a commit to start from (${(error as Error)?.message ?? error}).`);
+        }
       }
       // Beside the caller = under the caller's own parent (top level for a root caller).
       const besideCallerParentId = parentSession?.parentSessionId ?? null;
@@ -675,7 +740,11 @@ export class MetaAgentService {
         ...(childToolScope ? { toolScope: childToolScope } : {}),
         ...(childEffortLevel ? { effortLevel: childEffortLevel } : {}),
         ...childReportingMetadata(args.childReporting, metaSessionId),
-        ...(args.parentSessionIdOverride === null && !args.useWorktree ? { isolated: true } : {}),
+        ...(args.parentSessionIdOverride === null && !useWorktree ? { isolated: true } : {}),
+        ...(childRunnerId ? {
+          [RUNNER_METADATA_KEY]: { runnerId: childRunnerId },
+          [RUNNER_SYNC_METADATA_KEY]: { baseSha: childRunnerBaseSha },
+        } : {}),
       };
 
       const treeParentId = await createUnderParentOrBeside(parentSessionId => AISessionsRepository.create({
@@ -730,11 +799,12 @@ export class MetaAgentService {
         model: normalizedModel,
         worktreeId,
         worktreePath,
-        worktreeMode: args.useWorktree ? 'new' : worktreeId ? 'existing' : 'none',
+        worktreeMode: useWorktree ? 'new' : worktreeId ? 'existing' : 'none',
         createdBySessionId: metaSessionId,
         queuedInitialPrompt: !!initialPrompt,
         parentSessionId: treeParentId,
         effortLevel: childEffortLevel ?? null,
+        runnerId: childRunnerId ?? null,
       };
     } finally { releaseCapacity(); }
   }
@@ -768,7 +838,17 @@ export class MetaAgentService {
       );
     }
 
-    const workstreamId = isolated || args.useWorktree ? null : parent.id;
+    // Resolve effective model: explicit `model` wins; otherwise `inheritModel`
+    // copies the caller's model so the new session keeps the same provider/model
+    // (e.g. opus stays on opus). Falling through to undefined lets
+    // createChildSessionInternal use the global default.
+    const effectiveModel =
+      args.model ?? (args.inheritModel ? parent.model ?? undefined : undefined);
+
+    // A runner child gets no local worktree: useWorktree is moot for it, and it
+    // stays in the caller's tree like any other child.
+    const useWorktree = !!args.useWorktree && !childRunsOnRunner(args.runner, parent, effectiveModel);
+    const workstreamId = isolated || useWorktree ? null : parent.id;
     const promotedParent = false;
 
     // Inherit the caller's worktree by default. spawn_session means "continue
@@ -777,22 +857,16 @@ export class MetaAgentService {
     // it makes go to the wrong tree. Skip inheritance only when the caller
     // explicitly asked for a brand-new worktree (useWorktree=true).
     const inheritedWorktreeId =
-      !args.useWorktree && parent.worktreeId ? parent.worktreeId : undefined;
-
-    // Resolve effective model: explicit `model` wins; otherwise `inheritModel`
-    // copies the caller's model so the new session keeps the same provider/model
-    // (e.g. opus stays on opus). Falling through to undefined lets
-    // createChildSessionInternal use the global default.
-    const effectiveModel =
-      args.model ?? (args.inheritModel ? parent.model ?? undefined : undefined);
+      !useWorktree && parent.worktreeId ? parent.worktreeId : undefined;
 
     const childResult = await this.createChildSessionInternal(parentSessionId, workspaceKey, {
       title: args.title,
       prompt: args.prompt,
-      useWorktree: !!args.useWorktree,
+      useWorktree,
       worktreeId: inheritedWorktreeId,
       model: effectiveModel,
       effortLevel: args.effortLevel,
+      runner: args.runner,
       parentSessionIdOverride: workstreamId,
       besideCaller: args.besideCaller === true,
       // Default is fire-and-forget: kicking off work in a fresh session is the

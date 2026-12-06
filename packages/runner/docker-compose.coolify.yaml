@@ -1,17 +1,20 @@
 # Nimbalyst runner control server for Coolify (Docker Compose build pack).
 #
 # In Coolify: new resource -> Docker Compose, this repository, base directory
-# `/packages/runner`, compose file `/deploy/coolify/docker-compose.yaml`.
+# `/packages/runner`, compose file `/docker-compose.coolify.yaml`.
+# The file sits in the base directory on purpose: Coolify resolves a build context
+# against the base directory, plain `docker compose` against this file's directory,
+# and only here do the two agree.
 # The control port is published on the Coolify host (CONTROL_HOST_PORT, default
-# 8787) for an external Caddy proxy (../caddy/Caddyfile), which terminates TLS for
+# 8787) for an external Caddy proxy (deploy/caddy/Caddyfile), which terminates TLS for
 # nimbalyst-runners.moochermedia.co. The port itself serves TLS with a self-signed
 # certificate made at each start, so the Caddy-to-container hop is encrypted too;
 # Caddy skips verifying it. Do not give the service a Coolify domain as well.
-# See README.md beside this file.
+# See deploy/coolify/README.md.
 services:
   control:
     build:
-      context: ../..
+      context: .
       dockerfile: docker/control.Dockerfile
     environment:
       # Configure by env (envConfig.ts), not by the image's default config file.

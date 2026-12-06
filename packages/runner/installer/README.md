@@ -80,7 +80,7 @@ sudo ./install-runner.sh \
 
 Runners install and update only from releases you mint on `douglasg14b/nimbalyst` and sign with your own key. Merging upstream into the fork changes nothing on a runner until you mint a release.
 
-- **A release** is made by `.github/workflows/runner-release.yml` (manual, `workflow_dispatch`). It builds `nimbalyst-runner-<version>.tar.gz` with `release/build-bundle.mjs` (the runner package with its production `node_modules`, `VERSION` and `versions.env`), writes `runner-manifest.json` (version, commit, bundle URL, sha256, size), signs the manifest with `ssh-keygen -Y sign`, checks the signature against `installer/release-signers` in the repository, and publishes the files twice: on the versioned release `runner-v<version>` and on the rolling prerelease `runner-latest`. Both are created with `--latest=false`, so they never become the repository's "latest" release. They do appear in the repository's `releases.atom` feed, which electron-updater's GitHub provider reads (see the note in `.github/workflows/publish-cli.yml`); if desktop builds update from this fork's releases, check that a `runner-v*` entry at the top of the feed does not break their update check.
+- **A release** is made by `.github/workflows/runner-release.yml` (manual, `workflow_dispatch`). It builds `nimbalyst-runner-<version>.tar.gz` with `release/build-bundle.mjs` (the runner package with its production `node_modules`, `VERSION` and `versions.env`), writes `runner-manifest.json` (version, commit, bundle URL, sha256, size), signs the manifest with `ssh-keygen -Y sign`, checks the signature against `installer/release-signers` in the repository, and publishes the files twice: on the versioned release `runner-v<version>` and on the rolling prerelease `runner-latest`. Both are created with `--latest=false`, so they never become the repository's "latest" release. They do appear in the repository's `releases.atom` feed, but fork desktop builds use the inert updater and never read this fork's releases (see `FORK.md`).
 - **Pinned versions.** `packages/runner/versions.env` pins Node (exact 24.x.y), Kata Containers and the Claude Code binary, each with its hash. Every release carries that file, and an update moves the runner to exactly those versions. Docker and the other apt packages come from the Ubuntu archive and are not pinned. The `docker:dind`, `registry:2` and `alpine:3` images are pulled by tag, not digest. To bump a pin, edit the version and run `node packages/runner/release/build-bundle.mjs --verify-pins-only`: it fails and prints the hash upstream publishes for every pin that does not match. The workflow runs the same check.
 - **The updater** (`nimbalyst-runner-update.timer`, every 15 minutes plus up to 5 minutes of random delay) fetches `runner-latest`'s manifest and signature and verifies them with the pinned key. It refuses anything unsigned or badly signed, a version that is not strictly newer than the running one, and a version it rolled back before. It downloads the bundle and checks its sha256 against the signed manifest, then unpacks it next to the running release. It applies the update only while the daemon's status file (`/run/nimbalyst-runner/status.json`) shows no running Claude or op processes and no RPC in flight. A status file older than 90 seconds, or a missing one, means the daemon is not running, so there is nothing to interrupt.
   - **Applying.** It switches `current`, runs the new release's `install-runner.sh --upgrade`, checks the daemon is still idle (if it is busy, the update stays pending and a later run restarts it), restarts the daemon, and waits up to 2 minutes for the new version to report a control server connection.
@@ -92,48 +92,7 @@ Runners install and update only from releases you mint on `douglasg14b/nimbalyst
 
 ### One-time setup
 
-1. Generate the release key on your machine, without a passphrase, because the workflow cannot enter one:
-
-   ```sh
-   ssh-keygen -t ed25519 -C runner-release -f ~/.ssh/nimbalyst-runner-release
-   ```
-
-2. Put its public half into `packages/runner/installer/release-signers`, replacing the `PLACEHOLDER-...` line. The workflow refuses to run while the placeholder is there. The file must hold exactly this one line:
-
-   ```sh
-   printf 'runner-release namespaces="nimbalyst-runner-release" %s\n' "$(cat ~/.ssh/nimbalyst-runner-release.pub)"
-   ```
-
-   Commit it and push it to the fork's `main`. The workflow must also be on `main` to be dispatchable.
-
-3. Create the `runner-release` environment: on GitHub, open the fork's Settings > Environments > New environment, name it `runner-release`, tick "Required reviewers" and add yourself. Optionally restrict "Deployment branches and tags" to `main`. Every release run then waits for your approval before it can read the key.
-
-4. Add the private key as the environment's secret:
-
-   ```sh
-   gh secret set RUNNER_SIGNING_KEY --env runner-release --repo douglasg14b/nimbalyst < ~/.ssh/nimbalyst-runner-release
-   ```
-
-   Keep the private key offline afterwards (or delete it; a new key means re-running `install.sh` on every runner, see the security model).
-
-5. Enable Actions on the fork: open its Actions tab and confirm "I understand my workflows, go ahead and enable them". Under Settings > Actions > General, any policy that allows `actions/checkout` and `actions/setup-node` works.
-
-6. Mint a release, then approve the run's deployment on its Actions page:
-
-   ```sh
-   gh workflow run runner-release.yml -f version=0.1.0 --repo douglasg14b/nimbalyst
-   ```
-
-   Later releases need a strictly higher version; the workflow refuses an existing or older one.
-
-7. Install a runner (on the runner VM, with its token in `./runner.token`):
-
-   ```sh
-   curl -fsSL https://github.com/douglasg14b/nimbalyst/releases/download/runner-latest/install.sh \
-     | sudo bash -s -- --control-url wss://nimbalyst-runners.moochermedia.co/v1/connect --token-file ./runner.token --name runner-1
-   ```
-
-   Any other `install-runner.sh` option can follow (`--store-device`, `--log-otlp-url`, ...). An existing runner from a source install moves to the release layout the same way; its configuration is kept.
+The GitHub side (default branch `fork/main`, the Actions allowlist, the `runner-release` environment, the signing key and its secret, including the Windows commands), minting a release and installing a runner are in [../SETUP.md](../SETUP.md), sections 1 to 3 and 7. An existing runner from a source install moves to the release layout by running the same install one-liner; its configuration is kept.
 
 ### Security model
 

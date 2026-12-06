@@ -12,12 +12,13 @@ name: Runner release
 # upstream into the fork never reaches runners until this workflow is run.
 #
 # Both releases are created with --latest=false (and runner-latest as a prerelease), so
-# they never take the repository's "latest" spot. They do still appear in the
-# repository's releases.atom feed; publish-cli.yml notes that electron-updater's GitHub
-# provider reads that feed's topmost entry, so check how this fork's desktop builds find
-# their updates before minting a runner release.
+# they never take the repository's "latest" spot. Fork desktop builds use the inert
+# updater (FORK.md) and never read this fork's releases.
 #
-# Manual only. Setup: packages/runner/installer/README.md, "Releases and auto-update".
+# Manual only, and the file must be on the default branch (fork/main) to be dispatchable.
+# The repository's Actions policy must allow the two actions below at their pinned SHAs;
+# when you bump either, update that allowlist in the same change.
+# Setup from scratch: packages/runner/SETUP.md, sections 1 to 3.
 on:
   workflow_dispatch:
     inputs:

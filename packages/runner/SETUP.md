@@ -85,7 +85,7 @@ To replace a token, change it on both sides: Coolify plus the runner (re-run the
 
 Full reference: [deploy/coolify/README.md](deploy/coolify/README.md).
 
-1. **Coolify resource:** Docker Compose, repository `douglasg14b/nimbalyst`, branch `fork/main`, base directory `/packages/runner`, compose file `/deploy/coolify/docker-compose.yaml`. Give the service no Coolify domain; Caddy fronts it.
+1. **Coolify resource:** Docker Compose, repository `douglasg14b/nimbalyst`, branch `fork/main`, base directory `/packages/runner`, compose file `/docker-compose.coolify.yaml`. Give the service no Coolify domain; Caddy fronts it.
 2. **Variables in Coolify:**
    - `CONTROL_CLIENT_TOKENS`: the client tokens, comma-separated.
    - `CONTROL_RUNNER_TOKENS`: `runnerId=token` pairs, comma-separated, e.g. `proxmox-1=<token>`. The runner id is what sessions and agents use to pick the runner.

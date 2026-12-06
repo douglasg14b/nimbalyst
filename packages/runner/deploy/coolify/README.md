@@ -9,7 +9,7 @@ It is served at `nimbalyst-runners.moochermedia.co` through an external Caddy pr
 1. Generate one token per desktop and one per runner, for example `openssl rand -hex 32`.
 2. In Coolify, create a Docker Compose resource from this repository:
    - Base directory: `/packages/runner`
-   - Compose file: `/deploy/coolify/docker-compose.yaml`
+   - Compose file: `/docker-compose.coolify.yaml` ([packages/runner/docker-compose.coolify.yaml](../../docker-compose.coolify.yaml); it lives in the base directory because Coolify resolves its build context against the base directory)
    - No Coolify domain: Caddy fronts it.
 3. Set the environment variables:
    - `CONTROL_CLIENT_TOKENS`: the desktop tokens, comma-separated.

@@ -501,6 +501,21 @@ describe('session.ensure with an environment (rev 4)', () => {
     expect(r.calls.at(-1)?.params).toEqual({ sessionId: 's2', setup: { repo: { repoId: REPO, baseSha: C2, branch: 'runner/s' } } });
   });
 
+  it('a waiting session whose base failed gets its own create\'s whole failure reason, never a generic base error', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([]);
+    const reason = 'session setup failed (exit 1): devcontainer up failed (exit 1): postCreateCommand from devcontainer.json failed.\n\nOutput:\n'
+      + Array.from({ length: 200 }, (_, i) => `build step ${i}`).join('\n');
+    r.replies['session.create'] = () => { throw new ControlError('internal', reason); };
+    const err = await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo }).catch((e: unknown) => e);
+    // The prebuild failed first, then the cold create of the session itself.
+    expect(r.calls.filter((c) => c.method === 'session.create').map((c) => String(c.params.sessionId).slice(0, 3))).toEqual(['pb-', 's1']);
+    expect(r.store.listBases({ runnerId: 'r1' })[0]).toMatchObject({ state: 'failed', lastError: `internal: ${reason}` });
+    expect(err).toMatchObject({ code: 'internal', message: reason });
+    expect(r.store.getSession('s1')).toMatchObject({ state: 'failed', lastError: `session.create: ${reason}` });
+  });
+
   it('gives a slim session restarting its docker disk from the ready base, without waiting when there is none', async () => {
     const r = rig();
     r.hello();

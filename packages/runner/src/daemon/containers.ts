@@ -593,9 +593,13 @@ export class ContainerManager implements SessionStore {
   private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<void> {
     const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget }));
     const r = await this.docker(['exec', rec.containerId, SETUP_COMMAND, arg], 45 * 60_000);
-    const reason = r.stderr.trim().split('\n').pop() ?? '';
-    if (r.code === 2) throw new DaemonError('bad_request', reason || 'invalid setup spec');
-    if (r.code === 3) throw new DaemonError('not_found', reason || 'the mirror lacks a commit');
+    // The script prints its whole reason as {"error"} on stdout (stderr also holds its progress
+    // lines); an older script or a crash leaves only stderr.
+    const reported = r.code === 0 ? undefined : lastJsonLine(r.stdout, 'error')?.error;
+    const reason = typeof reported === 'string' && reported ? reported : '';
+    if (r.code === 2) throw new DaemonError('bad_request', reason || r.stderr.trim().split('\n').pop() || 'invalid setup spec');
+    if (r.code === 3) throw new DaemonError('not_found', reason || r.stderr.trim().split('\n').pop() || 'the mirror lacks a commit');
+    if (r.code !== 0 && reason) throw new DaemonError('internal', `session setup failed (exit ${r.code}): ${reason}`);
     ensureOk(r, 'session setup');
     const out = lastJsonLine(r.stdout, 'devId');
     if (!out || typeof out.devId !== 'string' || !out.devId || typeof out.user !== 'string' || !out.user) {

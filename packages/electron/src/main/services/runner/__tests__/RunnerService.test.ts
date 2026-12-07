@@ -298,6 +298,19 @@ describe('RunnerService turn start', () => {
     await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/Cannot reach the control server/);
   });
 
+  it('fails the turn with the runner\'s whole setup failure, naming the runner', async () => {
+    addSession('s-1');
+    const reason = 'session setup failed (exit 1): devcontainer up failed (exit 1): postCreateCommand from devcontainer.json failed.\n\nOutput:\n'
+      + Array.from({ length: 200 }, (_, i) => `build step ${i}`).join('\n');
+    const ensure = client.controlRpc.getMockImplementation()!;
+    client.controlRpc.mockImplementation(async (method, params, options) => {
+      if (method === 'session.ensure') throw Object.assign(new Error(reason), { code: 'internal' });
+      return ensure(method, params, options);
+    });
+    await expect(service.resolve(ctx('s-1'))).rejects.toMatchObject({ code: 'internal', message: `Runner runner-1 could not start this session: ${reason}` });
+    expect(client.opsOf('claude')).toEqual([]);
+  });
+
   it('sends nothing when the mirror already has the base', async () => {
     addSession('s-1');
     client.mirror.add(git(project, 'rev-parse', 'HEAD'));

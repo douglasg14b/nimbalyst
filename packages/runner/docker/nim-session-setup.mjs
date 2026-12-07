@@ -10,8 +10,9 @@
 //      default image; either way an existing container with the id label is
 //      reused, so a base's container serves every clone of it;
 //   3. picks the dev container's non-root user and links ~/.claude.
-// The last stdout line is {"devId","user","workspaceDir"}; progress goes to
-// stderr. Exit 2: invalid spec. Exit 3: the mirror lacks a commit (git.push it).
+// The last stdout line is {"devId","user","workspaceDir"}, or {"error"} with the
+// whole reason on a failure; progress goes to stderr. Exit 2: invalid spec.
+// Exit 3: the mirror lacks a commit (git.push it).
 // Every child process gets an argv array; no user data reaches a shell string.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
@@ -75,6 +76,58 @@ export function validateSpec(raw) {
   return spec;
 }
 
+/** Set to 1 for a dev container's lifecycle commands (and, by the daemon, for the CLI's processes). */
+export const RUNNER_ENV = 'NIMBALYST_RUNNER';
+/** How much of a failed command's output its error keeps (the end, where the failure is). */
+export const FAILURE_OUTPUT_CHARS = 8000;
+
+/** The last lines of a failed command's stderr, without JavaScript stack frames (they hide the message). */
+export function errorTail(stderr, lines = 5) {
+  return stderr.trim().split('\n').filter((line) => !/^\s+at\s/.test(line)).slice(-lines).join('\n').slice(-FAILURE_OUTPUT_CHARS);
+}
+
+// eslint-disable-next-line no-control-regex
+const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
+
+/**
+ * Why `devcontainer up` failed. With `--log-format json` the CLI prints
+ * `{"outcome":"error","message","description"}` on stdout: the description names
+ * the step ("postCreateCommand from devcontainer.json failed.") and the message the
+ * command, but neither carries the command's output. That output is on stderr as
+ * JSON log records: `raw` records (a lifecycle command's or docker build's output)
+ * and `text` records at info level or above (the CLI's own errors). The rest of
+ * stderr is a JavaScript stack trace. The result is the outcome line followed by
+ * the last FAILURE_OUTPUT_CHARS of that output; without JSON records, stderr
+ * without stack frames.
+ */
+export function devcontainerFailure(stdout, stderr) {
+  let head = '';
+  for (const line of stdout.trim().split('\n').reverse()) {
+    let value;
+    try { value = JSON.parse(line); } catch { continue; }
+    if (!value || typeof value !== 'object' || value.outcome !== 'error') continue;
+    head = [value.description, value.message].filter((p) => typeof p === 'string' && p.trim()).map((p) => p.trim()).join(' ');
+    break;
+  }
+  let output = '';
+  for (const line of stderr.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    if (!rec || typeof rec.text !== 'string') continue;
+    if (rec.type === 'raw') output += rec.text;
+    else if (rec.type === 'text' && typeof rec.level === 'number' && rec.level >= 3) output += `${rec.text}\n`;
+  }
+  output = output.replace(ANSI, '').replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
+  if (output.length > FAILURE_OUTPUT_CHARS) {
+    const cut = output.slice(-FAILURE_OUTPUT_CHARS);
+    const nl = cut.indexOf('\n');
+    output = `...\n${nl >= 0 && nl < 200 ? cut.slice(nl + 1) : cut}`;
+  }
+  if (!output) output = errorTail(stderr, 10);
+  return [head, output].filter(Boolean).join('\n\nOutput:\n') || 'no output';
+}
+
 /**
  * Runs a command with an argv array. Resolves with its exit code and output;
  * throws SetupError(1) on a non-zero exit unless `allowFail`.
@@ -97,7 +150,7 @@ export function run(cmd, args, opts = {}) {
       if (timer) clearTimeout(timer);
       const result = { code: code ?? 1, stdout, stderr };
       if (result.code !== 0 && !opts.allowFail) {
-        const detail = stderr.trim().split('\n').slice(-5).join('\n');
+        const detail = errorTail(stderr, 40);
         reject(new SetupError(1, `${opts.what ?? `${cmd} ${args[0] ?? ''}`} failed (exit ${result.code}): ${detail}`));
       } else {
         resolve(result);
@@ -202,10 +255,9 @@ function devcontainerDefinition(ws) {
   return existsSync(`${ws}/.devcontainer/devcontainer.json`) || existsSync(`${ws}/.devcontainer.json`);
 }
 
-/** `devcontainer up`; with the stable id label an existing container (a base's) is started, not rebuilt. */
-async function devcontainerUp(spec) {
-  const started = Date.now();
-  const up = await run('devcontainer', [
+/** `devcontainer up`'s arguments. */
+export function devcontainerUpArgs(spec) {
+  return [
     'up',
     '--workspace-folder', spec.workspaceDir,
     '--id-label', spec.idLabel,
@@ -213,8 +265,18 @@ async function devcontainerUp(spec) {
     // No read-only option here; the binaries are root-owned 0755 and the CLI runs as a non-root user.
     ...binaryMounts(spec).flatMap(({ source, target }) => ['--mount', `type=bind,source=${source},target=${target}`]),
     '--update-remote-user-uid-default', 'never',
+    // Seen by onCreate/updateContent/postCreate/postStart commands (the CLI adds remote env to
+    // every lifecycle command), so a repo's scripts can skip host-only steps on a runner.
+    '--remote-env', `${RUNNER_ENV}=1`,
     '--log-format', 'json',
-  ], { what: 'devcontainer up', timeoutMs: 40 * 60_000 });
+  ];
+}
+
+/** `devcontainer up`; with the stable id label an existing container (a base's) is started, not rebuilt. */
+async function devcontainerUp(spec) {
+  const started = Date.now();
+  const up = await run('devcontainer', devcontainerUpArgs(spec), { what: 'devcontainer up', timeoutMs: 40 * 60_000, allowFail: true });
+  if (up.code !== 0) throw new SetupError(1, `devcontainer up failed (exit ${up.code}): ${devcontainerFailure(up.stdout, up.stderr)}`);
   let outcome = null;
   for (const line of up.stdout.trim().split('\n').reverse()) {
     try {
@@ -328,7 +390,10 @@ const invoked = (() => {
 })();
 if (invoked) {
   main().catch((err) => {
-    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`${message}\n`);
+    // The whole reason, possibly many lines, for the daemon: stderr also holds progress lines.
+    process.stdout.write(`${JSON.stringify({ error: message })}\n`);
     process.exit(err instanceof SetupError ? err.exitCode : 1);
   });
 }

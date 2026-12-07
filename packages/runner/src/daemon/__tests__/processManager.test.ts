@@ -260,7 +260,8 @@ describe('docker exec invocation', () => {
       + 'export CLAUDE_CODE_OAUTH_TOKEN="$NIMENV_CLAUDE_CODE_OAUTH_TOKEN"; unset NIMENV_CLAUDE_CODE_OAUTH_TOKEN; '
       // Runner tools go last on PATH, so a dev container's own gh wins.
       + 'export PATH="$PATH:/opt/nimbalyst/bin"; '
-      + 'export DISABLE_AUTOUPDATER=1; echo $$ > /tmp/nim-claude-p-1.pid; exec claude "$@"',
+      // The agent's processes know they run on a runner.
+      + 'export DISABLE_AUTOUPDATER=1; export NIMBALYST_RUNNER=1; echo $$ > /tmp/nim-claude-p-1.pid; exec claude "$@"',
     );
   });
 

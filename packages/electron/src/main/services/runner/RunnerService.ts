@@ -224,7 +224,10 @@ export class RunnerService {
         ...(repo.sync.checkpointSha ? { checkpointSha: repo.sync.checkpointSha } : {}),
         ...(envKey ? { envKey } : {}),
       },
-    }, { timeoutMs: ENSURE_TIMEOUT_MS });
+    }, { timeoutMs: ENSURE_TIMEOUT_MS }).catch((error: unknown) => {
+      // The whole reason (dev container setup output included) becomes the session's transcript error.
+      throw Object.assign(new Error(`Runner ${runnerId} could not start this session: ${message(error)}`), { code: (error as { code?: unknown }).code });
+    });
     if (ensured.session.fromBase) {
       this.deps.log.info(`[runner] session ${sessionId} was cloned from prebuilt environment ${ensured.session.fromBase} (${envKey}) on runner ${runnerId}`);
     }

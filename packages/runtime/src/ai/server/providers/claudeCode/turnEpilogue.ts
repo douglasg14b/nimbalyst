@@ -28,6 +28,7 @@ import {
   readLatestSdkDebugLogTail,
 } from './spawnCrashDiagnostics';
 import { classifyAbnormalChildExit } from './abnormalExit';
+import { RunnerStartError } from './runnerExecution';
 import type { TurnState } from './turnState';
 
 /** The provider members both epilogue paths use. */
@@ -175,13 +176,16 @@ export async function* handleTurnError(
   sessionId: string | undefined,
 ): AsyncGenerator<StreamChunk, TurnErrorOutcome> {
   const errorTime = Date.now() - state.startTime;
-  const isAbort = error.name === 'AbortError' || error.message?.includes('aborted');
+  // The runner could not start the session: its message may quote setup output
+  // ("aborted", "exited with code 139"), so it is neither an abort nor a CLI crash.
+  const isRunnerStart = error instanceof RunnerStartError;
+  const isAbort = !isRunnerStart && (error.name === 'AbortError' || error.message?.includes('aborted'));
 
   // #1361: a native subprocess fault reaches here as a bare
   // `exited with code <wait status>`. Classify it before anything else
   // consumes error.message, so both the transcript and the retry decision
   // work from the fault rather than the integer.
-  const abnormalExit = isAbort ? null : classifyAbnormalChildExit({
+  const abnormalExit = isAbort || isRunnerStart ? null : classifyAbnormalChildExit({
     errorMessage: error.message,
     stderrLines: state.stderrLines,
     producedOutput: state.sawAssistantOutputThisTurn || state.completeEmitted,
@@ -214,7 +218,7 @@ export async function* handleTurnError(
     // child inherits from Electron (the prime suspects -- they can't be
     // reproduced by replaying argv/env in a shell), and arm the SDK's
     // debug mode so the next attempt passes --debug-file to the CLI.
-    if (isBunRuntimeSpawnCrash(error.message, state.stderrLines)) {
+    if (!isRunnerStart && isBunRuntimeSpawnCrash(error.message, state.stderrLines)) {
       const diag = collectSpawnCrashDiagnostics(state.spawnDiagContext ?? {});
       console.error(`[CLAUDE-CODE] Native binary startup crash (Bun runtime). Spawn diagnostics: ${JSON.stringify(diag)}`);
       if (armAgentSdkDebugLogging()) {

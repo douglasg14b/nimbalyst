@@ -811,7 +811,7 @@ if (phases.includes('envflow')) {
     git(dir, 'commit', '-q', '-m', label);
     const commit = git(dir, 'rev-parse', 'HEAD');
     const repoId = git(dir, 'rev-list', '--max-parents=0', 'HEAD');
-    const envKey = devcontainer ? `dc1:${git(dir, 'rev-parse', 'HEAD:.devcontainer')}` : 'default1';
+    const envKey = devcontainer ? `dc2:${git(dir, 'rev-parse', 'HEAD:.devcontainer')}` : 'default2';
     git(dir, 'update-ref', `refs/nimbalyst/bases/${label}`, commit);
     git(dir, 'bundle', 'create', '-q', 'push.bundle', `refs/nimbalyst/bases/${label}`);
     await runOp(S, 'git.push', { repoId }, readFileSync(join(dir, 'push.bundle')));

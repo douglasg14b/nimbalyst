@@ -64,8 +64,9 @@ export interface SessionRepoSpec {
   checkpointSha?: string;
   /**
    * Rev 4: content hash of the dev-container config at baseSha, computed by the
-   * desktop (`dc1:<tree sha of .devcontainer/>`, `dcj1:<blob sha of
-   * .devcontainer.json>`, or `default1`). Keys the control server's environments.
+   * desktop (`dc2:<tree sha of .devcontainer/>`, `dcj2:<blob sha of
+   * .devcontainer.json>`, or `default2`; the digit is the runner's dev container
+   * layout, so a new layout gets new bases). Keys the control server's environments.
    */
   envKey?: string;
 }

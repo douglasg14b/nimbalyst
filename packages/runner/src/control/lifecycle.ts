@@ -102,7 +102,7 @@ export const DEFAULT_BUDGET_BYTES = 48_000_000_000;
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
-/** dc1:<tree sha>, dcj1:<blob sha>, default1; kept loose so the desktop can add schemes. */
+/** dc2:<tree sha>, dcj2:<blob sha>, default2 (earlier: ...1); kept loose so the desktop can add schemes. */
 const ENV_KEY = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 /** Ids this control server mints; only these are cleaned up when found unknown on a runner. */
 const OWN_BASE_ID = /^b-[0-9a-f]{12}$/;

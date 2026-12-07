@@ -517,6 +517,7 @@ Companion app; pairs with a desktop over encrypted sync. Voice mode is not inclu
   - Repos reach runners as git bundles through the control server, into a per-repo mirror; the runner holds no git credentials. An installer sets up an Ubuntu Server 26.04 runner with Docker, Kata, a registry mirror, and the daemon as a systemd service.
   - Runner releases are signed on GitHub (approval-gated workflow on the fork) and installed with a one-line `install.sh`; runners auto-update to newer signed releases only while idle, roll back if the new daemon does not reconnect, and log to stdout (control server as JSON lines) and optionally to an OTLP endpoint such as OpenObserve.
   - Prebuilt environments: picking a runner for a new session prebuilds the project's dev container there (also when an agent changes the dev container), so sessions start as copy-on-write clones of it in seconds; Settings > Runners lists them per runner with state, size and use, and the control server purges unused ones.
+  - GitHub access (optional): a fine-grained GitHub personal access token in Settings > Runners lets the agent in a runner session fetch, push and use the GitHub CLI (`gh`, pinned and mounted into every dev container). The workspace gets the project's GitHub `origin`; the token reaches only the session's Claude Code process environment, never a file on the runner, and sessions without it work as before.
 
 ## Terminal
 

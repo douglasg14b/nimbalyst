@@ -32,7 +32,7 @@ import type { RunnerBaseInfo, RunnerInventorySession, SessionCreateParams, Sessi
 import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
 import { DOCKER_IMG, type DiskStore, type StoreTotals } from './diskStore.ts';
 import { DaemonError } from './errors.ts';
-import { inHost, type ExecTarget } from './exec.ts';
+import { inHost, TOOLS_BIN_IN_CONTAINER, type ExecTarget } from './exec.ts';
 import { buildSessions, Mutex, parseVolumeSizes } from './inventory.ts';
 
 export const LABEL_SESSION = 'nimbalyst.session';
@@ -52,6 +52,13 @@ export const CLAUDE_IN_CONTAINER = '/usr/local/bin/claude';
 export const HOST_DISKS = '/nim/disks';
 export const HOST_CLAUDE_HOME = '/nim/claude-home';
 export const HOST_CLAUDE_BINARY = '/opt/claude/claude';
+/**
+ * The pinned GitHub CLI, mounted like the Claude binary into every dev container,
+ * at GH_IN_CONTAINER in a directory the CLI's PATH ends with (exec.ts), so it
+ * never shadows a gh the dev container image already has.
+ */
+export const HOST_GH_BINARY = '/opt/gh/gh';
+export const GH_IN_CONTAINER = `${TOOLS_BIN_IN_CONTAINER}/gh`;
 export const SETUP_COMMAND = '/usr/local/bin/nim-session-setup';
 /** Every session's workspace, so a base's dev container matches every clone of it. */
 export const WORKSPACE_DIR = '/workspaces/project';
@@ -208,6 +215,8 @@ export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: str
     claudeHomeMount: CLAUDE_HOME_MOUNT,
     cliBinary: HOST_CLAUDE_BINARY,
     cliInContainer: CLAUDE_IN_CONTAINER,
+    ghBinary: HOST_GH_BINARY,
+    ghInContainer: GH_IN_CONTAINER,
     idLabel: DEV_LABEL,
   };
 }

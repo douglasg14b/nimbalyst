@@ -55,7 +55,7 @@ import {
   runnerBranchName,
   type RunnerSyncState,
 } from './runnerMetadata';
-import { runnerRefs, type RunnerGit } from './runnerGit';
+import { runnerRefs, withGithubCredentialHelper, type RunnerGit } from './runnerGit';
 import type { KitReceipt, RunnerKitStore } from './runnerKitStore';
 import type { RunnerSettings } from './runnerSettings';
 
@@ -240,7 +240,11 @@ export class RunnerService {
     }
 
     const cwd = ensured.session.workspaceDir;
-    this.deps.log.info(`[runner] session ${sessionId} -> runner ${runnerId} cwd ${cwd}${ensured.rebuilt ? ' (rebuilt)' : ''}`);
+    const extraEnv = await this.cliEnv(repoCwd, settings.claudeToken, settings.githubToken);
+    this.deps.log.info(
+      `[runner] session ${sessionId} -> runner ${runnerId} cwd ${cwd}${ensured.rebuilt ? ' (rebuilt)' : ''}`
+      + `, GitHub origin ${extraEnv.NIM_GIT_ORIGIN ?? 'none'}, GitHub token ${settings.githubToken ? 'set' : 'not set'}`,
+    );
     this.notifyStateSoon();
 
     const spawner = createRunnerSpawner({
@@ -248,7 +252,7 @@ export class RunnerService {
       runnerId,
       sessionId,
       envAllowlist: DEFAULT_ENV_ALLOWLIST,
-      extraEnv: { ...(await this.deps.git.commitIdentityEnv(repoCwd)), CLAUDE_CODE_OAUTH_TOKEN: settings.claudeToken },
+      extraEnv,
       cwd,
       onProcess: (process) => this.watchProcess(sessionId, process),
     });
@@ -260,6 +264,23 @@ export class RunnerService {
       onQuery: (query) => { this.queries.set(sessionId, query); },
       onTurnEnd: () => this.scheduleTurnEndSync(client, runnerId, sessionId, repoCwd, repo.repoId, envKey),
     };
+  }
+
+  /**
+   * The runner CLI's environment beyond the SDK's allowlisted variables:
+   * - the user's commit identity (a clone on the runner has no git config);
+   * - NIM_GIT_ORIGIN, the https URL of the repo's GitHub origin, which the
+   *   runner adds as `origin` to a workspace that has none;
+   * - with a GitHub token: GH_TOKEN (the GitHub CLI reads it) and a git
+   *   credential helper for github.com that answers with it;
+   * - the Claude token.
+   */
+  private async cliEnv(repoCwd: string, claudeToken: string, githubToken: string | null): Promise<Record<string, string>> {
+    let env: Record<string, string> = { ...(await this.deps.git.commitIdentityEnv(repoCwd)) };
+    const origin = await this.deps.git.githubOrigin(repoCwd);
+    if (origin) env.NIM_GIT_ORIGIN = origin;
+    if (githubToken) env = { ...withGithubCredentialHelper(env), GH_TOKEN: githubToken };
+    return { ...env, CLAUDE_CODE_OAUTH_TOKEN: claudeToken };
   }
 
   /** The envKey at a commit; null (logged) when git cannot tell, so the session starts without a base. */

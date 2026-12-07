@@ -11,6 +11,9 @@
 # first use (tag nim-session-host:<hash of that directory>).
 
 ARG CLAUDE_SDK_VERSION=0.3.329
+# The GitHub CLI pin from versions.env (GH_VERSION, GH_SHA256); keep them in step.
+ARG GH_VERSION=2.106.0
+ARG GH_SHA256=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033
 
 # The glibc linux-x64 Claude Code binary. It goes into the session host image
 # and from there into the (Debian) dev containers; it never runs on this Alpine runner.
@@ -21,6 +24,18 @@ RUN npm pack "@anthropic-ai/claude-agent-sdk-linux-x64@${CLAUDE_SDK_VERSION}" \
  && tar -xzf anthropic-ai-claude-agent-sdk-linux-x64-*.tgz \
  && test -f package/claude \
  && chmod 0755 package/claude
+
+# The GitHub CLI (a static binary), verified against its pinned sha256 like the
+# installer does. It takes the same path as the Claude binary: session host image,
+# then a mount in every dev container.
+FROM alpine:3 AS gh
+ARG GH_VERSION
+ARG GH_SHA256
+WORKDIR /pack
+RUN wget -q -O gh.tar.gz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" \
+ && echo "${GH_SHA256}  gh.tar.gz" | sha256sum -c - \
+ && tar -xzf gh.tar.gz \
+ && install -m 0755 "gh_${GH_VERSION}_linux_amd64/bin/gh" /pack/gh
 
 FROM node:24-alpine AS node
 
@@ -42,6 +57,7 @@ COPY src ./src
 
 # Build context for the session host image.
 COPY --from=claude /pack/package/claude /opt/session-host/claude
+COPY --from=gh /pack/gh /opt/session-host/gh
 COPY docker/session-host.Dockerfile docker/session-host-entrypoint.sh docker/nim-session-setup.mjs /opt/session-host/
 ENV SESSION_HOST_CONTEXT=/opt/session-host
 

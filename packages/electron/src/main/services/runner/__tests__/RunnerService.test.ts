@@ -11,7 +11,7 @@ import * as path from 'path';
 import { PassThrough, Writable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunnerService, type PendingPurge, type RunnerSessionRecord } from '../RunnerService';
-import { RunnerGit } from '../runnerGit';
+import { RunnerGit, githubHttpsUrl, withGithubCredentialHelper } from '../runnerGit';
 import { RunnerKitStore } from '../runnerKitStore';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -115,7 +115,7 @@ let project: string;
 let client: FakeClient;
 let sessions: Map<string, RunnerSessionRecord>;
 let pending: PendingPurge[];
-let settings: { controlUrl: string; clientToken: string | null; claudeToken: string | null };
+let settings: { controlUrl: string; clientToken: string | null; claudeToken: string | null; githubToken: string | null };
 let service: RunnerService;
 let kits: RunnerKitStore;
 let clock: number;
@@ -127,7 +127,7 @@ beforeEach(() => {
   client = new FakeClient();
   sessions = new Map();
   pending = [];
-  settings = { controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth-secret' };
+  settings = { controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth-secret', githubToken: null };
   kits = new RunnerKitStore(() => path.join(root, 'kits'));
   clock = 1_000_000;
   service = new RunnerService({
@@ -228,7 +228,7 @@ describe('RunnerService turn start', () => {
       sessionId: 's-1',
       runnerId: 'runner-1',
       // No dev-container config at the base: the runner's default image environment.
-      repo: { repoId: rootCommit, baseSha: head, branch: 'runner/fix-the-parser-s1', envKey: 'default1' },
+      repo: { repoId: rootCommit, baseSha: head, branch: 'runner/fix-the-parser-s1', envKey: 'default2' },
     });
     expect(sessions.get('s-1')!.metadata!.runnerSync).toEqual({ branch: 'runner/fix-the-parser-s1', baseSha: head });
     expect(execution?.cwd).toBe('/workspaces/s-1');
@@ -249,6 +249,46 @@ describe('RunnerService turn start', () => {
       GIT_AUTHOR_NAME: 'Test', GIT_COMMITTER_NAME: 'Test',
       GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_EMAIL: 'test@example.invalid',
     });
+  });
+
+  it('gives the CLI the GitHub origin and, only with a GitHub token, GH_TOKEN and a credential helper that reads it', async () => {
+    const spawnEnv = async (sessionId: string) => {
+      addSession(sessionId);
+      const execution = await service.resolve(ctx(sessionId));
+      execution!.spawnClaudeCodeProcess({ command: 'claude', args: [], cwd: project, env: {}, signal: new AbortController().signal } as any);
+      return client.opsOf('claude').at(-1)!.options.env as Record<string, string>;
+    };
+    git(project, 'remote', 'add', 'origin', 'git@github.com:acme/widgets.git');
+
+    // No token: the origin travels, no credentials do.
+    let env = await spawnEnv('s-1');
+    expect(env.NIM_GIT_ORIGIN).toBe('https://github.com/acme/widgets.git');
+    expect(Object.keys(env).filter((k) => k === 'GH_TOKEN' || k.startsWith('GIT_CONFIG_'))).toEqual([]);
+
+    settings.githubToken = 'github_pat_secret';
+    env = await spawnEnv('s-2');
+    expect(env).toMatchObject({
+      NIM_GIT_ORIGIN: 'https://github.com/acme/widgets.git',
+      GH_TOKEN: 'github_pat_secret',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'credential.https://github.com.helper',
+      CLAUDE_CODE_OAUTH_TOKEN: 'oauth-secret',
+      GIT_AUTHOR_NAME: 'Test',
+    });
+    // The helper reads the token from the environment when git calls it; the value itself never holds it.
+    expect(env.GIT_CONFIG_VALUE_0).toContain('$GH_TOKEN');
+    expect(env.GIT_CONFIG_VALUE_0).not.toContain('github_pat_secret');
+
+    // A remote that is not GitHub: no origin for the runner, the token still goes to gh and git.
+    git(project, 'remote', 'set-url', 'origin', 'https://gitlab.com/acme/widgets.git');
+    env = await spawnEnv('s-3');
+    expect(env.NIM_GIT_ORIGIN).toBeUndefined();
+    expect(env.GH_TOKEN).toBe('github_pat_secret');
+
+    // The token never reaches a log line.
+    const logged = JSON.stringify([(service as any).deps.log.info.mock.calls, (service as any).deps.log.warn.mock.calls]);
+    expect(logged).not.toContain('github_pat_secret');
+    expect(logged).toContain('GitHub token set');
   });
 
   it('fails the turn instead of waiting forever when the control server does not answer', async () => {
@@ -334,13 +374,13 @@ describe('RunnerService turn end', () => {
     client.mirror.add(base);
 
     const execution = await service.resolve(ctx('s-1'));
-    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo.envKey).toBe('default1');
+    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo.envKey).toBe('default2');
     execution!.onTurnEnd!();
     await service.whenSynced('s-1');
 
     const tree = git(project, 'rev-parse', `${runnerExport.branchSha}:.devcontainer`);
     const observes = client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p);
-    expect(observes).toEqual([{ runnerId: 'runner-1', repoId: expect.any(String), envKey: `dc1:${tree}`, commit: runnerExport.branchSha }]);
+    expect(observes).toEqual([{ runnerId: 'runner-1', repoId: expect.any(String), envKey: `dc2:${tree}`, commit: runnerExport.branchSha }]);
     // The mirror must hold the commit before the control server builds from it.
     expect(client.timeline.lastIndexOf('git.push')).toBeGreaterThan(client.timeline.indexOf('session.kitConfirmed'));
     expect(client.timeline.lastIndexOf('git.push')).toBeLessThan(client.timeline.indexOf('env.observe'));
@@ -486,12 +526,69 @@ describe('RunnerGit', () => {
     git(project, 'commit', '-q', '-m', 'folder config');
     const withFolder = git(project, 'rev-parse', 'HEAD');
 
-    expect(await rg.envKey(project, plain)).toBe('default1');
-    expect(await rg.envKey(project, withJson)).toBe(`dcj1:${git(project, 'rev-parse', `${withJson}:.devcontainer.json`)}`);
-    expect(await rg.envKey(project, withFolder)).toBe(`dc1:${git(project, 'rev-parse', `${withFolder}:.devcontainer`)}`);
+    expect(await rg.envKey(project, plain)).toBe('default2');
+    expect(await rg.envKey(project, withJson)).toBe(`dcj2:${git(project, 'rev-parse', `${withJson}:.devcontainer.json`)}`);
+    expect(await rg.envKey(project, withFolder)).toBe(`dc2:${git(project, 'rev-parse', `${withFolder}:.devcontainer`)}`);
     // Paths are from the repository root, whatever folder of it the project is.
     fs.mkdirSync(path.join(project, 'sub'));
     expect(await rg.envKey(path.join(project, 'sub'), withFolder)).toBe(await rg.envKey(project, withFolder));
+  });
+
+  it('derives the https URL of a GitHub origin and nothing for other remotes or none', async () => {
+    const want = 'https://github.com/acme/widgets.git';
+    for (const url of [
+      'https://github.com/acme/widgets',
+      'https://github.com/acme/widgets.git',
+      'https://github.com/acme/widgets/',
+      'https://someone:secret@github.com/acme/widgets.git',
+      'git@github.com:acme/widgets.git',
+      'git@github.com:acme/widgets',
+      'ssh://git@github.com/acme/widgets.git',
+      'ssh://git@github.com/acme/widgets',
+      ' https://GitHub.com/acme/widgets.git\n',
+    ]) expect(githubHttpsUrl(url)).toBe(want);
+    expect(githubHttpsUrl('git@github.com:acme/my.repo.js.git')).toBe('https://github.com/acme/my.repo.js.git');
+    for (const url of [
+      'https://gitlab.com/acme/widgets.git',
+      'git@gitlab.com:acme/widgets.git',
+      'https://github.com.evil.example/acme/widgets.git',
+      'https://github.com/acme',
+      'https://github.com/acme/widgets/tree/main',
+      'http://github.com/acme/widgets.git',
+      '/srv/git/widgets.git',
+      '',
+    ]) expect(githubHttpsUrl(url)).toBeUndefined();
+
+    const rg = new RunnerGit();
+    expect(await rg.githubOrigin(project)).toBeUndefined();
+    git(project, 'remote', 'add', 'origin', 'ssh://git@github.com/acme/widgets.git');
+    expect(await rg.githubOrigin(project)).toBe(want);
+    git(project, 'remote', 'set-url', 'origin', 'https://gitlab.com/acme/widgets.git');
+    expect(await rg.githubOrigin(project)).toBeUndefined();
+  });
+
+  it('adds the credential helper after existing GIT_CONFIG_* entries, and git answers github.com with GH_TOKEN', () => {
+    expect(withGithubCredentialHelper({ GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: '1', GIT_CONFIG_KEY_1: 'c.d', GIT_CONFIG_VALUE_1: '2' }))
+      .toMatchObject({ GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_KEY_1: 'c.d', GIT_CONFIG_KEY_2: 'credential.https://github.com.helper' });
+
+    // Real git, isolated from this machine's system and global config (and any credential manager there).
+    const emptyConfig = path.join(root, 'empty.gitconfig');
+    fs.writeFileSync(emptyConfig, '');
+    const { GIT_ASKPASS: _askpass, SSH_ASKPASS: _sshAskpass, ...baseEnv } = process.env;
+    const env = {
+      ...baseEnv,
+      ...withGithubCredentialHelper({}),
+      GH_TOKEN: 'dummy-token-123',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: emptyConfig,
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    const fill = (url: string) => execFileSync('git', ['credential', 'fill'], { cwd: project, env, input: `url=${url}\n\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    const answer = fill('https://github.com/acme/widgets.git');
+    expect(answer).toContain('username=x-access-token\n');
+    expect(answer).toContain('password=dummy-token-123\n');
+    // Another host gets nothing from this helper (and with prompts off, git fails instead of asking).
+    expect(() => fill('https://gitlab.com/acme/widgets.git')).toThrow();
   });
 });
 
@@ -502,12 +599,12 @@ describe('RunnerService prebuilt environments', () => {
 
     const result = await service.prepareEnvironment(project, 'runner-1');
 
-    expect(result).toEqual({ status: 'observed', envKey: 'default1', base: { baseId: 'b-000000000001', state: 'building' } });
+    expect(result).toEqual({ status: 'observed', envKey: 'default2', base: { baseId: 'b-000000000001', state: 'building' } });
     expect(client.opsOf('git.push')).toHaveLength(1);
     expect(client.opsOf('git.push')[0].options).toMatchObject({ runnerId: 'runner-1', sessionId: 'prepare-runner-1', opArgs: { repoId: rootCommit } });
     expect(bundleHeads(client.pushed[0])).toContain(`${head} refs/nimbalyst/prepare/runner-1`);
     expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p))
-      .toEqual([{ runnerId: 'runner-1', repoId: rootCommit, envKey: 'default1', commit: head }]);
+      .toEqual([{ runnerId: 'runner-1', repoId: rootCommit, envKey: 'default2', commit: head }]);
     expect(client.timeline.indexOf('git.push')).toBeLessThan(client.timeline.indexOf('env.observe'));
 
     // Picking it again right away (or twice at once) observes nothing new.
@@ -515,8 +612,8 @@ describe('RunnerService prebuilt environments', () => {
       service.prepareEnvironment(project, 'runner-1'),
       service.prepareEnvironment(project, 'runner-1'),
     ]);
-    expect(again).toEqual({ status: 'recent', envKey: 'default1' });
-    expect(concurrent).toEqual({ status: 'recent', envKey: 'default1' });
+    expect(again).toEqual({ status: 'recent', envKey: 'default2' });
+    expect(concurrent).toEqual({ status: 'recent', envKey: 'default2' });
     expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe')).toHaveLength(1);
 
     // Another runner, or the same one later, is observed.

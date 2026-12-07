@@ -258,8 +258,32 @@ describe('docker exec invocation', () => {
     expect(script).toBe(
       'export DOCKER_HOST="$NIMENV_DOCKER_HOST"; unset NIMENV_DOCKER_HOST; '
       + 'export CLAUDE_CODE_OAUTH_TOKEN="$NIMENV_CLAUDE_CODE_OAUTH_TOKEN"; unset NIMENV_CLAUDE_CODE_OAUTH_TOKEN; '
+      // Runner tools go last on PATH, so a dev container's own gh wins.
+      + 'export PATH="$PATH:/opt/nimbalyst/bin"; '
       + 'export DISABLE_AUTOUPDATER=1; echo $$ > /tmp/nim-claude-p-1.pid; exec claude "$@"',
     );
+  });
+
+  it('adds origin from NIM_GIT_ORIGIN only when the client sent it, keeping the URL and GH_TOKEN off argv', () => {
+    const url = 'https://github.com/acme/widgets.git';
+    const { args, env } = buildDockerExec(
+      { target: TARGET, processId: 'p-2', args: [], env: { NIM_GIT_ORIGIN: url, GH_TOKEN: 'github_pat_secret' }, cwd: '/w' },
+      {},
+    );
+    const script = args[args.indexOf('-c') + 1];
+    expect(args.join(' ')).not.toContain('github_pat_secret');
+    expect(args.join(' ')).not.toContain(url);
+    expect(env.NIMENV_GH_TOKEN).toBe('github_pat_secret');
+    expect(env.NIMENV_NIM_GIT_ORIGIN).toBe(url);
+    // After the exports (so $NIM_GIT_ORIGIN is set), before the CLI starts; only when origin is missing; silent and never fatal.
+    const step = script.indexOf('git remote add origin "$NIM_GIT_ORIGIN"');
+    expect(step).toBeGreaterThan(script.indexOf('unset NIMENV_NIM_GIT_ORIGIN'));
+    expect(step).toBeLessThan(script.indexOf('exec claude'));
+    expect(script).toContain('git rev-parse --is-inside-work-tree >/dev/null 2>&1 && ! git remote get-url origin >/dev/null 2>&1; then git remote add origin "$NIM_GIT_ORIGIN" >/dev/null 2>&1 || true; fi;');
+    expect(script).toContain('export PATH="$PATH:/opt/nimbalyst/bin";');
+
+    const without = buildDockerExec({ target: TARGET, processId: 'p-3', args: [], env: { GH_TOKEN: 'x' }, cwd: '/w' }, {});
+    expect(without.args[without.args.indexOf('-c') + 1]).not.toContain('git ');
   });
 });
 

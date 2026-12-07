@@ -13,6 +13,8 @@ export interface SetupSpec {
   claudeHomeMount: string;
   cliBinary: string;
   cliInContainer: string;
+  ghBinary: string;
+  ghInContainer: string;
   retarget: boolean;
   idLabel: string;
   defaultImage: string;
@@ -20,3 +22,4 @@ export interface SetupSpec {
   repo?: { repoId: string; baseSha: string; branch: string; checkpointSha?: string };
 }
 export declare function validateSpec(raw: unknown): SetupSpec;
+export declare function binaryMounts(spec: SetupSpec): Array<{ source: string; target: string }>;

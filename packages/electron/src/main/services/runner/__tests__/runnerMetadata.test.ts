@@ -114,18 +114,49 @@ describe('RunnerSettingsStore', () => {
       controlUrl: 'ws://control:8787',
       hasClientToken: true,
       hasClaudeToken: true,
+      hasGithubToken: false,
       clientTokenSource: 'stored',
       claudeTokenSource: 'stored',
+      githubTokenSource: null,
       clientTokenFile: '',
       claudeTokenFile: '',
+      githubTokenFile: '',
     });
     expect(JSON.stringify(view)).not.toContain('secret');
-    expect(store.get()).toEqual({ controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth' });
+    expect(store.get()).toEqual({ controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth', githubToken: null });
     expect(changed).toHaveBeenCalledTimes(1);
 
     store.update({ claudeToken: '' });
     expect(store.view().hasClaudeToken).toBe(false);
     expect(store.view().hasClientToken).toBe(true);
+  });
+
+  it('keeps the optional GitHub token like the others: one source at a time, never in the view', () => {
+    const b = backend({ '/home/u/.gh-pat': 'github_pat_from_file\n' });
+    const store = new RunnerSettingsStore(b);
+    expect(store.view()).toMatchObject({ hasGithubToken: false, githubTokenSource: null, githubTokenFile: '' });
+    expect(store.get().githubToken).toBeNull();
+
+    let view = store.update({ githubToken: ' github_pat_pasted ' });
+    expect(view).toMatchObject({ hasGithubToken: true, githubTokenSource: 'stored', githubTokenFile: '' });
+    expect(JSON.stringify(view)).not.toContain('github_pat');
+    expect(b.secrets.get('runner-github-token')).toBe('github_pat_pasted');
+    expect(store.get().githubToken).toBe('github_pat_pasted');
+
+    view = store.update({ githubTokenFile: '~/.gh-pat' });
+    expect(view).toMatchObject({ hasGithubToken: true, githubTokenSource: 'file', githubTokenFile: '~/.gh-pat' });
+    expect(JSON.stringify(view)).not.toContain('github_pat');
+    expect(b.secrets.has('runner-github-token')).toBe(false);
+    expect(store.get().githubToken).toBe('github_pat_from_file');
+
+    view = store.update({ githubTokenFile: '~/gone' });
+    expect(view).toMatchObject({ hasGithubToken: false, githubTokenSource: 'file' });
+    expect(view.githubTokenFileError).toMatch(/Cannot read ~\/gone/);
+
+    view = store.update({ githubToken: null, githubTokenFile: '' });
+    expect(view).toMatchObject({ hasGithubToken: false, githubTokenSource: null });
+    // The other tokens are untouched by the GitHub token's fields.
+    expect(b.values.get('runnerClaudeTokenFile')).toBeUndefined();
   });
 
   it('rejects a URL that is not a WebSocket URL', () => {

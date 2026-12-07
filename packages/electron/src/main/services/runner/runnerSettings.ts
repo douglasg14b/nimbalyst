@@ -1,9 +1,11 @@
 /**
- * Settings > Runners: the control server URL (app settings store) and two
+ * Settings > Runners: the control server URL (app settings store) and
  * secrets kept like extension secrets (safeStorage-encrypted files under
  * `<userData>/runner-secrets/`):
  * - the client token the desktop presents to the control server;
- * - the Claude token passed to runner CLIs as CLAUDE_CODE_OAUTH_TOKEN.
+ * - the Claude token passed to runner CLIs as CLAUDE_CODE_OAUTH_TOKEN;
+ * - an optional GitHub token (a fine-grained personal access token) passed to
+ *   runner CLIs as GH_TOKEN, for git and the GitHub CLI inside the session.
  *
  * Secrets never go back to the renderer; it only learns whether each is saved.
  *
@@ -19,11 +21,15 @@ export const RUNNER_CLIENT_TOKEN_SECRET = 'runner-client-token';
 export const RUNNER_CLAUDE_TOKEN_SECRET = 'runner-claude-token';
 export const RUNNER_CLIENT_TOKEN_FILE_SETTING = 'runnerClientTokenFile';
 export const RUNNER_CLAUDE_TOKEN_FILE_SETTING = 'runnerClaudeTokenFile';
+export const RUNNER_GITHUB_TOKEN_SECRET = 'runner-github-token';
+export const RUNNER_GITHUB_TOKEN_FILE_SETTING = 'runnerGithubTokenFile';
 
 export interface RunnerSettings {
   controlUrl: string;
   clientToken: string | null;
   claudeToken: string | null;
+  /** Optional; a session without it starts the same, only without GitHub credentials. */
+  githubToken: string | null;
 }
 
 /** Where a token comes from: a file read on use, a token stored (encrypted) by the app, or nowhere. */
@@ -34,13 +40,17 @@ export interface RunnerSettingsView {
   controlUrl: string;
   hasClientToken: boolean;
   hasClaudeToken: boolean;
+  hasGithubToken: boolean;
   clientTokenSource: RunnerTokenSource;
   claudeTokenSource: RunnerTokenSource;
+  githubTokenSource: RunnerTokenSource;
   clientTokenFile: string;
   claudeTokenFile: string;
+  githubTokenFile: string;
   /** Set when a token file is configured but cannot be read or is empty. */
   clientTokenFileError?: string;
   claudeTokenFileError?: string;
+  githubTokenFileError?: string;
 }
 
 /** `null` clears a secret; `undefined` leaves it alone. An empty file path clears it. */
@@ -48,8 +58,10 @@ export interface RunnerSettingsUpdate {
   controlUrl?: string;
   clientToken?: string | null;
   claudeToken?: string | null;
+  githubToken?: string | null;
   clientTokenFile?: string;
   claudeTokenFile?: string;
+  githubTokenFile?: string;
 }
 
 export interface RunnerSettingsBackend {
@@ -96,6 +108,7 @@ export class RunnerSettingsStore {
       controlUrl: typeof url === 'string' ? url.trim() : '',
       clientToken: this.resolve(RUNNER_CLIENT_TOKEN_SECRET, RUNNER_CLIENT_TOKEN_FILE_SETTING).token,
       claudeToken: this.resolve(RUNNER_CLAUDE_TOKEN_SECRET, RUNNER_CLAUDE_TOKEN_FILE_SETTING).token,
+      githubToken: this.resolve(RUNNER_GITHUB_TOKEN_SECRET, RUNNER_GITHUB_TOKEN_FILE_SETTING).token,
     };
   }
 
@@ -103,16 +116,21 @@ export class RunnerSettingsStore {
     const url = this.backend.getSetting(RUNNER_CONTROL_URL_SETTING);
     const client = this.resolve(RUNNER_CLIENT_TOKEN_SECRET, RUNNER_CLIENT_TOKEN_FILE_SETTING);
     const claude = this.resolve(RUNNER_CLAUDE_TOKEN_SECRET, RUNNER_CLAUDE_TOKEN_FILE_SETTING);
+    const github = this.resolve(RUNNER_GITHUB_TOKEN_SECRET, RUNNER_GITHUB_TOKEN_FILE_SETTING);
     return {
       controlUrl: typeof url === 'string' ? url.trim() : '',
       hasClientToken: !!client.token,
       hasClaudeToken: !!claude.token,
+      hasGithubToken: !!github.token,
       clientTokenSource: client.source,
       claudeTokenSource: claude.source,
+      githubTokenSource: github.source,
       clientTokenFile: client.file,
       claudeTokenFile: claude.file,
+      githubTokenFile: github.file,
       ...(client.fileError && { clientTokenFileError: client.fileError }),
       ...(claude.fileError && { claudeTokenFileError: claude.fileError }),
+      ...(github.fileError && { githubTokenFileError: github.fileError }),
     };
   }
 
@@ -147,6 +165,7 @@ export class RunnerSettingsStore {
     };
     applyToken(RUNNER_CLIENT_TOKEN_SECRET, RUNNER_CLIENT_TOKEN_FILE_SETTING, update.clientToken, update.clientTokenFile);
     applyToken(RUNNER_CLAUDE_TOKEN_SECRET, RUNNER_CLAUDE_TOKEN_FILE_SETTING, update.claudeToken, update.claudeTokenFile);
+    applyToken(RUNNER_GITHUB_TOKEN_SECRET, RUNNER_GITHUB_TOKEN_FILE_SETTING, update.githubToken, update.githubTokenFile);
     for (const listener of this.listeners) listener();
     return this.view();
   }

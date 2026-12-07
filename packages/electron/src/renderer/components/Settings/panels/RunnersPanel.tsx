@@ -20,20 +20,26 @@ interface RunnerSettingsView {
   controlUrl: string;
   hasClientToken: boolean;
   hasClaudeToken: boolean;
+  hasGithubToken: boolean;
   clientTokenSource: TokenSource;
   claudeTokenSource: TokenSource;
+  githubTokenSource: TokenSource;
   clientTokenFile: string;
   claudeTokenFile: string;
+  githubTokenFile: string;
   clientTokenFileError?: string;
   claudeTokenFileError?: string;
+  githubTokenFileError?: string;
 }
 
 type RunnerSettingsUpdate = {
   controlUrl?: string;
   clientToken?: string | null;
   claudeToken?: string | null;
+  githubToken?: string | null;
   clientTokenFile?: string;
   claudeTokenFile?: string;
+  githubTokenFile?: string;
 };
 
 const sectionClass = 'runners-panel-section py-4 border-b border-[var(--nim-border)] last:border-b-0';
@@ -193,6 +199,20 @@ export function RunnersPanel() {
             onSaveToken={(claudeToken) => save({ claudeToken })}
             onClear={() => save({ claudeToken: null, claudeTokenFile: '' })}
             testId="runners-claude-token"
+          />
+          <CredentialCard
+            title="GitHub token"
+            description="Optional. A fine-grained personal access token that git and the GitHub CLI (`gh`) use inside runner sessions to fetch, push and open pull requests. See the GitHub token section of the runner setup guide (packages/runner/SETUP.md)."
+            filePlaceholder="e.g. ~/.github-runner-token"
+            source={settings?.githubTokenSource ?? null}
+            ready={settings?.hasGithubToken === true}
+            savedFile={settings?.githubTokenFile ?? ''}
+            fileError={settings?.githubTokenFileError}
+            disabled={saving}
+            onSaveFile={(githubTokenFile) => save({ githubTokenFile })}
+            onSaveToken={(githubToken) => save({ githubToken })}
+            onClear={() => save({ githubToken: null, githubTokenFile: '' })}
+            testId="runners-github-token"
           />
           {saveError && <div className="select-text text-[12px] text-[var(--nim-error)]" role="alert">{saveError}</div>}
         </div>

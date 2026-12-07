@@ -46,8 +46,47 @@ export const runnerRefs = {
   prepare: (runnerKey: string) => `refs/nimbalyst/prepare/${runnerKey}`,
 };
 
-/** envKey of a commit without a dev-container config: the runner's built-in default image. */
-export const DEFAULT_ENV_KEY = 'default1';
+/**
+ * envKey of a commit without a dev-container config: the runner's built-in default image.
+ * The digit in every envKey scheme is the runner's dev container layout: bumping it makes
+ * the control server build new bases instead of reusing ones whose dev containers lack
+ * something every container now gets. 2: the GitHub CLI mount at /opt/nimbalyst/bin/gh.
+ */
+export const DEFAULT_ENV_KEY = 'default2';
+
+/**
+ * The https URL of a GitHub remote, rebuilt from its owner and repo (so credentials
+ * embedded in the local URL never travel): `https://github.com/o/r(.git)`,
+ * `git@github.com:o/r(.git)` and `ssh://git@github.com/o/r(.git)` all give
+ * `https://github.com/o/r.git`. Anything else gives undefined.
+ */
+export function githubHttpsUrl(remoteUrl: string): string | undefined {
+  const match = /^(?:https:\/\/(?:[^@/\s]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/i
+    .exec(remoteUrl.trim());
+  if (!match || match[2] === '.' || match[2] === '..') return undefined;
+  return `https://github.com/${match[1]}/${match[2]}.git`;
+}
+
+/**
+ * Git credential helper for github.com, set through git's environment config: on `get`
+ * it answers with the GH_TOKEN of the calling process's environment, so the token itself
+ * is never written into git config or onto disk. Other actions (store, erase) do nothing.
+ * Kept as a plain string: `$1` and `$GH_TOKEN` are for the shell git runs the helper in.
+ */
+export const GITHUB_CREDENTIAL_HELPER =
+  '!f() { test "$1" = get || return 0; printf \'username=x-access-token\\n\'; printf \'password=%s\\n\' "$GH_TOKEN"; }; f';
+
+/** `env` plus one GIT_CONFIG_* entry that adds the GitHub credential helper after any entries already there. */
+export function withGithubCredentialHelper(env: Record<string, string>): Record<string, string> {
+  const existing = Number.parseInt(env.GIT_CONFIG_COUNT ?? '', 10);
+  const index = Number.isInteger(existing) && existing > 0 ? existing : 0;
+  return {
+    ...env,
+    GIT_CONFIG_COUNT: String(index + 1),
+    [`GIT_CONFIG_KEY_${index}`]: 'credential.https://github.com.helper',
+    [`GIT_CONFIG_VALUE_${index}`]: GITHUB_CREDENTIAL_HELPER,
+  };
+}
 
 /** HEAD commit of the repo at cwd (a runner child's base commit). */
 export function readHeadSha(cwd: string): Promise<string> {
@@ -73,9 +112,10 @@ export class RunnerGit {
 
   /**
    * The dev-container config at a commit, as the control server keys
-   * environments: `dc1:<tree sha of .devcontainer/>`, else
-   * `dcj1:<blob sha of .devcontainer.json>`, else `default1`. Paths are from
-   * the repository root, whatever folder of it cwd is.
+   * environments: `dc2:<tree sha of .devcontainer/>`, else
+   * `dcj2:<blob sha of .devcontainer.json>`, else `default2`. Paths are from
+   * the repository root, whatever folder of it cwd is. The digit is the dev
+   * container layout (see DEFAULT_ENV_KEY).
    */
   async envKey(cwd: string, sha: string): Promise<string> {
     const entries = (await this.git(cwd, ['ls-tree', '--full-tree', sha, '--', '.devcontainer', '.devcontainer.json']))
@@ -84,9 +124,9 @@ export class RunnerGit {
       .filter((m): m is RegExpExecArray => !!m)
       .map(([, type, object, name]) => ({ type, object, name }));
     const dir = entries.find((e) => e.name === '.devcontainer' && e.type === 'tree');
-    if (dir) return `dc1:${dir.object}`;
+    if (dir) return `dc2:${dir.object}`;
     const file = entries.find((e) => e.name === '.devcontainer.json' && e.type === 'blob');
-    if (file) return `dcj1:${file.object}`;
+    if (file) return `dcj2:${file.object}`;
     return DEFAULT_ENV_KEY;
   }
 
@@ -112,6 +152,15 @@ export class RunnerGit {
       ...(name ? { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name } : {}),
       ...(email ? { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email } : {}),
     };
+  }
+
+  /** The https URL of the repo's `origin` when it is on GitHub; undefined when it is not, or there is no origin. */
+  async githubOrigin(cwd: string): Promise<string | undefined> {
+    try {
+      return githubHttpsUrl(await this.git(cwd, ['remote', 'get-url', 'origin']));
+    } catch {
+      return undefined;
+    }
   }
 
   /** A checkpoint is HEAD on the runner plus the uncommitted files: true when it differs from its parent. */

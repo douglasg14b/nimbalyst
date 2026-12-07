@@ -52,6 +52,8 @@ export function validateSpec(raw) {
     claudeHomeMount: path('claudeHomeMount'),
     cliBinary: path('cliBinary'),
     cliInContainer: path('cliInContainer'),
+    ghBinary: path('ghBinary'),
+    ghInContainer: path('ghInContainer'),
     retarget: raw.retarget === true,
     idLabel: raw.idLabel,
     defaultImage: raw.defaultImage,
@@ -184,6 +186,18 @@ async function retargetWorkspace(spec) {
   log(`retargeted ${ws} to ${branch} at ${baseSha.slice(0, 12)}`);
 }
 
+/**
+ * The runner's binaries in the dev container, each a single file of the session
+ * host image: the Claude Code CLI and the GitHub CLI. A container keeps the
+ * mounts it was created with, so one made before a binary was added lacks it.
+ */
+export function binaryMounts(spec) {
+  return [
+    { source: spec.cliBinary, target: spec.cliInContainer },
+    { source: spec.ghBinary, target: spec.ghInContainer },
+  ];
+}
+
 function devcontainerDefinition(ws) {
   return existsSync(`${ws}/.devcontainer/devcontainer.json`) || existsSync(`${ws}/.devcontainer.json`);
 }
@@ -196,8 +210,8 @@ async function devcontainerUp(spec) {
     '--workspace-folder', spec.workspaceDir,
     '--id-label', spec.idLabel,
     '--mount', `type=bind,source=${spec.claudeHome},target=${spec.claudeHomeMount}`,
-    // No read-only option here; the binary is root-owned 0755 and the CLI runs as a non-root user.
-    '--mount', `type=bind,source=${spec.cliBinary},target=${spec.cliInContainer}`,
+    // No read-only option here; the binaries are root-owned 0755 and the CLI runs as a non-root user.
+    ...binaryMounts(spec).flatMap(({ source, target }) => ['--mount', `type=bind,source=${source},target=${target}`]),
     '--update-remote-user-uid-default', 'never',
     '--log-format', 'json',
   ], { what: 'devcontainer up', timeoutMs: 40 * 60_000 });
@@ -238,7 +252,7 @@ async function defaultContainer(spec) {
       '--label', spec.idLabel,
       '-v', `${ws}:${ws}`,
       '-v', `${spec.claudeHome}:${spec.claudeHomeMount}`,
-      '-v', `${spec.cliBinary}:${spec.cliInContainer}:ro`,
+      ...binaryMounts(spec).flatMap(({ source, target }) => ['-v', `${source}:${target}:ro`]),
       '-w', ws,
       image, 'sleep', 'infinity',
     ], { what: 'docker run (dev container)', timeoutMs: 15 * 60_000 })).stdout.trim();

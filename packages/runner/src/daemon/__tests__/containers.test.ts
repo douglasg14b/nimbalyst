@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { copyFile, mkdtemp, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { posix, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -10,13 +10,16 @@ import {
   BUILTIN_DEFAULT_IMAGE,
   ContainerManager,
   DEFAULT_DEV_DOCKERFILE,
+  GH_IN_CONTAINER,
+  HOST_GH_BINARY,
   buildSetupArg,
   sessionHostRunArgs,
   setupFromParams,
 } from '../containers.ts';
+import { TOOLS_BIN_IN_CONTAINER } from '../exec.ts';
 import { DiskStore, ext4NeedsRecovery, parseFilefragExclusive, parseLoopInodes } from '../diskStore.ts';
 import { buildSessions } from '../inventory.ts';
-import { SetupError, validateSpec } from '../../../docker/nim-session-setup.mjs';
+import { SetupError, binaryMounts, validateSpec } from '../../../docker/nim-session-setup.mjs';
 
 const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
 const fail = (stderr = 'no', code = 1): CommandResult => ({ code, stdout: '', stderr });
@@ -170,6 +173,8 @@ describe('setup spec', () => {
       claudeHomeMount: '/opt/nimbalyst/claude-home',
       cliBinary: '/opt/claude/claude',
       cliInContainer: '/usr/local/bin/claude',
+      ghBinary: '/opt/gh/gh',
+      ghInContainer: '/opt/nimbalyst/bin/gh',
     });
     expect(DEFAULT_DEV_DOCKERFILE).toMatch(/install .*\bgit\b/);
     // An operator-chosen image is used as is: nothing to build.
@@ -195,6 +200,18 @@ describe('setup spec', () => {
     expect(refused({ defaultImage: '--privileged' })).toBe(2);
     expect(refused({ workspaceDir: '/workspaces/../etc' })).toBe(2);
     expect(refused({ idLabel: '--rm' })).toBe(2);
+  });
+
+  it('mounts the Claude binary and the GitHub CLI from the session host into every dev container, gh in the dir PATH ends with', () => {
+    const spec = validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }));
+    expect(binaryMounts(spec)).toEqual([
+      { source: '/opt/claude/claude', target: '/usr/local/bin/claude' },
+      { source: '/opt/gh/gh', target: '/opt/nimbalyst/bin/gh' },
+    ]);
+    expect(GH_IN_CONTAINER).toBe(`${TOOLS_BIN_IN_CONTAINER}/gh`);
+    // The session host image carries gh where the daemon says it is.
+    const dockerfile = readFileSync(new URL('../../../docker/session-host.Dockerfile', import.meta.url), 'utf8');
+    expect(dockerfile).toContain(`COPY gh ${HOST_GH_BINARY}`);
   });
 
   it('passes a rev 3 control server\'s repo and image on as the spec and refuses a non-object setup', () => {

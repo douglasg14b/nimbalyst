@@ -32,7 +32,7 @@ const DEFAULT_BASE_URL = 'https://github.com/douglasg14b/nimbalyst/releases/down
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SIGNERS_MARKER = '__NIMBALYST_RUNNER_RELEASE_SIGNERS__';
 const SIGNER_LINE = /^runner-release\s+(namespaces="[^"]*"\s+)?(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa)\s+[A-Za-z0-9+/]+=*(\s+[^'\\]*)?$/;
-const PIN_KEYS = ['NODE_VERSION', 'NODE_SHA256', 'KATA_VERSION', 'KATA_ASSET', 'KATA_SHA256', 'CLAUDE_SDK_VERSION', 'CLAUDE_SDK_INTEGRITY'];
+const PIN_KEYS = ['NODE_VERSION', 'NODE_SHA256', 'KATA_VERSION', 'KATA_ASSET', 'KATA_SHA256', 'CLAUDE_SDK_VERSION', 'CLAUDE_SDK_INTEGRITY', 'GH_VERSION', 'GH_SHA256'];
 
 function fail(msg) {
   console.error(`build-bundle: ${msg}`);
@@ -101,8 +101,9 @@ function readPins() {
   if (!SEMVER.test(pins.NODE_VERSION) || !pins.NODE_VERSION.startsWith('24.')) fail('NODE_VERSION must be an exact 24.x.y');
   if (!SEMVER.test(pins.KATA_VERSION)) fail('KATA_VERSION must be X.Y.Z');
   if (!SEMVER.test(pins.CLAUDE_SDK_VERSION)) fail('CLAUDE_SDK_VERSION must be X.Y.Z');
+  if (!SEMVER.test(pins.GH_VERSION)) fail('GH_VERSION must be X.Y.Z');
   if (pins.KATA_ASSET !== `kata-static-${pins.KATA_VERSION}-amd64.tar.zst`) fail('KATA_ASSET must be kata-static-<KATA_VERSION>-amd64.tar.zst');
-  for (const key of ['NODE_SHA256', 'KATA_SHA256']) if (!/^[0-9a-f]{64}$/.test(pins[key])) fail(`${key} must be 64 lowercase hex characters`);
+  for (const key of ['NODE_SHA256', 'KATA_SHA256', 'GH_SHA256']) if (!/^[0-9a-f]{64}$/.test(pins[key])) fail(`${key} must be 64 lowercase hex characters`);
   if (!/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(pins.CLAUDE_SDK_INTEGRITY)) fail('CLAUDE_SDK_INTEGRITY must be an npm sha512- integrity value');
   return { text, pins };
 }
@@ -133,6 +134,18 @@ async function verifyPins(pins) {
 
   const meta = JSON.parse(await fetchText(`https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/${pins.CLAUDE_SDK_VERSION}`));
   check('CLAUDE_SDK_INTEGRITY', meta.dist?.integrity);
+
+  const ghAsset = `gh_${pins.GH_VERSION}_linux_amd64.tar.gz`;
+  const ghSums = await fetchText(`https://github.com/cli/cli/releases/download/v${pins.GH_VERSION}/gh_${pins.GH_VERSION}_checksums.txt`);
+  const ghLine = ghSums.split('\n').find(l => l.trim().endsWith(`  ${ghAsset}`));
+  if (!ghLine) problems.push(`GH_VERSION ${pins.GH_VERSION}: no ${ghAsset} in the release's checksums`);
+  else check('GH_SHA256', ghLine.trim().split(/\s+/)[0]);
+  // The local simulation's runner image carries the same pin as build args.
+  const simArgs = readFileSync(join(RUNNER_DIR, 'docker', 'runner.Dockerfile'), 'utf8');
+  for (const key of ['GH_VERSION', 'GH_SHA256']) {
+    const arg = new RegExp(`^ARG ${key}=(\\S+)$`, 'm').exec(simArgs)?.[1];
+    if (arg !== pins[key]) problems.push(`${key}: docker/runner.Dockerfile has ${arg ?? 'no default'}, versions.env has ${pins[key]}`);
+  }
 
   if (problems.length) fail(`pinned versions do not match upstream:\n  ${problems.join('\n  ')}`);
   console.log('build-bundle: pinned hashes match upstream');

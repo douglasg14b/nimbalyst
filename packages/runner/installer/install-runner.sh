@@ -10,7 +10,7 @@
 # Releases (see installer/README.md, "Releases and auto-update"): install.sh unpacks a
 # signed bundle into /opt/nimbalyst-runner/releases/<version> and runs this script from
 # there; /opt/nimbalyst-runner/current points at the version the service runs. The
-# bundle's versions.env pins Node, Kata and the Claude Code binary. `--upgrade` is the
+# bundle's versions.env pins Node, Kata, the Claude Code binary and the GitHub CLI. `--upgrade` is the
 # updater's mode: no flags needed, everything configured is kept, the store is never
 # touched, and the daemon is not restarted (the updater does that when idle).
 # A source checkout (--source DIR, or running this script from packages/runner) installs
@@ -33,6 +33,7 @@ KATA_VERSION="${KATA_VERSION:-}"
 CLAUDE_SDK_VERSION="${CLAUDE_SDK_VERSION:-}"
 NODE_VERSION=""
 KATA_ASSET="" KATA_SHA256="" NODE_SHA256="" CLAUDE_SDK_INTEGRITY=""
+GH_VERSION="" GH_SHA256=""
 NODE_MAJOR="24"
 STORE_DIR="/var/lib/nimbalyst-runner/store"
 STORE_DEVICE=""
@@ -169,7 +170,7 @@ read_pins() {
   local -A pin=()
   if [ -f "$file" ]; then
     while IFS='=' read -r key value; do
-      case "$key" in NODE_VERSION|NODE_SHA256|KATA_VERSION|KATA_ASSET|KATA_SHA256|CLAUDE_SDK_VERSION|CLAUDE_SDK_INTEGRITY) ;; *) continue ;; esac
+      case "$key" in NODE_VERSION|NODE_SHA256|KATA_VERSION|KATA_ASSET|KATA_SHA256|CLAUDE_SDK_VERSION|CLAUDE_SDK_INTEGRITY|GH_VERSION|GH_SHA256) ;; *) continue ;; esac
       [[ "$value" =~ ^[A-Za-z0-9.+/=_-]*$ ]] || die "versions.env: unexpected characters in $key"
       pin[$key]="$value"
     done < <(grep -E '^[A-Z0-9_]+=' "$file" | tr -d '\r')
@@ -182,10 +183,14 @@ read_pins() {
   if [ "$KATA_VERSION" = "${pin[KATA_VERSION]:-}" ]; then KATA_ASSET="${pin[KATA_ASSET]:-}"; KATA_SHA256="${pin[KATA_SHA256]:-}"; fi
   CLAUDE_SDK_VERSION="${CLAUDE_SDK_VERSION:-${pin[CLAUDE_SDK_VERSION]:-0.3.329}}"
   if [ "$CLAUDE_SDK_VERSION" = "${pin[CLAUDE_SDK_VERSION]:-}" ]; then CLAUDE_SDK_INTEGRITY="${pin[CLAUDE_SDK_INTEGRITY]:-}"; fi
+  GH_VERSION="${pin[GH_VERSION]:-}"
+  GH_SHA256="${pin[GH_SHA256]:-}"
   if [ -n "$NODE_VERSION" ]; then [[ "$NODE_VERSION" =~ $SEMVER_RE ]] || die "versions.env: NODE_VERSION must be X.Y.Z"; fi
   if [ -n "$KATA_VERSION" ]; then [[ "$KATA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the Kata version must be X.Y.Z"; fi
   [[ "$CLAUDE_SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the Claude Code SDK version must be X.Y.Z"
-  log "pinned: node ${NODE_VERSION:-latest $NODE_MAJOR.x}, kata ${KATA_VERSION:-latest}, claude code $CLAUDE_SDK_VERSION"
+  if [ -n "$GH_VERSION" ]; then [[ "$GH_VERSION" =~ $SEMVER_RE ]] || die "versions.env: GH_VERSION must be X.Y.Z"; fi
+  if [ -n "$GH_SHA256" ]; then [[ "$GH_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "versions.env: GH_SHA256 must be 64 lowercase hex characters"; fi
+  log "pinned: node ${NODE_VERSION:-latest $NODE_MAJOR.x}, kata ${KATA_VERSION:-latest}, claude code $CLAUDE_SDK_VERSION, gh ${GH_VERSION:-none}"
 }
 
 # ---------- preflight ----------
@@ -595,6 +600,22 @@ install_session_host() {
     mv -f "$ctx/claude.tmp" "$ctx/claude"
     echo "$CLAUDE_SDK_VERSION" > "$CONFIG_DIR/claude-version"
     rm -rf "$tmp"
+  fi
+  # The GitHub CLI, mounted into every dev container at /opt/nimbalyst/bin/gh. A static
+  # binary, so the same file serves the session host and any dev container image.
+  [ -n "$GH_VERSION" ] && [ -n "$GH_SHA256" ] || die "versions.env pins no GitHub CLI (GH_VERSION, GH_SHA256); the session host image needs it"
+  if [ ! -x "$ctx/gh" ] || [ "$(cat "$CONFIG_DIR/gh-version" 2>/dev/null)" != "$GH_VERSION" ]; then
+    log "fetching the GitHub CLI $GH_VERSION"
+    local gh_tmp gh_asset="gh_${GH_VERSION}_linux_amd64"
+    gh_tmp="$(mktemp -d)"
+    curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/${gh_asset}.tar.gz" -o "$gh_tmp/gh.tar.gz"
+    echo "$GH_SHA256  $gh_tmp/gh.tar.gz" | sha256sum -c --quiet - || die "the GitHub CLI tarball does not match the pinned GH_SHA256"
+    tar -xzf "$gh_tmp/gh.tar.gz" -C "$gh_tmp"
+    [ -f "$gh_tmp/$gh_asset/bin/gh" ] || die "the GitHub CLI tarball has no $gh_asset/bin/gh"
+    install -m 0755 "$gh_tmp/$gh_asset/bin/gh" "$ctx/gh.tmp"
+    mv -f "$ctx/gh.tmp" "$ctx/gh"
+    echo "$GH_VERSION" > "$CONFIG_DIR/gh-version"
+    rm -rf "$gh_tmp"
   fi
   docker pull -q docker:dind >/dev/null
 }

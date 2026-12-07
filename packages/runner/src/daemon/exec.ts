@@ -91,6 +91,22 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** Client variables travel through the docker CLI's own environment under this prefix. */
 const ENV_PREFIX = 'NIMENV_';
 
+/**
+ * Tools the runner mounts into every dev container (the GitHub CLI). The prelude
+ * appends this to the end of PATH, so a tool the dev container image already
+ * has always wins over the runner's copy.
+ */
+export const TOOLS_BIN_IN_CONTAINER = '/opt/nimbalyst/bin';
+
+/**
+ * With NIM_GIT_ORIGIN (the desktop's GitHub remote as an https URL): a workspace
+ * that is a git work tree without an `origin` gets it, so the agent can fetch and
+ * push. Never fails the CLI start and prints nothing; the URL comes from the
+ * environment, never from argv.
+ */
+const ORIGIN_STEP = 'if [ -n "$NIM_GIT_ORIGIN" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1 '
+  + '&& ! git remote get-url origin >/dev/null 2>&1; then git remote add origin "$NIM_GIT_ORIGIN" >/dev/null 2>&1 || true; fi; ';
+
 export function pidFilePath(processId: string): string {
   return `/tmp/nim-claude-${processId}.pid`;
 }
@@ -109,7 +125,9 @@ function assertProcessId(processId: string): void {
  * it under its real name and unsets the prefixed copy. This keeps a client
  * variable such as DOCKER_HOST or PATH from changing what either docker CLI
  * does, and the CLI sees exactly the client's names. `exec` keeps `$$` as the
- * CLI's PID inside the dev container.
+ * CLI's PID inside the dev container. Before it, the wrapper appends
+ * TOOLS_BIN_IN_CONTAINER to PATH and, when the client sent NIM_GIT_ORIGIN, runs
+ * the ORIGIN_STEP.
  */
 export function buildDockerExec(spec: ExecSpec, baseEnv: NodeJS.ProcessEnv): { args: string[]; env: NodeJS.ProcessEnv } {
   assertProcessId(spec.processId);
@@ -125,8 +143,10 @@ export function buildDockerExec(spec: ExecSpec, baseEnv: NodeJS.ProcessEnv): { a
   for (const name of names) env[ENV_PREFIX + name] = spec.env[name];
 
   const prelude = names.map(n => `export ${n}="$${ENV_PREFIX}${n}"; unset ${ENV_PREFIX}${n}; `).join('');
+  const path = `export PATH="$PATH:${TOOLS_BIN_IN_CONTAINER}"; `;
+  const origin = names.includes('NIM_GIT_ORIGIN') ? ORIGIN_STEP : '';
   // The CLI is a read-only mount the daemon owns; an update would download a full copy into the container.
-  const script = `${prelude}export DISABLE_AUTOUPDATER=1; echo $$ > ${pidFilePath(spec.processId)}; exec claude "$@"`;
+  const script = `${prelude}${path}${origin}export DISABLE_AUTOUPDATER=1; echo $$ > ${pidFilePath(spec.processId)}; exec claude "$@"`;
   const envFlags = names.flatMap(n => ['-e', ENV_PREFIX + n]);
   const args = inHost(spec.target.hostId, [
     'exec', '-i',

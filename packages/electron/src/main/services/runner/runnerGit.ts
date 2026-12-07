@@ -16,7 +16,8 @@
 
 import { execFile } from 'child_process';
 
-export type GitExec = (cwd: string, args: string[]) => Promise<string>;
+/** `timeoutMs` kills git after that long (network commands); local commands run unbounded. */
+export type GitExec = (cwd: string, args: string[], options?: { timeoutMs?: number }) => Promise<string>;
 
 /** The host sets the app's git environment (enhanced PATH, sanitized GIT_* vars); tests keep process.env. */
 let gitEnv: () => NodeJS.ProcessEnv = () => process.env;
@@ -25,13 +26,16 @@ export function setRunnerGitEnv(provider: () => NodeJS.ProcessEnv): void {
 }
 
 /** `git <args>` in cwd; rejects with git's stderr in the message. */
-export const execGit: GitExec = (cwd, args) =>
+export const execGit: GitExec = (cwd, args, options) =>
   new Promise((resolve, reject) => {
     // LC_ALL=C keeps git's messages (e.g. the empty-bundle refusal) in English.
-    const env = { ...gitEnv(), LC_ALL: 'C' };
-    execFile('git', args, { cwd, env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+    // No credential prompt can block the main process: git and Git Credential Manager fail instead.
+    const env = { ...gitEnv(), LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+    const timeoutMs = options?.timeoutMs ?? 0;
+    execFile('git', args, { cwd, env, maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: timeoutMs }, (error, stdout, stderr) => {
       if (error) {
-        const detail = (stderr || error.message || '').toString().trim();
+        const timedOut = timeoutMs > 0 && (error as { killed?: boolean }).killed;
+        const detail = timedOut ? `no answer within ${Math.round(timeoutMs / 1000)} s` : (stderr || error.message || '').toString().trim();
         reject(Object.assign(new Error(`git ${args[0]} failed: ${detail}`), { stderr: String(stderr ?? '') }));
         return;
       }
@@ -86,11 +90,6 @@ export function withGithubCredentialHelper(env: Record<string, string>): Record<
     [`GIT_CONFIG_KEY_${index}`]: 'credential.https://github.com.helper',
     [`GIT_CONFIG_VALUE_${index}`]: GITHUB_CREDENTIAL_HELPER,
   };
-}
-
-/** HEAD commit of the repo at cwd (a runner child's base commit). */
-export function readHeadSha(cwd: string): Promise<string> {
-  return new RunnerGit().headSha(cwd);
 }
 
 /** First-parent ancestors probed with `git.mirrorHas`: 0, 1, 2, 4, ... back to 1024. */

@@ -38,8 +38,17 @@ import { childReportingMetadata, resolveChildReporting, type ChildReporting } fr
 import { startExtensionSessionService } from './extensionSessions/extensionSessionsService';
 import { broadcastSessionCreated } from './session/broadcastSessionCreated';
 import { extractMessageText, extractUserPrompts } from './metaAgentMessageText';
-import { RUNNER_METADATA_KEY, RUNNER_PROVIDER, RUNNER_SYNC_METADATA_KEY, readRunnerIdFromMetadata, readRunnerSyncState } from './runner/runnerMetadata';
-import { readHeadSha } from './runner/runnerGit';
+import { RUNNER_METADATA_KEY, RUNNER_PROVIDER, RUNNER_SYNC_METADATA_KEY, readRunnerIdFromMetadata, readRunnerSyncState, runnerBranchName } from './runner/runnerMetadata';
+import {
+  describeCheckout,
+  describeRunnerParentStart,
+  requestedBranchNote,
+  resolveRequestedBranch,
+  runnerSpawnWarnings,
+  summarizeRunnerStart,
+  type RunnerChildStart,
+  type RunnerStartSummary,
+} from './runner/runnerChildStart';
 import type { NotificationOptions, NotificationResult } from './NotificationService';
 import type { MobilePushResult } from '@nimbalyst/runtime/sync/types';
 import { composeNotificationTitle } from '../../shared/notificationTitle';
@@ -99,6 +108,8 @@ interface CreateChildSessionArgs {
   reporting?: string;
   /** Runner id, or 'local'. Omitted: inherit the caller's runner (see resolveChildRunnerId). */
   runner?: string;
+  /** Runner children only: start from this branch's tip, which must be on origin (see runnerChildStart.ts). */
+  branch?: string;
 }
 
 /**
@@ -203,6 +214,8 @@ interface SpawnSessionArgs {
   effortLevel?: string;
   /** Runner id, or 'local'. Omitted: inherit the caller's runner. */
   runner?: string;
+  /** Runner children only: start from this branch's tip, which must be on origin. */
+  branch?: string;
 }
 
 interface NotifyUserArgs {
@@ -519,6 +532,8 @@ export class MetaAgentService {
     effortLevel: string | null;
     /** The runner the child's CLI runs on; null for a local child. */
     runnerId: string | null;
+    /** Where a runner child starts and what it will not see; absent for a local child. */
+    runnerStart?: RunnerStartSummary;
   }> {
     if (!this.aiService) {
       throw new Error('AI service not initialized');
@@ -529,6 +544,10 @@ export class MetaAgentService {
     if (args.runner !== undefined && args.runner !== null && typeof args.runner !== 'string') {
       throw new Error('runner must be a runner id or "local"');
     }
+    if (args.branch !== undefined && args.branch !== null && typeof args.branch !== 'string') {
+      throw new Error('branch must be a branch name');
+    }
+    const requestedBranch = args.branch?.trim() || undefined;
 
     // Validate before any side effect, so a bad effortLevel can't leave a
     // half-created worktree or session row behind.
@@ -624,6 +643,16 @@ export class MetaAgentService {
     }
     const childRunnerId = provider === RUNNER_PROVIDER ? resolveChildRunnerId(args.runner, callerMetadata) : undefined;
     const useWorktree = !!args.useWorktree && !childRunnerId;
+    if (requestedBranch && !childRunnerId) {
+      throw new Error(
+        'branch applies only to a child that runs on a runner (a Claude Agent session with a runner, given or inherited); '
+        + 'a local child works in your working directory. Pass runner, or omit branch.',
+      );
+    }
+    // Checked before anything is created: a refused branch leaves no session behind.
+    const requestedStart = requestedBranch ? await resolveRequestedBranch(workspaceKey, requestedBranch) : undefined;
+    // Runs while the child is created; bounded, and never throws.
+    const runnerWarnings = childRunnerId ? runnerSpawnWarnings(childRunnerId) : null;
 
     const callerProvidedTitle = !!args.title?.trim() && !args.provisionalTitle;
     const title = (args.title || this.deriveTitleFromPrompt(args.prompt) || 'Meta Task').trim();
@@ -691,20 +720,29 @@ export class MetaAgentService {
         worktreeId = parentSession.worktreeId;
         worktreePath = parentSession.worktreePath ?? null;
       }
-      // A runner parent's work is on its runner branch (as last fetched); a local
-      // parent's is its HEAD (its worktree's when it has one). Uncommitted changes do not travel.
-      let childRunnerBaseSha: string | undefined;
+      // A requested branch wins. Otherwise a runner parent's work is on its runner
+      // branch (as last fetched), and a local parent's is its HEAD (its Nimbalyst
+      // worktree's when it has one). Uncommitted changes do not travel.
+      let childStart: RunnerChildStart | undefined;
       const parentRunnerSync = readRunnerIdFromMetadata(callerMetadata) ? readRunnerSyncState(callerMetadata) : null;
-      if (childRunnerId && parentRunnerSync && (parentRunnerSync.branchSha || parentRunnerSync.baseSha)) {
-        childRunnerBaseSha = parentRunnerSync.branchSha ?? parentRunnerSync.baseSha;
+      if (requestedStart) {
+        childStart = requestedStart;
+      } else if (childRunnerId && parentRunnerSync && (parentRunnerSync.branchSha || parentRunnerSync.baseSha)) {
+        childStart = await describeRunnerParentStart(
+          workspaceKey,
+          (parentRunnerSync.branchSha ?? parentRunnerSync.baseSha)!,
+          parentRunnerSync.branchSha ? parentRunnerSync.branch ?? null : null,
+        );
       } else if (childRunnerId) {
         const baseCwd = worktreePath || parentSession?.worktreePath || workspaceKey;
         try {
-          childRunnerBaseSha = await readHeadSha(baseCwd);
+          childStart = await describeCheckout(baseCwd);
         } catch (error) {
           throw new Error(`A runner session needs a git repository with a commit to start from (${(error as Error)?.message ?? error}).`);
         }
       }
+      // Fixed now (not at the first turn) so the spawn result can name it.
+      const childRunnerBranch = childRunnerId ? runnerBranchName(sessionId, title) : undefined;
       // Beside the caller = under the caller's own parent (top level for a root caller).
       const besideCallerParentId = parentSession?.parentSessionId ?? null;
       const preferredParentId = args.parentSessionIdOverride === null ? null
@@ -743,7 +781,7 @@ export class MetaAgentService {
         ...(args.parentSessionIdOverride === null && !useWorktree ? { isolated: true } : {}),
         ...(childRunnerId ? {
           [RUNNER_METADATA_KEY]: { runnerId: childRunnerId },
-          [RUNNER_SYNC_METADATA_KEY]: { baseSha: childRunnerBaseSha },
+          [RUNNER_SYNC_METADATA_KEY]: { baseSha: childStart?.sha, branch: childRunnerBranch },
         } : {}),
       };
 
@@ -765,7 +803,12 @@ export class MetaAgentService {
         metadata: childMetadata,
       }), preferredParentId, besideCallerParentId);
 
-      const initialPrompt = args.prompt?.trim();
+      // A child started from a requested branch is told so, and how to push to it
+      // (after the prompt, so a prompt that is a slash command still starts with it).
+      const promptText = args.prompt?.trim();
+      const initialPrompt = promptText && childStart?.from === 'branch' && childRunnerBranch
+        ? `${promptText}\n\n${requestedBranchNote(childStart, childRunnerBranch)}`
+        : promptText;
       const shouldBypassExecution = this.shouldBypassChildAgentExecutionForTests();
 
       if (initialPrompt) {
@@ -805,6 +848,9 @@ export class MetaAgentService {
         parentSessionId: treeParentId,
         effortLevel: childEffortLevel ?? null,
         runnerId: childRunnerId ?? null,
+        ...(childRunnerId && childStart && childRunnerBranch ? {
+          runnerStart: summarizeRunnerStart(childStart, childRunnerBranch, (await runnerWarnings) ?? []),
+        } : {}),
       };
     } finally { releaseCapacity(); }
   }
@@ -867,6 +913,7 @@ export class MetaAgentService {
       model: effectiveModel,
       effortLevel: args.effortLevel,
       runner: args.runner,
+      branch: args.branch,
       parentSessionIdOverride: workstreamId,
       besideCaller: args.besideCaller === true,
       // Default is fire-and-forget: kicking off work in a fresh session is the

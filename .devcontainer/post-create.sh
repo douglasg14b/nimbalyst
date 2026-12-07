@@ -6,6 +6,17 @@ set -e
 
 echo "=== Nimbalyst Dev Container Setup ==="
 
+# Fork (runner sessions): the runner sets NIMBALYST_RUNNER=1 for lifecycle commands. There the
+# workspace is a clone inside the session's VM, not a host bind mount, and this script runs as the
+# image's non-root user (node) while the clone is still root-owned.
+if [ "${NIMBALYST_RUNNER:-}" = "1" ]; then
+  echo "Runner session: no host checkout to protect, skipping node_modules isolation."
+  if [ ! -w . ]; then
+    sudo chown -R "$(id -u):$(id -g)" .
+  fi
+else
+# End fork; the isolation block below is upstream's, unchanged.
+
 # CRITICAL: Isolate ALL node_modules from the host bind mount BEFORE pnpm install.
 # Without this, pnpm install puts linux-arm64 native binaries (esbuild, electron,
 # node-pty, etc.) directly into the macOS host's node_modules, breaking the host.
@@ -55,6 +66,7 @@ if [ "$FAILED" -gt 0 ]; then
   echo "(it passes --cap-add=SYS_ADMIN and anonymous volume mounts)."
   exit 1
 fi
+fi # Fork: end of the runner branch.
 
 # pnpm comes from corepack (version pinned by packageManager in package.json).
 # Keep its store out of the bind-mounted checkout: when the store sits on a
@@ -62,6 +74,10 @@ fi
 # on the host.
 corepack enable
 export pnpm_config_store_dir="${pnpm_config_store_dir:-/root/.local/share/pnpm/store}"
+# Fork (runner sessions): the Dockerfile's store path is under /root, which node cannot write.
+if [ "${NIMBALYST_RUNNER:-}" = "1" ]; then
+  export pnpm_config_store_dir="$HOME/.local/share/pnpm/store"
+fi
 
 # Install dependencies
 echo "Installing dependencies..."

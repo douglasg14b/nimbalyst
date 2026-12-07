@@ -49,8 +49,22 @@ export interface RunnerExecutionContext {
 export type RunnerExecutionLoader = (ctx: RunnerExecutionContext) => Promise<RunnerExecution | null>;
 
 /**
+ * The runner could not start the session (control server, dev container setup).
+ * Its message is the host's whole reason, which can include a failing setup
+ * command's output, so the turn's error handling must report it as is: never
+ * read it as a user abort or a CLI crash.
+ */
+export class RunnerStartError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'RunnerStartError';
+  }
+}
+
+/**
  * Ask the host whether this session's CLI runs on a runner. Null without a host
- * loader or a session id. Errors propagate so the turn fails visibly.
+ * loader or a session id. A host failure is rethrown as a RunnerStartError so the
+ * turn fails visibly.
  */
 export async function loadRunnerExecution(params: {
   sessionId?: string;
@@ -64,5 +78,9 @@ export async function loadRunnerExecution(params: {
   // Same condition buildSdkOptions uses to set `resume` / `forkSession`.
   const resumesConversation =
     !!sessions.getSessionId(sessionId) || !!documentContext?.branchedFromSessionId;
-  return loader({ sessionId, workspacePath, resumesConversation });
+  try {
+    return await loader({ sessionId, workspacePath, resumesConversation });
+  } catch (error) {
+    throw new RunnerStartError((error as Error)?.message ?? String(error), { cause: error });
+  }
 }

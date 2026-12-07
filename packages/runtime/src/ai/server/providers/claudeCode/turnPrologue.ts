@@ -263,6 +263,28 @@ export interface TurnQuerySetup extends BuildSdkOptionsResult {
   runnerExecution: RunnerExecution | null;
 }
 
+/** The metadata the turn's input row carries (provenance, attachments and mode for UI restoration). */
+function promptLogMetadata(
+  host: TurnQueryHost,
+  documentContext: DocumentContext | undefined,
+  attachments: any[] | undefined,
+  message: string,
+): Record<string, any> {
+  const metadataToLog: Record<string, any> = host.withPromptProvenanceMetadata(documentContext);
+  if (attachments && attachments.length > 0) {
+    metadataToLog.attachments = attachments;
+  }
+  if (documentContext?.mode) {
+    metadataToLog.mode = documentContext.mode;
+  }
+  const teammateMatch = message.match(/^\[Teammate message from "([^"]+)"\]/);
+  if (teammateMatch) {
+    metadataToLog.messageType = 'teammate_message_injected';
+    metadataToLog.teammateName = teammateMatch[1];
+  }
+  return metadataToLog;
+}
+
 /**
  * Rewrite the prompt, build the system prompt and SDK options, log the turn's
  * input, and return everything the caller needs to start `query()`.
@@ -318,12 +340,23 @@ export async function buildTurnQuery(
 
   // Inside the caller's try: a control server or runner failure fails this turn as an
   // error chunk. It never falls back to running the CLI locally.
-  const runnerExecution = await loadRunnerExecution({
-    sessionId,
-    workspacePath,
-    sessions: host.sessions,
-    documentContext,
-  });
+  let runnerExecution: RunnerExecution | null;
+  try {
+    runnerExecution = await loadRunnerExecution({
+      sessionId,
+      workspacePath,
+      sessions: host.sessions,
+      documentContext,
+    });
+  } catch (error) {
+    // The prompt is normally logged once the SDK options exist, which a failed runner
+    // start never reaches. Log it now so the session keeps what was asked above the error.
+    if (sessionId) {
+      await host.logAgentMessage(sessionId, 'claude-code', 'input', JSON.stringify({ prompt: state.message }),
+        promptLogMetadata(host, documentContext, attachments, state.message), state.hideMessages, undefined, true /* searchable */);
+    }
+    throw error;
+  }
   if (runnerExecution) host.useRunnerExecution(runnerExecution);
 
   // Build system prompt (no longer contains document context)
@@ -422,18 +455,7 @@ export async function buildTurnQuery(
 
   // Log the raw input to the SDK (include attachments and mode in metadata for UI restoration)
   if (sessionId) {
-    const metadataToLog: Record<string, any> = host.withPromptProvenanceMetadata(documentContext);
-    if (attachments && attachments.length > 0) {
-      metadataToLog.attachments = attachments;
-    }
-    if (documentContext?.mode) {
-      metadataToLog.mode = documentContext.mode;
-    }
-    const teammateMatch = state.message.match(/^\[Teammate message from "([^"]+)"\]/);
-    if (teammateMatch) {
-      metadataToLog.messageType = 'teammate_message_injected';
-      metadataToLog.teammateName = teammateMatch[1];
-    }
+    const metadataToLog = promptLogMetadata(host, documentContext, attachments, state.message);
     await host.logAgentMessage(sessionId, 'claude-code', 'input', JSON.stringify({
       prompt: state.message,
       options: {

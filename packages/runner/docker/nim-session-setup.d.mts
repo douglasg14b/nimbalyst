@@ -22,4 +22,9 @@ export interface SetupSpec {
   repo?: { repoId: string; baseSha: string; branch: string; checkpointSha?: string };
 }
 export declare function validateSpec(raw: unknown): SetupSpec;
+export declare const RUNNER_ENV: 'NIMBALYST_RUNNER';
+export declare const FAILURE_OUTPUT_CHARS: number;
+export declare function errorTail(stderr: string, lines?: number): string;
+export declare function devcontainerFailure(stdout: string, stderr: string): string;
+export declare function devcontainerUpArgs(spec: SetupSpec): string[];
 export declare function binaryMounts(spec: SetupSpec): Array<{ source: string; target: string }>;

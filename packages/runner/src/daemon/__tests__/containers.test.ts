@@ -1,7 +1,9 @@
 // @vitest-environment node
 import { copyFile, mkdtemp, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { posix, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -19,7 +21,7 @@ import {
 import { TOOLS_BIN_IN_CONTAINER } from '../exec.ts';
 import { DiskStore, ext4NeedsRecovery, parseFilefragExclusive, parseLoopInodes } from '../diskStore.ts';
 import { buildSessions } from '../inventory.ts';
-import { SetupError, binaryMounts, validateSpec } from '../../../docker/nim-session-setup.mjs';
+import { FAILURE_OUTPUT_CHARS, RUNNER_ENV, SetupError, binaryMounts, devcontainerFailure, devcontainerUpArgs, validateSpec } from '../../../docker/nim-session-setup.mjs';
 
 const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
 const fail = (stderr = 'no', code = 1): CommandResult => ({ code, stdout: '', stderr });
@@ -214,6 +216,56 @@ describe('setup spec', () => {
     expect(dockerfile).toContain(`COPY gh ${HOST_GH_BINARY}`);
   });
 
+  it('reports why devcontainer up failed: the outcome line plus the failing command\'s output, not the stack trace', () => {
+    // Shapes captured from @devcontainers/cli 0.92.0 (`up --log-format json`) with a failing postCreateCommand.
+    const stdout = '{"outcome":"error","message":"Command failed: /bin/sh -c bash .devcontainer/post-create.sh","description":"postCreateCommand from devcontainer.json failed.","containerId":"589d680105ae"}';
+    const stderr = [
+      '{"type":"text","level":3,"timestamp":1,"text":"@devcontainers/cli 0.92.0. Node.js v24.13.0."}',
+      '{"type":"start","level":2,"timestamp":2,"text":"Run in container: /bin/sh -c bash .devcontainer/post-create.sh","channel":"postCreate"}',
+      '{"type":"text","level":1,"timestamp":2,"text":"LifecycleCommandExecutionMap: {}"}',
+      '{"type":"raw","level":3,"timestamp":3,"text":"\\u001b[1mRunning the postCreateCommand from devcontainer.json...\\u001b[0m\\r\\n\\r\\n","channel":"postCreate"}',
+      '{"type":"raw","level":3,"timestamp":4,"text":"=== Nimbalyst Dev Container Setup ===\\n","channel":"postCreate"}',
+      '{"type":"raw","level":3,"timestamp":5,"text":"ERROR: 7 node_modules directories could not be isolated!\\n","channel":"postCreate"}',
+      '{"type":"text","level":3,"timestamp":6,"text":"\\u001b[1m\\u001b[31mpostCreateCommand from devcontainer.json failed with exit code 1. Skipping any further user-provided commands.\\u001b[39m\\u001b[22m\\r\\n","channel":"postCreate"}',
+      'Error: Command failed: /bin/sh -c bash .devcontainer/post-create.sh',
+      '    at async kg (/cli.js:253:4013)',
+      '    at async Cg (/cli.js:253:3217)',
+    ].join('\n');
+    expect(devcontainerFailure(stdout, stderr)).toBe([
+      'postCreateCommand from devcontainer.json failed. Command failed: /bin/sh -c bash .devcontainer/post-create.sh',
+      '',
+      'Output:',
+      '@devcontainers/cli 0.92.0. Node.js v24.13.0.',
+      'Running the postCreateCommand from devcontainer.json...',
+      '',
+      '=== Nimbalyst Dev Container Setup ===',
+      'ERROR: 7 node_modules directories could not be isolated!',
+      'postCreateCommand from devcontainer.json failed with exit code 1. Skipping any further user-provided commands.',
+    ].join('\n'));
+    // Long output keeps its end, where the failure is.
+    const noisy = Array.from({ length: 2000 }, (_, i) => JSON.stringify({ type: 'raw', level: 3, text: `line ${i}\n`, channel: 'postCreate' })).join('\n');
+    const long = devcontainerFailure(stdout, noisy);
+    expect(long).toContain('line 1999');
+    expect(long).not.toContain('line 0\n');
+    expect(long.length).toBeLessThan(FAILURE_OUTPUT_CHARS + 300);
+    // No JSON log records: stderr without the stack frames.
+    expect(devcontainerFailure('', 'pull access denied for x\nError: Command failed\n    at async kg (/cli.js:253:4013)')).toBe('pull access denied for x\nError: Command failed');
+  });
+
+  it('tells the dev container\'s lifecycle commands they run on a runner', () => {
+    const args = devcontainerUpArgs(validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false })));
+    // --remote-env reaches onCreate/updateContent/postCreate/postStart commands (checked against @devcontainers/cli 0.92.0).
+    expect(args[args.indexOf('--remote-env') + 1]).toBe(`${RUNNER_ENV}=1`);
+    expect(RUNNER_ENV).toBe('NIMBALYST_RUNNER');
+  });
+
+  it('the setup script prints its whole failure reason as a JSON line on stdout', () => {
+    const script = fileURLToPath(new URL('../../../docker/nim-session-setup.mjs', import.meta.url));
+    const r = spawnSync(process.execPath, [script, JSON.stringify({ workspaceDir: 'relative' })], { encoding: 'utf8' });
+    expect(r.status).toBe(2);
+    expect(JSON.parse(r.stdout.trim().split('\n').pop()!)).toEqual({ error: 'workspaceDir must be an absolute path' });
+  });
+
   it('passes a rev 3 control server\'s repo and image on as the spec and refuses a non-object setup', () => {
     const repo = { repoId: SHA, baseSha: SHA, branch: 'b' };
     expect(setupFromParams({ sessionId: 's', repo, image: 'img' } as never)).toEqual({ repo, defaultImage: 'img' });
@@ -311,6 +363,15 @@ describe('session.create', () => {
     await expect(bad.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'bad_request', message: 'repo.branch is not a valid branch name' });
     const missing = await harness({ setup: () => fail('the mirror lacks abc; git.push it first', 3) });
     await expect(missing.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('fails with the setup script\'s whole reason from its {"error"} line, not the last lines of stderr', async () => {
+    const reason = `devcontainer up failed (exit 1): postCreateCommand from devcontainer.json failed.\n\nOutput:\n${Array.from({ length: 30 }, (_, i) => `step ${i}`).join('\n')}`;
+    const h = await harness({ setup: () => ({ code: 1, stdout: `${JSON.stringify({ error: reason })}\n`, stderr: `[nim-session-setup] cloned\n${reason}\n` }) });
+    await expect(h.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'internal', message: `session setup failed (exit 1): ${reason}` });
+    // An older script without the line still fails with its stderr tail.
+    const old = await harness({ setup: () => fail('devcontainer up failed') });
+    await expect(old.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'internal', message: 'session setup failed (exit 1): devcontainer up failed' });
   });
 
   it('replaces a rev 3 host of the same session and leaves its volumes for purge', async () => {

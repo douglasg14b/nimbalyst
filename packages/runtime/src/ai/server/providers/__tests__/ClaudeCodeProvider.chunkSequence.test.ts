@@ -1266,6 +1266,49 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
     expect(queryMock).not.toHaveBeenCalled();
   });
 
+  it('persists a runner start failure in the transcript after the prompt, with its whole reason, never as an abort or a crash retry', async () => {
+    const { provider, stubs } = await makeProvider();
+    // The real logError, which writes the error row; capture the rows instead of a database.
+    const internals = provider as unknown as Record<string, unknown>;
+    delete internals.logError;
+    const nonBlocking = vi.fn();
+    internals.logAgentMessageNonBlocking = nonBlocking;
+    // Build output can say anything, including words the turn's error handling otherwise reacts to.
+    const reason = 'session setup failed (exit 1): devcontainer up failed (exit 1): postCreateCommand from devcontainer.json failed.\n\nOutput:\n'
+      + Array.from({ length: 300 }, (_, i) => `step ${i}: ok`).join('\n')
+      + '\nnpm error command aborted\nprocess exited with code 139\nERROR: 7 node_modules directories could not be isolated!';
+    const loader = vi.fn(async () => { throw new Error(reason); });
+    ClaudeCodeProvider.setRunnerExecutionLoader(loader);
+    let chunks: StreamChunk[];
+    try {
+      chunks = await runTurn(provider, 'build the thing');
+    } finally {
+      ClaudeCodeProvider.setRunnerExecutionLoader(null);
+    }
+
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(queryMock).not.toHaveBeenCalled();
+    expect(chunks.filter((c) => c.type === 'error').map((c) => (c as { error?: unknown }).error)).toEqual([reason]);
+    const inputs = stubs.logAgentMessage.mock.calls.filter((c) => c[2] === 'input');
+    expect(inputs).toHaveLength(1);
+    const outputs = nonBlocking.mock.calls.filter((c) => c[2] === 'output');
+    expect(outputs).toHaveLength(1);
+
+    // What the transcript shows after a reload: the prompt, then the error with the whole reason.
+    const { ClaudeCodeRawParser } = await import('../../transcript/parsers/ClaudeCodeRawParser');
+    const parser = new ClaudeCodeRawParser();
+    const rows = [
+      { id: 1, sessionId: 'nimbalyst-session-1', source: 'claude-code', direction: 'input' as const, content: inputs[0][3] as string, metadata: inputs[0][4] as Record<string, unknown> | undefined, hidden: inputs[0][5] === true, createdAt: new Date() },
+      { id: 2, sessionId: 'nimbalyst-session-1', source: 'claude-code', direction: 'output' as const, content: outputs[0][3] as string, metadata: outputs[0][4] as Record<string, unknown> | undefined, hidden: outputs[0][5] === true, createdAt: new Date() },
+    ];
+    const events = [];
+    for (const row of rows) events.push(...await parser.parseMessage(row, { sessionId: row.sessionId } as never));
+    expect(events).toEqual([
+      expect.objectContaining({ type: 'user_message', text: 'build the thing' }),
+      expect.objectContaining({ type: 'system_message', systemType: 'error', text: reason }),
+    ]);
+  });
+
   // The appended system prompt heads the prompt-cache prefix on every resumed
   // turn (NIM-1988), so `metadata.sessionDirective` is read on the first turn
   // and frozen: a mid-session edit must not reach the second turn.

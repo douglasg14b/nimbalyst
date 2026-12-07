@@ -146,7 +146,9 @@ export function buildDockerExec(spec: ExecSpec, baseEnv: NodeJS.ProcessEnv): { a
   const path = `export PATH="$PATH:${TOOLS_BIN_IN_CONTAINER}"; `;
   const origin = names.includes('NIM_GIT_ORIGIN') ? ORIGIN_STEP : '';
   // The CLI is a read-only mount the daemon owns; an update would download a full copy into the container.
-  const script = `${prelude}${path}${origin}export DISABLE_AUTOUPDATER=1; echo $$ > ${pidFilePath(spec.processId)}; exec claude "$@"`;
+  // NIMBALYST_RUNNER=1 tells the agent's tools and scripts they run on a runner (the dev container's
+  // lifecycle commands get it from nim-session-setup).
+  const script = `${prelude}${path}${origin}export DISABLE_AUTOUPDATER=1; export NIMBALYST_RUNNER=1; echo $$ > ${pidFilePath(spec.processId)}; exec claude "$@"`;
   const envFlags = names.flatMap(n => ['-e', ENV_PREFIX + n]);
   const args = inHost(spec.target.hostId, [
     'exec', '-i',

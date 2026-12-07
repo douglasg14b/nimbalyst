@@ -10,16 +10,24 @@
 // runner, through an internal `pb-<baseId>` builder session that is never
 // listed and never subject to session policy), session.ensure clones new and
 // slim sessions from a ready base, and the tick deletes unused bases.
+//
+// Every step that reaches a runner (start, stop, slim, evict, purge, base build
+// and delete) is also written to the operations record with its duration,
+// outcome and phases (recordOperation), at the point that decides its outcome.
 import { randomBytes } from 'node:crypto';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import type {
   ControlBaseRecord,
   ControlEnvironmentRecord,
+  ControlOperationKind,
+  ControlOperationOutcome,
+  ControlOperationRecord,
   ControlRpcMethod,
   ControlRpcMethods,
   ControlRunnerRecord,
   ControlSessionRecord,
   ControlSessionState,
+  ControlStartSource,
   RpcError,
   RunnerBaseInfo,
   RunnerInventorySession,
@@ -52,6 +60,7 @@ import {
   type SessionAction,
   type SessionFacts,
 } from './policy.ts';
+import { errorText, outcomeOf, sanitizeTimings, startSource } from './operations.ts';
 import type { ControlStore } from './store.ts';
 
 export class ControlError extends Error {
@@ -94,8 +103,26 @@ export interface LifecycleOptions {
   baseIdleTtlMs?: number;
   /** Rev 4: fraction of the disk store kept free (admission and budget). Default 0.1. */
   storeFloor?: number;
+  /** Every recorded operation, after it is written (the control server's metrics). Must not throw. */
+  onOperation?: (op: ControlOperationRecord) => void;
   now?: () => number;
   logger?: Logger;
+}
+
+/** What a step reports to recordOperation; times are this.now() milliseconds. */
+interface OperationInput {
+  kind: ControlOperationKind;
+  runnerId: string;
+  startedAtMs: number;
+  outcome: ControlOperationOutcome;
+  sessionId?: string;
+  baseId?: string;
+  envKey?: string;
+  source?: ControlStartSource;
+  reason?: string;
+  phases?: Record<string, number>;
+  bytes?: number;
+  error?: ControlError;
 }
 
 export const DEFAULT_BUDGET_BYTES = 48_000_000_000;
@@ -190,6 +217,7 @@ export class Lifecycle {
   private readonly baseUnusedTtlMs: number | undefined;
   private readonly baseIdleTtlMs: number | undefined;
   private readonly storeFloor: number;
+  private readonly onOperation: ((op: ControlOperationRecord) => void) | undefined;
   private readonly now: () => number;
   private readonly log: Logger;
 
@@ -236,12 +264,39 @@ export class Lifecycle {
     this.baseUnusedTtlMs = opts.baseUnusedTtlMs;
     this.baseIdleTtlMs = opts.baseIdleTtlMs;
     this.storeFloor = opts.storeFloor ?? DEFAULT_STORE_FLOOR;
+    this.onOperation = opts.onOperation;
     this.now = opts.now ?? Date.now;
     this.log = opts.logger ?? noopLogger;
   }
 
   private iso(at = this.now()): string {
     return new Date(at).toISOString();
+  }
+
+  /** One row in `operations` (ending now) and the metrics hook; never throws into the step that ran. */
+  private recordOperation(input: OperationInput): void {
+    const end = this.now();
+    try {
+      const op = this.store.appendOperation({
+        kind: input.kind,
+        runnerId: input.runnerId,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.baseId ? { baseId: input.baseId } : {}),
+        ...(input.envKey ? { envKey: input.envKey } : {}),
+        startedAt: this.iso(input.startedAtMs),
+        endedAt: this.iso(end),
+        durationMs: Math.max(0, end - input.startedAtMs),
+        outcome: input.outcome,
+        ...(input.source ? { source: input.source } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+        ...(input.phases && Object.keys(input.phases).length ? { phases: input.phases } : {}),
+        ...(input.bytes !== undefined ? { bytes: input.bytes } : {}),
+        ...(input.error ? { error: errorText(input.error.code, input.error.message) } : {}),
+      });
+      this.onOperation?.(op);
+    } catch (err) {
+      this.log.warn(`recording operation ${input.kind} failed: ${errorMessage(err)}`, { kind: input.kind, runnerId: input.runnerId, sessionId: input.sessionId, err: errorMessage(err) });
+    }
   }
 
   private event(kind: string, fields: { runnerId?: string; sessionId?: string; detail?: Record<string, unknown> } = {}): void {
@@ -427,13 +482,16 @@ export class Lifecycle {
     if (this.baseOps.has(baseId) || !this.link.isOnline(runnerId)) return;
     this.baseOps.add(baseId);
     this.event('base.orphan_deleting', { runnerId, detail: { baseId } });
+    const startedAtMs = this.now();
     this.link.call(runnerId, 'base.delete', { baseId }, this.opTimeoutMs).then(
       ({ freedBytes }) => {
         this.event('base.orphan_deleted', { runnerId, detail: { baseId, freedBytes } });
+        this.recordOperation({ kind: 'base.delete', runnerId, baseId, startedAtMs, outcome: 'ok', reason: 'orphan', bytes: freedBytes });
       },
       (err: unknown) => {
         const error = toControlError(err);
         this.event('base.delete_failed', { runnerId, detail: { baseId, code: error.code, message: error.message } });
+        this.recordOperation({ kind: 'base.delete', runnerId, baseId, startedAtMs, outcome: outcomeOf(error.code), reason: 'orphan', error });
       },
     ).finally(() => {
       this.baseOps.delete(baseId);
@@ -446,11 +504,16 @@ export class Lifecycle {
     if (this.builderPurges.has(sessionId) || !this.link.isOnline(runnerId)) return;
     this.builderPurges.add(sessionId);
     this.event('base.builder_purging', { runnerId, sessionId });
+    const startedAtMs = this.now();
     this.link.call(runnerId, 'session.purge', { sessionId }, this.opTimeoutMs).then(
-      ({ freedBytes }) => this.event('base.builder_purged', { runnerId, sessionId, detail: { freedBytes } }),
+      ({ freedBytes }) => {
+        this.event('base.builder_purged', { runnerId, sessionId, detail: { freedBytes } });
+        this.recordOperation({ kind: 'session.purge', runnerId, sessionId, startedAtMs, outcome: 'ok', reason: 'builder_cleanup', bytes: freedBytes });
+      },
       (err: unknown) => {
         const error = toControlError(err);
         this.event('base.builder_purge_failed', { runnerId, sessionId, detail: { code: error.code, message: error.message } });
+        this.recordOperation({ kind: 'session.purge', runnerId, sessionId, startedAtMs, outcome: outcomeOf(error.code), reason: 'builder_cleanup', error });
       },
     ).finally(() => {
       this.builderPurges.delete(sessionId);
@@ -669,19 +732,33 @@ export class Lifecycle {
     const started = this.now();
     let error: ControlError | null = null;
     let bytes = 0;
+    // Runner phases first, so a control server phase of the same name wins.
+    let runnerPhases: Record<string, number> = {};
+    const phases: Record<string, number> = {};
+    const queuedAt = parseMs(base.createdAt);
+    if (Number.isFinite(queuedAt)) phases.queue_wait = Math.max(0, started - queuedAt);
+    const timed = async <T>(phase: string, fn: () => Promise<T>): Promise<T> => {
+      const t = this.now();
+      try {
+        return await fn();
+      } finally {
+        phases[phase] = Math.max(0, this.now() - t);
+      }
+    };
     this.event('base.building', { runnerId, sessionId: builder, detail: { baseId, repoId: base.repoId, envKey: base.envKey, commit: base.commit } });
     try {
       if (!this.link.isOnline(runnerId)) throw new ControlError('runner_offline', `runner ${runnerId} is not connected`);
       const setup: SessionSetupSpec = { repo: { repoId: base.repoId, baseSha: base.commit, branch: PREBUILD_BRANCH } };
-      await this.link.call(runnerId, 'session.create', { sessionId: builder, setup }, this.createTimeoutMs);
-      await this.link.call(runnerId, 'session.stop', { sessionId: builder }, this.opTimeoutMs);
+      const created = await timed('runner_create', () => this.link.call(runnerId, 'session.create', { sessionId: builder, setup }, this.createTimeoutMs));
+      runnerPhases = sanitizeTimings(created?.timings) ?? {};
+      await timed('runner_stop', () => this.link.call(runnerId, 'session.stop', { sessionId: builder }, this.opTimeoutMs));
       // Not idempotent: a lost reply is settled by the inventory (bases[]), never by a retry.
-      ({ bytes } = await this.link.call(runnerId, 'base.snapshot', { sessionId: builder, baseId }, this.opTimeoutMs));
+      ({ bytes } = await timed('base_snapshot', () => this.link.call(runnerId, 'base.snapshot', { sessionId: builder, baseId }, this.opTimeoutMs)));
     } catch (err) {
       error = toControlError(err);
     }
     try {
-      await this.link.call(runnerId, 'session.purge', { sessionId: builder }, this.opTimeoutMs);
+      await timed('builder_purge', () => this.link.call(runnerId, 'session.purge', { sessionId: builder }, this.opTimeoutMs));
     } catch (err) {
       const e = toControlError(err);
       // The next inventory that lists the builder purges it again.
@@ -689,6 +766,11 @@ export class Lifecycle {
     }
     this.runtimeFor(runnerId).lastActionAt = this.now();
     if (this.stopped) return;
+    this.recordOperation({
+      kind: 'base.build', runnerId, sessionId: builder, baseId, envKey: base.envKey, startedAtMs: started,
+      outcome: error ? outcomeOf(error.code) : 'ok', phases: { ...runnerPhases, ...phases },
+      ...(error ? { error } : { bytes }),
+    });
     const current = this.store.getBase(baseId);
     if (current?.state === 'building') {
       const seconds = Math.round((this.now() - started) / 1000);
@@ -745,24 +827,27 @@ export class Lifecycle {
    * Only a new session waits: for a base being built, or for a prebuild it
    * starts itself, up to the create timeout; then it is created cold.
    */
-  private async chooseBase(runnerId: string, sessionId: string, repo: SessionRepoSpec & { envKey: string }, isNew: boolean): Promise<string | undefined> {
-    if (!this.store.getRunner(runnerId)?.store?.reflink) return undefined;
+  private async chooseBase(runnerId: string, sessionId: string, repo: SessionRepoSpec & { envKey: string }, isNew: boolean): Promise<{ baseId?: string; waitedMs?: number }> {
+    if (!this.store.getRunner(runnerId)?.store?.reflink) return {};
     const ready = (): ControlBaseRecord | undefined =>
       this.store.listBases({ runnerId, repoId: repo.repoId, envKey: repo.envKey }).find((b) => b.state === 'ready' && !this.baseOps.has(b.baseId));
     let base = ready();
+    let waitedMs: number | undefined;
     if (!base && isNew) {
       const pending = this.observeEnv(runnerId, repo.repoId, repo.envKey, repo.baseSha);
       if (pending?.state === 'building') {
         const started = this.now();
         this.event('session.waiting_for_base', { runnerId, sessionId, detail: { baseId: pending.baseId, envKey: repo.envKey } });
         const done = await this.waitForBase(pending.baseId, this.createTimeoutMs);
-        this.event('session.waited_for_base', { runnerId, sessionId, detail: { baseId: pending.baseId, state: done?.state ?? null, seconds: Math.round((this.now() - started) / 1000) } });
+        waitedMs = Math.max(0, this.now() - started);
+        this.event('session.waited_for_base', { runnerId, sessionId, detail: { baseId: pending.baseId, state: done?.state ?? null, seconds: Math.round(waitedMs / 1000) } });
       }
       base = ready();
     }
-    if (!base) return undefined;
+    const waited = waitedMs !== undefined ? { waitedMs } : {};
+    if (!base) return waited;
     this.pinBase(base.baseId);
-    return base.baseId;
+    return { baseId: base.baseId, ...waited };
   }
 
   private async ensure(params: Record<string, unknown>): Promise<ControlRpcMethods['session.ensure']['result']> {
@@ -775,18 +860,29 @@ export class Lifecycle {
     if (image !== undefined && (typeof image !== 'string' || !image)) throw new ControlError('bad_request', 'image must be a string');
     if (!this.link.isOnline(runnerId)) throw new ControlError('runner_offline', `runner ${runnerId} is not connected`);
 
+    const requestedAt = this.now();
     return this.withLock(sessionId, runnerId, async () => {
+      // Control server phases; the runner's timings are merged under them.
+      const phases: Record<string, number> = {};
+      const lockWait = this.now() - requestedAt;
+      if (lockWait > 0) phases.lock_wait = lockWait;
       this.flushActivity();
       const prior = this.store.getSession(sessionId);
       if (prior && prior.runnerId !== runnerId && holdsVolumes(prior.state) && prior.state !== 'failed') {
         throw new ControlError('bad_request', `session ${sessionId} lives on runner ${prior.runnerId}`);
       }
       const isNew = !prior || !holdsVolumes(prior.state) || prior.runnerId !== runnerId || (prior.state === 'failed' && totalBytes(prior) === 0);
+      const everRan = !!prior && (prior.kitSeq !== undefined || prior.state !== 'creating');
+      const source = (cloned: boolean, waitedForBase: boolean): ControlStartSource =>
+        startSource({ priorState: prior?.state ?? null, isNew, everRan, cloned, waitedForBase });
+      const startOp = { kind: 'session.start' as const, runnerId, sessionId, startedAtMs: requestedAt, ...(repo?.envKey ? { envKey: repo.envKey } : {}) };
       if (isNew) {
         const admission = checkAdmission(this.runnerFacts(runnerId), this.sessionFacts(), this.lowWater, { bases: this.baseFacts(), now: this.now(), storeFloor: this.storeFloor });
         if (!admission.ok) {
           this.event('admission.refused', { runnerId, sessionId, detail: { usedBytes: admission.usedBytes, projectedBytes: admission.projectedBytes, budgetBytes: admission.budgetBytes, unconfirmed: admission.unconfirmed, ...(admission.storeFreeBytes !== undefined ? { storeFreeBytes: admission.storeFreeBytes } : {}) } });
-          throw new ControlError('runner_full', admission.message);
+          const error = new ControlError('runner_full', admission.message);
+          this.recordOperation({ ...startOp, outcome: 'refused', source: source(false, false), phases, error });
+          throw error;
         }
       }
       const now = this.now();
@@ -804,28 +900,33 @@ export class Lifecycle {
       delete rec.lastError;
       this.markActive(rec, now);
       this.store.putSession(rec);
-      const everRan = !!prior && (prior.kitSeq !== undefined || prior.state !== 'creating');
       // A rebuild stays "rebuilt" until a kit.import succeeds, even across a failed create, a lost reply or a retry.
       if (everRan && isNew) this.store.setKitImportPending(sessionId, true);
 
       // Rev 4: a ready base for the environment. The daemon clones only missing disks (all of a new
       // session, docker.img of a slim one) and ignores fromBase for a host that still exists.
-      const fromBase = repo?.envKey ? await this.chooseBase(runnerId, sessionId, repo as SessionRepoSpec & { envKey: string }, isNew) : undefined;
+      const chosen = repo?.envKey ? await this.chooseBase(runnerId, sessionId, repo as SessionRepoSpec & { envKey: string }, isNew) : {};
+      const fromBase = chosen.baseId;
+      if (chosen.waitedMs !== undefined) phases.base_wait = chosen.waitedMs;
       let session: RunnerRpcMethods['session.create']['result'];
+      const createStart = this.now();
       try {
         session = await this.link.call(runnerId, 'session.create', { sessionId, setup: setupSpec(repo, image as string | undefined), ...(fromBase ? { fromBase } : {}) }, this.createTimeoutMs);
       } catch (err) {
         const error = toControlError(err);
+        phases.runner_create = Math.max(0, this.now() - createStart);
         // A timed-out create may still finish on the runner; inventory settles the state.
         this.patch(sessionId, (r) => {
           if (error.code !== 'timeout') r.state = 'failed';
           r.lastError = `session.create: ${error.message}`;
         });
         this.event('session.create_failed', { runnerId, sessionId, detail: { code: error.code, message: error.message, ...(fromBase ? { fromBase } : {}) } });
+        this.recordOperation({ ...startOp, outcome: outcomeOf(error.code), source: source(!!fromBase, chosen.waitedMs !== undefined), phases, error, ...(fromBase ? { baseId: fromBase } : {}) });
         throw error;
       } finally {
         if (fromBase) this.unpinBase(fromBase);
       }
+      phases.runner_create = Math.max(0, this.now() - createStart);
       if (everRan && session.freshWorkspace === true) this.store.setKitImportPending(sessionId, true);
       const rebuilt = this.store.isKitImportPending(sessionId);
       // Only a disk really cloned counts as a use of the base.
@@ -842,6 +943,10 @@ export class Lifecycle {
         this.markActive(r, this.now());
       });
       this.event(!prior ? 'session.created' : rebuilt ? 'session.rebuilt' : 'session.started', { runnerId, sessionId, detail: { from: prior?.state ?? null, repo: repo ?? null, ...(cloned ? { fromBase: cloned } : {}) } });
+      this.recordOperation({
+        ...startOp, outcome: 'ok', source: source(!!cloned, chosen.waitedMs !== undefined),
+        phases: { ...sanitizeTimings(session.timings), ...phases }, ...(cloned ? { baseId: cloned } : {}),
+      });
       return { session, record, rebuilt };
     });
   }
@@ -876,18 +981,25 @@ export class Lifecycle {
     const reason = typeof params.reason === 'string' && params.reason ? params.reason : 'unspecified';
     const existing = this.store.getSession(sessionId);
     if (!existing) throw new ControlError('not_found', `no session ${sessionId}`);
+    const requestedAt = this.now();
     return this.withLock(sessionId, existing.runnerId, async () => {
       this.flushActivity();
       const rec = this.store.getSession(sessionId)!;
       if (rec.state === 'purged') return { record: rec };
       const { runnerId } = rec;
+      const purgeOp = { kind: 'session.purge' as const, runnerId, sessionId, startedAtMs: requestedAt, reason, ...(rec.envKey ? { envKey: rec.envKey } : {}) };
       if (!this.link.isOnline(runnerId)) {
-        if (holdsVolumes(rec.state)) throw new ControlError('runner_offline', `runner ${runnerId} is not connected; session ${sessionId} still has volumes there`);
+        if (holdsVolumes(rec.state)) {
+          const error = new ControlError('runner_offline', `runner ${runnerId} is not connected; session ${sessionId} still has volumes there`);
+          this.recordOperation({ ...purgeOp, outcome: 'failed', error });
+          throw error;
+        }
         const record = this.patch(sessionId, (r) => {
           r.state = 'purged';
           r.purgedAt = this.iso();
         });
         this.event('session.purged', { runnerId, sessionId, detail: { reason, freedBytes: 0, runnerOffline: true } });
+        this.recordOperation({ ...purgeOp, outcome: 'ok', bytes: 0 });
         return { record };
       }
       this.event('session.purging', { runnerId, sessionId, detail: { reason, state: rec.state, bytes: rec.bytes } });
@@ -900,6 +1012,7 @@ export class Lifecycle {
           r.lastError = `session.purge: ${error.message}`;
         });
         this.event('session.purge_failed', { runnerId, sessionId, detail: { reason, code: error.code, message: error.message } });
+        this.recordOperation({ ...purgeOp, outcome: outcomeOf(error.code), error });
         throw error;
       }
       this.runtimeFor(runnerId).lastActionAt = this.now();
@@ -911,6 +1024,7 @@ export class Lifecycle {
         delete r.lastError;
       });
       this.event('session.purged', { runnerId, sessionId, detail: { reason, freedBytes } });
+      this.recordOperation({ ...purgeOp, outcome: 'ok', bytes: freedBytes });
       return { record };
     });
   }
@@ -979,6 +1093,7 @@ export class Lifecycle {
     this.baseOps.add(baseId);
     try {
       this.event('base.deleting', { runnerId, detail: { baseId, reason, repoId: base.repoId, envKey: base.envKey, useCount: base.useCount, lastUsedAt: base.lastUsedAt ?? null, exclusiveBytes: base.exclusiveBytes } });
+      const deleteOp = { kind: 'base.delete' as const, runnerId, baseId, envKey: base.envKey, reason, startedAtMs: this.now() };
       let freedBytes: number;
       try {
         ({ freedBytes } = await this.link.call(runnerId, 'base.delete', { baseId }, this.opTimeoutMs));
@@ -987,6 +1102,7 @@ export class Lifecycle {
         const current = this.store.getBase(baseId);
         if (current) this.store.putBase({ ...current, lastError: `base.delete: ${error.message}` });
         this.event('base.delete_failed', { runnerId, detail: { baseId, code: error.code, message: error.message } });
+        this.recordOperation({ ...deleteOp, outcome: outcomeOf(error.code), error });
         return;
       }
       this.runtimeFor(runnerId).lastActionAt = this.now();
@@ -996,6 +1112,7 @@ export class Lifecycle {
         this.store.putBase({ ...rest, state: 'deleted', deletedAt: this.iso(), exclusiveBytes: 0 });
       }
       this.event('base.deleted', { runnerId, detail: { baseId, reason, freedBytes } });
+      this.recordOperation({ ...deleteOp, outcome: 'ok', bytes: freedBytes });
       this.log.info(`base.deleted ${baseId} on ${runnerId} (${reason})`, { baseId, runnerId, reason, freedBytes });
     } finally {
       this.baseOps.delete(baseId);
@@ -1025,6 +1142,8 @@ export class Lifecycle {
       } as const;
       const [intent, done, failed, method] = names[kind];
       this.event(intent, { runnerId, sessionId, detail: { reason: action.reason, expectFreedBytes: action.expectFreedBytes, bytes: facts.bytes, lastActiveAt: facts.lastActiveAt, kitConfirmedAt: facts.kitConfirmedAt ?? null } });
+      const opKinds = { stop: 'session.stop', slim: 'session.slim', evict: 'session.evict' } as const;
+      const stepOp = { kind: opKinds[kind], runnerId, sessionId, reason: action.reason, startedAtMs: this.now(), ...(facts.envKey ? { envKey: facts.envKey } : {}) };
       let result: { freedBytes?: number; stopped?: boolean };
       try {
         result = (await this.link.call(runnerId, method, { sessionId }, this.opTimeoutMs)) as { freedBytes?: number; stopped?: boolean };
@@ -1034,6 +1153,7 @@ export class Lifecycle {
           r.lastError = `${method}: ${error.message}`;
         });
         this.event(failed, { runnerId, sessionId, detail: { code: error.code, message: error.message } });
+        this.recordOperation({ ...stepOp, outcome: outcomeOf(error.code), error });
         return;
       }
       this.runtimeFor(runnerId).lastActionAt = this.now();
@@ -1054,6 +1174,7 @@ export class Lifecycle {
         }
       });
       this.event(done, { runnerId, sessionId, detail: { reason: action.reason, freedBytes: result.freedBytes ?? 0 } });
+      this.recordOperation({ ...stepOp, outcome: 'ok', bytes: result.freedBytes ?? 0 });
       this.log.info(`${done} ${sessionId} on ${runnerId} (${action.reason})`, { event: done, sessionId, runnerId, reason: action.reason, freedBytes: result.freedBytes ?? 0 });
     });
   }

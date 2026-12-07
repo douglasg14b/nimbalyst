@@ -28,3 +28,13 @@ export declare function errorTail(stderr: string, lines?: number): string;
 export declare function devcontainerFailure(stdout: string, stderr: string): string;
 export declare function devcontainerUpArgs(spec: SetupSpec): string[];
 export declare function binaryMounts(spec: SetupSpec): Array<{ source: string; target: string }>;
+/** Step names in the result's `timings`: clone, retarget, devcontainer_up, default_container, prepare. */
+export type SetupTimings = Partial<Record<'clone' | 'retarget' | 'devcontainer_up' | 'default_container' | 'prepare', number>>;
+export interface SetupResult {
+  devId: string;
+  user: string;
+  workspaceDir: string;
+  /** Milliseconds per step that ran. */
+  timings: SetupTimings;
+}
+export declare function timed<T>(timings: Record<string, number>, name: string, fn: () => Promise<T>, now?: () => number): Promise<T>;

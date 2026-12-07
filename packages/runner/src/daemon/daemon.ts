@@ -171,6 +171,7 @@ export class RunnerDaemon {
           ...this.info(rec),
           ...(rec.freshWorkspace !== undefined ? { freshWorkspace: rec.freshWorkspace } : {}),
           ...(rec.fromBase ? { fromBase: rec.fromBase } : {}),
+          ...(rec.timings && Object.keys(rec.timings).length ? { timings: rec.timings } : {}),
         };
       }
       case 'base.snapshot': {

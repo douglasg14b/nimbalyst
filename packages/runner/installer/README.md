@@ -54,6 +54,14 @@ sudo ./install-runner.sh \
 - After writing the configuration the installer sends one test record and prints the HTTP status (never the credentials).
 - `LOG_LEVEL` in `runner.env` (default `info`) sets the daemon's level for both journald and the endpoint; later runs keep it.
 
+### Host metrics
+
+With a log endpoint configured, the daemon also sends host health metrics (CPU, memory and page cache, disk and network I/O, store usage, session VM memory; see the runner README, "Metrics") every 30 seconds as OpenTelemetry metrics over OTLP/HTTP, with the same credentials file.
+
+- `--metrics-otlp-url URL`: the metrics endpoint, `https://<host>/api/<organization>/v1/metrics` for OpenObserve. Without it the daemon uses the `--log-otlp-url` value with its trailing `/v1/logs` replaced by `/v1/metrics`. `none` turns metrics off while keeping log shipping.
+- It is written to `runner.env` as `LOG_OTLP_METRICS_URL` (empty: derived from `LOG_OTLP_URL`), and later runs and `--upgrade` keep it unless a new value is passed.
+- Metrics can be on without log shipping (`--log-otlp-url none --metrics-otlp-url https://...`); `--log-otlp-auth-file` then still supplies the credentials.
+
 ## What it does
 
 1. **Preflight.** Checks root, Ubuntu, x86_64, the `vmx`/`svm` CPU flag and `/dev/kvm`.
@@ -62,7 +70,7 @@ sudo ./install-runner.sh \
 4. **Kata Containers.** The pinned `KATA_VERSION` static release (checked against the pinned sha256) into `/opt/kata`, with `containerd-shim-kata-v2` on the `PATH` so `docker run --runtime io.containerd.kata.v2` works. It registers the runtime in `/etc/containerd/config.toml` with `privileged_without_host_devices = true` (for containerd's CRI clients; dockerd ignores it), then boots a Kata container with the session host's flags (never `--privileged`, see the runner README, "Session host") and warns if any of the runner's block devices are visible inside it.
 5. **Registry mirror.** A `registry:2` pull-through cache of Docker Hub, container `nim-registry-mirror`, bound to the `docker0` address only (for example `http://172.17.0.1:5000`), with its data in the `nim-registry-mirror` volume. Each session VM's `dockerd` gets it as `--registry-mirror`. It saves pull time and bandwidth, not disk: each VM still keeps its own image copy.
 6. **Daemon.** The release into `/opt/nimbalyst-runner/releases/<version>` (a bundle already carries its production `node_modules`; a source install runs `npm install` into `releases/dev`), and `/opt/nimbalyst-runner/current` pointed at it. The session host build context goes to `/opt/nimbalyst-runner/session-host` (Dockerfile, entrypoint, the pinned Claude Code binary, downloaded from the npm registry and checked against the pinned integrity value, and the pinned GitHub CLI `gh`, from the official `gh_<version>_linux_amd64.tar.gz` release asset checked against the pinned sha256). Each binary is fetched again only when its pinned version changes (`--upgrade` included). The daemon builds `nim-session-host:<hash>` from that directory when it starts; the session host carries `gh` at `/opt/gh/gh` and mounts it into every dev container at `/opt/nimbalyst/bin/gh`, at the end of the CLI's `PATH` (see the runner README, "GitHub access in sessions"). The runner still holds no stored credentials: an optional GitHub token set on the desktop lives only in a session's CLI process environment.
-7. **Configuration.** `/etc/nimbalyst-runner/runner.env` (mode 0600): `CONTROL_URL`, `RUNNER_TOKEN`, `RUNNER_NAME`, `ISOLATION`, `REGISTRY_MIRROR`, `SESSION_HOST_CONTEXT`, `DISK_PATH`, `STORE_DIR`, `LOG_LEVEL`, `LOG_OTLP_URL`, `LOG_OTLP_AUTH_FILE`, `LOG_OTLP_STREAM`, `AUTO_UPDATE`. Other keys you add are kept.
+7. **Configuration.** `/etc/nimbalyst-runner/runner.env` (mode 0600): `CONTROL_URL`, `RUNNER_TOKEN`, `RUNNER_NAME`, `ISOLATION`, `REGISTRY_MIRROR`, `SESSION_HOST_CONTEXT`, `DISK_PATH`, `STORE_DIR`, `LOG_LEVEL`, `LOG_OTLP_URL`, `LOG_OTLP_AUTH_FILE`, `LOG_OTLP_STREAM`, `LOG_OTLP_METRICS_URL`, `AUTO_UPDATE`. Other keys you add are kept.
 8. **Updater.** `update-runner.sh` into `/usr/local/lib/nimbalyst-runner`, with `nimbalyst-runner-update.service` and `.timer`.
 9. **Service.** `nimbalyst-runner.service`, started after Docker, restarted on failure, running `current/src/daemon/main.ts`. `KillMode=process`: a daemon restart leaves the session VMs running, and the daemon rediscovers them. The CLI processes it started are its `docker exec` children, so a restart does end running turns; this is why updates wait for an idle daemon.
 
@@ -107,7 +115,7 @@ The signature check protects runners against a leaked GitHub token or a compromi
 | `/opt/nimbalyst-runner/session-host` | Session host build context, including the Claude Code binary and the GitHub CLI |
 | `/etc/nimbalyst-runner/runner.env` | Daemon environment, including the runner token |
 | `/etc/nimbalyst-runner/release-signers` | The pinned release key (allowed_signers format) |
-| `/etc/nimbalyst-runner/otlp-auth` | Authorization header value for the log endpoint (mode 0600), when configured |
+| `/etc/nimbalyst-runner/otlp-auth` | Authorization header value for the log and metrics endpoints (mode 0600), when configured |
 | `/etc/nimbalyst-runner/kata-version`, `claude-version`, `gh-version` | Installed Kata, Claude Code and GitHub CLI versions |
 | `/etc/systemd/system/nimbalyst-runner.service` | The service |
 | `/etc/systemd/system/nimbalyst-runner-update.{service,timer}` | The updater and its 15-minute timer |

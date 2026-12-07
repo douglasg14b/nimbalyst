@@ -5,12 +5,22 @@
 //   node src/control/cli.ts events [limit]
 //   node src/control/cli.ts bases [runnerId] [--all]   (--all includes deleted bases)
 //   node src/control/cli.ts environments
+//   node src/control/cli.ts operations [kind]     (the 50 newest, e.g. kind session.start)
+//   node src/control/cli.ts summary [since]       (per kind and start source; since: ISO time or 24h, 7d)
 //
 // CONTROL_URL: the control server (http(s):// or ws(s)://, default http://localhost:8787).
 // The client token comes from CONTROL_TOKEN or the file named by CONTROL_TOKEN_FILE.
 // Add --json for raw output.
 import { readFileSync } from 'node:fs';
-import type { ControlBaseRecord, ControlEnvironmentRecord, ControlEvent, ControlRunnerRecord, ControlSessionRecord } from '../protocol/messages.ts';
+import type {
+  ControlBaseRecord,
+  ControlEnvironmentRecord,
+  ControlEvent,
+  ControlOperationRecord,
+  ControlOperationSummaryRow,
+  ControlRunnerRecord,
+  ControlSessionRecord,
+} from '../protocol/messages.ts';
 import { formatBytes } from './policy.ts';
 
 export function httpBase(url: string): string {
@@ -72,6 +82,28 @@ export function formatEnvironments(envs: ControlEnvironmentRecord[], now = Date.
   ]);
 }
 
+const secs = (ms: number | null | undefined): string => (ms === null || ms === undefined ? '-' : ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`);
+
+export function formatOperations(ops: ControlOperationRecord[]): string {
+  if (ops.length === 0) return '(no operations)';
+  return table([
+    ['ID', 'STARTED', 'KIND', 'RUNNER', 'SESSION', 'SOURCE', 'OUTCOME', 'DURATION', 'BYTES', 'PHASES', 'ERROR'],
+    ...ops.map((o) => [
+      String(o.id), o.startedAt, o.kind, o.runnerId, o.sessionId ?? o.baseId ?? '', o.source ?? '', o.outcome, secs(o.durationMs),
+      o.bytes !== undefined ? formatBytes(o.bytes) : '', o.phases ? Object.entries(o.phases).map(([k, v]) => `${k}=${secs(v)}`).join(' ') : '',
+      (o.error ?? '').split('\n')[0].slice(0, 80),
+    ]),
+  ]);
+}
+
+export function formatSummary(rows: ControlOperationSummaryRow[]): string {
+  if (rows.length === 0) return '(no operations)';
+  return table([
+    ['KIND', 'SOURCE', 'COUNT', 'OK', 'FAILED', 'REFUSED', 'P50', 'P95', 'MAX'],
+    ...rows.map((r) => [r.kind, r.source ?? '', String(r.count), String(r.ok), String(r.failures), String(r.refused), secs(r.p50Ms), secs(r.p95Ms), secs(r.maxMs)]),
+  ]);
+}
+
 export function formatEvents(events: ControlEvent[]): string {
   if (events.length === 0) return '(no events)';
   return table([
@@ -118,8 +150,14 @@ async function main(argv: string[]): Promise<void> {
   } else if (command === 'environments') {
     const envs = await get('/v1/state/environments');
     out = asJson ? JSON.stringify(envs, null, 2) : formatEnvironments(envs);
+  } else if (command === 'operations') {
+    const ops = await get(`/v1/state/operations?limit=50${arg ? `&kind=${encodeURIComponent(arg)}` : ''}`);
+    out = asJson ? JSON.stringify(ops, null, 2) : formatOperations(ops);
+  } else if (command === 'summary') {
+    const summary = await get(`/v1/state/operations/summary${arg ? `?since=${encodeURIComponent(arg)}` : ''}`);
+    out = asJson ? JSON.stringify(summary, null, 2) : `since ${summary.since ?? 'the beginning'}\n${formatSummary(summary.rows)}`;
   } else {
-    throw new Error(`unknown command ${command}; use status, sessions [state], events [limit], bases [runnerId] [--all] or environments`);
+    throw new Error(`unknown command ${command}; use status, sessions [state], events [limit], bases [runnerId] [--all], environments, operations [kind] or summary [since]`);
   }
   console.log(out);
 }

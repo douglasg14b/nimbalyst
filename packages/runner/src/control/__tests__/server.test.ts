@@ -566,4 +566,81 @@ describe('control server rev 3: ops, control_rpc, inventory and state', () => {
     expect((await getJson(port, '/v1/state', CLIENT_TOKEN)).body.bases.byState).toEqual({ ready: 1 });
     expect((await getJson(port, '/v1/state/bases', RUNNER_TOKEN)).status).toBe(401);
   });
+
+  /** session.ensure through a client, answered by the runner peer with `result`. */
+  async function ensure(c: Peer, b: Peer, sessionId: string, result: Record<string, unknown> = {}): Promise<void> {
+    c.send({ type: 'control_rpc', id: `e-${sessionId}`, method: 'session.ensure', params: { sessionId, runnerId: 'runner-1' } });
+    const rpc = await b.json('rpc');
+    b.send({ type: 'rpc_result', id: rpc.id, ok: true, result: { sessionId, containerId: 'c', workspaceDir: '/workspaces/project', state: 'running', processes: [], freshWorkspace: true, ...result } });
+    expect(await c.json('rpc_result')).toMatchObject({ ok: true });
+  }
+
+  it('serves the operations record and its summary to a client token, with filters', async () => {
+    const port = await setup({ tickIntervalMs: 0 });
+    const c = await client(port);
+    const b = await runner(port, [c]);
+    await ensure(c, b, 's1', { timings: { host_start: 800, setup: 2000 } });
+    await ensure(c, b, 's2');
+
+    const all = await getJson(port, '/v1/state/operations', CLIENT_TOKEN);
+    expect(all.status).toBe(200);
+    expect(all.body.map((o: any) => [o.kind, o.sessionId, o.outcome, o.source])).toEqual([['session.start', 's2', 'ok', 'fresh'], ['session.start', 's1', 'ok', 'fresh']]);
+    expect(all.body[1].phases).toMatchObject({ host_start: 800, setup: 2000 });
+    expect((await getJson(port, '/v1/state/operations?limit=1', CLIENT_TOKEN)).body).toHaveLength(1);
+    expect((await getJson(port, '/v1/state/operations?kind=session.stop', CLIENT_TOKEN)).body).toEqual([]);
+    expect((await getJson(port, '/v1/state/operations?outcome=failed&runnerId=runner-1', CLIENT_TOKEN)).body).toEqual([]);
+    expect((await getJson(port, '/v1/state/operations?since=1h', CLIENT_TOKEN)).body).toHaveLength(2);
+    expect((await getJson(port, `/v1/state/operations?since=${encodeURIComponent(new Date(Date.now() + 60_000).toISOString())}`, CLIENT_TOKEN)).body).toEqual([]);
+    expect((await getJson(port, '/v1/state/operations?kind=rm', CLIENT_TOKEN)).status).toBe(400);
+    expect((await getJson(port, '/v1/state/operations?since=yesterday', CLIENT_TOKEN)).status).toBe(400);
+    expect((await getJson(port, '/v1/state/operations', RUNNER_TOKEN)).status).toBe(401);
+
+    const summary = await getJson(port, '/v1/state/operations/summary?since=24h', CLIENT_TOKEN);
+    expect(summary.status).toBe(200);
+    expect(summary.body.since).toMatch(/^\d{4}-/);
+    expect(summary.body.rows).toEqual([expect.objectContaining({ kind: 'session.start', source: 'fresh', count: 2, ok: 2, failures: 0, refused: 0 })]);
+    expect(summary.body.rows[0].p50Ms).toBeTypeOf('number');
+  });
+
+  it('exports OTLP metrics to the configured endpoint: well-formed, low-cardinality labels, no session id anywhere', async () => {
+    const { checkMetricsPayload, startReceiver } = await import('../../log/__tests__/otlpReceiver.ts');
+    const receiver = await startReceiver();
+    try {
+      const port = await setup({ tickIntervalMs: 0, metrics: { url: receiver.url, authorization: 'Basic c2VjcmV0', resource: { 'service.version': '9.9.9', 'host.name': 'coolify' } } });
+      const c = await client(port);
+      const b = await runner(port, [c]);
+      b.send({ type: 'inventory', disk: { total: 1, free: 1 }, sessions: [], store: { total: 1000, free: 900, used: 100, reflink: true }, bases: [] });
+      await ensure(c, b, 'secret-session-42', { timings: { host_start: 800, setup: 2000, 'setup.devcontainer_up': 1500, unknown_phase: 5 } });
+      expect(await control!.metrics!.exportNow()).toBe(true);
+
+      expect(receiver.requests).toHaveLength(1);
+      const req = receiver.requests[0];
+      expect(req.headers.authorization).toBe('Basic c2VjcmV0');
+      const raw = JSON.stringify(req.body);
+      expect(raw).not.toContain('secret-session-42');
+      const { resource, points } = checkMetricsPayload(req.body);
+      expect(resource).toEqual({ 'service.version': '9.9.9', 'host.name': 'coolify', 'service.name': 'nimbalyst-control' });
+      const allowed = new Set(['runner', 'kind', 'outcome', 'source', 'phase', 'state', 'direction']);
+      for (const p of points) for (const key of Object.keys(p.attributes)) expect(allowed.has(key)).toBe(true);
+      const find = (metric: string, attributes: Record<string, string>) => points.find((p) => p.metric === metric && Object.entries(attributes).every(([k, v]) => p.attributes[k] === v));
+      expect(find('nimbalyst_runner_operations_total', { kind: 'session.start', outcome: 'ok', runner: 'runner-1' })?.point.asInt).toBe('1');
+      expect(find('nimbalyst_runner_session_start_duration_seconds', { source: 'fresh', outcome: 'ok' })?.point.count).toBe('1');
+      expect(find('nimbalyst_runner_phase_duration_seconds', { kind: 'session.start', phase: 'setup.devcontainer_up' })?.point.sum).toBe(1.5);
+      expect(points.some((p) => p.attributes.phase === 'unknown_phase')).toBe(false);
+      // Gauges: every state of the fixed list, zeros included.
+      expect(find('nimbalyst_runner_sessions', { runner: 'runner-1', state: 'running' })?.point.asInt).toBe('1');
+      expect(find('nimbalyst_runner_sessions', { runner: 'runner-1', state: 'evicted' })?.point.asInt).toBe('0');
+      expect(find('nimbalyst_runner_bases', { runner: 'runner-1', state: 'ready' })?.point.asInt).toBe('0');
+      expect(find('nimbalyst_runner_online', { runner: 'runner-1' })?.point.asInt).toBe('1');
+      expect(find('nimbalyst_runner_store_bytes', { runner: 'runner-1', state: 'free' })?.point.asInt).toBe('900');
+      expect(find('nimbalyst_runner_clients_connected', {})?.point.asInt).toBe('1');
+    } finally {
+      await receiver.close();
+    }
+  });
+
+  it('exports no metrics without a configured endpoint', async () => {
+    await setup({ tickIntervalMs: 0 });
+    expect(control!.metrics).toBeNull();
+  });
 });

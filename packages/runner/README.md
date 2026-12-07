@@ -143,8 +143,8 @@ Shapes: `RunnerRpcMethods`, `ControlRpcMethods`, `Control*Record`, `ChannelOp` a
 
 **Introspection.**
 - `control_rpc` methods `state.runners`, `state.sessions` and `state.events`.
-- HTTP `GET /v1/state`, `/v1/state/sessions?state=` and `/v1/state/events?limit=`, all with a client bearer token.
-- A CLI: `node src/control/cli.ts status|sessions|events`.
+- HTTP `GET /v1/state`, `/v1/state/sessions?state=` and `/v1/state/events?limit=`, all with a client bearer token (and `/v1/state/operations`, see "Operations").
+- A CLI: `node src/control/cli.ts status|sessions|events|operations|summary`.
 
 **Channel ops.** `open.op` selects what the channel runs. A non-`claude` op ends with `exit`: code 0 means success, and a failure is a non-zero code with the reason on stderr. A stdin op (`kit.import`, `git.push`) finishes only after the client ends stdin.
 - **`claude`:** as before.
@@ -313,6 +313,79 @@ Both programs log through one module, `src/log/logger.ts`: `logger.debug|info|wa
   - Shipping never blocks the daemon. At most 5000 records wait; when that overflows the oldest are dropped and the next batch starts with a warn record giving the count. A failed POST (10 s timeout) keeps its records for the next flush. On SIGTERM/SIGINT, and after a fatal error or uncaught exception, the daemon flushes for at most 2 s before exiting. Exits during config validation (exit code 2) happen before anything is shipped.
   - The shipper's own failures go to stdout only, at most one line a minute, with a count of the suppressed ones, and one `log shipping recovered` line when it works again.
 - The installer sets these through `--log-otlp-url`, `--log-otlp-auth-file` and `--log-otlp-stream` (see [installer/README.md](installer/README.md)).
+
+## Operations
+
+The control server records the duration and outcome of everything it does on a runner in the SQLite table `operations` ([store.ts](src/control/store.ts), helpers in [operations.ts](src/control/operations.ts)), next to the `events` log, which is unchanged. One row per operation, success or failure, written where the lifecycle decides the outcome. Shapes: `ControlOperationRecord` and `ControlOperationSummaryRow` in [messages.ts](src/protocol/messages.ts).
+
+| Column | Meaning |
+| --- | --- |
+| `id` | Autoincrement. |
+| `kind` | `session.start` (every `session.ensure` that got past validation), `session.stop`, `session.slim`, `session.evict` (policy steps, including the purge of a legacy rev 3 session), `session.purge` (the desktop's purge; also `builder_cleanup` purges of leftover prebuild builders), `base.build` (a prebuild: builder create, stop, snapshot, builder purge), `base.delete` (policy deletion, or `orphan` cleanup). |
+| `runner_id`, `session_id`, `base_id`, `env_key` | What it acted on, where known. `session_id` of a `base.build` is its builder `pb-<baseId>`; `base_id` of a `session.start` is the base it cloned from. |
+| `started_at`, `ended_at`, `duration_ms` | `session.start` and `session.purge` start when the request arrived (so the wait for the session's lock counts); policy steps and base deletions at their runner RPC; `base.build` when the prebuild left the queue. |
+| `outcome` | `ok`, `failed`, `refused` (admission: `runner_full`), `timeout` (the runner did not answer in time; it may still finish). |
+| `source` | `session.start` only, in this precedence: a session with disks keeps them: `existing` (VM running), `stopped`, `slim` (docker disk made again, from a base if one is ready), `retry` (the last create failed or timed out but left disks); a new one: `rebuilt` (it had existed: evicted, purged or lost), `base` (cloned from a ready base), `cold` (it waited for a prebuild that did not become ready), `fresh`. |
+| `reason` | The policy's reason, the desktop's purge reason, `orphan`, `builder_cleanup`. |
+| `phases_json` | Milliseconds per phase. Control server: `lock_wait`, `base_wait` (waiting for a prebuild), `queue_wait` (a prebuild waiting for the runner's previous one), `runner_create`, `runner_stop`, `base_snapshot`, `builder_purge` (the RPCs' wall time). Runner (`SessionInfo.timings`, optional, from `session.create`): `host_image_build` (only when that create waited for a session host image build), `disk_clone` or `disk_create`, `host_start` (`docker run` or `docker start` until the session host's dockerd answers: the microVM's boot), `setup` (the whole setup script), and the script's own steps `setup.clone`, `setup.retarget`, `setup.devcontainer_up`, `setup.default_container`, `setup.prepare`. Runner names are checked (`[a-z][a-z0-9_.]*`, at most 32, finite and non-negative). A failed create carries no runner phases (an RPC error has only a code and message). |
+| `bytes` | Freed bytes (`session.slim`, `session.evict`, `session.purge`, `base.delete`; 0 for a stop), or the base's size for `base.build`. |
+| `error` | `<code>: <message>`, at most 2000 characters. |
+
+Read access, with a client token like the other state endpoints:
+- `GET /v1/state/operations?kind=&runnerId=&outcome=&since=&limit=`: newest first (default limit 100). `since` is an ISO time or a window back from now (`30m`, `24h`, `7d`). An unknown `kind` or `outcome` or an unreadable `since` is a 400.
+- `GET /v1/state/operations/summary?since=&runnerId=&kind=`: `{since, rows}`, one row per kind (per kind and source for `session.start`) with `count`, `ok`, `failures` (failed plus timeout), `refused`, and nearest-rank `p50Ms`, `p95Ms`, `maxMs` over every outcome except `refused`.
+- CLI: `node src/control/cli.ts operations [kind]` (the 50 newest) and `summary [since]`.
+
+## Metrics
+
+Both programs can export OpenTelemetry metrics over OTLP/HTTP with JSON encoding ([src/log/metrics.ts](src/log/metrics.ts), no SDK): `resourceMetrics[].scopeMetrics[].metrics[]`, gauges as `gauge.dataPoints` (`asInt` as a decimal string for counts and bytes, else `asDouble`), counters as monotonic `sum`s and histograms with explicit bounds, both cumulative (`aggregationTemporality` 2) from a start time fixed when the process started. Each export posts the whole snapshot; a failed POST (10 s timeout) is not queued, because the next export carries the same totals, and is logged at most once a minute (`metrics export failed`), then once as `metrics export recovered`. Metric values are never written as log records, and SQLite holds no samples.
+
+Labels are low cardinality by construction: an instrument declares its label keys from `runner`, `kind`, `outcome`, `source`, `phase`, `state`, `direction`, and recording any other key fails. `runner` is the runner id; the others take values from fixed sets. Session, base, repo and branch ids are never labels (or values). Names use the Prometheus style `nimbalyst_runner_<what>_<unit>`.
+
+**Control server** (resource `service.name=nimbalyst-control`, `service.version`, `host.name`; every 60 s by default). Off unless `CONTROL_OTLP_METRICS_URL` is set; `CONTROL_OTLP_AUTH` (or `CONTROL_OTLP_AUTH_FILE`) is the whole `Authorization` value and is never logged; `CONTROL_OTLP_METRICS_INTERVAL_MS` changes the interval. Histogram buckets (seconds): 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 900, 1200, 1800, 2700, 3600.
+
+| Name | Type | Unit | Labels |
+| --- | --- | --- | --- |
+| `nimbalyst_runner_operation_duration_seconds` | histogram | s | kind, outcome, runner |
+| `nimbalyst_runner_session_start_duration_seconds` | histogram | s | source, outcome, runner |
+| `nimbalyst_runner_phase_duration_seconds` | histogram | s | kind (`session.start` or `base.build`), phase (the names listed under Operations only), runner |
+| `nimbalyst_runner_base_build_duration_seconds` | histogram | s | outcome, runner |
+| `nimbalyst_runner_operations_total` | counter | {operation} | kind, outcome, runner |
+| `nimbalyst_runner_admission_refusals_total` | counter | {refusal} | runner |
+| `nimbalyst_runner_sessions` | gauge | {session} | runner, state (every session state, zeros included) |
+| `nimbalyst_runner_session_bytes` | gauge | By | runner, state: workspace, home and docker bytes of the sessions in each state |
+| `nimbalyst_runner_bases` | gauge | {base} | runner, state (`building`, `ready`, `failed`) |
+| `nimbalyst_runner_online` | gauge | 1 | runner |
+| `nimbalyst_runner_usage_bytes` | gauge | By | runner: bytes counted against the budget (`nimBytes`) |
+| `nimbalyst_runner_budget_bytes` | gauge | By | runner |
+| `nimbalyst_runner_store_bytes` | gauge | By | runner, state (`used`, `free`, `total`), from the last inventory |
+| `nimbalyst_runner_clients_connected` | gauge | {client} | none |
+| `nimbalyst_runner_channels_open` | gauge | {channel} | none |
+
+**Runner daemon** (resource `service.name=nimbalyst-runner`, `service.version`, `host.name`, `runner.name`; every 30 s). The endpoint is `LOG_OTLP_METRICS_URL`, or when that is empty, `LOG_OTLP_URL` with a trailing `/v1/logs` replaced by `/v1/metrics`; `none` turns metrics off. The `Authorization` value comes from `LOG_OTLP_AUTH_FILE`. Values come from `/proc` and `statfs` ([hostSampler.ts](src/daemon/hostSampler.ts)) and the daemon's own state ([metrics.ts](src/daemon/metrics.ts)); rates need two samples, so they are missing from the first export and after a counter reset. `runner` is the id the control server gave the daemon, or `RUNNER_NAME` before the first connection.
+
+| Name | Unit | Labels and meaning |
+| --- | --- | --- |
+| `nimbalyst_runner_host_cpu_utilization` | 1 | Share of CPU time not idle or in iowait over the last interval (/proc/stat). |
+| `nimbalyst_runner_host_cpu_iowait_ratio` | 1 | Share of CPU time in iowait. |
+| `nimbalyst_runner_host_cpus` | {cpu} | CPUs. |
+| `nimbalyst_runner_host_load1`, `_load5`, `_load15` | 1 | Load averages. |
+| `nimbalyst_runner_host_memory_bytes` | By | state: `total`, `available`, `free`, `cached` (the page cache), `buffers`, `dirty`, `writeback`, `shmem`, `swap_total`, `swap_used` (/proc/meminfo). |
+| `nimbalyst_runner_host_disk_bytes_per_second` | By/s | direction: `read`, `write`, of the device holding `STORE_DIR` (found through /proc/self/mountinfo, counted in /proc/diskstats; the loop device for an image-backed store). |
+| `nimbalyst_runner_host_disk_io_time_ratio` | 1 | Share of the interval that device had I/O in flight. |
+| `nimbalyst_runner_host_network_bytes_per_second` | By/s | direction: `receive`, `transmit`, summed over the runner's own interfaces (not `lo`, veth, docker or other bridges, or Kata taps). |
+| `nimbalyst_runner_host_store_bytes` | By | state: `used`, `free`, `total` of the disk store (statfs). |
+| `nimbalyst_runner_host_session_hosts` | {host} | Session hosts (VMs) running, as of the daemon's last docker listing. |
+| `nimbalyst_runner_host_cli_processes` | {process} | Claude Code processes the daemon runs. |
+| `nimbalyst_runner_host_vm_processes` | {process} | Hypervisor processes (`qemu*`, `cloud-hypervisor`, `firecracker`). |
+| `nimbalyst_runner_host_vm_rss_bytes` | By | Their summed resident memory. |
+| `nimbalyst_runner_host_vm_rss_max_bytes` | By | The largest one's resident memory (per session values are never labels). |
+| `nimbalyst_runner_host_virtiofsd_rss_bytes` | By | Summed resident memory of virtiofsd. |
+| `nimbalyst_runner_host_control_connected` | 1 | 1 while connected to the control server. |
+| `nimbalyst_runner_daemon_rss_bytes` | By | The daemon's resident memory. |
+| `nimbalyst_runner_daemon_event_loop_lag_max_seconds`, `_p99_seconds` | s | The daemon's event loop delay over the interval. |
+
+Every daemon metric is a gauge with the `runner` label, plus the one label named in the table.
 
 ## Local simulation
 

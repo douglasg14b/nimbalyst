@@ -92,6 +92,8 @@ export interface SessionRecord {
   freshWorkspace?: boolean;
   /** Only on the record create() returns: the base that call cloned disks from. */
   fromBase?: string;
+  /** Only on the record create() returns: milliseconds per phase of that call (SessionInfo.timings). */
+  timings?: Record<string, number>;
 }
 
 export interface StoreInventory {
@@ -257,6 +259,19 @@ export function sessionHostRunArgs(opts: { sessionId: string; image: string; iso
   ];
 }
 
+/**
+ * The setup script's own phase timings (its result's `timings`), as `setup.<name>`
+ * phases: well-formed names and finite, non-negative milliseconds only.
+ */
+export function setupTimings(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [name, ms] of Object.entries(raw as Record<string, unknown>).slice(0, 16)) {
+    if (/^[a-z][a-z0-9_]{0,31}$/.test(name) && typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) out[`setup.${name}`] = Math.round(ms);
+  }
+  return out;
+}
+
 /** Last stdout line that parses as a JSON object with `key`. */
 export function lastJsonLine(stdout: string, key: string): Record<string, unknown> | null {
   const lines = stdout.trim().split('\n').reverse();
@@ -279,6 +294,8 @@ export class ContainerManager implements SessionStore {
   private readonly opts: Required<ContainerManagerOptions>;
   private readonly disks: DiskStore;
   private imageReady: Promise<void> | null = null;
+  /** Session host images built by this process; a create that saw it change waited for a build. */
+  private imageBuilds = 0;
   private readonly exclusive = new Mutex();
   private sizeCache: { at: number; sizes: Map<string, number> } | null = null;
 
@@ -331,6 +348,13 @@ export class ContainerManager implements SessionStore {
       legacyHosts: this.legacyHosts.size,
     });
     return found;
+  }
+
+  /** Session hosts running as of the last docker refresh; no docker call, for the host metrics. */
+  runningHosts(): number {
+    let n = 0;
+    for (const rec of this.records.values()) if (rec.state === 'running') n++;
+    return n;
   }
 
   execTarget(sessionId: string): ExecTarget | null {
@@ -528,27 +552,38 @@ export class ContainerManager implements SessionStore {
 
   private async createOrReuse(sessionId: string, setup: SessionSetupSpec, fromBase: string | undefined): Promise<SessionRecord> {
     await this.refresh();
+    // Milliseconds per phase, returned as SessionInfo.timings.
+    const timings: Record<string, number> = {};
     const existing = this.records.get(sessionId);
     if (existing && existing.state !== 'starting') {
       if (existing.state === 'stopped') {
+        const t = Date.now();
         ensureOk(await this.docker(['start', existing.containerId]), 'docker start (session host)');
         existing.state = 'running';
+        await this.waitForHostDocker(existing.containerId);
+        timings.host_start = Date.now() - t;
+      } else {
+        await this.waitForHostDocker(existing.containerId);
       }
-      await this.waitForHostDocker(existing.containerId);
       // A base clone carries the base's dev container, so a host left by an interrupted create still needs its retarget.
       const retarget = await this.disks.retargetPending(sessionId);
       if (retarget || !(await this.locateDev(existing))) {
         // Otherwise: the session host survived but its dev container did not; make a new one.
-        await this.runSetup(existing, setup, retarget);
+        Object.assign(timings, await this.runSetup(existing, setup, retarget));
         if (retarget) await this.disks.clearRetarget(sessionId);
       }
-      return { ...existing, freshWorkspace: false };
+      return { ...existing, freshWorkspace: false, timings };
     }
+    const builds = this.imageBuilds;
+    const imageWait = Date.now();
     await this.ensureSessionHostImage();
+    if (this.imageBuilds !== builds) timings.host_image_build = Date.now() - imageWait;
     const rec: SessionRecord = { sessionId, containerId: '', devId: '', workspaceDir: WORKSPACE_DIR, state: 'starting', user: '' };
     this.records.set(sessionId, rec);
     try {
+      const diskStart = Date.now();
       const prepared = await this.exclusive.run(() => this.disks.prepareSession(sessionId, fromBase));
+      timings[prepared.clonedFrom ? 'disk_clone' : 'disk_create'] = Date.now() - diskStart;
       const vols = sessionVolumes(sessionId);
       const labels = ['--label', `${LABEL_SESSION}=${sessionId}`, '--label', `${LABEL_MANAGED}=1`];
       ensureOk(await this.docker(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${this.disks.sessionDir(sessionId)}`, ...labels, vols.disk]), 'docker volume create (disks)');
@@ -557,13 +592,16 @@ export class ContainerManager implements SessionStore {
       // A leftover without labels, or a rev 3 host of this session, would block the name. Rev 3 volumes stay until purge.
       await this.docker(['rm', '-f', '-v', `nim-host-${sessionId}`]);
       this.legacyHosts.delete(sessionId);
+      const hostStart = Date.now();
       rec.containerId = ensureOk(await this.docker(sessionHostRunArgs({
         sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime,
         ...(this.opts.registryMirror ? { registryMirror: this.opts.registryMirror } : {}),
       }), 5 * 60_000), 'docker run (session host)').stdout.trim();
       try {
+        // Until the session host's dockerd answers: under Kata, the microVM's boot.
         await this.waitForHostDocker(rec.containerId);
-        await this.runSetup(rec, setup, prepared.retarget);
+        timings.host_start = Date.now() - hostStart;
+        Object.assign(timings, await this.runSetup(rec, setup, prepared.retarget));
         if (prepared.retarget) await this.disks.clearRetarget(sessionId);
       } catch (err) {
         await this.docker(['rm', '-f', '-v', rec.containerId]);
@@ -579,7 +617,7 @@ export class ContainerManager implements SessionStore {
         freshWorkspace: prepared.freshWorkspace,
         baseId: prepared.clonedFrom,
       });
-      return { ...rec, freshWorkspace: prepared.freshWorkspace, ...(prepared.clonedFrom ? { fromBase: prepared.clonedFrom } : {}) };
+      return { ...rec, freshWorkspace: prepared.freshWorkspace, ...(prepared.clonedFrom ? { fromBase: prepared.clonedFrom } : {}), timings };
     } catch (err) {
       this.records.delete(sessionId);
       throw err;
@@ -589,10 +627,13 @@ export class ContainerManager implements SessionStore {
   /**
    * Runs the session host's setup script: workspace, dev container and its
    * user. Exit 2 is a bad spec, exit 3 a commit the mirror lacks (git.push it).
+   * Returns its phase timings: `setup` (the whole script) and the script's own `setup.*`.
    */
-  private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<void> {
+  private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<Record<string, number>> {
     const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget }));
+    const started = Date.now();
     const r = await this.docker(['exec', rec.containerId, SETUP_COMMAND, arg], 45 * 60_000);
+    const elapsed = Date.now() - started;
     // The script prints its whole reason as {"error"} on stdout (stderr also holds its progress
     // lines); an older script or a crash leaves only stderr.
     const reported = r.code === 0 ? undefined : lastJsonLine(r.stdout, 'error')?.error;
@@ -608,6 +649,7 @@ export class ContainerManager implements SessionStore {
     rec.devId = out.devId;
     rec.user = out.user;
     if (typeof out.workspaceDir === 'string' && out.workspaceDir) rec.workspaceDir = out.workspaceDir;
+    return { setup: elapsed, ...setupTimings(out.timings) };
   }
 
   /** Finds the dev container inside a running session host (starting it if stopped) and its user. */
@@ -646,6 +688,7 @@ export class ContainerManager implements SessionStore {
     this.opts.logger.info(`building session host image ${image} from ${this.opts.sessionHostContext}`, { image, context: this.opts.sessionHostContext });
     const started = Date.now();
     ensureOk(await this.docker(['build', '-t', image, '-f', `${this.opts.sessionHostContext}/session-host.Dockerfile`, this.opts.sessionHostContext], 30 * 60_000), 'docker build (session host)');
+    this.imageBuilds++;
     const seconds = Math.round((Date.now() - started) / 1000);
     this.opts.logger.info(`built ${image} in ${seconds}s`, { image, seconds });
     await this.pruneOldHostImages();

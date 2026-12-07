@@ -17,11 +17,12 @@ import {
   buildSetupArg,
   sessionHostRunArgs,
   setupFromParams,
+  setupTimings,
 } from '../containers.ts';
 import { TOOLS_BIN_IN_CONTAINER } from '../exec.ts';
 import { DiskStore, ext4NeedsRecovery, parseFilefragExclusive, parseLoopInodes } from '../diskStore.ts';
 import { buildSessions } from '../inventory.ts';
-import { FAILURE_OUTPUT_CHARS, RUNNER_ENV, SetupError, binaryMounts, devcontainerFailure, devcontainerUpArgs, validateSpec } from '../../../docker/nim-session-setup.mjs';
+import { FAILURE_OUTPUT_CHARS, RUNNER_ENV, SetupError, binaryMounts, devcontainerFailure, devcontainerUpArgs, timed, validateSpec } from '../../../docker/nim-session-setup.mjs';
 
 const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
 const fail = (stderr = 'no', code = 1): CommandResult => ({ code, stdout: '', stderr });
@@ -372,6 +373,32 @@ describe('session.create', () => {
     // An older script without the line still fails with its stderr tail.
     const old = await harness({ setup: () => fail('devcontainer up failed') });
     await expect(old.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'internal', message: 'session setup failed (exit 1): devcontainer up failed' });
+  });
+
+  it('reports how long each phase took: disks, the host until dockerd answers, setup and the script\'s own steps', async () => {
+    const result = { devId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project', timings: { clone: 1200, devcontainer_up: 45_000, prepare: 300, 'Bad-Name': 1, neg: -5 } };
+    const h = await harness({ setup: () => ok(`${JSON.stringify(result)}\n`) });
+    await h.makeBase('b1');
+    const fresh = await h.manager.create({ sessionId: 's1', setup: { repo: { repoId: SHA, baseSha: SHA, branch: 'runner/x' } } });
+    expect(Object.keys(fresh.timings!).sort()).toEqual(['disk_create', 'host_start', 'setup', 'setup.clone', 'setup.devcontainer_up', 'setup.prepare']);
+    expect(fresh.timings).toMatchObject({ 'setup.clone': 1200, 'setup.devcontainer_up': 45_000, 'setup.prepare': 300 });
+    for (const ms of Object.values(fresh.timings!)) expect(ms).toBeGreaterThanOrEqual(0);
+    const cloned = await h.manager.create({ sessionId: 's2', fromBase: 'b1' });
+    expect(Object.keys(cloned.timings!)).toContain('disk_clone');
+    // A stopped host restarted as it is: only the start (no setup, no disks).
+    const h3 = await harness({ hosts: { s3: { state: 'exited' } }, devContainers: 'dev-9\texited\n' });
+    expect(Object.keys((await h3.manager.create({ sessionId: 's3' })).timings!)).toEqual(['host_start']);
+    // The script's step names are validated and prefixed; the old script without timings gives none.
+    expect(setupTimings({ clone: 1.4, 'Bad-Name': 1, neg: -1 })).toEqual({ 'setup.clone': 1 });
+    expect(setupTimings(undefined)).toEqual({});
+  });
+
+  it('the setup script times a step even when it throws', async () => {
+    let t = 0;
+    const timings: Record<string, number> = {};
+    expect(await timed(timings, 'clone', async () => { t += 250; return 'done'; }, () => t)).toBe('done');
+    await expect(timed(timings, 'prepare', async () => { t += 40; throw new SetupError(1, 'boom'); }, () => t)).rejects.toThrow('boom');
+    expect(timings).toEqual({ clone: 250, prepare: 40 });
   });
 
   it('replaces a rev 3 host of the same session and leaves its volumes for purge', async () => {

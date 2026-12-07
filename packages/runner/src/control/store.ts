@@ -1,5 +1,6 @@
 // The control server's persistent record (README "Revision 3"): runners,
-// sessions, environments and bases (rev 4), and an append-only event log in
+// sessions, environments and bases (rev 4), an append-only event log, and the
+// operations record (duration and outcome of every lifecycle step) in
 // SQLite (`node:sqlite`). The store
 // only reads and writes rows; the lifecycle module decides what to write.
 import { mkdirSync } from 'node:fs';
@@ -10,6 +11,7 @@ import type {
   ControlBaseState,
   ControlEnvironmentRecord,
   ControlEvent,
+  ControlOperationRecord,
   ControlRunnerRecord,
   ControlSessionRecord,
   ControlSessionState,
@@ -93,6 +95,25 @@ CREATE TABLE IF NOT EXISTS events (
   detail_json TEXT
 );
 CREATE INDEX IF NOT EXISTS events_session ON events (session_id, id);
+CREATE TABLE IF NOT EXISTS operations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  runner_id TEXT NOT NULL,
+  session_id TEXT,
+  base_id TEXT,
+  env_key TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  outcome TEXT NOT NULL,
+  source TEXT,
+  reason TEXT,
+  phases_json TEXT,
+  bytes INTEGER,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS operations_kind ON operations (kind, started_at);
+CREATE INDEX IF NOT EXISTS operations_started ON operations (started_at);
 `;
 
 type Row = Record<string, unknown>;
@@ -351,6 +372,50 @@ export class ControlStore {
       if (typeof r.session_id === 'string') event.sessionId = r.session_id;
       if (typeof r.detail_json === 'string') event.detail = JSON.parse(r.detail_json) as Record<string, unknown>;
       return event;
+    });
+  }
+
+  // ---------- operations ----------
+
+  appendOperation(op: Omit<ControlOperationRecord, 'id'>): ControlOperationRecord {
+    const result = this.db.prepare(`INSERT INTO operations (kind, runner_id, session_id, base_id, env_key, started_at, ended_at, duration_ms, outcome,
+        source, reason, phases_json, bytes, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      op.kind, op.runnerId, orNull(op.sessionId), orNull(op.baseId), orNull(op.envKey), op.startedAt, op.endedAt, op.durationMs, op.outcome,
+      orNull(op.source), orNull(op.reason), op.phases ? JSON.stringify(op.phases) : null, orNull(op.bytes), orNull(op.error),
+    );
+    return { id: Number(result.lastInsertRowid), ...op };
+  }
+
+  /** Newest first. `since` is an ISO time compared with started_at. */
+  listOperations(filter: { kind?: string; runnerId?: string; outcome?: string; since?: string; limit?: number } = {}): ControlOperationRecord[] {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.kind !== undefined) (where.push('kind = ?'), params.push(filter.kind));
+    if (filter.runnerId !== undefined) (where.push('runner_id = ?'), params.push(filter.runnerId));
+    if (filter.outcome !== undefined) (where.push('outcome = ?'), params.push(filter.outcome));
+    if (filter.since !== undefined) (where.push('started_at >= ?'), params.push(filter.since));
+    const limit = filter.limit === undefined ? -1 : Math.max(1, Math.min(Math.floor(filter.limit), 100_000));
+    params.push(limit);
+    const sql = `SELECT * FROM operations${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`;
+    return this.db.prepare(sql).all(...params).map((r) => {
+      const op: ControlOperationRecord = {
+        id: num(r.id),
+        kind: r.kind as ControlOperationRecord['kind'],
+        runnerId: r.runner_id as string,
+        startedAt: r.started_at as string,
+        endedAt: r.ended_at as string,
+        durationMs: num(r.duration_ms),
+        outcome: r.outcome as ControlOperationRecord['outcome'],
+      };
+      if (typeof r.session_id === 'string') op.sessionId = r.session_id;
+      if (typeof r.base_id === 'string') op.baseId = r.base_id;
+      if (typeof r.env_key === 'string') op.envKey = r.env_key;
+      if (typeof r.source === 'string') op.source = r.source as ControlOperationRecord['source'];
+      if (typeof r.reason === 'string') op.reason = r.reason;
+      if (typeof r.phases_json === 'string') op.phases = JSON.parse(r.phases_json) as Record<string, number>;
+      if (r.bytes !== null && r.bytes !== undefined) op.bytes = num(r.bytes);
+      if (typeof r.error === 'string') op.error = r.error;
+      return op;
     });
   }
 

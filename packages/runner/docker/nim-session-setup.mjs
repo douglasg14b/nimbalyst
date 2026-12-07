@@ -10,7 +10,9 @@
 //      default image; either way an existing container with the id label is
 //      reused, so a base's container serves every clone of it;
 //   3. picks the dev container's non-root user and links ~/.claude.
-// The last stdout line is {"devId","user","workspaceDir"}, or {"error"} with the
+// The last stdout line is {"devId","user","workspaceDir","timings"} (timings:
+// milliseconds per step that ran: clone, retarget, devcontainer_up,
+// default_container, prepare), or {"error"} with the
 // whole reason on a failure; progress goes to stderr. Exit 2: invalid spec.
 // Exit 3: the mirror lacks a commit (git.push it).
 // Every child process gets an argv array; no user data reaches a shell string.
@@ -356,17 +358,31 @@ async function prepare(spec, devId, userHint) {
   return user;
 }
 
+/** Runs fn and records its duration in milliseconds as timings[name], also when it throws. */
+export async function timed(timings, name, fn, now = Date.now) {
+  const started = now();
+  try {
+    return await fn();
+  } finally {
+    timings[name] = Math.max(0, now() - started);
+  }
+}
+
 export async function setup(spec) {
   const ws = spec.workspaceDir;
+  // Milliseconds per step that ran; the daemon reports them as setup.<name>.
+  const timings = {};
   if (!isDir(ws)) {
-    if (spec.repo) await cloneWorkspace(spec);
+    if (spec.repo) await timed(timings, 'clone', () => cloneWorkspace(spec));
     else mkdirSync(ws, { recursive: true });
   } else if (spec.retarget && spec.repo) {
-    await retargetWorkspace(spec);
+    await timed(timings, 'retarget', () => retargetWorkspace(spec));
   }
-  const { devId, userHint } = devcontainerDefinition(ws) ? await devcontainerUp(spec) : await defaultContainer(spec);
-  const user = await prepare(spec, devId, userHint);
-  return { devId, user, workspaceDir: ws };
+  const { devId, userHint } = devcontainerDefinition(ws)
+    ? await timed(timings, 'devcontainer_up', () => devcontainerUp(spec))
+    : await timed(timings, 'default_container', () => defaultContainer(spec));
+  const user = await timed(timings, 'prepare', () => prepare(spec, devId, userHint));
+  return { devId, user, workspaceDir: ws, timings };
 }
 
 async function main() {

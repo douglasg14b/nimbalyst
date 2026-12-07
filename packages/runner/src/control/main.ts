@@ -8,12 +8,15 @@
 // CONTROL_LOW_WATER (lowWater), CONTROL_BASE_UNUSED_TTL_MS (baseUnusedTtlMs),
 // CONTROL_BASE_IDLE_TTL_MS (baseIdleTtlMs), CONTROL_STORE_FLOOR (storeFloor),
 // CONTROL_TLS_CERT + CONTROL_TLS_KEY (tls).
+// Metrics: CONTROL_OTLP_METRICS_URL, CONTROL_OTLP_AUTH or CONTROL_OTLP_AUTH_FILE,
+// CONTROL_OTLP_METRICS_INTERVAL_MS (envConfig.ts).
 //
 // Logging: every line on stdout is one JSON object (time, level, service, msg and
 // fields; src/log/logger.ts) for Coolify's log drain. LOG_LEVEL: debug, info (default), warn, error.
 import { readFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { createLogger, errorMessage, isLogLevel, jsonLineSink } from '../log/logger.ts';
-import { configFromEnv } from './envConfig.ts';
+import { configFromEnv, metricsFromEnv } from './envConfig.ts';
 import type { ControlServerConfig } from './server.ts';
 
 const rawLevel = process.env.LOG_LEVEL || 'info';
@@ -90,6 +93,22 @@ for (const [name, key] of envNumbers) {
 }
 
 if (!(overrides.statePath ?? config.statePath)) logger.warn('no statePath configured; state is kept in memory and lost on exit');
+
+// Metrics (envConfig.ts metricsFromEnv): off unless CONTROL_OTLP_METRICS_URL is set.
+try {
+  const metrics = metricsFromEnv(process.env, (path) => readFileSync(path, 'utf8'));
+  if (metrics) overrides.metrics = { ...metrics, resource: { 'service.version': packageVersion(), 'host.name': hostname() } };
+} catch (err) {
+  logger.error(`${errorMessage(err)}; metrics export is off`, { err: errorMessage(err) });
+}
+
+function packageVersion(): string {
+  try {
+    return (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version?: string }).version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
 
 const { startControlServer } = await import('./server.ts');
 const control = await startControlServer({

@@ -39,6 +39,11 @@ services:
       CONTROL_BASE_IDLE_TTL_MS: ${CONTROL_BASE_IDLE_TTL_MS:-604800000}
       # Log level of the JSON lines on stdout: debug, info, warn or error (default info).
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Optional OpenTelemetry metrics (OTLP/HTTP, JSON), e.g. https://logs.example.com/api/default/v1/metrics
+      # for OpenObserve. Empty: no metrics.
+      CONTROL_OTLP_METRICS_URL: ${CONTROL_OTLP_METRICS_URL}
+      # The whole Authorization header value for that endpoint ("Basic <base64 of email:token>"). Never logged.
+      CONTROL_OTLP_AUTH: ${CONTROL_OTLP_AUTH}
     volumes:
       - control-state:/var/lib/nimbalyst-control
     ports:

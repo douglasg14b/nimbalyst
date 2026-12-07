@@ -117,14 +117,15 @@ Full reference: [deploy/coolify/README.md](deploy/coolify/README.md).
    - `CONTROL_CLIENT_TOKENS`: the client tokens, comma-separated.
    - `CONTROL_RUNNER_TOKENS`: `runnerId=token` pairs, comma-separated, e.g. `proxmox-1=<token>`. The runner id is what sessions and agents use to pick the runner.
    - Optional: `CONTROL_HOST_PORT` (default 8787), `LOG_LEVEL` (default info), and the lifecycle knobs listed in the compose file.
+   - Optional, for metrics (section 6): `CONTROL_OTLP_METRICS_URL`, the OpenObserve metrics endpoint `https://logs.moochermedia.co/api/<organization>/v1/metrics`, and `CONTROL_OTLP_AUTH`, the whole `Authorization` value (`Basic ...`, the same kind of value as the runner's `otlp.auth`). Leave the URL empty for no metrics. The value is never logged. `CONTROL_OTLP_AUTH_FILE` (a file in the container holding the value) and `CONTROL_OTLP_METRICS_INTERVAL_MS` (default 60000) also work but are not in the compose file.
    - Coolify's deploy logs print the whole environment in plain text; do not paste them anywhere.
 3. **Deploy**, then on the Coolify host: `curl -k https://127.0.0.1:8787/healthz` prints `ok`. The port serves TLS with a self-signed certificate the container makes at each start.
 4. **Firewall on the Coolify host:** allow port 8787 only from the Caddy machine.
 5. **Caddy** (`/etc/caddy/Caddyfile` on the Caddy machine; see the homelab's `servers/caddyproxy.md`): add the block from [deploy/caddy/Caddyfile](deploy/caddy/Caddyfile), with `COOLIFY_HOST` replaced by the Coolify host's address and the runner VM's subnet in `remote_ip` if it is not `192.168.2.0/24` or `192.168.30.0/24`. Then `sudo systemctl restart caddy` and check `https://nimbalyst-runners.moochermedia.co/healthz` prints `ok`.
-6. **State** is one SQLite file in the `control-state` volume: runners, sessions, prebuilt environments and the event log. Back up that volume. Each session's conversation and branch stay on the desktop regardless, but without this file the control server no longer knows what is on each runner.
+6. **State** is one SQLite file in the `control-state` volume: runners, sessions, prebuilt environments, the event log and the operations record (how long every session start, stop, slim, eviction, purge and prebuild took, and how it ended). Back up that volume. Each session's conversation and branch stay on the desktop regardless, but without this file the control server no longer knows what is on each runner.
 7. **Logs** are one JSON object per line on stdout (`time`, `level`, `service`, `msg`, fields), collected by Coolify's log drain into OpenObserve.
 
-## 6. OpenObserve (runner logs)
+## 6. OpenObserve (runner logs and metrics)
 
 The control server's logs arrive through Coolify's log drain; nothing to set up for them here. The runner daemon ships its own logs over OTLP/HTTP:
 
@@ -142,6 +143,17 @@ What arrives: the daemon posts standard OTLP/HTTP JSON (`ExportLogsServiceReques
 - Time: `timeUnixNano` becomes `_timestamp`.
 
 To query both streams with the same names, add a transform on the `nimbalyst_runner` stream in OpenObserve, e.g. `.msg = .body` and `.service = .service_name`. If shipping fails, the daemon logs `log shipping failed: HTTP <status>` to its journal and retries, keeping up to 5000 records.
+
+### Metrics
+
+Both programs can also send OpenTelemetry metrics, OTLP/HTTP with JSON encoding, to OpenObserve's metrics endpoint `https://<host>/api/<organization>/v1/metrics` (the same credentials as the logs; no `stream-name` header, because OpenObserve stores each metric in its own metrics stream named after it).
+
+- **Control server:** set `CONTROL_OTLP_METRICS_URL` and `CONTROL_OTLP_AUTH` in Coolify (section 5). Every 60 seconds it sends lifecycle durations and counts and its view of each runner (sessions and bases by state, disk budget and use, online), with resource `service.name=nimbalyst-control`.
+- **Runner daemon:** on by default once a log endpoint is set: it sends to the log URL with `/v1/logs` replaced by `/v1/metrics`, every 30 seconds, with resource `service.name=nimbalyst-runner`. `--metrics-otlp-url` (section 7) sets another endpoint or `none`.
+- Names start with `nimbalyst_runner_`; the full list with types, units and labels is in [README.md](README.md), "Metrics". Every series has a `runner` label (the runner id) and at most a few labels from small fixed sets (`kind`, `outcome`, `source`, `phase`, `state`, `direction`); session, base, repo and branch ids never appear in metrics. According to OpenObserve's source (not yet checked against this deployment), a histogram arrives as `<name>_bucket`, `<name>_count` and `<name>_sum` (plus `_min` and `_max`), queryable with PromQL, e.g. `histogram_quantile(0.95, sum by (le, source) (rate(nimbalyst_runner_session_start_duration_seconds_bucket[1h])))`. Expect resource attributes as labels too, probably with underscores (`service_name`, `host_name`) as for logs.
+- Counters and histograms are cumulative since the process started; a restart starts them again from zero, which `rate()` handles.
+- If an export fails, the program logs `metrics export failed: HTTP <status>` at most once a minute and `metrics export recovered` when it works again. Nothing is queued: the next export carries the same cumulative totals.
+- Per-operation detail (each session start with its phases, errors and the session id) is not a metric: it is in the control server's operations record, `GET /v1/state/operations` and `/v1/state/operations/summary` (README, "Operations").
 
 ## 7. Runner VM
 
@@ -168,6 +180,8 @@ Requirements (Ubuntu Server 26.04, nested virtualization, outbound HTTPS) and ev
        --log-otlp-url https://logs.moochermedia.co/api/<organization>/v1/logs \
        --log-otlp-auth-file ./otlp.auth
    ```
+
+   With the log flags the runner also sends host metrics to `.../v1/metrics` (section 6, "Metrics"); add `--metrics-otlp-url https://logs.moochermedia.co/api/<organization>/v1/metrics` to name the endpoint yourself, or `--metrics-otlp-url none` to turn metrics off. Like the log settings, it is kept across re-runs and updates.
 
    `install.sh` verifies the release signature and the bundle's sha256 before running anything, and pins the release key on the runner. `--name` is the display name; the runner's id is the `proxmox-1=` part of `CONTROL_RUNNER_TOKENS`, so keep them the same. Expect `kata smoke test passed` with no "visible inside a Kata container" warning.
 

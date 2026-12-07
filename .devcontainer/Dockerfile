@@ -51,5 +51,10 @@ RUN corepack enable
 # bind-mounted checkout (create-container.sh mounts a volume here)
 ENV pnpm_config_store_dir=/root/.local/share/pnpm/store
 
+# Fork: on linux/x64 (e.g. a runner session) onnxruntime-node's postinstall downloads
+# its CUDA build, whose release asset 404s and fails pnpm install. A dev container
+# never uses CUDA; arm64 hosts never take this path.
+ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
+
 # Set working directory
 WORKDIR /workspaces/nimbalyst

@@ -42,6 +42,7 @@ STORE_IMAGE="/var/lib/nimbalyst-runner/store.img"
 LOG_OTLP_URL=""
 LOG_OTLP_AUTH_SRC=""
 LOG_OTLP_STREAM=""
+METRICS_OTLP_URL=""
 UPGRADE=0
 AUTO_UPDATE=""
 SOURCE_DIR=""
@@ -93,6 +94,11 @@ Usage: install-runner.sh [options]
                         (e.g. "Basic <base64 email:token>"); copied to /etc/nimbalyst-runner/otlp-auth
   --log-otlp-stream NAME
                         stream (OpenObserve stream-name header; default nimbalyst_runner)
+  --metrics-otlp-url URL
+                        OTLP/HTTP metrics endpoint for host health metrics, e.g.
+                        https://logs.example.com/api/default/v1/metrics; default: the logs URL with
+                        /v1/logs replaced by /v1/metrics; "none" turns metrics off. Uses the
+                        --log-otlp-auth-file credentials
 EOF
 }
 
@@ -113,6 +119,7 @@ while [ $# -gt 0 ]; do
     --log-otlp-url) LOG_OTLP_URL="$2"; shift 2 ;;
     --log-otlp-auth-file) LOG_OTLP_AUTH_SRC="$2"; shift 2 ;;
     --log-otlp-stream) LOG_OTLP_STREAM="$2"; shift 2 ;;
+    --metrics-otlp-url) METRICS_OTLP_URL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown option $1" ;;
   esac
@@ -229,6 +236,7 @@ preflight() {
   if [ -n "$STORE_DEVICE" ]; then [ -b "$STORE_DEVICE" ] || die "--store-device $STORE_DEVICE is not a block device"; fi
   if [ -n "$LOG_OTLP_AUTH_SRC" ]; then [ -s "$LOG_OTLP_AUTH_SRC" ] || die "log auth file $LOG_OTLP_AUTH_SRC is empty or missing"; fi
   case "$LOG_OTLP_URL" in ""|none|http://*|https://*) ;; *) die "--log-otlp-url must be an http(s) URL or none" ;; esac
+  case "$METRICS_OTLP_URL" in ""|none|http://*|https://*) ;; *) die "--metrics-otlp-url must be an http(s) URL or none" ;; esac
 }
 
 # ---------- packages ----------
@@ -692,11 +700,13 @@ write_env() {
     [ -n "$token" ] || token="$(previous_value RUNNER_TOKEN)"
     [ -n "$LOG_OTLP_URL" ] || LOG_OTLP_URL="$(previous_value LOG_OTLP_URL)"
     [ -n "$LOG_OTLP_STREAM" ] || LOG_OTLP_STREAM="$(previous_value LOG_OTLP_STREAM)"
+    [ -n "$METRICS_OTLP_URL" ] || METRICS_OTLP_URL="$(previous_value LOG_OTLP_METRICS_URL)"
     [ -n "$MIRROR_URL" ] || MIRROR_URL="$(previous_value REGISTRY_MIRROR)"
     # Settings added by hand (e.g. DOCKER_DISK_BYTES) survive every rewrite.
-    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|AUTO_UPDATE)=' || true)"
+    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE)=' || true)"
   fi
   if [ "$LOG_OTLP_URL" = "none" ]; then LOG_OTLP_URL=""; fi
+  # Metrics keep "none" literally: empty means "derive from LOG_OTLP_URL" to the daemon.
   local log_level=""
   if [ -f "$ENV_FILE" ]; then log_level="$(previous_value LOG_LEVEL)"; fi
   local old_umask
@@ -709,7 +719,9 @@ write_env() {
     log "stored the log endpoint credentials in $LOG_OTLP_AUTH_FILE"
   fi
   local otlp_auth=""
-  if [ -n "$LOG_OTLP_URL" ] && [ -s "$LOG_OTLP_AUTH_FILE" ]; then otlp_auth="$LOG_OTLP_AUTH_FILE"; fi
+  local metrics_on=""
+  case "$METRICS_OTLP_URL" in http://*|https://*) metrics_on=1 ;; esac
+  if { [ -n "$LOG_OTLP_URL" ] || [ -n "$metrics_on" ]; } && [ -s "$LOG_OTLP_AUTH_FILE" ]; then otlp_auth="$LOG_OTLP_AUTH_FILE"; fi
   if [ -n "$LOG_OTLP_URL" ] && [ -z "$otlp_auth" ]; then log "warning: --log-otlp-url without --log-otlp-auth-file; logs are sent without an Authorization header"; fi
   cat > "$ENV_FILE.tmp" <<EOF
 # Nimbalyst runner daemon environment (written by install-runner.sh).
@@ -725,6 +737,8 @@ LOG_LEVEL=${log_level:-info}
 LOG_OTLP_URL=${LOG_OTLP_URL}
 LOG_OTLP_AUTH_FILE=${otlp_auth}
 LOG_OTLP_STREAM=${LOG_OTLP_STREAM:-nimbalyst_runner}
+# Host health metrics: empty derives the endpoint from LOG_OTLP_URL (/v1/logs -> /v1/metrics); none turns them off.
+LOG_OTLP_METRICS_URL=${METRICS_OTLP_URL}
 # 1 or 0 when chosen with --auto-update / --no-auto-update; empty: on for releases, off for dev.
 AUTO_UPDATE=${AUTO_UPDATE}
 EOF

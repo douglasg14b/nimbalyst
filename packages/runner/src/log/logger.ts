@@ -154,8 +154,8 @@ export function fanOutSink(...sinks: LogSink[]): LogSink {
 
 export const OTLP_SEVERITY: Record<LogLevel, number> = { debug: 5, info: 9, warn: 13, error: 17 };
 
-type OtlpAnyValue = { stringValue: string } | { intValue: string } | { doubleValue: number } | { boolValue: boolean };
-interface OtlpKeyValue { key: string; value: OtlpAnyValue }
+export type OtlpAnyValue = { stringValue: string } | { intValue: string } | { doubleValue: number } | { boolValue: boolean };
+export interface OtlpKeyValue { key: string; value: OtlpAnyValue }
 
 function otlpValue(value: unknown): OtlpAnyValue {
   if (typeof value === 'string') return { stringValue: value };
@@ -165,11 +165,13 @@ function otlpValue(value: unknown): OtlpAnyValue {
   return { stringValue: safeJson(value) };
 }
 
-function otlpAttributes(fields: LogFields): OtlpKeyValue[] {
+/** OTLP KeyValue list (shared with the metrics encoder in metrics.ts). */
+export function otlpAttributes(fields: LogFields): OtlpKeyValue[] {
   return Object.entries(fields).map(([key, value]) => ({ key, value: otlpValue(value) }));
 }
 
-function unixNano(ms: number): string {
+/** Milliseconds since the epoch as the OTLP JSON fixed64 nanosecond string. */
+export function unixNano(ms: number): string {
   return (BigInt(Math.round(ms)) * 1_000_000n).toString();
 }
 

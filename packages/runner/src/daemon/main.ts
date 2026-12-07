@@ -17,14 +17,19 @@
 // (default), warn, error). LOG_OTLP_URL (full OTLP/HTTP logs endpoint, e.g.
 // https://logs.example/api/<org>/v1/logs) also ships every record there; LOG_OTLP_AUTH_FILE
 // holds the Authorization header value, LOG_OTLP_STREAM the stream (nimbalyst_runner).
+// Metrics: host health every 30 s to LOG_OTLP_METRICS_URL (OTLP/HTTP metrics; default:
+// LOG_OTLP_URL with /v1/logs replaced by /v1/metrics; `none` turns them off), same auth file.
 // Updates: STATUS_FILE (default /run/nimbalyst-runner/status.json) is where the daemon
 // reports version, connection and running processes for the updater; see status.ts.
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import { cpus, hostname, totalmem } from 'node:os';
 import { join } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 
 import { createLogger, errorMessage, fanOutSink, isLogLevel, OtlpLogShipper, prettySink } from '../log/logger.ts';
+import type { OtlpMetricsExporter } from '../log/metrics.ts';
 import { encodeDataFrame } from '../protocol/frames.ts';
 import { runCommand } from './command.ts';
 import { BUILTIN_DEFAULT_IMAGE, ContainerManager, type Isolation } from './containers.ts';
@@ -32,7 +37,9 @@ import { ControlConnection } from './controlConnection.ts';
 import { RunnerDaemon } from './daemon.ts';
 import { DiskStore } from './diskStore.ts';
 import { DockerExecBackend } from './exec.ts';
+import { HostSampler, type HostSamplerOptions } from './hostSampler.ts';
 import { InventoryReporter } from './inventory.ts';
+import { metricsUrlFromEnv, startDaemonMetrics } from './metrics.ts';
 import { DockerOps } from './ops.ts';
 import { ProcessManager } from './processManager.ts';
 import { DEFAULT_STATUS_FILE, readReleaseVersion, StatusFile } from './status.ts';
@@ -109,6 +116,61 @@ const shipper = createShipper();
 const logger = createLogger({ sink: shipper ? fanOutSink(pretty, shipper) : pretty, level: isLogLevel(rawLevel) ? rawLevel : 'info' });
 if (!isLogLevel(rawLevel)) logger.warn(`LOG_LEVEL must be debug, info, warn or error, got ${rawLevel}; using info`, { logLevel: rawLevel });
 if (shipper) logger.info(`shipping logs to ${process.env.LOG_OTLP_URL}`, { url: process.env.LOG_OTLP_URL, stream: process.env.LOG_OTLP_STREAM || 'nimbalyst_runner' });
+
+// ---------- metrics ----------
+
+/**
+ * Host health metrics (metrics.ts) when an endpoint is configured: LOG_OTLP_METRICS_URL,
+ * else derived from LOG_OTLP_URL; `none` turns them off. Same Authorization file as the logs.
+ */
+function startMetrics(sources: { storeDir: string; storeTotals: HostSamplerOptions['storeTotals']; runner: () => string; sessionHosts: () => number; cliProcesses: () => number; connected: () => boolean }): OtlpMetricsExporter | null {
+  const url = metricsUrlFromEnv(process.env);
+  if (!url) return null;
+  try {
+    new URL(url);
+  } catch {
+    logger.error('LOG_OTLP_METRICS_URL is not a URL; metrics are off', { url });
+    return null;
+  }
+  let authorization: string | undefined;
+  const authFile = process.env.LOG_OTLP_AUTH_FILE;
+  if (authFile) {
+    try {
+      authorization = readFileSync(authFile, 'utf8').trim() || undefined;
+    } catch (err) {
+      logger.error(`cannot read LOG_OTLP_AUTH_FILE: ${errorMessage(err)}; metrics are off`, { file: authFile, err: errorMessage(err) });
+      return null;
+    }
+  }
+  const lag = monitorEventLoopDelay({ resolution: 20 });
+  lag.enable();
+  const exporter = startDaemonMetrics({
+    url,
+    ...(authorization ? { authorization } : {}),
+    resource: { 'service.name': 'nimbalyst-runner', 'service.version': daemonVersion(), 'host.name': hostname(), 'runner.name': name },
+    sampler: new HostSampler({
+      readFile: (path) => readFile(path, 'utf8'),
+      listPids: () => readdir('/proc'),
+      storeDir: sources.storeDir,
+      storeTotals: sources.storeTotals,
+    }),
+    runner: sources.runner,
+    sessionHosts: sources.sessionHosts,
+    cliProcesses: sources.cliProcesses,
+    connected: sources.connected,
+    cpus: cpus().length,
+    rss: () => process.memoryUsage().rss,
+    eventLoopLag: () => {
+      const out = lag.count ? { max: lag.max / 1e9, p99: lag.percentile(99) / 1e9 } : null;
+      lag.reset();
+      return out;
+    },
+    // Not the shipper's onError path: a metrics failure is an ordinary warning line.
+    onError: (msg, fields) => logger.warn(msg, fields),
+  });
+  logger.info(`exporting metrics to ${url} every 30 s`, { url });
+  return exporter;
+}
 
 /** Last records out before the process ends; bounded so a dead endpoint cannot hold up an exit. */
 function flushLogs(): Promise<void> {
@@ -271,8 +333,18 @@ async function main(): Promise<void> {
   reporter.start();
   logger.info(`runner ${name} dialing ${controlUrl}`, { runnerName: name, controlUrl, isolation });
 
+  const metrics = startMetrics({
+    storeDir: disks.dir,
+    storeTotals: () => disks.totals(),
+    runner: () => control?.runnerId ?? name,
+    sessionHosts: () => containers.runningHosts(),
+    cliProcesses: () => processes.list().length,
+    connected: () => control?.connected ?? false,
+  });
+
   const shutdown = (signal: string) => {
     logger.info(`${signal}: closing control server connection`, { signal });
+    metrics?.stop();
     reporter?.stop();
     status?.stop();
     control?.stop();

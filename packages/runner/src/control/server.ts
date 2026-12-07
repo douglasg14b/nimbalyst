@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
+import { MetricsRegistry, OtlpMetricsExporter } from '../log/metrics.ts';
 import { parseControl, peekChannelId, toBuffer } from '../protocol/frames.ts';
 import {
   PROTOCOL_VERSION,
@@ -24,6 +25,8 @@ import {
   type RunnerToControl,
 } from '../protocol/messages.ts';
 import { ControlError, Lifecycle, toControlError, type RunnerLink } from './lifecycle.ts';
+import { ControlMetrics } from './metrics.ts';
+import { OPERATION_KINDS, OPERATION_OUTCOMES, parseSince, summarizeOperations } from './operations.ts';
 import { ControlStore } from './store.ts';
 
 const CHANNEL_OPS: ChannelOp[] = ['claude', 'kit.export', 'kit.import', 'git.push', 'git.export'];
@@ -63,13 +66,30 @@ export interface ControlServerConfig {
   deadPeerMs?: number;
   /** An unanswered RPC fails with `timeout` after this long. Default 120 s. */
   rpcTimeoutMs?: number;
+  /** OTLP/HTTP metrics export (README "Metrics"); omitted: no metrics. */
+  metrics?: ControlMetricsConfig;
   logger?: Logger;
+}
+
+export interface ControlMetricsConfig {
+  /** Full OTLP/HTTP metrics endpoint, e.g. https://logs.example.com/api/default/v1/metrics. */
+  url: string;
+  /** Full Authorization header value; never logged. */
+  authorization?: string;
+  /** Export interval. Default 60 s. */
+  intervalMs?: number;
+  /** Resource attributes besides service.name (service.version, host.name). */
+  resource?: Record<string, string>;
+  /** Tests substitute a fetch. */
+  fetch?: typeof fetch;
 }
 
 export interface ControlServerHandle {
   port: number;
   /** The lifecycle authority; tests drive `tick()` directly. */
   lifecycle: Lifecycle;
+  /** The metrics exporter, or null when metrics are off; tests call exportNow(). */
+  metrics: OtlpMetricsExporter | null;
   close(): Promise<void>;
 }
 
@@ -194,11 +214,13 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     if (typeof budgetBytes === 'number' && budgetBytes > 0) budgets[runnerId] = budgetBytes;
   }
   const store = new ControlStore(config.statePath ?? ':memory:');
+  let controlMetrics: ControlMetrics | null = null;
   const lifecycle = new Lifecycle({
     store,
     link,
     budgets,
     logger: log,
+    onOperation: (op) => controlMetrics?.recordOperation(op),
     ...(config.idleStopMs !== undefined ? { idleStopMs: config.idleStopMs } : {}),
     ...(config.slimAfterMs !== undefined ? { slimAfterMs: config.slimAfterMs } : {}),
     ...(config.lowWater !== undefined ? { lowWater: config.lowWater } : {}),
@@ -209,6 +231,30 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     ...(config.storeFloor !== undefined ? { storeFloor: config.storeFloor } : {}),
   });
   lifecycle.start();
+
+  let metricsExporter: OtlpMetricsExporter | null = null;
+  if (config.metrics?.url) {
+    const registry = new MetricsRegistry();
+    controlMetrics = new ControlMetrics(registry, {
+      runners: () => lifecycle.stateRunners(),
+      sessions: () => lifecycle.stateSessions(),
+      bases: () => lifecycle.stateBases(),
+      clients: () => clients.size,
+      channels: () => channels.size,
+    });
+    metricsExporter = new OtlpMetricsExporter({
+      url: config.metrics.url,
+      ...(config.metrics.authorization ? { authorization: config.metrics.authorization } : {}),
+      resource: { ...config.metrics.resource, 'service.name': 'nimbalyst-control' },
+      scopeName: 'nimbalyst-control',
+      registry,
+      intervalMs: config.metrics.intervalMs ?? 60_000,
+      ...(config.metrics.fetch ? { fetch: config.metrics.fetch } : {}),
+      onError: (msg, fields) => log.warn(msg, fields),
+    });
+    metricsExporter.start();
+    log.info(`exporting metrics to ${config.metrics.url}`, { url: config.metrics.url, intervalMs: config.metrics.intervalMs ?? 60_000 });
+  }
 
   /** `exitCode` is set when the runner reported the process's exit on this channel. */
   const removeChannel = (channel: Channel, exitCode?: number | null): void => {
@@ -535,6 +581,25 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         const repoId = query.get('repoId') ?? undefined;
         return json(res, 200, lifecycle.stateEnvironments(repoId ? { repoId } : {}));
       }
+      if (path === '/v1/state/operations' || path === '/v1/state/operations/summary') {
+        const kind = query.get('kind') ?? undefined;
+        const outcome = query.get('outcome') ?? undefined;
+        const runnerId = query.get('runnerId') ?? undefined;
+        if (kind && !OPERATION_KINDS.includes(kind as never)) return json(res, 400, { error: `kind must be one of ${OPERATION_KINDS.join(', ')}` });
+        if (outcome && !OPERATION_OUTCOMES.includes(outcome as never)) return json(res, 400, { error: `outcome must be one of ${OPERATION_OUTCOMES.join(', ')}` });
+        let since: string | undefined;
+        try {
+          since = parseSince(query.get('since'), Date.now());
+        } catch (err) {
+          return json(res, 400, { error: errorMessage(err) });
+        }
+        const filter = { ...(kind ? { kind } : {}), ...(runnerId ? { runnerId } : {}), ...(since ? { since } : {}) };
+        if (path === '/v1/state/operations/summary') {
+          return json(res, 200, { since: since ?? null, ...(runnerId ? { runnerId } : {}), rows: summarizeOperations(store.listOperations(filter)) });
+        }
+        const limit = Number(query.get('limit') ?? 100);
+        return json(res, 200, store.listOperations({ ...filter, ...(outcome ? { outcome } : {}), limit: Number.isFinite(limit) ? limit : 100 }));
+      }
       if (path === '/v1/state/sessions') {
         const state = query.get('state') ?? undefined;
         const runnerId = query.get('runnerId') ?? undefined;
@@ -669,6 +734,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     closing ??= new Promise<void>((resolve) => {
       clearInterval(pingTimer);
       if (tickTimer) clearInterval(tickTimer);
+      metricsExporter?.stop();
       for (const pending of rpcs.values()) clearTimeout(pending.timer);
       rpcs.clear();
       for (const peer of [...peers]) {
@@ -689,5 +755,5 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     return closing;
   };
 
-  return { port, lifecycle, close };
+  return { port, lifecycle, metrics: metricsExporter, close };
 }

@@ -111,6 +111,14 @@ export interface SessionInfo {
   freshWorkspace?: boolean;
   /** Rev 4, session.create only: the base this call cloned disks from. */
   fromBase?: string;
+  /**
+   * session.create only, optional (older daemons omit it): milliseconds per phase
+   * of this call, e.g. host_image_build, disk_clone or disk_create, host_start
+   * (until the session host's dockerd answers), setup, and the setup script's own
+   * phases as setup.clone, setup.retarget, setup.devcontainer_up,
+   * setup.default_container, setup.prepare. Only phases that ran are present.
+   */
+  timings?: Record<string, number>;
 }
 
 /** Rev 4: a prebuilt environment snapshot on a runner; the id is opaque to the daemon. */
@@ -242,6 +250,68 @@ export interface ControlEvent {
   /** e.g. session.created, session.stopped, session.slimmed, session.evicted, session.purged, kit.confirmed, admission.refused, runner.online, runner.offline. */
   kind: string;
   detail?: Record<string, unknown>;
+}
+
+/** Operations the control server records with their duration and outcome (SQLite `operations`). */
+export type ControlOperationKind =
+  | 'session.start'
+  | 'session.stop'
+  | 'session.slim'
+  | 'session.evict'
+  | 'session.purge'
+  | 'base.build'
+  | 'base.delete';
+
+/** refused: admission (runner_full); timeout: the runner did not answer in time (it may still finish). */
+export type ControlOperationOutcome = 'ok' | 'failed' | 'refused' | 'timeout';
+
+/**
+ * How a session.start got its VM. existing: it was already running. stopped:
+ * its stopped VM was started. slim: its docker disk was made again (from a base
+ * if there was one). retry: a session whose last create failed or timed out but
+ * left disks. rebuilt: a session that had existed came back with fresh disks
+ * (evicted, purged or lost). base: a new session cloned from a ready base. cold:
+ * a new session that waited for a prebuild which did not become ready. fresh: a
+ * new session with empty disks and no wait.
+ */
+export type ControlStartSource = 'existing' | 'stopped' | 'slim' | 'retry' | 'rebuilt' | 'base' | 'cold' | 'fresh';
+
+export interface ControlOperationRecord {
+  id: number;
+  kind: ControlOperationKind;
+  runnerId: string;
+  sessionId?: string;
+  baseId?: string;
+  envKey?: string;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  outcome: ControlOperationOutcome;
+  /** session.start only. */
+  source?: ControlStartSource;
+  /** Why the step ran: the policy's reason, the desktop's purge reason, `orphan`, `builder_cleanup`. */
+  reason?: string;
+  /** Milliseconds per phase (control server phases plus the runner's `timings`). */
+  phases?: Record<string, number>;
+  /** Bytes freed (stop 0, slim, evict, purge, base.delete) or the base's size (base.build). */
+  bytes?: number;
+  /** `<code>: <message>`, truncated. */
+  error?: string;
+}
+
+/** One row of GET /v1/state/operations/summary. Percentiles are over outcomes other than refused. */
+export interface ControlOperationSummaryRow {
+  kind: ControlOperationKind;
+  /** session.start rows are split by source; null for every other kind. */
+  source: ControlStartSource | null;
+  count: number;
+  ok: number;
+  /** failed plus timeout. */
+  failures: number;
+  refused: number;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  maxMs: number | null;
 }
 
 /** Methods the control server answers itself (desktop -> control), never forwarded. */

@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { RunnerInventorySession, RunnerRpcMethod } from '../../protocol/messages.ts';
+import type { ControlOperationRecord, RunnerInventorySession, RunnerRpcMethod } from '../../protocol/messages.ts';
 import { ControlError, Lifecycle, type RunnerLink } from '../lifecycle.ts';
+import { parseSince, sanitizeTimings, startSource, summarizeOperations } from '../operations.ts';
 import { isKitConfirmed } from '../policy.ts';
 import { ControlStore } from '../store.ts';
 
@@ -39,13 +40,16 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
     },
     openChannels: (sid) => channels.get(sid) ?? 0,
   };
+  /** What the metrics hook saw, in order. */
+  const ops: ControlOperationRecord[] = [];
   const lifecycle = new Lifecycle({
     store, link, now: () => now, defaultBudgetBytes: opts.budget ?? 10 * GB, idleStopMs: 15 * MIN, activityWriteMs: 2000,
     ...(opts.baseUnusedTtlMs !== undefined ? { baseUnusedTtlMs: opts.baseUnusedTtlMs } : {}),
+    onOperation: (op) => ops.push(op),
   });
   lifecycle.start();
   return {
-    store, lifecycle, calls, online, channels, replies,
+    store, lifecycle, calls, online, channels, replies, ops,
     advance: (ms: number) => { now += ms; },
     get now() { return now; },
     hello: () => lifecycle.runnerOnline('r1', { name: 'one' }),
@@ -640,5 +644,229 @@ describe('legacy (rev 3) sessions on a rev 4 runner', () => {
     expect(r.calls.map((c) => `${c.method}:${c.params.sessionId}`)).toEqual(['session.purge:old']);
     expect(r.store.getSession('old')?.state).toBe('evicted');
     expect(r.store.getSession('kept')?.state).toBe('slim');
+  });
+});
+
+describe('operations record', () => {
+  const repo = { repoId: REPO, baseSha: C2, branch: 'runner/s', envKey: ENV };
+  /** Oldest first, for one kind. */
+  const opsOf = (r: ReturnType<typeof rig>, kind: string) => r.store.listOperations({ kind }).reverse();
+
+  it('records a session start with its source, duration and phases from the runner and the control server', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([]);
+    const { base } = await observe(r);
+    await settle();
+    const create = r.replies['session.create']!;
+    r.replies['session.create'] = (p) => {
+      r.advance(5000);
+      // Remote input: a malformed name and a negative value are dropped.
+      return { ...(create(p) as object), timings: { host_start: 1200, setup: 3500, 'setup.devcontainer_up': 3000, 'Bad Name': 1, disk_clone: -1 } };
+    };
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo });
+    const [start] = opsOf(r, 'session.start');
+    expect(start).toMatchObject({
+      kind: 'session.start', runnerId: 'r1', sessionId: 's1', baseId: base!.baseId, envKey: ENV, outcome: 'ok', source: 'base', durationMs: 5000,
+      phases: { host_start: 1200, setup: 3500, 'setup.devcontainer_up': 3000, runner_create: 5000 },
+    });
+    expect(Object.keys(start.phases!)).not.toContain('Bad Name');
+    expect(start.endedAt).toBe(new Date(r.now).toISOString());
+    // The metrics hook gets exactly what was written.
+    expect(r.ops.find((o) => o.kind === 'session.start')).toEqual(start);
+
+    // Running again: existing. Stopped: stopped.
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo });
+    r.store.putSession({ ...r.store.getSession('s1')!, state: 'stopped' });
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo });
+    expect(opsOf(r, 'session.start').map((o) => o.source)).toEqual(['base', 'existing', 'stopped']);
+  });
+
+  it('records a failed start with its error, a timed-out one as timeout, and an admission refusal as refused', async () => {
+    const r = rig();
+    r.hello();
+    r.replies['session.create'] = () => { throw new ControlError('internal', 'devcontainer up failed'); };
+    await expect(r.lifecycle.controlRpc('session.ensure', { sessionId: 'f1', runnerId: 'r1' })).rejects.toMatchObject({ code: 'internal' });
+    r.replies['session.create'] = () => { throw new ControlError('timeout', 'session.create timed out'); };
+    await expect(r.lifecycle.controlRpc('session.ensure', { sessionId: 't1', runnerId: 'r1' })).rejects.toMatchObject({ code: 'timeout' });
+    r.inventory([inv('u1', 'stopped', { ws: 6 }), inv('u2', 'running', { ws: 6 })]);
+    await expect(r.lifecycle.controlRpc('session.ensure', { sessionId: 'new', runnerId: 'r1' })).rejects.toMatchObject({ code: 'runner_full' });
+    expect(opsOf(r, 'session.start').map((o) => [o.sessionId, o.outcome, o.source, o.error?.split(':')[0]])).toEqual([
+      ['f1', 'failed', 'fresh', 'internal'],
+      ['t1', 'timeout', 'fresh', 'timeout'],
+      ['new', 'refused', 'fresh', 'runner_full'],
+    ]);
+    expect(opsOf(r, 'session.start')[2].phases).toBeUndefined();
+  });
+
+  it('records base builds with their step phases and size, and a failed one with its error', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([]);
+    const create = r.replies['session.create']!;
+    r.replies['session.create'] = (p) => {
+      r.advance(60_000);
+      return { ...(create(p) as object), timings: { 'setup.devcontainer_up': 55_000 } };
+    };
+    const { base } = await observe(r);
+    await settle();
+    const [built] = opsOf(r, 'base.build');
+    expect(built).toMatchObject({ outcome: 'ok', baseId: base!.baseId, sessionId: `pb-${base!.baseId}`, envKey: ENV, bytes: 4 * GB, durationMs: 60_000 });
+    expect(Object.keys(built.phases!).sort()).toEqual(['base_snapshot', 'builder_purge', 'queue_wait', 'runner_create', 'runner_stop', 'setup.devcontainer_up']);
+    expect(built.phases!.runner_create).toBe(60_000);
+
+    r.replies['session.create'] = () => { throw new ControlError('bad_request', 'setup exited 2'); };
+    await observe(r, C1, 'dc1:' + '9'.repeat(40));
+    await settle();
+    const failed = opsOf(r, 'base.build')[1];
+    expect(failed).toMatchObject({ outcome: 'failed', error: 'bad_request: setup exited 2' });
+    expect(failed.bytes).toBeUndefined();
+    expect(Object.keys(failed.phases!)).toEqual(expect.arrayContaining(['runner_create', 'builder_purge']));
+  });
+
+  it('records a new session that waited for a prebuild: base with base_wait when it became ready, cold when it failed', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([]);
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo });
+    r.replies['base.snapshot'] = () => { throw new ControlError('bad_request', 'needs_recovery'); };
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's2', runnerId: 'r1', repo: { ...repo, envKey: 'dc1:' + 'f'.repeat(40) } });
+    const starts = opsOf(r, 'session.start');
+    expect(starts.map((o) => o.source)).toEqual(['base', 'cold']);
+    expect(Object.keys(starts[0].phases!)).toContain('base_wait');
+    expect(starts[1].baseId).toBeUndefined();
+  });
+
+  it('records policy stops and evictions, ok and failed, and desktop purges, with reason and freed bytes', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'running', { ws: 1 })]);
+    r.advance(16 * MIN);
+    await r.lifecycle.tick();
+    expect(opsOf(r, 'session.stop')).toEqual([expect.objectContaining({ sessionId: 'a', outcome: 'ok', bytes: 0, reason: expect.stringMatching(/^idle/) })]);
+
+    r.inventory([inv('c', 'stopped', { ws: 20 })]);
+    r.advance(1000);
+    await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'c', kitSeq: 1 });
+    r.replies['session.purge'] = () => { throw new ControlError('internal', 'volume in use'); };
+    await r.lifecycle.tick();
+    expect(opsOf(r, 'session.evict')).toEqual([expect.objectContaining({ sessionId: 'c', outcome: 'failed', error: 'internal: volume in use' })]);
+    r.replies['session.purge'] = () => ({ freedBytes: 5 * GB });
+    await r.lifecycle.tick();
+    expect(opsOf(r, 'session.evict').map((o) => [o.outcome, o.bytes])).toEqual([['failed', undefined], ['ok', 5 * GB]]);
+
+    await r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'archived' });
+    expect(opsOf(r, 'session.purge')).toEqual([expect.objectContaining({ sessionId: 'a', outcome: 'ok', reason: 'archived', bytes: 5 * GB })]);
+  });
+
+  it('records slims, failed stops and failed or offline desktop purges', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('s', 'stopped', { ws: 1, docker: 2 })]);
+    r.advance(25 * 60 * MIN);
+    r.inventory([inv('s', 'stopped', { ws: 1, docker: 2 })]);
+    await r.lifecycle.tick();
+    expect(opsOf(r, 'session.slim')).toEqual([expect.objectContaining({ sessionId: 's', outcome: 'ok', bytes: 2 * GB, reason: expect.stringMatching(/^stopped and idle/) })]);
+
+    r.inventory([inv('s', 'absent', { ws: 1 }), inv('a', 'running', { ws: 1 })]);
+    r.advance(16 * MIN);
+    r.replies['session.stop'] = () => { throw new ControlError('internal', 'docker stop hung'); };
+    await r.lifecycle.tick();
+    expect(opsOf(r, 'session.stop')).toEqual([expect.objectContaining({ sessionId: 'a', outcome: 'failed', error: 'internal: docker stop hung' })]);
+
+    r.replies['session.purge'] = () => { throw new ControlError('timeout', 'session.purge timed out'); };
+    await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'timeout' });
+    r.online.delete('r1');
+    await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'runner_offline' });
+    r.store.putSession({ ...r.store.getSession('s')!, state: 'evicted' });
+    await r.lifecycle.controlRpc('session.purge', { sessionId: 's', reason: 'archived' });
+    expect(opsOf(r, 'session.purge').map((o) => [o.sessionId, o.outcome, o.reason, o.error?.split(':')[0], o.bytes])).toEqual([
+      ['a', 'timeout', 'deleted', 'timeout', undefined],
+      ['a', 'failed', 'deleted', 'runner_offline', undefined],
+      ['s', 'ok', 'archived', undefined, 0],
+    ]);
+  });
+
+  it('records orphan base deletions and leftover builder purges found in an inventory, ok and failed', async () => {
+    const r = rig();
+    r.hello();
+    r.replies['session.purge'] = () => { throw new ControlError('internal', 'volume in use'); };
+    r.inventory4([inv('pb-b-0123456789ac', 'stopped', { ws: 1 })], { bases: [{ baseId: 'b-0123456789ab', bytes: GB }] });
+    await settle();
+    expect(opsOf(r, 'base.delete')).toEqual([expect.objectContaining({ baseId: 'b-0123456789ab', outcome: 'ok', reason: 'orphan', bytes: 3 * GB })]);
+    expect(opsOf(r, 'session.purge')).toEqual([expect.objectContaining({ sessionId: 'pb-b-0123456789ac', outcome: 'failed', reason: 'builder_cleanup', error: 'internal: volume in use' })]);
+  });
+
+  it('records a failed base deletion by the policy', async () => {
+    const r = rig({ baseUnusedTtlMs: 10 * MIN });
+    r.hello();
+    r.inventory4([]);
+    const { base } = await observe(r);
+    await settle();
+    r.advance(11 * MIN);
+    r.inventory4([], { bases: [{ baseId: base!.baseId, bytes: 4 * GB }] });
+    r.replies['base.delete'] = () => { throw new ControlError('internal', 'rm failed'); };
+    await r.lifecycle.tick();
+    expect(opsOf(r, 'base.delete')).toEqual([expect.objectContaining({ baseId: base!.baseId, outcome: 'failed', error: 'internal: rm failed', reason: expect.stringMatching(/^unused/) })]);
+  });
+
+  it('records a base deletion by the policy with its reason and freed bytes', async () => {
+    const r = rig({ baseUnusedTtlMs: 10 * MIN });
+    r.hello();
+    r.inventory4([]);
+    const { base } = await observe(r);
+    await settle();
+    r.advance(11 * MIN);
+    r.inventory4([], { bases: [{ baseId: base!.baseId, bytes: 4 * GB }] });
+    await r.lifecycle.tick();
+    expect(opsOf(r, 'base.delete')).toEqual([expect.objectContaining({ baseId: base!.baseId, envKey: ENV, outcome: 'ok', bytes: 3 * GB, reason: expect.stringMatching(/^unused/) })]);
+  });
+
+  it('keeps operations in the state file across a restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nim-control-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, 'state.sqlite');
+    const first = new ControlStore(path);
+    first.appendOperation({ kind: 'session.stop', runnerId: 'r1', sessionId: 's1', startedAt: '2026-12-07T10:00:00.000Z', endedAt: '2026-12-07T10:00:02.000Z', durationMs: 2000, outcome: 'ok', bytes: 0, phases: { x: 1 } });
+    first.close();
+    const second = new ControlStore(path);
+    expect(second.listOperations()).toEqual([{ id: 1, kind: 'session.stop', runnerId: 'r1', sessionId: 's1', startedAt: '2026-12-07T10:00:00.000Z', endedAt: '2026-12-07T10:00:02.000Z', durationMs: 2000, outcome: 'ok', bytes: 0, phases: { x: 1 } }]);
+    expect(second.listOperations({ since: '2026-12-07T10:00:01.000Z' })).toEqual([]);
+    second.close();
+  });
+
+  it('derives the start source in a fixed precedence', () => {
+    const f = { priorState: null, isNew: true, everRan: false, cloned: false, waitedForBase: false } as Parameters<typeof startSource>[0];
+    expect(startSource({ ...f, priorState: 'running', isNew: false })).toBe('existing');
+    expect(startSource({ ...f, priorState: 'stopped', isNew: false })).toBe('stopped');
+    expect(startSource({ ...f, priorState: 'slim', isNew: false, cloned: true })).toBe('slim');
+    expect(startSource({ ...f, priorState: 'failed', isNew: false })).toBe('retry');
+    expect(startSource({ ...f, priorState: 'creating', isNew: false })).toBe('retry');
+    expect(startSource({ ...f, priorState: 'evicted', everRan: true, cloned: true })).toBe('rebuilt');
+    expect(startSource({ ...f, cloned: true, waitedForBase: true })).toBe('base');
+    expect(startSource({ ...f, waitedForBase: true })).toBe('cold');
+    expect(startSource(f)).toBe('fresh');
+    expect(sanitizeTimings({ ok: 1.6, 'a.b_c': 0, Bad: 1, neg: -1, nan: Number.NaN, str: '3' })).toEqual({ ok: 2, 'a.b_c': 0 });
+    expect(sanitizeTimings([])).toBeUndefined();
+  });
+
+  it('summarizes by kind and start source: counts by outcome and nearest-rank percentiles over what was not refused', () => {
+    const rows = [
+      ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((s) => ({ kind: 'session.start' as const, source: 'base' as const, outcome: 'ok' as const, durationMs: s * 1000 })),
+      { kind: 'session.start' as const, source: 'base' as const, outcome: 'failed' as const, durationMs: 100_000 },
+      { kind: 'session.start' as const, source: 'fresh' as const, outcome: 'refused' as const, durationMs: 0 },
+      { kind: 'session.stop' as const, outcome: 'ok' as const, durationMs: 31_000 },
+      { kind: 'session.stop' as const, outcome: 'timeout' as const, durationMs: 300_000 },
+    ];
+    expect(summarizeOperations(rows)).toEqual([
+      { kind: 'session.start', source: 'base', count: 11, ok: 10, failures: 1, refused: 0, p50Ms: 6000, p95Ms: 100_000, maxMs: 100_000 },
+      { kind: 'session.start', source: 'fresh', count: 1, ok: 0, failures: 0, refused: 1, p50Ms: null, p95Ms: null, maxMs: null },
+      { kind: 'session.stop', source: null, count: 2, ok: 1, failures: 1, refused: 0, p50Ms: 31_000, p95Ms: 300_000, maxMs: 300_000 },
+    ]);
+    const now = Date.parse('2026-12-07T12:00:00.000Z');
+    expect(parseSince('24h', now)).toBe('2026-12-06T12:00:00.000Z');
+    expect(parseSince('2026-12-01T00:00:00Z', now)).toBe('2026-12-01T00:00:00.000Z');
+    expect(parseSince(undefined, now)).toBeUndefined();
+    expect(() => parseSince('yesterday', now)).toThrow(/since/);
   });
 });

@@ -366,6 +366,14 @@ describe('daemon rev 4: bases', () => {
     store.create = async (params) => ({ ...(await create(params)), freshWorkspace: true, fromBase: params.fromBase });
     expect(await peer.rpc('c', 'session.create', { sessionId: 's1', fromBase: 'b-1', setup: {} })).toMatchObject({ ok: true, result: { fromBase: 'b-1', freshWorkspace: true } });
   });
+
+  it('session.create returns the phase timings of the call', async () => {
+    const { accept, store } = await startRig();
+    const peer = await accept(0);
+    const create = store.create.bind(store);
+    store.create = async (params) => ({ ...(await create(params)), timings: { host_start: 900, setup: 4000, 'setup.devcontainer_up': 3500 } });
+    expect(await peer.rpc('c', 'session.create', { sessionId: 's1' })).toMatchObject({ ok: true, result: { timings: { host_start: 900, setup: 4000, 'setup.devcontainer_up': 3500 } } });
+  });
 });
 
 describe('status file for the updater', () => {

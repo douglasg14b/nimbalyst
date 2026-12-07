@@ -10,7 +10,8 @@
  *   an error, for a non-git project or an unreachable runner.
  * - `runner:state` (main -> renderer): pushed on every refresh; polled every
  *   30 s while a control server is configured.
- * - the agents' `list_runners` tool (nimbalyst-host).
+ * - the agents' `list_runners` tool (nimbalyst-host), and the runner and
+ *   GitHub token checks behind a runner child's spawn warnings.
  */
 
 import { BrowserWindow } from 'electron';
@@ -19,6 +20,7 @@ import { getRunnerService, getRunnerSettingsStore } from '../services/runner/run
 import type { RunnerSettingsUpdate } from '../services/runner/runnerSettings';
 import { describeRunnersForAgent } from '../services/runner/runnerMetadata';
 import { setListRunnersFn } from '../mcp/metaAgentServer';
+import { setRunnerSpawnStatusProvider } from '../services/runner/runnerChildStart';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 
 const STATE_POLL_MS = 30_000;
@@ -69,6 +71,15 @@ export function registerRunnerHandlers(): void {
   setListRunnersFn(async (callerSessionId) => {
     const [state, caller] = await Promise.all([service.refreshState(), AISessionsRepository.get(callerSessionId)]);
     return JSON.stringify(describeRunnersForAgent(state, caller?.metadata ?? null), null, 2);
+  });
+  setRunnerSpawnStatusProvider(async () => {
+    const githubTokenSaved = getRunnerSettingsStore().view().githubTokenSource !== null;
+    const state = await service.refreshState();
+    return {
+      githubTokenSaved,
+      runners: state.configured ? state.runners.map((r) => ({ runnerId: r.runnerId, online: r.online })) : null,
+      ...(state.error ? { error: state.error } : {}),
+    };
   });
   service.onState((state) => {
     for (const window of BrowserWindow.getAllWindows()) {

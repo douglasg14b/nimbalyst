@@ -16,7 +16,6 @@ import type {
   ControlSessionRecord,
   ControlSessionState,
 } from '../protocol/messages.ts';
-import { validResources } from '../protocol/messages.ts';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS runners (
@@ -67,7 +66,6 @@ CREATE TABLE IF NOT EXISTS environments (
   last_commit TEXT NOT NULL,
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
-  resources_json TEXT,
   PRIMARY KEY (repo_id, env_key)
 );
 CREATE TABLE IF NOT EXISTS bases (
@@ -166,22 +164,13 @@ function baseFromRow(r: Row): ControlBaseRecord {
 }
 
 function environmentFromRow(r: Row): ControlEnvironmentRecord {
-  const rec: ControlEnvironmentRecord = {
+  return {
     repoId: r.repo_id as string,
     envKey: r.env_key as string,
     lastCommit: r.last_commit as string,
     firstSeenAt: r.first_seen_at as string,
     lastSeenAt: r.last_seen_at as string,
   };
-  if (typeof r.resources_json === 'string') {
-    try {
-      const resources = validResources(JSON.parse(r.resources_json));
-      if (resources) rec.resources = resources;
-    } catch {
-      // an unreadable value is as if none was stored
-    }
-  }
-  return rec;
 }
 
 function runnerFromRow(r: Row): ControlRunnerRecord {
@@ -218,7 +207,6 @@ export class ControlStore {
       ['sessions', 'kit_import_pending', 'INTEGER NOT NULL DEFAULT 0'],
       ['sessions', 'env_key', 'TEXT'],
       ['sessions', 'base_id', 'TEXT'],
-      ['environments', 'resources_json', 'TEXT'],
       ['runners', 'store_total', 'INTEGER'],
       ['runners', 'store_free', 'INTEGER'],
       ['runners', 'store_used', 'INTEGER'],
@@ -315,10 +303,9 @@ export class ControlStore {
   // ---------- environments and bases (rev 4) ----------
 
   putEnvironment(e: ControlEnvironmentRecord): void {
-    this.db.prepare(`INSERT INTO environments (repo_id, env_key, last_commit, first_seen_at, last_seen_at, resources_json) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT (repo_id, env_key) DO UPDATE SET last_commit = excluded.last_commit, first_seen_at = excluded.first_seen_at, last_seen_at = excluded.last_seen_at,
-        resources_json = excluded.resources_json`).run(
-      e.repoId, e.envKey, e.lastCommit, e.firstSeenAt, e.lastSeenAt, e.resources ? JSON.stringify(e.resources) : null,
+    this.db.prepare(`INSERT INTO environments (repo_id, env_key, last_commit, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (repo_id, env_key) DO UPDATE SET last_commit = excluded.last_commit, first_seen_at = excluded.first_seen_at, last_seen_at = excluded.last_seen_at`).run(
+      e.repoId, e.envKey, e.lastCommit, e.firstSeenAt, e.lastSeenAt,
     );
   }
 

@@ -19,9 +19,7 @@
  * dev-container config (`repo.envKey`), so the control server can clone the
  * session from a prebuilt base. Picking a runner for a new session
  * (`prepareEnvironment`) and a turn that changed the dev container both send
- * `env.observe`, so a base is built before the next session needs it. Both
- * also carry the config's `hostRequirements` as `resources`, which sizes the
- * session VM (and the prebuild's), since the runner sizes it before cloning.
+ * `env.observe`, so a base is built before the next session needs it.
  *
  * Pure apart from the injected deps; `runnerRegistration.ts` supplies the real ones.
  */
@@ -43,7 +41,6 @@ import type {
   ControlEvent,
   ControlRunnerRecord,
   ControlSessionRecord,
-  SessionResources,
 } from '@nimbalyst/runner/protocol';
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type {
@@ -210,8 +207,6 @@ export class RunnerService {
     const repoCwd = session.worktreePath || session.workspacePath;
     const repo = await this.prepareRepo(session, repoCwd);
     const envKey = await this.envKeyOrNull(repoCwd, repo.baseSha, sessionId);
-    // The VM is sized before the repo is cloned on the runner, so the size is read here.
-    const resources = await this.deps.git.hostRequirements(repoCwd, repo.baseSha);
 
     await this.pushMissingHistory(client, runnerId, sessionId, repoCwd, repo);
 
@@ -228,7 +223,6 @@ export class RunnerService {
         branch: repo.branch,
         ...(repo.sync.checkpointSha ? { checkpointSha: repo.sync.checkpointSha } : {}),
         ...(envKey ? { envKey } : {}),
-        ...(resources ? { resources } : {}),
       },
     }, { timeoutMs: ENSURE_TIMEOUT_MS }).catch((error: unknown) => {
       // The whole reason (dev container setup output included) becomes the session's transcript error.
@@ -383,12 +377,10 @@ export class RunnerService {
     let repoId: string;
     let head: string;
     let envKey: string;
-    let resources: SessionResources | undefined;
     try {
       repoId = await git.repoId(workspacePath);
       head = await git.headSha(workspacePath);
       envKey = await git.envKey(workspacePath, head);
-      resources = await git.hostRequirements(workspacePath, head);
     } catch (error) {
       log.info(`[runner] not preparing runner ${runnerId} for ${workspacePath}: not a git repository with commits (${message(error)})`);
       return { status: 'not-git', error: message(error) };
@@ -401,7 +393,7 @@ export class RunnerService {
       // Git bundles named refs only; this one also keeps HEAD's history alive in the mirror.
       if (await git.resolveRef(workspacePath, ref) !== head) await git.updateRef(workspacePath, ref, head);
       await this.pushTips(client, runnerId, channel, workspacePath, repoId, [{ ref, sha: head }]);
-      const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: head, ...(resources ? { resources } : {}) });
+      const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: head });
       log.info(`[runner] runner ${runnerId} prepared for ${envKey} at ${head.slice(0, 12)}: ${base ? `base ${base.baseId} ${base.state}` : 'no prebuilt environment'}`);
       this.notifyStateSoon();
       return { status: 'observed', envKey, base: base ? { baseId: base.baseId, state: base.state } : null };
@@ -425,8 +417,7 @@ export class RunnerService {
     await this.observeOnce(key, TURN_ENV_DEDUPE_MS, envKey, async () => {
       const sync = readRunnerSyncState((await this.deps.sessions.get(sessionId))?.metadata);
       await this.pushMissingHistory(client, runnerId, sessionId, repoCwd, { repoId, baseSha: sync.baseSha ?? branchHead, branch });
-      const resources = await this.deps.git.hostRequirements(repoCwd, branchHead);
-      const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: branchHead, ...(resources ? { resources } : {}) });
+      const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: branchHead });
       this.deps.log.info(`[runner] session ${sessionId} changed its dev container (${sessionEnvKey} -> ${envKey}); observed it on runner ${runnerId}: ${base ? `base ${base.baseId} ${base.state}` : 'no prebuilt environment'}`);
       this.notifyStateSoon();
       return { status: 'observed', envKey, base: base ? { baseId: base.baseId, state: base.state } : null };

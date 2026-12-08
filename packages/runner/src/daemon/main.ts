@@ -8,7 +8,7 @@
 // host image, /opt/session-host in the runner image), SESSION_HOST_IMAGE (default
 // nim-session-host:<hash of the build context>; built on first use if missing).
 // Session VM size (ISOLATION=kata only): SESSION_VM_CPUS (2) and SESSION_VM_MEMORY_MB (4096)
-// when the repo's devcontainer.json sets no hostRequirements, SESSION_VM_MAX_CPUS (6) and
+// when the repo's devcontainer.json (read from the mirror) sets no hostRequirements, SESSION_VM_MAX_CPUS (6) and
 // SESSION_VM_MAX_MEMORY_MB (12288) cap what it asks for. A bad value logs an error and uses the default.
 // Revision 3: REGISTRY_MIRROR (pull-through mirror URL for session hosts' dockerd),
 // DISK_PATH (filesystem of the Docker data, default /var/lib/docker),
@@ -267,6 +267,8 @@ async function main(): Promise<void> {
     diskPath: process.env.DISK_PATH || '/var/lib/docker',
     sizeCacheMs,
     vmLimits,
+    // Called only when a session host is created, after `ops` below exists.
+    readDevcontainerConfig: (repo): Promise<string | null> => ops.readDevcontainerConfig(repo),
     logger,
   });
   let reporter: InventoryReporter | null = null;

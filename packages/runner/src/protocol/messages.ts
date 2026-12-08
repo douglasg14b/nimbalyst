@@ -69,29 +69,6 @@ export interface SessionRepoSpec {
    * layout, so a new layout gets new bases). Keys the control server's environments.
    */
   envKey?: string;
-  /** The session VM size the repo asks for (see SessionResources); the runner caps it. */
-  resources?: SessionResources;
-}
-
-/**
- * The session VM size a repo asks for in devcontainer.json `hostRequirements`
- * (`cpus`, and `memory` converted to MiB), read by the desktop at the session's
- * commit. Absent fields mean the runner's default; the runner caps both at its maximum.
- */
-export interface SessionResources {
-  cpus?: number;
-  memoryMb?: number;
-}
-
-/** The well-formed part of a SessionResources from the wire: positive finite numbers only; undefined when nothing is left. */
-export function validResources(raw: unknown): SessionResources | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const positive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
-  const out: SessionResources = {};
-  if (positive(r.cpus)) out.cpus = r.cpus;
-  if (positive(r.memoryMb)) out.memoryMb = r.memoryMb;
-  return out.cpus === undefined && out.memoryMb === undefined ? undefined : out;
 }
 
 /**
@@ -118,12 +95,6 @@ export interface SessionCreateParams {
    * session cloned just now is retargeted to setup.repo.
    */
   fromBase?: string;
-  /**
-   * The session VM size the repo asks for, applied (capped at the runner's
-   * maximum, default where absent) when the session host is created under Kata.
-   * A host that already exists keeps the size it was created with.
-   */
-  resources?: SessionResources;
 }
 export interface SessionInfo {
   sessionId: string;
@@ -253,8 +224,6 @@ export interface ControlEnvironmentRecord {
   lastCommit: string;
   firstSeenAt: string;
   lastSeenAt: string;
-  /** The session VM size the environment's devcontainer.json asks for; its prebuilds get it. */
-  resources?: SessionResources;
 }
 
 export type ControlBaseState = 'building' | 'ready' | 'failed' | 'deleted';
@@ -380,11 +349,10 @@ export interface ControlRpcMethods {
    * runner when it has no building or ready base for it (a failed one is retried
    * for another commit, or an hour after it failed), if the runner is online and
    * its store has reflink. Returns the base in effect, or null. The mirror must
-   * already hold `commit`. `resources` (the config's hostRequirements) is stored
-   * on the environment and sizes its prebuilds; an observe without it keeps the stored one.
+   * already hold `commit`.
    */
   'env.observe': {
-    params: { runnerId: string; repoId: string; envKey: string; commit: string; resources?: SessionResources };
+    params: { runnerId: string; repoId: string; envKey: string; commit: string };
     result: { base: ControlBaseRecord | null };
   };
   'state.environments': { params: { repoId?: string }; result: ControlEnvironmentRecord[] };

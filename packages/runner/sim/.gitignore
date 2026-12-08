@@ -1,3 +1,4 @@
 .secrets/
 .secrets-bases/
 .secrets-ports/
+.secrets-cache/

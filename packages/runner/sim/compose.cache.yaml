@@ -1,0 +1,52 @@
+# Docker Hub cache simulation (README "Docker Hub cache"), separate from the other sims
+# so it never touches them: project nim-runner-cache, port 8790, secrets in
+# sim/.secrets-cache/. Like compose.bases.yaml, plus the runner's pull-through registry
+# mirror, which runner-entrypoint.sh starts on the runner's own engine the way the
+# installer does (container nim-registry-mirror, volume nim-registry-mirror, published
+# on that engine's docker0 address) when SIM_REGISTRY_MIRROR=1.
+# Start with `node sim/up.mjs --cache`; e2e with `node sim/e2e-docker-cache.mjs`.
+name: nim-runner-cache
+
+services:
+  control:
+    build:
+      context: ..
+      dockerfile: docker/control.Dockerfile
+    environment:
+      CONTROL_CONFIG: /config/control.json
+      CONTROL_STATE_PATH: /var/lib/nimbalyst-control/state.sqlite
+    volumes:
+      - ./.secrets-cache/control.json:/config/control.json:ro
+      - control-state:/var/lib/nimbalyst-control
+    ports:
+      # Loopback only: the sim runner is privileged.
+      - "127.0.0.1:8790:8787"
+    restart: unless-stopped
+
+  runner:
+    build:
+      context: ..
+      dockerfile: docker/runner.Dockerfile
+    privileged: true
+    environment:
+      CONTROL_URL: ws://control:8787/v1/connect
+      RUNNER_NAME: sim-cache-runner-1
+      SIZE_CACHE_MS: 5000
+      STORE_BYTES: 100G
+      SIM_REGISTRY_MIRROR: "1"
+      # The e2e lowers these to force an eviction.
+      REGISTRY_CACHE_MAX_GB: ${REGISTRY_CACHE_MAX_GB:-30}
+      REGISTRY_CACHE_INTERVAL_MS: ${REGISTRY_CACHE_INTERVAL_MS:-3600000}
+    env_file:
+      - ./.secrets-cache/runner.env
+    volumes:
+      - runner-docker:/var/lib/docker
+      - runner-store:/var/lib/nimbalyst-runner
+    depends_on:
+      - control
+    restart: unless-stopped
+
+volumes:
+  runner-docker:
+  runner-store:
+  control-state:

@@ -16,6 +16,8 @@ export interface SetupSpec {
   ghBinary: string;
   ghInContainer: string;
   retarget: boolean;
+  /** The runner's registry mirror URL, or '' for none. */
+  registryMirror: string;
   idLabel: string;
   defaultImage: string;
   defaultDockerfile?: string;
@@ -27,6 +29,14 @@ export declare const FAILURE_OUTPUT_CHARS: number;
 export declare function errorTail(stderr: string, lines?: number): string;
 export declare function devcontainerFailure(stdout: string, stderr: string): string;
 export declare function devcontainerUpArgs(spec: SetupSpec): string[];
+export declare function devcontainerUserCommandsArgs(spec: SetupSpec, devId: string): string[];
+export declare const MIRROR_RELAY_PORT: number;
+export declare const DOCKERD_PROBE_SCRIPT: string;
+export declare const DOCKERD_MIRROR_SCRIPT: string;
+export declare function mirrorUrl(raw: unknown): string | null;
+export declare function devMirrorUrl(mirror: string, network: { networkMode: string; gateway: string }): string;
+export declare function mergeDaemonJson(text: string | null, url: string): { text: string; changed: boolean; error?: undefined } | { error: string; text?: undefined; changed?: undefined };
+export declare function startMirrorRelay(mirror: string, port?: number): import('node:net').Server;
 export declare function binaryMounts(spec: SetupSpec): Array<{ source: string; target: string }>;
 /** Step names in the result's `timings`: clone, retarget, devcontainer_up, default_container, prepare. */
 export type SetupTimings = Partial<Record<'clone' | 'retarget' | 'devcontainer_up' | 'default_container' | 'prepare', number>>;

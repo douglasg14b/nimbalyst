@@ -32,6 +32,7 @@ VM_CPUS=""
 VM_MEMORY_MB=""
 VM_MAX_CPUS=""
 VM_MAX_MEMORY_MB=""
+REGISTRY_CACHE_MAX_GB=""
 # Pinned versions: a flag wins, then the environment, then the bundle's versions.env.
 KATA_VERSION="${KATA_VERSION:-}"
 CLAUDE_SDK_VERSION="${CLAUDE_SDK_VERSION:-}"
@@ -85,6 +86,9 @@ Usage: install-runner.sh [options]
   --vm-memory-mb N      session VM memory in MiB when the repo sets none (default 4096)
   --vm-max-cpus N       most CPUs a repo's hostRequirements can get (default 6)
   --vm-max-memory-mb N  most memory in MiB a repo's hostRequirements can get (default 12288)
+  --registry-cache-max-gb N
+                        size cap of the registry mirror's Docker Hub cache in GB; the oldest blobs
+                        are evicted above it (default 30)
   --kata-version VER    Kata Containers release, e.g. 3.x.y (default: the release's versions.env)
   --source DIR          install from a packages/runner checkout as version "dev" (development)
   --upgrade             updater mode: keep all configuration, never touch the store, do not
@@ -121,6 +125,7 @@ while [ $# -gt 0 ]; do
     --vm-memory-mb) VM_MEMORY_MB="$2"; shift 2 ;;
     --vm-max-cpus) VM_MAX_CPUS="$2"; shift 2 ;;
     --vm-max-memory-mb) VM_MAX_MEMORY_MB="$2"; shift 2 ;;
+    --registry-cache-max-gb) REGISTRY_CACHE_MAX_GB="$2"; shift 2 ;;
     --kata-version) KATA_VERSION="$2"; shift 2 ;;
     --source) SOURCE_DIR="$(cd "$2" && pwd)"; shift 2 ;;
     --upgrade) UPGRADE=1; shift ;;
@@ -157,6 +162,7 @@ load_previous() {
     [ -n "$VM_MEMORY_MB" ] || VM_MEMORY_MB="$(previous_value SESSION_VM_MEMORY_MB)"
     [ -n "$VM_MAX_CPUS" ] || VM_MAX_CPUS="$(previous_value SESSION_VM_MAX_CPUS)"
     [ -n "$VM_MAX_MEMORY_MB" ] || VM_MAX_MEMORY_MB="$(previous_value SESSION_VM_MAX_MEMORY_MB)"
+    [ -n "$REGISTRY_CACHE_MAX_GB" ] || REGISTRY_CACHE_MAX_GB="$(previous_value REGISTRY_CACHE_MAX_GB)"
   fi
   RUNNER_NAME="${RUNNER_NAME:-$(hostname)}"
   ISOLATION="${ISOLATION:-kata}"
@@ -719,7 +725,7 @@ write_env() {
     [ -n "$METRICS_OTLP_URL" ] || METRICS_OTLP_URL="$(previous_value LOG_OTLP_METRICS_URL)"
     [ -n "$MIRROR_URL" ] || MIRROR_URL="$(previous_value REGISTRY_MIRROR)"
     # Settings added by hand (e.g. DOCKER_DISK_BYTES) survive every rewrite.
-    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE|SESSION_VM_CPUS|SESSION_VM_MEMORY_MB|SESSION_VM_MAX_CPUS|SESSION_VM_MAX_MEMORY_MB)=' || true)"
+    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE|SESSION_VM_CPUS|SESSION_VM_MEMORY_MB|SESSION_VM_MAX_CPUS|SESSION_VM_MAX_MEMORY_MB|REGISTRY_CACHE_MAX_GB)=' || true)"
   fi
   if [ "$LOG_OTLP_URL" = "none" ]; then LOG_OTLP_URL=""; fi
   # Metrics keep "none" literally: empty means "derive from LOG_OTLP_URL" to the daemon.
@@ -763,6 +769,9 @@ SESSION_VM_CPUS=${VM_CPUS}
 SESSION_VM_MEMORY_MB=${VM_MEMORY_MB}
 SESSION_VM_MAX_CPUS=${VM_MAX_CPUS}
 SESSION_VM_MAX_MEMORY_MB=${VM_MAX_MEMORY_MB}
+# Docker Hub cache (--registry-cache-max-gb): the mirror's oldest blobs are evicted above this
+# many GB, and while DISK_PATH has less than 10% free; empty: 30.
+REGISTRY_CACHE_MAX_GB=${REGISTRY_CACHE_MAX_GB}
 EOF
   if [ -n "$kept" ]; then printf '%s\n' "$kept" >> "$ENV_FILE.tmp"; fi
   chmod 0600 "$ENV_FILE.tmp"

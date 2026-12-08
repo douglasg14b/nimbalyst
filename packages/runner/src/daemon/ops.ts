@@ -8,7 +8,7 @@
 //   objects it writes stay usable by the agent's own git.
 // - git.push, git.mirrorHas and readDevcontainerConfig run in a short-lived
 //   helper container from the session host image (it carries git), with the
-//   `nim-mirrors` volume and no network. They need no session: the desktop feeds
+//   `nim-mirrors` volume and no network (helperRunArgs; registryCache.ts uses it too). They need no session: the desktop feeds
 //   the mirror before session.ensure. The daemon itself never runs git on the runner.
 import { spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
@@ -235,6 +235,19 @@ export function missingFrom(shas: string[], output: string): string[] {
   return shas.filter((s) => !commits.has(s));
 }
 
+/**
+ * `docker run` argv for a short-lived helper container from the session host image: no
+ * network, one daemon-owned named volume, `entrypoint` with `args`.
+ */
+export function helperRunArgs(opts: { image: string; volume: string; target: string; readOnly: boolean; entrypoint: string; args: string[] }): string[] {
+  return [
+    'run', '--rm', '-i', '--network', 'none', '--entrypoint', opts.entrypoint,
+    '--label', `${LABEL_MANAGED}=helper`,
+    '--mount', `type=volume,src=${opts.volume},dst=${opts.target}${opts.readOnly ? ',readonly' : ''}`,
+    opts.image, ...opts.args,
+  ];
+}
+
 export interface DockerOpsOptions {
   run: CommandRunner;
   /** Resolves to the session host image (built if missing); git helpers use it. */
@@ -333,12 +346,7 @@ export class DockerOps implements OpRunner {
   }
 
   private helperArgs(image: string, readOnly: boolean, script: string, args: string[]): string[] {
-    return [
-      'run', '--rm', '-i', '--network', 'none', '--entrypoint', 'sh',
-      '--label', `${LABEL_MANAGED}=helper`,
-      '--mount', `type=volume,src=${MIRRORS_VOLUME},dst=${HOST_MIRRORS}${readOnly ? ',readonly' : ''}`,
-      image, '-c', script, 'sh', ...args,
-    ];
+    return helperRunArgs({ image, volume: MIRRORS_VOLUME, target: HOST_MIRRORS, readOnly, entrypoint: 'sh', args: ['-c', script, 'sh', ...args] });
   }
 
   private mirrorLock(repoId: string): Mutex {

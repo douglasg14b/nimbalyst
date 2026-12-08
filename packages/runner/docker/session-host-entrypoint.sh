@@ -47,6 +47,10 @@ if [ -n "${NIM_REGISTRY_MIRROR:-}" ]; then
     http://*)
       hostport="${NIM_REGISTRY_MIRROR#http://}"
       set -- "$@" --insecure-registry "${hostport%%/*}"
+      # A dev container's own dockerd (docker-in-docker) cannot reach the mirror's address
+      # (it usually takes that subnet for its own bridge), so it pulls through this relay
+      # at its default gateway; nim-session-setup points it there.
+      ( while :; do nim-session-setup --mirror-relay "$NIM_REGISTRY_MIRROR"; sleep 2; done ) >/var/log/nim-mirror-relay.log 2>&1 &
       ;;
   esac
 fi

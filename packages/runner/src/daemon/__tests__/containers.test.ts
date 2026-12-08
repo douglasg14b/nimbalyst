@@ -172,13 +172,19 @@ describe('session host', () => {
     expect(runc).toContain('--privileged');
   });
 
-  it('sizes the session VM under Kata only', () => {
-    const size = { cpus: 3, memoryMb: 6144 };
+  it('sizes the session VM itself under Kata only, never with container limits Kata would add to its default VM', () => {
+    const size = { cpus: 3, memoryMb: 7168 };
     const kata = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'kata', kataRuntime: 'k', size });
-    expect(kata.slice(kata.indexOf('--cpus'), kata.indexOf('--cpus') + 4)).toEqual(['--cpus', '3', '--memory', '6144m']);
+    expect(kata.filter((a, i) => kata[i - 1] === '--annotation')).toEqual([
+      'io.katacontainers.config.hypervisor.default_vcpus=3',
+      'io.katacontainers.config.hypervisor.default_memory=7168',
+    ]);
+    expect(kata).not.toContain('--cpus');
+    expect(kata).not.toContain('--memory');
     expect(kata.at(-1)).toBe('img');
-    // Under runc the host is a container on the runner itself; limits would only restrict it.
+    // Under runc the host is a container on the runner itself; no size applies.
     const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k', size });
+    expect(runc).not.toContain('--annotation');
     expect(runc).not.toContain('--cpus');
     expect(runc).not.toContain('--memory');
   });
@@ -191,7 +197,9 @@ describe('session host', () => {
     expect(sessionVmSize({ cpus: 32, memoryMb: 65536 }, limits)).toEqual({ cpus: 6, memoryMb: 12288 });
     expect(sessionVmSize({ cpus: 0, memoryMb: -1 }, limits)).toEqual({ cpus: 2, memoryMb: 4096 });
     expect(sessionVmSize({ cpus: 'many', memoryMb: Number.NaN } as never, limits)).toEqual({ cpus: 2, memoryMb: 4096 });
-    expect(sessionVmSize({ memoryMb: 1000.2 }, limits).memoryMb).toBe(1001);
+    expect(sessionVmSize({ memoryMb: 3000.2 }, limits).memoryMb).toBe(3001);
+    // Below the minimum of 1 CPU and 2048 MiB a request is raised to it.
+    expect(sessionVmSize({ cpus: 0.5, memoryMb: 512 }, limits)).toEqual({ cpus: 1, memoryMb: 2048 });
     // A default above the maximum is capped too.
     expect(sessionVmSize(undefined, { defaultCpus: 8, defaultMemoryMb: 4096, maxCpus: 6, maxMemoryMb: 2048 })).toEqual({ cpus: 6, memoryMb: 2048 });
   });
@@ -443,7 +451,7 @@ describe('session.create', () => {
   describe('session VM size', () => {
     const repo = (branch: string): SessionRepoSpec => ({ repoId: SHA, baseSha: SHA, branch, checkpointSha: 'c'.repeat(40) });
     const runOf = (calls: string[][], sid: string) => calls.find((c) => c[1] === 'run' && c.includes(`nim-host-${sid}`))!;
-    const flags = (args: string[]) => [args[args.indexOf('--cpus') + 1], args[args.indexOf('--memory') + 1]];
+    const flags = (args: string[]) => args.filter((a, i) => args[i - 1] === '--annotation').map((a) => a.slice(a.indexOf('=') + 1));
 
     it('creates a Kata session host at the size the repo\'s devcontainer.json asks for, capped at the maximum', async () => {
       const read: SessionRepoSpec[] = [];
@@ -454,7 +462,7 @@ describe('session.create', () => {
       const created = await h.manager.create({ sessionId: 's1', setup: { repo: repo('runner/s1') } });
       expect(created.state).toBe('running');
       expect(read).toEqual([repo('runner/s1')]);
-      expect(flags(runOf(h.calls, 's1'))).toEqual(['3', '12288m']);
+      expect(flags(runOf(h.calls, 's1'))).toEqual(['3', '12288']);
     });
 
     it('creates a Kata session host at the default size when the config is missing, unreadable or sets no hostRequirements, or there is no repo', async () => {
@@ -467,10 +475,10 @@ describe('session.create', () => {
       const h = await harness({ isolation: 'kata', readDevcontainerConfig: (r) => (read.push(r.branch), configs[r.branch]()) });
       for (const [i, branch] of Object.keys(configs).entries()) {
         expect((await h.manager.create({ sessionId: `s${i}`, setup: { repo: repo(branch) } })).state).toBe('running');
-        expect(flags(runOf(h.calls, `s${i}`))).toEqual(['2', '4096m']);
+        expect(flags(runOf(h.calls, `s${i}`))).toEqual(['2', '4096']);
       }
       expect((await h.manager.create({ sessionId: 'no-repo', setup: {} })).state).toBe('running');
-      expect(flags(runOf(h.calls, 'no-repo'))).toEqual(['2', '4096m']);
+      expect(flags(runOf(h.calls, 'no-repo'))).toEqual(['2', '4096']);
       expect(read).toEqual(Object.keys(configs));
     });
 
@@ -479,7 +487,7 @@ describe('session.create', () => {
       const h = await harness({ readDevcontainerConfig: async () => (reads++, '{ "hostRequirements": { "cpus": 4 } }') });
       await h.manager.create({ sessionId: 's1', setup: { repo: repo('runner/s1') } });
       expect(reads).toBe(0);
-      expect(runOf(h.calls, 's1')).not.toContain('--cpus');
+      expect(runOf(h.calls, 's1')).not.toContain('--annotation');
     });
   });
 

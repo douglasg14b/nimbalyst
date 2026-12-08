@@ -251,7 +251,7 @@ async function main(): Promise<void> {
   const vmLimits: SessionVmLimits = {
     defaultCpus: positiveIntOrDefault('SESSION_VM_CPUS', DEFAULT_SESSION_VM_LIMITS.defaultCpus),
     defaultMemoryMb: positiveIntOrDefault('SESSION_VM_MEMORY_MB', DEFAULT_SESSION_VM_LIMITS.defaultMemoryMb),
-    // docker run refuses --cpus above the runner's core count, which would fail the session's start.
+    // Kata refuses a default_vcpus annotation above the runner's core count, which would fail the session's start.
     maxCpus: Math.min(positiveIntOrDefault('SESSION_VM_MAX_CPUS', DEFAULT_SESSION_VM_LIMITS.maxCpus), cpus().length),
     maxMemoryMb: positiveIntOrDefault('SESSION_VM_MAX_MEMORY_MB', DEFAULT_SESSION_VM_LIMITS.maxMemoryMb),
   };

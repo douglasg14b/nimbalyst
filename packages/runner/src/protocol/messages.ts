@@ -155,6 +155,17 @@ export interface RunnerRpcMethods {
   'git.mirrorHas': { params: { repoId: string; shas: string[] }; result: { missing: string[] } };
   /** Kill one process (SIGTERM, then SIGKILL after graceMs). */
   'process.kill': { params: { processId: string; signal?: 'SIGTERM' | 'SIGKILL'; graceMs?: number }; result: { killed: boolean } };
+  /** TCP ports listening in the session's dev container (README "Ports"). `not_found` unless the session's VM is running. */
+  'session.ports': { params: { sessionId: string }; result: { ports: ListeningPort[] } };
+}
+
+/** A LISTEN socket in a session's dev container. */
+export interface ListeningPort {
+  port: number;
+  /** The bound address as the kernel reports it: `127.0.0.1`, `::1`, `0.0.0.0`, `::`, or another address. */
+  address: string;
+  /** Short name of the process holding the socket (program and first argument, by basename, e.g. `node vite`), when found. */
+  process?: string;
 }
 export type RunnerRpcMethod = keyof RunnerRpcMethods;
 
@@ -367,9 +378,11 @@ export interface RpcError {
  * checkpoint ref refs/nimbalyst/checkpoints/<sessionId> (temp index, add -A,
  * write-tree, commit-tree on HEAD; HEAD and branch untouched), then stdout is a
  * bundle of the session branch plus that ref excluding opArgs.since. Non-claude
- * ops report success through `exit` code 0.
+ * ops report success through `exit` code 0. port.forward: stdin and stdout carry
+ * the port mux (src/protocol/portMux.ts) to loopback ports in the session's dev
+ * container; it runs until the client ends stdin and is killed on detach.
  */
-export type ChannelOp = 'claude' | 'kit.export' | 'kit.import' | 'git.push' | 'git.export';
+export type ChannelOp = 'claude' | 'kit.export' | 'kit.import' | 'git.push' | 'git.export' | 'port.forward';
 export interface ChannelOpArgs {
   repoId?: string;
   /** git.export: commits the desktop already has. */

@@ -178,6 +178,13 @@ export function setListRunnersFn(fn: ((callerSessionId: string) => Promise<strin
   listRunnersFn = fn;
 }
 
+/** `forward_port`, registered by the runner IPC registration; resolves to the local URL. */
+let forwardPortFn: ((callerSessionId: string, port: number) => Promise<string>) | null = null;
+
+export function setForwardPortFn(fn: ((callerSessionId: string, port: number) => Promise<string>) | null): void {
+  forwardPortFn = fn;
+}
+
 /**
  * OpenAI-shaped tool definition. Mirrors the chat-completions function-calling
  * format that host-supplied tool loops (e.g. the Gemini provider's
@@ -228,6 +235,18 @@ export const META_AGENT_TOOL_DEFS: Array<{
     inputSchema: {
       type: "object",
       properties: {},
+    },
+  },
+  {
+    name: "forward_port",
+    description:
+      "Only when you run on a runner (list_runners says where you run): make a TCP port something listens on in your dev container reachable on the user's computer, for example a dev server you started to show a UI change or a prototype. Returns the URL for the user (http://localhost:<port>/, the same port number when it is free on their computer); give it to them. Servers bound to localhost or to all interfaces both work. Start the server so it outlives your turn, for example `nohup setsid npm run dev > /tmp/dev.log 2>&1 < /dev/null &`, and wait until it answers before calling this. It keeps running until the session's VM stops after being idle. The user can also open and stop forwards from the runner chip in the session header.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        port: { type: "integer", minimum: 1, maximum: 65535, description: "The port in your dev container." },
+      },
+      required: ["port"],
     },
   },
   {
@@ -639,6 +658,15 @@ export async function dispatchMetaAgentTool(
     case "list_runners":
       if (!listRunnersFn) throw new Error("Runners are not available in this build");
       return listRunnersFn(aiSessionId);
+    case "forward_port": {
+      if (!forwardPortFn) throw new Error("Runners are not available in this build");
+      const port = args?.port;
+      if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("port must be an integer from 1 to 65535");
+      }
+      const url = await forwardPortFn(aiSessionId, port);
+      return `Port ${port} of your dev container is now reachable on the user's computer at ${url} . Give the user this URL.`;
+    }
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

@@ -4,6 +4,7 @@ const h = vi.hoisted(() => ({ handlers: new Map<string, Function>(), create: vi.
 vi.mock('../../services/runner/runnerRegistration', () => ({
   getRunnerService: () => ({ purgeSessions: h.purge, purgeSessionIds: h.purge, onState: vi.fn(), refreshState: vi.fn(), retryPendingPurges: vi.fn() }),
   getRunnerSettingsStore: () => ({ isConfigured: () => false, view: vi.fn(), update: vi.fn() }),
+  getRunnerPorts: () => ({ onChange: vi.fn() }),
 }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', on: vi.fn(), getName: () => 'x', getVersion: () => '1' }, ipcMain: { handle: vi.fn(), on: vi.fn() }, BrowserWindow: { getAllWindows: () => [] } }));
 vi.mock('../../utils/ipcRegistry', () => ({ safeHandle: (k: string, f: Function) => h.handlers.set(k, f), safeOn: vi.fn(), removeHandler: vi.fn() }));

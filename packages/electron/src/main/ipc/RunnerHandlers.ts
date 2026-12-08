@@ -12,14 +12,20 @@
  *   30 s while a control server is configured.
  * - the agents' `list_runners` tool (nimbalyst-host), and the runner and
  *   GitHub token checks behind a runner child's spawn warnings.
+ * - port forwards (runnerPorts.ts): `runner:ports:list { sessionId }` (ports
+ *   listening in the session's dev container), `runner:ports:forward
+ *   { sessionId, port, open? }`, `runner:ports:stop { sessionId, port }`,
+ *   `runner:ports:get-forwards`, and `runner:ports` (main -> renderer) on every
+ *   change; plus the agents' `forward_port` tool (nimbalyst-host).
  */
 
 import { BrowserWindow } from 'electron';
 import { safeHandle } from '../utils/ipcRegistry';
-import { getRunnerService, getRunnerSettingsStore } from '../services/runner/runnerRegistration';
+import { getRunnerPorts, getRunnerService, getRunnerSettingsStore } from '../services/runner/runnerRegistration';
 import type { RunnerSettingsUpdate } from '../services/runner/runnerSettings';
 import { describeRunnersForAgent } from '../services/runner/runnerMetadata';
-import { setListRunnersFn } from '../mcp/metaAgentServer';
+import { setForwardPortFn, setListRunnersFn } from '../mcp/metaAgentServer';
+import { systemShell } from '../utils/systemShell';
 import { setRunnerSpawnStatusProvider } from '../services/runner/runnerChildStart';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 
@@ -67,7 +73,48 @@ export function registerRunnerHandlers(): void {
     return getRunnerService().prepareEnvironment(params.workspacePath, params.runnerId);
   });
 
+  // ---- Port forwards (a dev server in a runner session, on this machine's localhost)
+
+  safeHandle('runner:ports:list', async (_event, params: { sessionId?: string }) => {
+    if (!params?.sessionId) throw new Error('runner:ports:list requires sessionId');
+    try {
+      return { success: true, ...(await getRunnerPorts().listPorts(params.sessionId)) };
+    } catch (error) {
+      return { success: false, error: errorText(error), running: false, ports: [] };
+    }
+  });
+
+  safeHandle('runner:ports:forward', async (_event, params: { sessionId?: string; port?: number; open?: boolean }) => {
+    if (!params?.sessionId) throw new Error('runner:ports:forward requires sessionId');
+    if (typeof params.port !== 'number') throw new Error('runner:ports:forward requires port');
+    try {
+      const forward = await getRunnerPorts().forward(params.sessionId, params.port);
+      if (params.open) await systemShell.openExternal(forward.url);
+      return { success: true, forward };
+    } catch (error) {
+      return { success: false, error: errorText(error) };
+    }
+  });
+
+  safeHandle('runner:ports:stop', (_event, params: { sessionId?: string; port?: number }) => {
+    if (!params?.sessionId) throw new Error('runner:ports:stop requires sessionId');
+    if (typeof params.port !== 'number') throw new Error('runner:ports:stop requires port');
+    return { success: true, stopped: getRunnerPorts().stop(params.sessionId, params.port) };
+  });
+
+  safeHandle('runner:ports:get-forwards', () => getRunnerPorts().snapshot());
+
+  getRunnerPorts().onChange((snapshot) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send('runner:ports', snapshot);
+    }
+  });
+
   const service = getRunnerService();
+  setForwardPortFn(async (callerSessionId, port) => {
+    const forward = await getRunnerPorts().forward(callerSessionId, port);
+    return forward.url;
+  });
   setListRunnersFn(async (callerSessionId) => {
     const [state, caller] = await Promise.all([service.refreshState(), AISessionsRepository.get(callerSessionId)]);
     return JSON.stringify(describeRunnersForAgent(state, caller?.metadata ?? null), null, 2);

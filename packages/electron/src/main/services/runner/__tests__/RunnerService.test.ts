@@ -677,6 +677,9 @@ describe('RunnerService prebuilt environments', () => {
 describe('RunnerService purge', () => {
   it('purges only runner sessions, keeps failures for a retry, and clears them once the retry succeeds', async () => {
     client.purgeError = new Error('control server unreachable');
+    // Port forwards end on archive even when the purge itself fails.
+    const purging: string[] = [];
+    service.onPurge((id) => purging.push(id));
     await service.purgeSessions([
       { id: 'local-1', metadata: {} },
       { id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } },
@@ -685,6 +688,7 @@ describe('RunnerService purge', () => {
     expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge').map(([, p]) => p))
       .toEqual([{ sessionId: 's-1', reason: 'archived' }]);
     expect(pending).toEqual([{ sessionId: 's-1', reason: 'archived' }]);
+    expect(purging).toEqual(['s-1']);
 
     client.purgeError = null;
     await service.retryPendingPurges();

@@ -213,6 +213,13 @@ export class RunnerDaemon {
         const repoId = validateRepoId(params.repoId);
         return { missing: await this.opts.ops.mirrorHas(repoId, validateShas(params.shas, 'shas')) };
       }
+      case 'session.ports': {
+        const sessionId = validateSessionId(params.sessionId);
+        if (!this.opts.ops) throw new DaemonError('bad_request', 'this runner does not support session.ports');
+        const target = store.execTarget(sessionId);
+        if (!target) throw new DaemonError('not_found', `no running session ${sessionId}`);
+        return { ports: await this.opts.ops.listPorts(target) };
+      }
       case 'session.get': {
         const rec = await store.get(validateSessionId(params.sessionId));
         return rec ? this.info(rec) : null;

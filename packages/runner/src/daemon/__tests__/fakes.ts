@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 
-import type { SessionCreateParams } from '../../protocol/messages.ts';
+import type { ListeningPort, SessionCreateParams } from '../../protocol/messages.ts';
 import type { SessionRecord, SessionStore } from '../containers.ts';
 import { DaemonError } from '../errors.ts';
 import { buildDockerExec, handleFromChild, type ExecBackend, type ExecHandle, type ExecSpec, type ExecTarget, type ExitStatus, type KillSignal } from '../exec.ts';
@@ -260,6 +260,14 @@ export class FakeOps implements OpRunner {
 
   async mirrorHas(_repoId: string, shas: string[]): Promise<string[]> {
     return shas.filter((s) => !this.mirror.has(s));
+  }
+
+  /** What listPorts answers; the targets it was asked about. */
+  ports: ListeningPort[] = [];
+  readonly portTargets: ExecTarget[] = [];
+  async listPorts(target: ExecTarget): Promise<ListeningPort[]> {
+    this.portTargets.push(target);
+    return this.ports;
   }
 }
 

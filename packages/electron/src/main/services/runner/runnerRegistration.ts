@@ -11,20 +11,41 @@ import type {
 import { logger } from '../../utils/logger';
 import { getAppSetting, setAppSetting } from '../../utils/store';
 import { deleteSecretFile, readSecretFile, writeSecretFile } from '../../utils/fileUtils';
-import { RunnerService, type PendingPurge } from './RunnerService';
+import { RunnerService, type PendingPurge, type RunnerSessionRecord } from './RunnerService';
 import { RunnerSettingsStore } from './runnerSettings';
 import { RunnerGit } from './runnerGit';
 import { RunnerKitStore } from './runnerKitStore';
+import { RunnerPorts } from './runnerPorts';
 
 const PENDING_PURGES_SETTING = 'runnerPendingPurges';
 
 let settingsStore: RunnerSettingsStore | null = null;
 let service: RunnerService | null = null;
+let ports: RunnerPorts | null = null;
+
+const runnerLog = {
+  info: (message: string) => logger.aiClaudeCode.info(message),
+  warn: (message: string) => logger.aiClaudeCode.warn(message),
+  error: (message: string) => logger.aiClaudeCode.error(message),
+};
 
 function secretsDir(): string {
   const dir = path.join(app.getPath('userData'), 'runner-secrets');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+async function runnerSessionRecord(sessionId: string): Promise<RunnerSessionRecord | null> {
+  const session = await AISessionsRepository.get(sessionId);
+  if (!session) return null;
+  return {
+    id: session.id,
+    title: session.title,
+    metadata: (session.metadata ?? null) as Record<string, unknown> | null,
+    providerSessionId: session.providerSessionId ?? null,
+    workspacePath: session.workspacePath ?? '',
+    worktreePath: session.worktreePath ?? null,
+  };
 }
 
 // Lazy: app.getPath('userData') must not be read at import (MAIN_PROCESS_INIT.md).
@@ -58,18 +79,7 @@ export function getRunnerService(): RunnerService {
       settings,
       createClient: () => new ControlClient(),
       sessions: {
-        get: async (sessionId) => {
-          const session = await AISessionsRepository.get(sessionId);
-          if (!session) return null;
-          return {
-            id: session.id,
-            title: session.title,
-            metadata: (session.metadata ?? null) as Record<string, unknown> | null,
-            providerSessionId: session.providerSessionId ?? null,
-            workspacePath: session.workspacePath ?? '',
-            worktreePath: session.worktreePath ?? null,
-          };
-        },
+        get: runnerSessionRecord,
         mergeMetadata: async (sessionId, patch) => {
           await AISessionsRepository.updateMetadata(sessionId, { metadata: patch });
           // The runner chip reads runnerSync from the loaded session (sessionListListeners).
@@ -90,17 +100,29 @@ export function getRunnerService(): RunnerService {
         save: (list) => setAppSetting(PENDING_PURGES_SETTING, list),
       },
       tempDir: () => path.join(app.getPath('temp'), 'nimbalyst-runner'),
-      log: {
-        info: (message) => logger.aiClaudeCode.info(message),
-        warn: (message) => logger.aiClaudeCode.warn(message),
-        error: (message) => logger.aiClaudeCode.error(message),
-      },
+      log: runnerLog,
     });
     // New URL or token: reconnect on next use.
     settings.onChange(() => { void created.resetConnection().then(() => created.refreshState()); });
     service = created;
   }
   return service;
+}
+
+/** Port forwards for runner sessions. They end when a session is archived or deleted, and when the runner settings change. */
+export function getRunnerPorts(): RunnerPorts {
+  if (!ports) {
+    const runnerService = getRunnerService();
+    const created = new RunnerPorts({
+      client: () => runnerService.connectedClient(),
+      sessions: { get: runnerSessionRecord },
+      log: runnerLog,
+    });
+    runnerService.onPurge((sessionId) => created.closeSession(sessionId));
+    getRunnerSettingsStore().onChange(() => created.closeAll());
+    ports = created;
+  }
+  return ports;
 }
 
 /** For `ClaudeCodeProvider.setRunnerExecutionLoader`. Null (local) unless the session's metadata names a runner. */

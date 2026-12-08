@@ -310,6 +310,31 @@ describe('daemon rev 3: lifecycle, ops and inventory', () => {
     expect(await peer.next('open_failed', m => m.channelId === 2)).toMatchObject({ error: { code: 'not_found' } });
   });
 
+  it('runs a port forward in the running session and kills it when its channel detaches', async () => {
+    const { accept, ops } = await startRig();
+    const peer = await accept(0);
+    peer.send({ type: 'open', channelId: 1, sessionId: 's1', op: 'port.forward', args: [], env: {} });
+    expect(await peer.next('open_failed', m => m.channelId === 1)).toMatchObject({ error: { code: 'not_found' } });
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 2, sessionId: 's1', op: 'port.forward', args: [], env: {} });
+    await peer.next('opened', m => m.channelId === 2);
+    expect(ops.started[0].req).toMatchObject({ op: 'port.forward', target: { hostId: 'ctr-s1' } });
+    // A TCP stream cannot resume: a detach kills the forward instead of keeping it for a reattach.
+    peer.send({ type: 'detach', channelId: 2 });
+    await waitUntil(() => ops.started[0].handle.localKilled);
+  });
+
+  it('answers session.ports for a running session only', async () => {
+    const { accept, ops } = await startRig();
+    const peer = await accept(0);
+    expect(await peer.rpc('p0', 'session.ports', { sessionId: 's1' })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    ops.ports = [{ port: 5173, address: '::1', process: 'node vite' }];
+    expect(await peer.rpc('p1', 'session.ports', { sessionId: 's1' })).toMatchObject({ ok: true, result: { ports: [{ port: 5173, address: '::1', process: 'node vite' }] } });
+    expect(ops.portTargets[0]).toMatchObject({ hostId: 'ctr-s1' });
+    expect(await peer.rpc('p2', 'session.ports', { sessionId: '../x' })).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+  });
+
   it('answers git.mirrorHas and validates its shas', async () => {
     const { accept, ops } = await startRig();
     const peer = await accept(0);

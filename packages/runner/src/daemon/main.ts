@@ -7,6 +7,9 @@
 // (io.containerd.kata.v2), SESSION_HOST_CONTEXT (build context for the session
 // host image, /opt/session-host in the runner image), SESSION_HOST_IMAGE (default
 // nim-session-host:<hash of the build context>; built on first use if missing).
+// Session VM size (ISOLATION=kata only): SESSION_VM_CPUS (2) and SESSION_VM_MEMORY_MB (4096)
+// when the repo's devcontainer.json sets no hostRequirements, SESSION_VM_MAX_CPUS (6) and
+// SESSION_VM_MAX_MEMORY_MB (12288) cap what it asks for. A bad value logs an error and uses the default.
 // Revision 3: REGISTRY_MIRROR (pull-through mirror URL for session hosts' dockerd),
 // DISK_PATH (filesystem of the Docker data, default /var/lib/docker),
 // INVENTORY_INTERVAL_MS (60 s), SIZE_CACHE_MS (`docker system df -v` and filefrag cache, 60 s).
@@ -32,7 +35,7 @@ import { createLogger, errorMessage, fanOutSink, isLogLevel, OtlpLogShipper, pre
 import type { OtlpMetricsExporter } from '../log/metrics.ts';
 import { encodeDataFrame } from '../protocol/frames.ts';
 import { runCommand } from './command.ts';
-import { BUILTIN_DEFAULT_IMAGE, ContainerManager, type Isolation } from './containers.ts';
+import { BUILTIN_DEFAULT_IMAGE, ContainerManager, DEFAULT_SESSION_VM_LIMITS, type Isolation, type SessionVmLimits } from './containers.ts';
 import { ControlConnection } from './controlConnection.ts';
 import { RunnerDaemon } from './daemon.ts';
 import { DiskStore } from './diskStore.ts';
@@ -202,6 +205,16 @@ function positiveInt(key: string, fallback: number): number {
   return value;
 }
 
+/** Like positiveInt, but a bad value is logged and the default used instead of exiting. */
+function positiveIntOrDefault(key: string, fallback: number): number {
+  const raw = process.env[key];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (Number.isInteger(value) && value > 0) return value;
+  logger.error(`${key} must be a positive integer, got ${raw}; using ${fallback}`, { name: key, value: raw, fallback });
+  return fallback;
+}
+
 async function main(): Promise<void> {
   const controlUrl = required('CONTROL_URL');
   const token = required('RUNNER_TOKEN');
@@ -220,6 +233,13 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   if (isolation === 'runc') logger.warn('ISOLATION=runc: session hosts are privileged containers on this runner; never run untrusted code like this', { isolation });
+  const vmLimits: SessionVmLimits = {
+    defaultCpus: positiveIntOrDefault('SESSION_VM_CPUS', DEFAULT_SESSION_VM_LIMITS.defaultCpus),
+    defaultMemoryMb: positiveIntOrDefault('SESSION_VM_MEMORY_MB', DEFAULT_SESSION_VM_LIMITS.defaultMemoryMb),
+    // docker run refuses --cpus above the runner's core count, which would fail the session's start.
+    maxCpus: Math.min(positiveIntOrDefault('SESSION_VM_MAX_CPUS', DEFAULT_SESSION_VM_LIMITS.maxCpus), cpus().length),
+    maxMemoryMb: positiveIntOrDefault('SESSION_VM_MAX_MEMORY_MB', DEFAULT_SESSION_VM_LIMITS.maxMemoryMb),
+  };
 
   let control: ControlConnection | null = null;
   let status: StatusFile | null = null;
@@ -246,6 +266,7 @@ async function main(): Promise<void> {
     registryMirror: process.env.REGISTRY_MIRROR || '',
     diskPath: process.env.DISK_PATH || '/var/lib/docker',
     sizeCacheMs,
+    vmLimits,
     logger,
   });
   let reporter: InventoryReporter | null = null;
@@ -331,7 +352,7 @@ async function main(): Promise<void> {
   status.start();
   control.start();
   reporter.start();
-  logger.info(`runner ${name} dialing ${controlUrl}`, { runnerName: name, controlUrl, isolation });
+  logger.info(`runner ${name} dialing ${controlUrl}`, { runnerName: name, controlUrl, isolation, ...(isolation === 'kata' ? { vmLimits } : {}) });
 
   const metrics = startMetrics({
     storeDir: disks.dir,

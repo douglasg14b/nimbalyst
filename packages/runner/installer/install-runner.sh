@@ -28,6 +28,10 @@ TOKEN_FILE=""
 RUNNER_NAME=""
 ISOLATION=""
 MIRROR_PORT=""
+VM_CPUS=""
+VM_MEMORY_MB=""
+VM_MAX_CPUS=""
+VM_MAX_MEMORY_MB=""
 # Pinned versions: a flag wins, then the environment, then the bundle's versions.env.
 KATA_VERSION="${KATA_VERSION:-}"
 CLAUDE_SDK_VERSION="${CLAUDE_SDK_VERSION:-}"
@@ -77,6 +81,10 @@ Usage: install-runner.sh [options]
   --name NAME           runner name shown in Nimbalyst (default: the configured name, else hostname)
   --isolation MODE      kata (default) or runc (local testing only; never untrusted code)
   --mirror-port PORT    port of the pull-through registry mirror on docker0 (default 5000)
+  --vm-cpus N           session VM CPUs when the repo's devcontainer.json sets no hostRequirements (default 2)
+  --vm-memory-mb N      session VM memory in MiB when the repo sets none (default 4096)
+  --vm-max-cpus N       most CPUs a repo's hostRequirements can get (default 6)
+  --vm-max-memory-mb N  most memory in MiB a repo's hostRequirements can get (default 12288)
   --kata-version VER    Kata Containers release, e.g. 3.x.y (default: the release's versions.env)
   --source DIR          install from a packages/runner checkout as version "dev" (development)
   --upgrade             updater mode: keep all configuration, never touch the store, do not
@@ -109,6 +117,10 @@ while [ $# -gt 0 ]; do
     --name) RUNNER_NAME="$2"; shift 2 ;;
     --isolation) ISOLATION="$2"; shift 2 ;;
     --mirror-port) MIRROR_PORT="$2"; shift 2 ;;
+    --vm-cpus) VM_CPUS="$2"; shift 2 ;;
+    --vm-memory-mb) VM_MEMORY_MB="$2"; shift 2 ;;
+    --vm-max-cpus) VM_MAX_CPUS="$2"; shift 2 ;;
+    --vm-max-memory-mb) VM_MAX_MEMORY_MB="$2"; shift 2 ;;
     --kata-version) KATA_VERSION="$2"; shift 2 ;;
     --source) SOURCE_DIR="$(cd "$2" && pwd)"; shift 2 ;;
     --upgrade) UPGRADE=1; shift ;;
@@ -141,6 +153,10 @@ load_previous() {
     [ -n "$ISOLATION" ] || ISOLATION="$(previous_value ISOLATION)"
     if [ -z "$MIRROR_PORT" ]; then MIRROR_PORT="$(previous_value REGISTRY_MIRROR | sed -nE 's#^https?://[^/]+:([0-9]+).*#\1#p')"; fi
     [ -n "$AUTO_UPDATE" ] || AUTO_UPDATE="$(previous_value AUTO_UPDATE)"
+    [ -n "$VM_CPUS" ] || VM_CPUS="$(previous_value SESSION_VM_CPUS)"
+    [ -n "$VM_MEMORY_MB" ] || VM_MEMORY_MB="$(previous_value SESSION_VM_MEMORY_MB)"
+    [ -n "$VM_MAX_CPUS" ] || VM_MAX_CPUS="$(previous_value SESSION_VM_MAX_CPUS)"
+    [ -n "$VM_MAX_MEMORY_MB" ] || VM_MAX_MEMORY_MB="$(previous_value SESSION_VM_MAX_MEMORY_MB)"
   fi
   RUNNER_NAME="${RUNNER_NAME:-$(hostname)}"
   ISOLATION="${ISOLATION:-kata}"
@@ -703,7 +719,7 @@ write_env() {
     [ -n "$METRICS_OTLP_URL" ] || METRICS_OTLP_URL="$(previous_value LOG_OTLP_METRICS_URL)"
     [ -n "$MIRROR_URL" ] || MIRROR_URL="$(previous_value REGISTRY_MIRROR)"
     # Settings added by hand (e.g. DOCKER_DISK_BYTES) survive every rewrite.
-    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE)=' || true)"
+    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE|SESSION_VM_CPUS|SESSION_VM_MEMORY_MB|SESSION_VM_MAX_CPUS|SESSION_VM_MAX_MEMORY_MB)=' || true)"
   fi
   if [ "$LOG_OTLP_URL" = "none" ]; then LOG_OTLP_URL=""; fi
   # Metrics keep "none" literally: empty means "derive from LOG_OTLP_URL" to the daemon.
@@ -741,6 +757,12 @@ LOG_OTLP_STREAM=${LOG_OTLP_STREAM:-nimbalyst_runner}
 LOG_OTLP_METRICS_URL=${METRICS_OTLP_URL}
 # 1 or 0 when chosen with --auto-update / --no-auto-update; empty: on for releases, off for dev.
 AUTO_UPDATE=${AUTO_UPDATE}
+# Session VM size under Kata (--vm-*): default when the repo's devcontainer.json sets no
+# hostRequirements, and the most a repo can get; empty: 2 CPUs / 4096 MiB, at most 6 / 12288.
+SESSION_VM_CPUS=${VM_CPUS}
+SESSION_VM_MEMORY_MB=${VM_MEMORY_MB}
+SESSION_VM_MAX_CPUS=${VM_MAX_CPUS}
+SESSION_VM_MAX_MEMORY_MB=${VM_MAX_MEMORY_MB}
 EOF
   if [ -n "$kept" ]; then printf '%s\n' "$kept" >> "$ENV_FILE.tmp"; fi
   chmod 0600 "$ENV_FILE.tmp"

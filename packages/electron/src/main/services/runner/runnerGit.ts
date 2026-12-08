@@ -15,6 +15,7 @@
  */
 
 import { execFile } from 'child_process';
+import type { SessionResources } from '@nimbalyst/runner/protocol';
 
 /** `timeoutMs` kills git after that long (network commands); local commands run unbounded. */
 export type GitExec = (cwd: string, args: string[], options?: { timeoutMs?: number }) => Promise<string>;
@@ -92,6 +93,63 @@ export function withGithubCredentialHelper(env: Record<string, string>): Record<
   };
 }
 
+/**
+ * JSONC (devcontainer.json) to JSON: drops `//` and `/* *\/` comments and trailing
+ * commas outside strings, and a leading BOM.
+ */
+export function stripJsonc(text: string): string {
+  let out = '';
+  let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (ch === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+    } else if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  // Trailing commas: a comma followed only by whitespace before } or ]. Strings were copied
+  // verbatim, so this pass must skip them too.
+  return out.replace(/("(?:[^"\\]|\\.)*")|,(\s*[}\]])/g, (match, str: string | undefined, close: string | undefined) => str ?? close ?? match);
+}
+
+const MEMORY = /^(\d+(?:\.\d+)?)\s*(tb|gb|mb|kb|b)?$/i;
+const MB_PER_UNIT: Record<string, number> = { tb: 1024 * 1024, gb: 1024, mb: 1, kb: 1 / 1024, b: 1 / (1024 * 1024) };
+
+/**
+ * The session VM size a devcontainer.json's `hostRequirements` asks for: `cpus`
+ * (a positive number) and `memory` ("6gb", "512mb"; a bare number is bytes) in
+ * MiB, rounded up. Undefined when it asks for neither.
+ */
+export function parseHostRequirements(devcontainerJson: string): SessionResources | undefined {
+  let config: unknown;
+  try {
+    config = JSON.parse(stripJsonc(devcontainerJson));
+  } catch {
+    return undefined;
+  }
+  const req = (config as { hostRequirements?: unknown } | null)?.hostRequirements;
+  if (!req || typeof req !== 'object') return undefined;
+  const { cpus, memory } = req as { cpus?: unknown; memory?: unknown };
+  const out: SessionResources = {};
+  if (typeof cpus === 'number' && Number.isFinite(cpus) && cpus > 0) out.cpus = cpus;
+  const m = typeof memory === 'string' ? MEMORY.exec(memory.trim()) : null;
+  if (m) {
+    const mb = Math.ceil(Number(m[1]) * MB_PER_UNIT[(m[2] ?? 'b').toLowerCase()]);
+    if (mb > 0) out.memoryMb = mb;
+  }
+  return out.cpus === undefined && out.memoryMb === undefined ? undefined : out;
+}
+
 /** First-parent ancestors probed with `git.mirrorHas`: 0, 1, 2, 4, ... back to 1024. */
 const PROBE_DEPTH = 1024;
 
@@ -127,6 +185,26 @@ export class RunnerGit {
     const file = entries.find((e) => e.name === '.devcontainer.json' && e.type === 'blob');
     if (file) return `dcj2:${file.object}`;
     return DEFAULT_ENV_KEY;
+  }
+
+  /**
+   * The session VM size the dev-container config at a commit asks for
+   * (`hostRequirements`, see parseHostRequirements), from
+   * `.devcontainer/devcontainer.json`, else `.devcontainer.json` (root-relative,
+   * as envKey reads them). Undefined when there is no config, it does not parse,
+   * or it sets no hostRequirements; never throws.
+   */
+  async hostRequirements(cwd: string, sha: string): Promise<SessionResources | undefined> {
+    for (const file of ['.devcontainer/devcontainer.json', '.devcontainer.json']) {
+      let text: string;
+      try {
+        text = await this.git(cwd, ['show', `${sha}:${file}`]);
+      } catch {
+        continue; // not at this commit
+      }
+      return parseHostRequirements(text);
+    }
+    return undefined;
   }
 
   /** The commit a ref points at, or null when it does not exist. */

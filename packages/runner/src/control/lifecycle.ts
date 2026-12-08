@@ -35,8 +35,10 @@ import type {
   RunnerRpcMethods,
   RunnerToControl,
   SessionRepoSpec,
+  SessionResources,
   SessionSetupSpec,
 } from '../protocol/messages.ts';
+import { validResources } from '../protocol/messages.ts';
 import {
   BASE_BUDGET_IDLE_MS,
   DEFAULT_STORE_FLOOR,
@@ -181,7 +183,12 @@ function validateRepo(repo: unknown): SessionRepoSpec | undefined {
   if (typeof r.branch !== 'string' || !r.branch) throw new ControlError('bad_request', 'repo.branch is required');
   if (r.checkpointSha !== undefined && (typeof r.checkpointSha !== 'string' || !SHA.test(r.checkpointSha))) throw new ControlError('bad_request', 'repo.checkpointSha must be a commit sha');
   if (r.envKey !== undefined && (typeof r.envKey !== 'string' || !ENV_KEY.test(r.envKey))) throw new ControlError('bad_request', 'repo.envKey must be an environment key such as dc1:<sha>');
-  return repo as SessionRepoSpec;
+  // Malformed resources are dropped, never refused: the session gets the runner's default size.
+  const spec = { ...r } as unknown as SessionRepoSpec;
+  const resources = validResources(r.resources);
+  if (resources) spec.resources = resources;
+  else delete spec.resources;
+  return spec;
 }
 
 /** What the session host's setup script gets: the repo without envKey, and the desktop's image as the default image. */
@@ -674,14 +681,18 @@ export class Lifecycle {
     if (typeof repoId !== 'string' || !SHA.test(repoId)) throw new ControlError('bad_request', 'repoId must be a commit sha');
     if (typeof envKey !== 'string' || !ENV_KEY.test(envKey)) throw new ControlError('bad_request', 'envKey must be an environment key such as dc1:<sha>');
     if (typeof commit !== 'string' || !SHA.test(commit)) throw new ControlError('bad_request', 'commit must be a commit sha');
-    return { base: this.observeEnv(runnerId, repoId, envKey, commit) };
+    return { base: this.observeEnv(runnerId, repoId, envKey, commit, validResources(params.resources)) };
   }
 
-  /** Registers the environment; starts a prebuild when the runner has no building or ready base for it. */
-  private observeEnv(runnerId: string, repoId: string, envKey: string, commit: string): ControlBaseRecord | null {
+  /**
+   * Registers the environment; starts a prebuild when the runner has no building or ready base for it.
+   * `resources` replaces the stored VM size; without it the stored one is kept (the envKey pins the config).
+   */
+  private observeEnv(runnerId: string, repoId: string, envKey: string, commit: string, resources: SessionResources | undefined): ControlBaseRecord | null {
     const now = this.iso();
     const env = this.store.getEnvironment(repoId, envKey);
-    this.store.putEnvironment({ repoId, envKey, lastCommit: commit, firstSeenAt: env?.firstSeenAt ?? now, lastSeenAt: now });
+    const size = resources ?? env?.resources;
+    this.store.putEnvironment({ repoId, envKey, lastCommit: commit, firstSeenAt: env?.firstSeenAt ?? now, lastSeenAt: now, ...(size ? { resources: size } : {}) });
     if (!env) this.event('env.registered', { runnerId, detail: { repoId, envKey, commit } });
     const bases = this.store.listBases({ runnerId, repoId, envKey });
     const live = bases.find((b) => b.state === 'ready') ?? bases.find((b) => b.state === 'building');
@@ -749,7 +760,9 @@ export class Lifecycle {
     try {
       if (!this.link.isOnline(runnerId)) throw new ControlError('runner_offline', `runner ${runnerId} is not connected`);
       const setup: SessionSetupSpec = { repo: { repoId: base.repoId, baseSha: base.commit, branch: PREBUILD_BRANCH } };
-      const created = await timed('runner_create', () => this.link.call(runnerId, 'session.create', { sessionId: builder, setup }, this.createTimeoutMs));
+      // The same VM size as the environment's sessions: a build at the default size can run out of memory.
+      const resources = this.store.getEnvironment(base.repoId, base.envKey)?.resources;
+      const created = await timed('runner_create', () => this.link.call(runnerId, 'session.create', { sessionId: builder, setup, ...(resources ? { resources } : {}) }, this.createTimeoutMs));
       runnerPhases = sanitizeTimings(created?.timings) ?? {};
       await timed('runner_stop', () => this.link.call(runnerId, 'session.stop', { sessionId: builder }, this.opTimeoutMs));
       // Not idempotent: a lost reply is settled by the inventory (bases[]), never by a retry.
@@ -834,7 +847,7 @@ export class Lifecycle {
     let base = ready();
     let waitedMs: number | undefined;
     if (!base && isNew) {
-      const pending = this.observeEnv(runnerId, repo.repoId, repo.envKey, repo.baseSha);
+      const pending = this.observeEnv(runnerId, repo.repoId, repo.envKey, repo.baseSha, repo.resources);
       if (pending?.state === 'building') {
         const started = this.now();
         this.event('session.waiting_for_base', { runnerId, sessionId, detail: { baseId: pending.baseId, envKey: repo.envKey } });
@@ -911,7 +924,9 @@ export class Lifecycle {
       let session: RunnerRpcMethods['session.create']['result'];
       const createStart = this.now();
       try {
-        session = await this.link.call(runnerId, 'session.create', { sessionId, setup: setupSpec(repo, image as string | undefined), ...(fromBase ? { fromBase } : {}) }, this.createTimeoutMs);
+        session = await this.link.call(runnerId, 'session.create', {
+          sessionId, setup: setupSpec(repo, image as string | undefined), ...(fromBase ? { fromBase } : {}), ...(repo?.resources ? { resources: repo.resources } : {}),
+        }, this.createTimeoutMs);
       } catch (err) {
         const error = toControlError(err);
         phases.runner_create = Math.max(0, this.now() - createStart);

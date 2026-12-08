@@ -12,12 +12,15 @@ import {
   BUILTIN_DEFAULT_IMAGE,
   ContainerManager,
   DEFAULT_DEV_DOCKERFILE,
+  DEFAULT_SESSION_VM_LIMITS,
   GH_IN_CONTAINER,
   HOST_GH_BINARY,
   buildSetupArg,
   sessionHostRunArgs,
+  sessionVmSize,
   setupFromParams,
   setupTimings,
+  type Isolation,
 } from '../containers.ts';
 import { TOOLS_BIN_IN_CONTAINER } from '../exec.ts';
 import { DiskStore, ext4NeedsRecovery, parseFilefragExclusive, parseLoopInodes } from '../diskStore.ts';
@@ -60,6 +63,7 @@ interface HarnessOptions {
   losetup?: (dir: string) => CommandResult;
   dumpe2fs?: CommandResult;
   defaultImage?: string;
+  isolation?: Isolation;
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -122,7 +126,7 @@ async function harness(opts: HarnessOptions = {}) {
   });
   await disks.init();
   const manager = new ContainerManager({
-    run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
+    run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: opts.isolation ?? 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
   });
   const sessionFile = (sid: string, img: string) => posix.join(dir, 'sessions', sid, img);
   const baseFile = (bid: string, img: string) => posix.join(dir, 'bases', bid, img);
@@ -158,6 +162,30 @@ describe('session host', () => {
     const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k' });
     expect(runc).not.toContain('--runtime');
     expect(runc).toContain('--privileged');
+  });
+
+  it('sizes the session VM under Kata only', () => {
+    const size = { cpus: 3, memoryMb: 6144 };
+    const kata = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'kata', kataRuntime: 'k', size });
+    expect(kata.slice(kata.indexOf('--cpus'), kata.indexOf('--cpus') + 4)).toEqual(['--cpus', '3', '--memory', '6144m']);
+    expect(kata.at(-1)).toBe('img');
+    // Under runc the host is a container on the runner itself; limits would only restrict it.
+    const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k', size });
+    expect(runc).not.toContain('--cpus');
+    expect(runc).not.toContain('--memory');
+  });
+
+  it('takes the requested size per dimension, else the default, capped at the maximum', () => {
+    const limits = DEFAULT_SESSION_VM_LIMITS;
+    expect(sessionVmSize({ cpus: 3, memoryMb: 6144 }, limits)).toEqual({ cpus: 3, memoryMb: 6144 });
+    expect(sessionVmSize(undefined, limits)).toEqual({ cpus: 2, memoryMb: 4096 });
+    expect(sessionVmSize({ cpus: 4 }, limits)).toEqual({ cpus: 4, memoryMb: 4096 });
+    expect(sessionVmSize({ cpus: 32, memoryMb: 65536 }, limits)).toEqual({ cpus: 6, memoryMb: 12288 });
+    expect(sessionVmSize({ cpus: 0, memoryMb: -1 }, limits)).toEqual({ cpus: 2, memoryMb: 4096 });
+    expect(sessionVmSize({ cpus: 'many', memoryMb: Number.NaN } as never, limits)).toEqual({ cpus: 2, memoryMb: 4096 });
+    expect(sessionVmSize({ memoryMb: 1000.2 }, limits).memoryMb).toBe(1001);
+    // A default above the maximum is capped too.
+    expect(sessionVmSize(undefined, { defaultCpus: 8, defaultMemoryMb: 4096, maxCpus: 6, maxMemoryMb: 2048 })).toEqual({ cpus: 6, memoryMb: 2048 });
   });
 });
 
@@ -290,6 +318,16 @@ describe('session.create', () => {
     expect(h.setupSpecs).toHaveLength(1);
     expect(h.setupSpecs[0]).toMatchObject({ retarget: false, repo: { branch: 'runner/x' }, defaultImage: BUILTIN_DEFAULT_IMAGE });
     expect(h.manager.execTarget('s1')).toEqual({ hostId: 'host-s1', containerId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project' });
+  });
+
+  it('creates a Kata session host at the size the repo asks for, capped, and drops malformed resources', async () => {
+    const h = await harness({ isolation: 'kata' });
+    await h.manager.create({ sessionId: 's1', resources: { cpus: 3, memoryMb: 65536 } });
+    await h.manager.create({ sessionId: 's2', resources: { cpus: 'lots', memoryMb: -5 } as never });
+    const runOf = (sid: string) => h.calls.find((c) => c[1] === 'run' && c.includes(`nim-host-${sid}`))!;
+    const flags = (args: string[]) => [args[args.indexOf('--cpus') + 1], args[args.indexOf('--memory') + 1]];
+    expect(flags(runOf('s1'))).toEqual(['3', '12288m']);
+    expect(flags(runOf('s2'))).toEqual(['2', '4096m']);
   });
 
   it('clones both disks from a base, retargets the workspace once and reports the base it used', async () => {

@@ -11,7 +11,7 @@ import * as path from 'path';
 import { PassThrough, Writable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunnerService, type PendingPurge, type RunnerSessionRecord } from '../RunnerService';
-import { RunnerGit, githubHttpsUrl, withGithubCredentialHelper } from '../runnerGit';
+import { RunnerGit, githubHttpsUrl, parseHostRequirements, stripJsonc, withGithubCredentialHelper } from '../runnerGit';
 import { RunnerKitStore } from '../runnerKitStore';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -196,6 +196,19 @@ function makeRunnerExport(
 }
 
 describe('RunnerService turn start', () => {
+  it('sends the hostRequirements of the base commit\'s devcontainer.json as the session VM size', async () => {
+    fs.mkdirSync(path.join(project, '.devcontainer'));
+    fs.writeFileSync(path.join(project, '.devcontainer', 'devcontainer.json'), '{ "image": "node:24", "hostRequirements": { "cpus": 3, "memory": "6gb" }, }\n');
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'sized dev container');
+    addSession('s-1');
+
+    await service.resolve(ctx('s-1'));
+
+    const ensure = client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')!;
+    expect(ensure[1].repo).toMatchObject({ envKey: expect.stringMatching(/^dc2:/), resources: { cpus: 3, memoryMb: 6144 } });
+  });
+
   it('keeps a session without a runner local and never connects', async () => {
     addSession('local-1', {});
     await expect(service.resolve(ctx('local-1'))).resolves.toBeNull();
@@ -547,6 +560,50 @@ describe('RunnerGit', () => {
     expect(await rg.envKey(path.join(project, 'sub'), withFolder)).toBe(await rg.envKey(project, withFolder));
   });
 
+  it('reads hostRequirements from devcontainer.json, which may have comments and trailing commas', () => {
+    expect(parseHostRequirements([
+      '\uFEFF{',
+      '  // the image "x" // not a string',
+      '  "image": "mcr.microsoft.com/devcontainers/base", /* block, with "quotes" */',
+      '  "postCreateCommand": "echo \\"//not a comment\\", /* nor this */",',
+      '  "hostRequirements": { "cpus": 3, "memory": "6gb", "storage": "32gb", },',
+      '}',
+    ].join('\n'))).toEqual({ cpus: 3, memoryMb: 6144 });
+    // Strings are kept verbatim: comment markers, escaped quotes and ",}" inside them are content.
+    const value = 'see https://x.test/a, }  /* c */ \\"q\\" ,]';
+    expect(JSON.parse(stripJsonc(`{"cmd": "${value}", // c\n"n": [1, 2,],}`))).toEqual({ cmd: JSON.parse(`"${value}"`), n: [1, 2] });
+    const memory = (value: unknown) => parseHostRequirements(JSON.stringify({ hostRequirements: { memory: value } }))?.memoryMb;
+    expect(memory('512mb')).toBe(512);
+    expect(memory('1.5 GB')).toBe(1536);
+    expect(memory('1tb')).toBe(1024 * 1024);
+    expect(memory('2048kb')).toBe(2);
+    expect(memory(String(3 * 1024 * 1024 * 1024))).toBe(3072); // a bare number is bytes
+    expect(memory('lots')).toBeUndefined();
+    expect(memory(8)).toBeUndefined();
+    expect(parseHostRequirements('{"hostRequirements": {"cpus": 0, "gpu": true}}')).toBeUndefined();
+    expect(parseHostRequirements('{"image": "node"}')).toBeUndefined();
+    expect(parseHostRequirements('{ not json')).toBeUndefined();
+  });
+
+  it('reads hostRequirements at a commit from .devcontainer/devcontainer.json, else .devcontainer.json, from the repo root', async () => {
+    const rg = new RunnerGit();
+    const plain = git(project, 'rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(project, '.devcontainer.json'), '{ "hostRequirements": { "cpus": 4 }, }\n');
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'json config');
+    const withJson = git(project, 'rev-parse', 'HEAD');
+    fs.mkdirSync(path.join(project, '.devcontainer'));
+    fs.writeFileSync(path.join(project, '.devcontainer', 'devcontainer.json'), '{\n  // sized\n  "hostRequirements": { "memory": "8gb" }\n}\n');
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'folder config');
+    const withFolder = git(project, 'rev-parse', 'HEAD');
+    fs.mkdirSync(path.join(project, 'sub'));
+
+    expect(await rg.hostRequirements(project, plain)).toBeUndefined();
+    expect(await rg.hostRequirements(project, withJson)).toEqual({ cpus: 4 });
+    expect(await rg.hostRequirements(path.join(project, 'sub'), withFolder)).toEqual({ memoryMb: 8192 });
+  });
+
   it('derives the https URL of a GitHub origin and nothing for other remotes or none', async () => {
     const want = 'https://github.com/acme/widgets.git';
     for (const url of [
@@ -637,6 +694,16 @@ describe('RunnerService prebuilt environments', () => {
     expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p.runnerId)).toEqual(['runner-1', 'runner-2', 'runner-1']);
     // The mirror already had HEAD the last time: observed without a push.
     expect(client.opsOf('git.push')).toHaveLength(2);
+  });
+
+  it('sends the environment\'s VM size with the observe when HEAD\'s devcontainer.json sets hostRequirements', async () => {
+    fs.writeFileSync(path.join(project, '.devcontainer.json'), '{ "hostRequirements": { "memory": "512mb" } }\n');
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'sized');
+
+    await service.prepareEnvironment(project, 'runner-1');
+
+    expect(client.controlRpc.mock.calls.find(([m]) => m === 'env.observe')![1]).toMatchObject({ resources: { memoryMb: 512 } });
   });
 
   it('shares one observe between concurrent picks', async () => {

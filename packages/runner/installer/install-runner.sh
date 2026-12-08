@@ -477,7 +477,8 @@ install_kata() {
 EOF
     systemctl restart containerd
   fi
-  if [ "$UPGRADE" -eq 1 ] && [ "$KATA_CHANGED" -eq 0 ]; then
+  kata_size_annotations
+  if [ "$UPGRADE" -eq 1 ] && [ "$KATA_CHANGED" -eq 0 ] && [ "$KATA_SIZE_CHANGED" -eq 0 ]; then
     log "kata unchanged; skipping the smoke test"
     return 0
   fi
@@ -494,11 +495,58 @@ EOF
     --cap-add ALL \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
     --device-cgroup-rule 'b *:* rwm' --device-cgroup-rule 'c *:* rwm' \
-    alpine:3 ls /dev 2>&1 | tr '\n' ' ')" || die "a Kata container failed to start: $seen"
+    alpine:3 ls /dev 2>&1 | tr '\n' ' ')" || { rm -f "$KATA_SIZE_DROPIN"; die "a Kata container failed to start: $seen"; }
   for disk in $host_disks; do
     case " $seen " in *" $disk "*) log "warning: runner device /dev/$disk is visible inside a Kata container; session VMs must never see the runner's disks" ;; esac
   done
+  # A VM started with the size annotations must have exactly that many vCPUs and at most that
+  # much memory (the guest kernel keeps a little of it), not Kata's default size on top.
+  # A failure removes the drop-in, so the next run writes it again and repeats this check
+  # instead of skipping it as unchanged.
+  local size size_err vcpus mem_kb
+  size_err="$(mktemp)"
+  size="$(docker run --rm --runtime io.containerd.kata.v2 \
+    --annotation io.katacontainers.config.hypervisor.default_vcpus=2 \
+    --annotation io.katacontainers.config.hypervisor.default_memory=1024 \
+    alpine:3 sh -c 'nproc; sed -n "s/^MemTotal: *\([0-9]*\) kB/\1/p" /proc/meminfo' 2>"$size_err" | tr '\n' ' ')" \
+    || { rm -f "$KATA_SIZE_DROPIN"; die "a sized Kata VM failed to start: $(cat "$size_err")"; }
+  rm -f "$size_err"
+  read -r vcpus mem_kb _ <<<"$size"
+  if [ "$vcpus" != 2 ] || ! [[ "$mem_kb" =~ ^[0-9]+$ ]] || [ "$mem_kb" -gt 1048576 ] || [ "$mem_kb" -lt 786432 ]; then
+    rm -f "$KATA_SIZE_DROPIN"
+    die "a Kata VM sized 2 vCPUs and 1024 MiB reported $vcpus vCPUs and $mem_kb kB MemTotal"
+  fi
   log "kata smoke test passed"
+}
+
+KATA_SIZE_CHANGED=0 KATA_SIZE_DROPIN=""
+# Session VM size (sessionHostRunArgs in src/daemon/containers.ts): the daemon sets each
+# session VM's vCPUs and memory with Kata's default_vcpus and default_memory annotations, so
+# the VM is exactly the size the repo asks for. (`docker run --cpus/--memory` would be
+# hot-plugged on top of Kata's default VM of 1 vCPU and 2048 MiB.) Kata refuses an annotation
+# its config does not enable, so a drop-in adds both to the hypervisor's enable_annotations.
+# A drop-in replaces the whole list, so the shipped entries are copied in. Checked on every
+# run: a Kata upgrade replaces /opt/kata, drop-in included.
+kata_size_annotations() {
+  local config section line list wanted
+  config=/etc/kata-containers/configuration.toml
+  [ -f "$config" ] || config=/opt/kata/share/defaults/kata-containers/configuration.toml
+  config="$(readlink -f "$config")"
+  [ -f "$config" ] || die "no Kata configuration at $config"
+  section="$(grep -m1 -oE '^\[hypervisor\.[A-Za-z0-9_-]+\]' "$config")" || die "no [hypervisor.*] section in $config"
+  line="$(grep -m1 -E '^[[:space:]]*enable_annotations[[:space:]]*=' "$config" || true)"
+  list="$(printf '%s' "$line" | sed -nE 's/^[^[]*\[(.*)\][[:space:]]*$/\1/p')"
+  list="${list:+$list, }\"^default_vcpus\$\", \"^default_memory\$\""
+  KATA_SIZE_DROPIN="$(dirname "$config")/config.d/50-nimbalyst-session-size.toml"
+  wanted="# Written by the Nimbalyst runner installer (kata_size_annotations): session VM size.
+$section
+enable_annotations = [$list]"
+  if [ "$(cat "$KATA_SIZE_DROPIN" 2>/dev/null || true)" != "$wanted" ]; then
+    mkdir -p "$(dirname "$KATA_SIZE_DROPIN")"
+    printf '%s\n' "$wanted" > "$KATA_SIZE_DROPIN"
+    log "kata: enabled the session VM size annotations in $KATA_SIZE_DROPIN"
+    KATA_SIZE_CHANGED=1
+  fi
 }
 
 # ---------- registry mirror ----------

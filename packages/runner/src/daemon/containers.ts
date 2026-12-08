@@ -74,17 +74,20 @@ export interface SessionVmLimits {
   maxMemoryMb: number;
 }
 export const DEFAULT_SESSION_VM_LIMITS: SessionVmLimits = { defaultCpus: 2, defaultMemoryMb: 4096, maxCpus: 6, maxMemoryMb: 12288 };
+/** The smallest session VM: a smaller request (or setting) is raised to it. */
+export const MIN_SESSION_VM = { cpus: 1, memoryMb: 2048 };
 
 /**
  * A session VM's size: per dimension the repo's request when it is a positive
- * number, else the default; then capped at the maximum. Memory in whole MiB.
+ * number, else the default; raised to the minimum, then capped at the maximum.
+ * Memory in whole MiB.
  */
 export function sessionVmSize(requested: SessionResources | undefined, limits: SessionVmLimits): { cpus: number; memoryMb: number } {
-  const pick = (value: unknown, fallback: number, max: number): number =>
-    Math.min(typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback, max);
+  const pick = (value: unknown, fallback: number, min: number, max: number): number =>
+    Math.min(Math.max(typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback, min), max);
   return {
-    cpus: pick(requested?.cpus, limits.defaultCpus, limits.maxCpus),
-    memoryMb: Math.ceil(pick(requested?.memoryMb, limits.defaultMemoryMb, limits.maxMemoryMb)),
+    cpus: pick(requested?.cpus, limits.defaultCpus, MIN_SESSION_VM.cpus, limits.maxCpus),
+    memoryMb: Math.ceil(pick(requested?.memoryMb, limits.defaultMemoryMb, MIN_SESSION_VM.memoryMb, limits.maxMemoryMb)),
   };
 }
 
@@ -272,16 +275,27 @@ export const KATA_HOST_PRIVILEGES = [
 ];
 
 /**
+ * Kata annotations that set a session VM's own vCPUs and memory (MiB). The
+ * installer enables them in Kata's config (`kata_size_annotations` in
+ * install-runner.sh); Kata refuses a container with an annotation it has not enabled.
+ */
+export const KATA_VCPUS_ANNOTATION = 'io.katacontainers.config.hypervisor.default_vcpus';
+export const KATA_MEMORY_ANNOTATION = 'io.katacontainers.config.hypervisor.default_memory';
+
+/**
  * `docker run` argv for a session host. Only named volumes; never a runner path.
- * `size` becomes the container's CPU and memory limits under Kata only: under
- * runc the session host is a container on the runner itself, where they would
- * only restrict it.
+ * `size` is the session VM's exact size, under Kata only: it is set as the VM's
+ * own vCPUs and memory, not as `--cpus`/`--memory`, which Kata would hot-plug on
+ * top of its default VM size (1 vCPU and 2048 MiB in Kata 3.x). Under runc the
+ * session host is a container on the runner itself, so no size applies.
  */
 export function sessionHostRunArgs(opts: {
   sessionId: string; image: string; isolation: Isolation; kataRuntime: string; registryMirror?: string; size?: { cpus: number; memoryMb: number };
 }): string[] {
   const vols = sessionVolumes(opts.sessionId);
-  const size = opts.isolation === 'kata' && opts.size ? ['--cpus', String(opts.size.cpus), '--memory', `${Math.ceil(opts.size.memoryMb)}m`] : [];
+  const size = opts.isolation === 'kata' && opts.size
+    ? ['--annotation', `${KATA_VCPUS_ANNOTATION}=${opts.size.cpus}`, '--annotation', `${KATA_MEMORY_ANNOTATION}=${Math.ceil(opts.size.memoryMb)}`]
+    : [];
   return [
     'run', '-d', '--init',
     '--name', `nim-host-${opts.sessionId}`,

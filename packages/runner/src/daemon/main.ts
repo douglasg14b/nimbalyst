@@ -10,8 +10,11 @@
 // Session VM size (ISOLATION=kata only): SESSION_VM_CPUS (2) and SESSION_VM_MEMORY_MB (4096)
 // when the repo's devcontainer.json (read from the mirror) sets no hostRequirements, SESSION_VM_MAX_CPUS (6) and
 // SESSION_VM_MAX_MEMORY_MB (12288) cap what it asks for. A bad value logs an error and uses the default.
-// Revision 3: REGISTRY_MIRROR (pull-through mirror URL for session hosts' dockerd),
-// DISK_PATH (filesystem of the Docker data, default /var/lib/docker),
+// Revision 3: REGISTRY_MIRROR (pull-through mirror URL for session hosts' dockerd and dev
+// containers' own dockerd), DISK_PATH (filesystem of the Docker data, default /var/lib/docker),
+// Docker Hub cache (with REGISTRY_MIRROR and the installer's nim-registry-mirror container):
+// REGISTRY_CACHE_MAX_GB (30, decimals allowed; the oldest blobs are evicted above it, and while
+// DISK_PATH has less than 10% free), REGISTRY_CACHE_INTERVAL_MS (between checks, 1 h).
 // INVENTORY_INTERVAL_MS (60 s), SIZE_CACHE_MS (`docker system df -v` and filefrag cache, 60 s).
 // Revision 4: STORE_DIR (disk store on a reflink filesystem, default
 // /var/lib/nimbalyst-runner/store), DOCKER_DISK_BYTES (64 GiB) and WS_DISK_BYTES
@@ -45,6 +48,7 @@ import { InventoryReporter } from './inventory.ts';
 import { metricsUrlFromEnv, startDaemonMetrics } from './metrics.ts';
 import { DockerOps } from './ops.ts';
 import { ProcessManager } from './processManager.ts';
+import { RegistryCache } from './registryCache.ts';
 import { DEFAULT_STATUS_FILE, readReleaseVersion, StatusFile } from './status.ts';
 
 /** The release this daemon belongs to (the bundle's VERSION file), or `dev` for a source checkout. */
@@ -126,7 +130,7 @@ if (shipper) logger.info(`shipping logs to ${process.env.LOG_OTLP_URL}`, { url: 
  * Host health metrics (metrics.ts) when an endpoint is configured: LOG_OTLP_METRICS_URL,
  * else derived from LOG_OTLP_URL; `none` turns them off. Same Authorization file as the logs.
  */
-function startMetrics(sources: { storeDir: string; storeTotals: HostSamplerOptions['storeTotals']; runner: () => string; sessionHosts: () => number; cliProcesses: () => number; connected: () => boolean }): OtlpMetricsExporter | null {
+function startMetrics(sources: { storeDir: string; storeTotals: HostSamplerOptions['storeTotals']; runner: () => string; sessionHosts: () => number; cliProcesses: () => number; connected: () => boolean; registryCache?: RegistryCache }): OtlpMetricsExporter | null {
   const url = metricsUrlFromEnv(process.env);
   if (!url) return null;
   try {
@@ -161,6 +165,7 @@ function startMetrics(sources: { storeDir: string; storeTotals: HostSamplerOptio
     sessionHosts: sources.sessionHosts,
     cliProcesses: sources.cliProcesses,
     connected: sources.connected,
+    ...(sources.registryCache ? { registryCache: sources.registryCache } : {}),
     cpus: cpus().length,
     rss: () => process.memoryUsage().rss,
     eventLoopLag: () => {
@@ -212,6 +217,16 @@ function positiveIntOrDefault(key: string, fallback: number): number {
   const value = Number(raw);
   if (Number.isInteger(value) && value > 0) return value;
   logger.error(`${key} must be a positive integer, got ${raw}; using ${fallback}`, { name: key, value: raw, fallback });
+  return fallback;
+}
+
+/** Like positiveIntOrDefault, for a positive number that may have decimals. */
+function positiveNumberOrDefault(key: string, fallback: number): number {
+  const raw = process.env[key];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (Number.isFinite(value) && value > 0) return value;
+  logger.error(`${key} must be a positive number, got ${raw}; using ${fallback}`, { name: key, value: raw, fallback });
   return fallback;
 }
 
@@ -290,14 +305,22 @@ async function main(): Promise<void> {
     },
     logger,
   });
-  const ops = new DockerOps({
-    run: runCommand,
-    helperImage: async () => {
-      await containers.ensureSessionHostImage();
-      return containers.sessionHostImage;
-    },
-    logger,
-  });
+  // Short-lived helper containers (git on the mirrors, the Docker Hub cache) run the session host image.
+  const helperImage = async (): Promise<string> => {
+    await containers.ensureSessionHostImage();
+    return containers.sessionHostImage;
+  };
+  const ops = new DockerOps({ run: runCommand, helperImage, logger });
+  const registryCache = process.env.REGISTRY_MIRROR
+    ? new RegistryCache({
+      run: runCommand,
+      helperImage,
+      capBytes: Math.round(positiveNumberOrDefault('REGISTRY_CACHE_MAX_GB', 30) * 1e9),
+      diskPath: process.env.DISK_PATH || '/var/lib/docker',
+      intervalMs: positiveInt('REGISTRY_CACHE_INTERVAL_MS', 3_600_000),
+      logger,
+    })
+    : undefined;
   const daemon = new RunnerDaemon({
     store: containers,
     processes,
@@ -363,11 +386,14 @@ async function main(): Promise<void> {
     sessionHosts: () => containers.runningHosts(),
     cliProcesses: () => processes.list().length,
     connected: () => control?.connected ?? false,
+    ...(registryCache ? { registryCache } : {}),
   });
+  registryCache?.start();
 
   const shutdown = (signal: string) => {
     logger.info(`${signal}: closing control server connection`, { signal });
     metrics?.stop();
+    registryCache?.stop();
     reporter?.stop();
     status?.stop();
     control?.stop();

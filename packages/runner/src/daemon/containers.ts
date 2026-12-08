@@ -233,7 +233,7 @@ export function setupFromParams(params: SessionCreateParams): SessionSetupSpec {
  * The setup script's argument: the spec with the daemon's defaults filled in,
  * then the host facts, which a spec can never override.
  */
-export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: string; retarget: boolean }): Record<string, unknown> {
+export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: string; retarget: boolean; registryMirror?: string }): Record<string, unknown> {
   const defaultImage = setup.defaultImage ?? opts.defaultImage;
   const defaultDockerfile = setup.defaultDockerfile ?? (defaultImage === BUILTIN_DEFAULT_IMAGE ? DEFAULT_DEV_DOCKERFILE : undefined);
   return {
@@ -250,6 +250,8 @@ export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: str
     ghBinary: HOST_GH_BINARY,
     ghInContainer: GH_IN_CONTAINER,
     idLabel: DEV_LABEL,
+    // A dev container's own dockerd is pointed at it (README "Docker Hub cache").
+    registryMirror: opts.registryMirror ?? '',
   };
 }
 
@@ -702,7 +704,7 @@ export class ContainerManager implements SessionStore {
    * Returns its phase timings: `setup` (the whole script) and the script's own `setup.*`.
    */
   private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<Record<string, number>> {
-    const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget }));
+    const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget, registryMirror: this.opts.registryMirror }));
     const started = Date.now();
     const r = await this.docker(['exec', rec.containerId, SETUP_COMMAND, arg], 45 * 60_000);
     const elapsed = Date.now() - started;

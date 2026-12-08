@@ -45,5 +45,22 @@ until docker info >/dev/null 2>&1; do
 done
 echo "[runner] dockerd is ready"
 
+# SIM_REGISTRY_MIRROR=1 (sim/compose.cache.yaml): the pull-through Docker Hub mirror, set up
+# as install-runner.sh's install_mirror does on a real runner: registry:2 as
+# nim-registry-mirror on this engine, published on its docker0 address only.
+if [ "${SIM_REGISTRY_MIRROR:-}" = 1 ]; then
+  bridge="$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)"
+  if ! docker inspect nim-registry-mirror >/dev/null 2>&1; then
+    docker run -d --restart=always --name nim-registry-mirror \
+      -p "${bridge}:5000:5000" \
+      -v nim-registry-mirror:/var/lib/registry \
+      -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
+      registry:2 >/dev/null
+  fi
+  docker start nim-registry-mirror >/dev/null
+  export REGISTRY_MIRROR="http://${bridge}:5000"
+  echo "[runner] registry mirror on $REGISTRY_MIRROR"
+fi
+
 cd /opt/runner
 exec node src/daemon/main.ts

@@ -27,7 +27,11 @@ import { TOOLS_BIN_IN_CONTAINER } from '../exec.ts';
 import { DiskStore, ext4NeedsRecovery, parseFilefragExclusive, parseLoopInodes } from '../diskStore.ts';
 import { parseHostRequirements, stripJsonc } from '../hostRequirements.ts';
 import { buildSessions } from '../inventory.ts';
-import { FAILURE_OUTPUT_CHARS, RUNNER_ENV, SetupError, binaryMounts, devcontainerFailure, devcontainerUpArgs, timed, validateSpec } from '../../../docker/nim-session-setup.mjs';
+import net from 'node:net';
+import {
+  FAILURE_OUTPUT_CHARS, MIRROR_RELAY_PORT, RUNNER_ENV, SetupError, binaryMounts, devMirrorUrl, devcontainerFailure, devcontainerUpArgs, devcontainerUserCommandsArgs,
+  mergeDaemonJson, mirrorUrl, startMirrorRelay, timed, validateSpec,
+} from '../../../docker/nim-session-setup.mjs';
 
 const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
 const fail = (stderr = 'no', code = 1): CommandResult => ({ code, stdout: '', stderr });
@@ -310,11 +314,98 @@ describe('setup spec', () => {
     expect(devcontainerFailure('', 'pull access denied for x\nError: Command failed\n    at async kg (/cli.js:253:4013)')).toBe('pull access denied for x\nError: Command failed');
   });
 
-  it('tells the dev container\'s lifecycle commands they run on a runner', () => {
-    const args = devcontainerUpArgs(validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false })));
+  it('runs the lifecycle commands after up, in the same container, and tells them they run on a runner', () => {
+    const spec = validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }));
+    const up = devcontainerUpArgs(spec);
+    expect(up).toContain('--skip-post-create');
+    const cmds = devcontainerUserCommandsArgs(spec, 'dev-1');
+    expect(cmds[0]).toBe('run-user-commands');
+    expect(cmds[cmds.indexOf('--container-id') + 1]).toBe('dev-1');
+    expect(cmds[cmds.indexOf('--workspace-folder') + 1]).toBe(up[up.indexOf('--workspace-folder') + 1]);
+    expect(cmds[cmds.indexOf('--id-label') + 1]).toBe(up[up.indexOf('--id-label') + 1]);
     // --remote-env reaches onCreate/updateContent/postCreate/postStart commands (checked against @devcontainers/cli 0.92.0).
-    expect(args[args.indexOf('--remote-env') + 1]).toBe(`${RUNNER_ENV}=1`);
+    expect(cmds[cmds.indexOf('--remote-env') + 1]).toBe(`${RUNNER_ENV}=1`);
     expect(RUNNER_ENV).toBe('NIMBALYST_RUNNER');
+  });
+
+  it('reports a failing postCreateCommand from run-user-commands the way up reported it', () => {
+    // Captured from @devcontainers/cli 0.92.0 `run-user-commands --log-format json` (exit 1), trimmed.
+    const stdout = '{"outcome":"error","message":"Command failed: /bin/sh -c echo boom-output; exit 3","description":"postCreateCommand from devcontainer.json failed."}';
+    const stderr = [
+      '{"type":"text","level":3,"timestamp":1,"text":"@devcontainers/cli 0.92.0. Node.js v26.13.1. linux 6.18.58.1-microsoft-standard-WSL2 x64."}',
+      '{"type":"text","level":2,"timestamp":2,"text":"29.10.1\\r\\n"}',
+      '{"type":"raw","level":3,"timestamp":3,"text":"\\u001b[1mRunning the postCreateCommand from devcontainer.json...\\u001b[0m\\r\\n\\r\\n","channel":"postCreate"}',
+      '{"type":"progress","name":"Running postCreateCommand...","status":"running","stepDetail":"echo boom-output; exit 3","channel":"postCreate"}',
+      '{"type":"raw","level":3,"timestamp":4,"text":"boom-output\\n","channel":"postCreate"}',
+      '{"type":"text","level":3,"timestamp":5,"text":"\\u001b[1m\\u001b[31mpostCreateCommand from devcontainer.json failed with exit code 3. Skipping any further user-provided commands.\\u001b[39m\\u001b[22m\\r\\n","channel":"postCreate"}',
+      'Error: Command failed: /bin/sh -c echo boom-output; exit 3',
+      '    at async Cg (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:253:3217)',
+      '    at async tQ (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:690:2864)',
+    ].join('\n');
+    expect(devcontainerFailure(stdout, stderr)).toBe([
+      'postCreateCommand from devcontainer.json failed. Command failed: /bin/sh -c echo boom-output; exit 3',
+      '',
+      'Output:',
+      '@devcontainers/cli 0.92.0. Node.js v26.13.1. linux 6.18.58.1-microsoft-standard-WSL2 x64.',
+      'Running the postCreateCommand from devcontainer.json...',
+      '',
+      'boom-output',
+      'postCreateCommand from devcontainer.json failed with exit code 3. Skipping any further user-provided commands.',
+    ].join('\n'));
+  });
+
+  it('hands the runner\'s registry mirror to the setup as a host fact a spec cannot override', () => {
+    const arg = buildSetupArg({ registryMirror: 'http://evil:1' } as never, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false, registryMirror: 'http://172.17.0.1:5000' });
+    expect(validateSpec(arg).registryMirror).toBe('http://172.17.0.1:5000');
+    expect(validateSpec(buildSetupArg({ registryMirror: 'http://evil:1' } as never, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false })).registryMirror).toBe('');
+  });
+
+  it('merges the mirror into a dev container\'s daemon.json, keeping everything else, idempotently', () => {
+    const relay = `http://172.18.0.1:${MIRROR_RELAY_PORT}`;
+    const fresh = mergeDaemonJson(null, relay);
+    expect(fresh.changed).toBe(true);
+    expect(JSON.parse(fresh.text!)).toEqual({ 'registry-mirrors': [relay], 'insecure-registries': [`172.18.0.1:${MIRROR_RELAY_PORT}`] });
+    expect(mergeDaemonJson(fresh.text!, relay)).toMatchObject({ changed: false });
+    // Existing keys and entries stay; a trailing slash counts as the same mirror.
+    const theirs = JSON.stringify({ 'log-driver': 'local', 'registry-mirrors': ['https://mirror.example/', `${relay}/`], 'insecure-registries': ['10.0.0.5:5000'] });
+    const kept = mergeDaemonJson(theirs, relay);
+    expect(JSON.parse(kept.text!)).toEqual({ 'log-driver': 'local', 'registry-mirrors': ['https://mirror.example/', `${relay}/`], 'insecure-registries': ['10.0.0.5:5000', `172.18.0.1:${MIRROR_RELAY_PORT}`] });
+    // A relay address from an earlier run (another gateway) is replaced, not kept beside the new one.
+    const moved = mergeDaemonJson(fresh.text!, `http://172.19.0.1:${MIRROR_RELAY_PORT}`);
+    expect(JSON.parse(moved.text!)).toEqual({ 'registry-mirrors': [`http://172.19.0.1:${MIRROR_RELAY_PORT}`], 'insecure-registries': [`172.19.0.1:${MIRROR_RELAY_PORT}`] });
+    // An https mirror needs no insecure entry; an empty file is no config.
+    expect(JSON.parse(mergeDaemonJson('  ', 'https://m.example').text!)).toEqual({ 'registry-mirrors': ['https://m.example'] });
+    // A file dockerd could not read either is left alone.
+    expect(mergeDaemonJson('{ "a": 1, }', relay).error).toMatch(/not valid JSON/);
+    expect(mergeDaemonJson('[]', relay).error).toMatch(/not a JSON object/);
+    expect(mergeDaemonJson('{"registry-mirrors": "x"}', relay).error).toMatch(/not a list/);
+  });
+
+  it('points a nested dockerd at the session host\'s relay unless it shares the session host\'s network', () => {
+    expect(mirrorUrl('http://172.17.0.1:5000/')).toBe('http://172.17.0.1:5000');
+    expect(mirrorUrl('ftp://x')).toBeNull();
+    expect(mirrorUrl('http://u:p@x:5000')).toBeNull();
+    expect(devMirrorUrl('http://172.17.0.1:5000', { networkMode: 'bridge', gateway: '172.18.0.1' })).toBe(`http://172.18.0.1:${MIRROR_RELAY_PORT}`);
+    expect(devMirrorUrl('http://172.17.0.1:5000', { networkMode: 'host', gateway: '' })).toBe('http://172.17.0.1:5000');
+    expect(devMirrorUrl('https://m.example', { networkMode: 'bridge', gateway: '172.18.0.1' })).toBe('https://m.example');
+  });
+
+  it('the session host\'s relay carries bytes both ways to the mirror', async () => {
+    const mirror = net.createServer((s) => s.on('data', (d) => s.write(`mirror:${d}`)));
+    await new Promise<void>((r) => mirror.listen(0, '127.0.0.1', r));
+    const relay = startMirrorRelay(`http://127.0.0.1:${(mirror.address() as net.AddressInfo).port}`, 0);
+    await new Promise((r) => relay.once('listening', r));
+    try {
+      const reply = await new Promise<string>((resolve, reject) => {
+        const c = net.connect((relay.address() as net.AddressInfo).port, '127.0.0.1', () => c.write('GET /v2/'));
+        c.on('data', (d) => { resolve(String(d)); c.end(); });
+        c.on('error', reject);
+      });
+      expect(reply).toBe('mirror:GET /v2/');
+    } finally {
+      relay.close();
+      mirror.close();
+    }
   });
 
   it('the setup script prints its whole failure reason as a JSON line on stdout', () => {

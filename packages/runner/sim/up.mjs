@@ -5,6 +5,8 @@
 //                              port 8788, secrets in sim/.secrets-bases/)
 //   node sim/up.mjs --ports    a third copy of it for sim/e2e-ports.mjs (project nim-runner-ports,
 //                              port 8789, secrets in sim/.secrets-ports/)
+//   node sim/up.mjs --cache    the Docker Hub cache sim for sim/e2e-docker-cache.mjs (compose.cache.yaml,
+//                              project nim-runner-cache, port 8790, secrets in sim/.secrets-cache/)
 // Prints nothing secret. The desktop-side token is in <secrets>/client.token.
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -14,8 +16,11 @@ import { fileURLToPath } from 'node:url';
 
 const simDir = dirname(fileURLToPath(import.meta.url));
 const ports = process.argv.includes('--ports');
-const bases = ports || process.argv.includes('--bases');
-const sim = ports
+const cache = process.argv.includes('--cache');
+const bases = ports || cache || process.argv.includes('--bases');
+const sim = cache
+  ? { compose: 'compose.cache.yaml', secrets: '.secrets-cache', runnerId: 'sim-cache-runner-1', port: 8790 }
+  : ports
   ? { compose: 'compose.bases.yaml', project: 'nim-runner-ports', secrets: '.secrets-ports', runnerId: 'sim-ports-runner-1', port: 8789 }
   : bases
     ? { compose: 'compose.bases.yaml', secrets: '.secrets-bases', runnerId: 'sim-bases-runner-1', port: 8788 }

@@ -13,6 +13,7 @@ import { decodeDataFrame, encodeDataFrame, toBuffer } from '../../protocol/frame
 import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT, type ControlToRunner, type RunnerToControl } from '../../protocol/messages.ts';
 import { ControlConnection } from '../controlConnection.ts';
 import { RunnerDaemon } from '../daemon.ts';
+import { DEVCONTAINER_CONFIG_SCRIPT, DockerOps } from '../ops.ts';
 import { ProcessManager } from '../processManager.ts';
 import { readReleaseVersion, StatusFile, type DaemonStatus } from '../status.ts';
 import { FakeBackend, FakeOps, FakeStore, waitUntil } from './fakes.ts';
@@ -489,5 +490,30 @@ describe('status file for the updater', () => {
     writeFileSync(join(dir, 'VERSION'), '0.3.1\n');
     expect(readReleaseVersion(join(dir, 'VERSION'))).toBe('0.3.1');
     expect(readReleaseVersion(join(dir, 'missing'))).toBe('dev');
+  });
+});
+
+describe('DockerOps.readDevcontainerConfig', () => {
+  const sha = (c: string) => c.repeat(40);
+  const repo = { repoId: sha('a'), baseSha: sha('b'), branch: 'runner/s' };
+
+  it('reads the mirror read-only without network, passing the repo spec as script arguments', async () => {
+    const calls: string[][] = [];
+    const outputs = ['{ "hostRequirements": { "cpus": 4 } }\n', '', ''];
+    const ops = new DockerOps({ run: async (_cmd, args) => (calls.push(args), { code: 0, stdout: outputs.shift()!, stderr: '' }), helperImage: async () => 'host:x' });
+    expect(await ops.readDevcontainerConfig({ ...repo, checkpointSha: sha('c') })).toBe('{ "hostRequirements": { "cpus": 4 } }\n');
+    expect(calls[0]).toEqual(expect.arrayContaining(['--network', 'none', '--mount', 'type=volume,src=nim-mirrors,dst=/mirrors,readonly']));
+    expect(calls[0].slice(calls[0].indexOf(DEVCONTAINER_CONFIG_SCRIPT) + 1)).toEqual(['sh', sha('a'), 'runner/s', sha('b'), sha('c')]);
+    // No config at that commit.
+    expect(await ops.readDevcontainerConfig(repo)).toBeNull();
+    expect(calls[1].slice(-4)).toEqual([sha('a'), 'runner/s', sha('b'), '']);
+  });
+
+  it('throws when the helper fails or the spec is malformed, without running anything for a bad spec', async () => {
+    let runs = 0;
+    const ops = new DockerOps({ run: async () => (runs++, { code: 3, stdout: '', stderr: 'the mirror lacks bbbb' }), helperImage: async () => 'host:x' });
+    await expect(ops.readDevcontainerConfig(repo)).rejects.toThrow(/exit 3\): the mirror lacks bbbb/);
+    await expect(ops.readDevcontainerConfig({ ...repo, checkpointSha: '--upload-pack=x' })).rejects.toMatchObject({ code: 'bad_request' });
+    expect(runs).toBe(1);
   });
 });

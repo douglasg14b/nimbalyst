@@ -6,14 +6,14 @@
 //   volume (HOST_CLAUDE_HOME/projects).
 // - git.export runs in the session host as the workspace's owner, so refs and
 //   objects it writes stay usable by the agent's own git.
-// - git.push and git.mirrorHas run in a short-lived helper container from the
-//   session host image (it carries git), with the `nim-mirrors` volume and no
-//   network. They need no session: the desktop feeds the mirror before
-//   session.ensure. The daemon itself never runs git on the runner.
+// - git.push, git.mirrorHas and readDevcontainerConfig run in a short-lived
+//   helper container from the session host image (it carries git), with the
+//   `nim-mirrors` volume and no network. They need no session: the desktop feeds
+//   the mirror before session.ensure. The daemon itself never runs git on the runner.
 import { spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { noopLogger, type Logger } from '../log/logger.ts';
-import type { ChannelOp, ChannelOpArgs, ListeningPort } from '../protocol/messages.ts';
+import type { ChannelOp, ChannelOpArgs, ListeningPort, SessionRepoSpec } from '../protocol/messages.ts';
 import type { CommandRunner } from './command.ts';
 import { COMMIT_SHA, HOST_CLAUDE_HOME, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLUME } from './containers.ts';
 import { DaemonError } from './errors.ts';
@@ -193,6 +193,23 @@ if [ -d "$m" ]; then exec git -c safe.directory='*' -C "$m" cat-file --batch-che
 while read -r s; do echo "$s missing"; done
 `;
 
+/**
+ * Prints the dev-container config nim-session-setup builds for a repo spec: at the
+ * checkpoint ($4), else the session branch's ($2) head in the mirror, else baseSha ($3),
+ * from .devcontainer/devcontainer.json, else .devcontainer.json. Prints nothing when that
+ * commit has neither; exits 3 when the mirror or the commit is missing.
+ */
+export const DEVCONTAINER_CONFIG_SCRIPT = `m="${HOST_MIRRORS}/$1.git"
+[ -d "$m" ] || { echo "no mirror for repo $1" >&2; exit 3; }
+g() { git -c safe.directory='*' -C "$m" "$@"; }
+c="$4"
+[ -n "$c" ] || c="$(g rev-parse -q --verify "refs/heads/$2^{commit}")" || c="$3"
+g cat-file -e "$c^{commit}" 2>/dev/null || { echo "the mirror lacks $c" >&2; exit 3; }
+for f in .devcontainer/devcontainer.json .devcontainer.json; do
+  if g cat-file -e "$c:$f" 2>/dev/null; then g show "$c:$f"; exit; fi
+done
+`;
+
 const GIT_IDENTITY = ['GIT_AUTHOR_NAME=Nimbalyst', 'GIT_AUTHOR_EMAIL=checkpoint@nimbalyst.invalid', 'GIT_COMMITTER_NAME=Nimbalyst', 'GIT_COMMITTER_EMAIL=checkpoint@nimbalyst.invalid', 'HOME=/tmp'];
 
 export function validateRepoId(repoId: unknown): string {
@@ -294,6 +311,21 @@ export class DockerOps implements OpRunner {
     const r = await this.run(this.docker, this.helperArgs(image, true, MIRROR_HAS_SCRIPT, [repoId]), { input: `${shas.join('\n')}\n`, timeoutMs: 60_000 });
     if (r.code !== 0) throw new DaemonError('internal', `git.mirrorHas failed (exit ${r.code}): ${r.stderr.trim()}`);
     return missingFrom(shas, r.stdout);
+  }
+
+  /**
+   * The text of the devcontainer.json the session host's setup builds for `repo`
+   * (DEVCONTAINER_CONFIG_SCRIPT), or null when there is none. Throws when the
+   * mirror lacks the repo or the commit, or the helper fails.
+   */
+  async readDevcontainerConfig(repo: SessionRepoSpec): Promise<string | null> {
+    const repoId = validateRepoId(repo.repoId);
+    const [baseSha, checkpointSha = ''] = validateShas([repo.baseSha, ...(repo.checkpointSha === undefined ? [] : [repo.checkpointSha])], 'repo shas');
+    if (typeof repo.branch !== 'string') throw new DaemonError('bad_request', 'repo.branch must be a string');
+    const image = await this.helperImage();
+    const r = await this.run(this.docker, this.helperArgs(image, true, DEVCONTAINER_CONFIG_SCRIPT, [repoId, repo.branch, baseSha, checkpointSha]), { input: '', timeoutMs: 60_000 });
+    if (r.code !== 0) throw new DaemonError('internal', `reading devcontainer.json failed (exit ${r.code}): ${r.stderr.trim()}`);
+    return r.stdout.trim() ? r.stdout : null;
   }
 
   listPorts(target: ExecTarget): Promise<ListeningPort[]> {

@@ -106,18 +106,6 @@ describe('session.ensure', () => {
     expect(r.kinds('s1')).toEqual(['session.created']);
   });
 
-  it('passes the repo\'s VM size to session.create beside the setup spec, dropping malformed values', async () => {
-    const r = rig();
-    r.hello();
-    const repo = { repoId: SHA, baseSha: SHA, branch: 'runner/x' };
-    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo: { ...repo, resources: { cpus: 3, memoryMb: 6144 } } });
-    expect(r.calls[0].params).toEqual({ sessionId: 's1', setup: { repo }, resources: { cpus: 3, memoryMb: 6144 } });
-    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's2', runnerId: 'r1', repo: { ...repo, resources: { cpus: 'many', memoryMb: 512 } } });
-    expect(r.calls[1].params.resources).toEqual({ memoryMb: 512 });
-    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's3', runnerId: 'r1', repo: { ...repo, resources: 'big' } });
-    expect(r.calls[2].params).not.toHaveProperty('resources');
-  });
-
   it('reports rebuilt when an evicted session comes back with a fresh workspace', async () => {
     const r = rig();
     r.hello();
@@ -400,32 +388,19 @@ describe('env.observe and prebuilds (rev 4)', () => {
     expect(await r.lifecycle.controlRpc('state.bases', {})).toEqual([expect.objectContaining({ baseId: base!.baseId, state: 'ready' })]);
   });
 
-  it('stores the environment\'s VM size and builds its prebuilds at that size; an observe without it keeps the stored one', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'nim-control-'));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const path = join(dir, 'state.sqlite');
-    const r = rig({ path });
-    r.hello();
-    r.inventory4([]);
-    await r.lifecycle.controlRpc('env.observe', { runnerId: 'r1', repoId: REPO, envKey: ENV, commit: C1, resources: { cpus: 3, memoryMb: 6144 } });
-    await settle();
-    expect(r.calls[0]).toMatchObject({ method: 'session.create', params: { resources: { cpus: 3, memoryMb: 6144 } } });
-    await observe(r, C2);
-    expect(r.store.getEnvironment(REPO, ENV)).toMatchObject({ lastCommit: C2, resources: { cpus: 3, memoryMb: 6144 } });
-    r.store.close();
-    // Survives a restart of the control server.
-    const second = rig({ path });
-    expect(second.store.getEnvironment(REPO, ENV)?.resources).toEqual({ cpus: 3, memoryMb: 6144 });
-    second.store.close();
-  });
-
-  it('builds the prebuild a new session starts at the size its ensure asks for', async () => {
+  it('accepts and ignores the resources a desktop build 6 sends: the runner sizes the VM itself', async () => {
     const r = rig();
     r.hello();
     r.inventory4([]);
-    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo: { repoId: REPO, baseSha: C1, branch: 'runner/s', envKey: ENV, resources: { memoryMb: 8192 } } });
+    const resources = { cpus: 3, memoryMb: 6144 };
+    await r.lifecycle.controlRpc('env.observe', { runnerId: 'r1', repoId: REPO, envKey: ENV, commit: C1, resources });
+    const repo = { repoId: REPO, baseSha: C1, branch: 'runner/s' };
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo: { ...repo, envKey: ENV, resources } });
     const creates = r.calls.filter((c) => c.method === 'session.create');
-    expect(creates.map((c) => [String(c.params.sessionId).slice(0, 3), c.params.resources])).toEqual([['pb-', { memoryMb: 8192 }], ['s1', { memoryMb: 8192 }]]);
+    expect(creates.map((c) => String(c.params.sessionId).slice(0, 3))).toEqual(['pb-', 's1']);
+    expect(creates.at(-1)!.params).toEqual({ sessionId: 's1', setup: { repo }, fromBase: expect.any(String) });
+    expect(creates.some((c) => 'resources' in c.params)).toBe(false);
+    expect(r.store.getEnvironment(REPO, ENV)).not.toHaveProperty('resources');
   });
 
   it('marks a failed prebuild failed, still purges the builder, and retries only for another commit or after an hour', async () => {

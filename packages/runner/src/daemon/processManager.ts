@@ -11,7 +11,7 @@ import { STREAM_STDERR, STREAM_STDOUT, type ChannelOp, type ProcessInfo, type Re
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { DaemonError } from './errors.ts';
 import type { ExecBackend, ExecHandle, ExecTarget, ExitStatus, KillSignal } from './exec.ts';
-import { STDIN_OPS, type DataOp } from './ops.ts';
+import { SMALL_REPLAY_BYTES, STDIN_OPS, type DataOp } from './ops.ts';
 import { ReplayBuffer } from './replayBuffer.ts';
 
 /** Where the process manager sends control messages and stdout/stderr bytes. */
@@ -112,7 +112,7 @@ export class ProcessManager {
       handle,
       startedAt: new Date().toISOString(),
       channelId: req.channelId,
-      buffer: new ReplayBuffer(this.opts.replayBufferBytes),
+      buffer: new ReplayBuffer((STDIN_OPS as readonly string[]).includes(op) ? Math.min(SMALL_REPLAY_BYTES, this.opts.replayBufferBytes) : this.opts.replayBufferBytes),
       detachedAtOffset: null,
       stdinEnded: false,
       exited: false,

@@ -84,3 +84,33 @@ export const sessionListRunnerIdAtom = atomFamily((sessionId: string) =>
 export const runnerNameAtom = atomFamily((runnerId: string) =>
   atom((get) => get(runnerListAtom).find((r) => r.runnerId === runnerId)?.name || runnerId)
 );
+
+// ---- Port forwards (pushed by main on `runner:ports`; see store/listeners/runnerListeners.ts)
+
+/** Mirrors main's SessionForward (runnerPorts.ts). */
+export interface RunnerSessionForward {
+  sessionId: string;
+  remotePort: number;
+  localPort: number;
+  url: string;
+  connections: number;
+  createdAt: string;
+}
+
+/** Mirrors main's RunnerPortsSnapshot. */
+export interface RunnerPortsSnapshot {
+  forwards: RunnerSessionForward[];
+  problems: Record<string, { message: string; remotePort?: number; at: string }>;
+}
+
+export const runnerPortsAtom = atom<RunnerPortsSnapshot>({ forwards: [], problems: {} });
+
+/** A session's port forwards, by remote port. */
+export const sessionPortForwardsAtom = atomFamily((sessionId: string) =>
+  atom((get) => get(runnerPortsAtom).forwards.filter((f) => f.sessionId === sessionId).sort((a, b) => a.remotePort - b.remotePort))
+);
+
+/** The last forwarding problem of a session (a port nobody listens on, a channel that failed). */
+export const sessionPortProblemAtom = atomFamily((sessionId: string) =>
+  atom((get) => get(runnerPortsAtom).problems[sessionId] ?? null)
+);

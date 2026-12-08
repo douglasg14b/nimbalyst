@@ -13,17 +13,23 @@
 import { spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { noopLogger, type Logger } from '../log/logger.ts';
-import type { ChannelOp, ChannelOpArgs } from '../protocol/messages.ts';
+import type { ChannelOp, ChannelOpArgs, ListeningPort } from '../protocol/messages.ts';
 import type { CommandRunner } from './command.ts';
 import { COMMIT_SHA, HOST_CLAUDE_HOME, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLUME } from './containers.ts';
 import { DaemonError } from './errors.ts';
 import type { ExecHandle, ExecTarget, ExitStatus } from './exec.ts';
 import { Mutex } from './inventory.ts';
+import { listListeningPorts, startPortForwardOp } from './ports.ts';
 
 export type DataOp = Exclude<ChannelOp, 'claude'>;
-export const DATA_OPS: readonly DataOp[] = ['kit.export', 'kit.import', 'git.push', 'git.export'];
-/** Ops whose input is stdin: a detach may have lost bytes, so they are killed, not resumed. */
-export const STDIN_OPS: readonly DataOp[] = ['kit.import', 'git.push'];
+export const DATA_OPS: readonly DataOp[] = ['kit.export', 'kit.import', 'git.push', 'git.export', 'port.forward'];
+/**
+ * Ops whose input is stdin: a detach may have lost bytes, so they are killed, not
+ * resumed. A port forward is a live TCP stream with nothing to replay, so it is too.
+ */
+export const STDIN_OPS: readonly DataOp[] = ['kit.import', 'git.push', 'port.forward'];
+/** Ops that never resume keep only a small replay buffer (it is never read). */
+export const SMALL_REPLAY_BYTES = 64 * 1024;
 
 export interface OpRequest {
   op: DataOp;
@@ -38,6 +44,8 @@ export interface OpRunner {
   start(req: OpRequest): ExecHandle;
   /** Which of `shas` the mirror for repoId lacks. */
   mirrorHas(repoId: string, shas: string[]): Promise<string[]>;
+  /** The TCP ports listening in a running session's dev container. */
+  listPorts(target: ExecTarget): Promise<ListeningPort[]>;
 }
 
 export interface OpIO {
@@ -247,6 +255,10 @@ export class DockerOps implements OpRunner {
           return code;
         }));
       }
+      case 'port.forward': {
+        if (!req.target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.ensure first`);
+        return startPortForwardOp(req.target, this.docker);
+      }
       case 'kit.export':
       case 'kit.import':
       case 'git.export': {
@@ -282,6 +294,10 @@ export class DockerOps implements OpRunner {
     const r = await this.run(this.docker, this.helperArgs(image, true, MIRROR_HAS_SCRIPT, [repoId]), { input: `${shas.join('\n')}\n`, timeoutMs: 60_000 });
     if (r.code !== 0) throw new DaemonError('internal', `git.mirrorHas failed (exit ${r.code}): ${r.stderr.trim()}`);
     return missingFrom(shas, r.stdout);
+  }
+
+  listPorts(target: ExecTarget): Promise<ListeningPort[]> {
+    return listListeningPorts(this.run, target, this.docker);
   }
 
   private helperArgs(image: string, readOnly: boolean, script: string, args: string[]): string[] {

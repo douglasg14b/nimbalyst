@@ -695,7 +695,22 @@ export class RunnerService {
     }
   }
 
+  /** Called when a runner session is being archived or deleted, before its purge (port forwards end there). */
+  onPurge(listener: (sessionId: string) => void): () => void {
+    this.purgeListeners.add(listener);
+    return () => { this.purgeListeners.delete(listener); };
+  }
+
+  private readonly purgeListeners = new Set<(sessionId: string) => void>();
+
   private async purgeOne(sessionId: string, reason: string): Promise<void> {
+    for (const listener of this.purgeListeners) {
+      try {
+        listener(sessionId);
+      } catch (error) {
+        this.deps.log.warn(`[runner] session ${sessionId}: purge listener failed: ${message(error)}`);
+      }
+    }
     // Recorded first, so quitting mid-purge still retries it on the next start.
     this.setPending(sessionId, reason);
     // Archiving right after a turn: let the copy-back finish before the runner drops the session.
@@ -787,6 +802,11 @@ export class RunnerService {
     this.clientReady = null;
     this.clientKey = '';
     if (ready) await ready.then((client) => client.close()).catch(() => {});
+  }
+
+  /** The control server client for the current settings, connecting if needed (port forwards use it). */
+  connectedClient(): Promise<RunnerControlPort> {
+    return this.getClient(this.deps.settings.get());
   }
 
   private getClient(settings: RunnerSettings): Promise<RunnerControlPort> {

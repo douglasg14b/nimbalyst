@@ -3,6 +3,9 @@
 # sim/.secrets-bases/ and volumes. The runner mounts a sparse XFS store with
 # reflink (runner-entrypoint.sh) on the runner-store volume.
 # Start with `node sim/up.mjs --bases`; e2e with `node sim/e2e.mjs --bases bases`.
+# `node sim/up.mjs --ports` runs a third copy of it for the port forward e2e
+# (sim/e2e-ports.mjs): project nim-runner-ports, port 8789, sim/.secrets-ports/,
+# through SIM_PORT, SIM_SECRETS and SIM_RUNNER_NAME.
 name: nim-runner-bases
 
 services:
@@ -21,11 +24,11 @@ services:
       CONTROL_BASE_UNUSED_TTL_MS: ${CONTROL_BASE_UNUSED_TTL_MS:-86400000}
       CONTROL_BASE_IDLE_TTL_MS: ${CONTROL_BASE_IDLE_TTL_MS:-604800000}
     volumes:
-      - ./.secrets-bases/control.json:/config/control.json:ro
+      - ./${SIM_SECRETS:-.secrets-bases}/control.json:/config/control.json:ro
       - control-state:/var/lib/nimbalyst-control
     ports:
       # Loopback only: the sim runner is privileged.
-      - "127.0.0.1:8788:8787"
+      - "127.0.0.1:${SIM_PORT:-8788}:8787"
     restart: unless-stopped
 
   runner:
@@ -35,12 +38,12 @@ services:
     privileged: true
     environment:
       CONTROL_URL: ws://control:8787/v1/connect
-      RUNNER_NAME: sim-bases-runner-1
+      RUNNER_NAME: ${SIM_RUNNER_NAME:-sim-bases-runner-1}
       INVENTORY_INTERVAL_MS: ${INVENTORY_INTERVAL_MS:-60000}
       SIZE_CACHE_MS: ${SIZE_CACHE_MS:-5000}
       STORE_BYTES: ${STORE_BYTES:-200G}
     env_file:
-      - ./.secrets-bases/runner.env
+      - ./${SIM_SECRETS:-.secrets-bases}/runner.env
     volumes:
       - runner-docker:/var/lib/docker
       # The disk store image and its mount point; sessions and bases survive runner restarts.

@@ -47,6 +47,7 @@ import type {
   RunnerExecution,
   RunnerExecutionContext,
 } from '@nimbalyst/runtime/ai/server/providers/claudeCode/runnerExecution';
+import type { BlockingUsageLimit } from '@nimbalyst/runtime/ai/server/providers/claudeCode/usageLimit';
 import { runnerMcpServers } from './runnerMcpProxy';
 import {
   RUNNER_SYNC_METADATA_KEY,
@@ -109,6 +110,25 @@ export interface RunnerServiceDeps {
   connectTimeoutMs?: number;
   /** Clock for the environment-observe dedupe; tests move it. */
   now?: () => number;
+  /** Refuses a new runner session while the runner token's Claude usage limit is reached (runnerUsageGate.ts). */
+  usageGate?: {
+    check(token: string): Promise<BlockingUsageLimit | null>;
+    remember(token: string, limit: BlockingUsageLimit): void;
+  };
+}
+
+/**
+ * Session metadata: the prompt of a first turn refused at the usage limit. A
+ * usage-limit resume sends it again instead of "Continue", since no Claude
+ * conversation exists yet. Cleared when a start goes ahead.
+ */
+export const RUNNER_REFUSED_PROMPT_METADATA_KEY = 'runnerUsageRefusedPrompt';
+
+/** "5-hour limit, resets at 14:20" style wording for the refusal. */
+function usageLimitWording(limit: BlockingUsageLimit): string {
+  const name = limit.limitType === 'five_hour' ? '5-hour' : limit.limitType === 'seven_day' ? 'weekly' : limit.limitType;
+  const reset = limit.resetsAtMs != null ? `, resets ${new Date(limit.resetsAtMs).toLocaleString()}` : '';
+  return `${name} limit${reset}`;
 }
 
 export interface RunnerStateSnapshot {
@@ -203,6 +223,22 @@ export class RunnerService {
     if (!settings.claudeToken) {
       throw new Error('This is a runner session, but no Claude token for runner sessions is saved. Add it in Settings > Runners.');
     }
+    const claudeToken = settings.claudeToken;
+    // A new session only (a fork's first turn included): a follow-up turn in its own running conversation is not checked.
+    const newSession = !ctx.resumesConversation || !session.providerSessionId;
+    if (newSession && this.deps.usageGate) {
+      const limit = await this.deps.usageGate.check(claudeToken);
+      if (limit) {
+        if (ctx.prompt) await this.deps.sessions.mergeMetadata(sessionId, { [RUNNER_REFUSED_PROMPT_METADATA_KEY]: ctx.prompt });
+        throw Object.assign(
+          new Error(`Claude usage limit reached (${usageLimitWording(limit)}). The runner session was not started.`),
+          { usageLimit: limit },
+        );
+      }
+      if (session.metadata?.[RUNNER_REFUSED_PROMPT_METADATA_KEY] != null) {
+        await this.deps.sessions.mergeMetadata(sessionId, { [RUNNER_REFUSED_PROMPT_METADATA_KEY]: null });
+      }
+    }
     const client = await this.getClient(settings);
     const repoCwd = session.worktreePath || session.workspacePath;
     const repo = await this.prepareRepo(session, repoCwd);
@@ -266,7 +302,20 @@ export class RunnerService {
       mcpServers: runnerMcpServers,
       onQuery: (query) => { this.queries.set(sessionId, query); },
       onTurnEnd: () => this.scheduleTurnEndSync(client, runnerId, sessionId, repoCwd, repo.repoId, envKey),
+      onUsageLimit: (limit) => this.deps.usageGate?.remember(claudeToken, limit),
     };
+  }
+
+  /**
+   * The prompt of this session's first turn when the usage limit refused it, for
+   * the usage-limit resume. Null once the session has a conversation or no longer
+   * runs on a runner: "Continue" is right for it then.
+   */
+  async refusedStartPrompt(sessionId: string): Promise<string | null> {
+    const session = await this.deps.sessions.get(sessionId);
+    if (!session || session.providerSessionId || !readRunnerIdFromMetadata(session.metadata)) return null;
+    const value = session.metadata?.[RUNNER_REFUSED_PROMPT_METADATA_KEY];
+    return typeof value === 'string' && value ? value : null;
   }
 
   /**

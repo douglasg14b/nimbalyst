@@ -347,6 +347,7 @@ export async function buildTurnQuery(
       workspacePath,
       sessions: host.sessions,
       documentContext,
+      prompt: state.originalMessage,
     });
   } catch (error) {
     // The prompt is normally logged once the SDK options exist, which a failed runner

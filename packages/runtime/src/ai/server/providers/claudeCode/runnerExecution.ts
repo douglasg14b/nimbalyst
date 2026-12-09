@@ -9,6 +9,7 @@
 
 import type { Options as ClaudeAgentSdkOptions, Query } from '@anthropic-ai/claude-agent-sdk';
 import { ClaudeCodeDeps } from './dependencyInjection';
+import type { BlockingUsageLimit } from './usageLimit';
 
 export interface RunnerExecution {
   /** Working directory inside the runner's dev container (e.g. /workspaces/<id>). */
@@ -31,6 +32,8 @@ export interface RunnerExecution {
    * here. Must not throw; it runs after the turn is already settled.
    */
   onTurnEnd?(): void;
+  /** Called when a turn on this execution was stopped by the Claude usage limit. Must not throw. */
+  onUsageLimit?(limit: BlockingUsageLimit): void;
 }
 
 export interface RunnerExecutionContext {
@@ -43,6 +46,8 @@ export interface RunnerExecutionContext {
    * desktop's copy before the CLI starts, or fail the turn.
    */
   resumesConversation: boolean;
+  /** The turn's prompt text, so a host that refuses the start can send it again later. */
+  prompt?: string;
 }
 
 /** Resolves to null for a session whose CLI runs locally. A rejection fails the turn; it never falls back to local. */
@@ -53,12 +58,25 @@ export type RunnerExecutionLoader = (ctx: RunnerExecutionContext) => Promise<Run
  * Its message is the host's whole reason, which can include a failing setup
  * command's output, so the turn's error handling must report it as is: never
  * read it as a user abort or a CLI crash.
+ *
+ * `usageLimit` is set when the host refused the start because the Claude usage
+ * limit is reached; the turn then ends like one the limit stopped.
  */
 export class RunnerStartError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
+  readonly usageLimit?: BlockingUsageLimit;
+
+  constructor(message: string, options?: { cause?: unknown; usageLimit?: BlockingUsageLimit }) {
     super(message, options);
     this.name = 'RunnerStartError';
+    if (options?.usageLimit) this.usageLimit = options.usageLimit;
   }
+}
+
+/** The host error's usage limit, when it carries a well-formed one. */
+function usageLimitOf(error: unknown): BlockingUsageLimit | undefined {
+  const limit = (error as { usageLimit?: Partial<BlockingUsageLimit> } | null)?.usageLimit;
+  if (!limit || typeof limit.limitType !== 'string') return undefined;
+  return { limitType: limit.limitType, resetsAtMs: typeof limit.resetsAtMs === 'number' ? limit.resetsAtMs : null };
 }
 
 /**
@@ -71,16 +89,17 @@ export async function loadRunnerExecution(params: {
   workspacePath?: string;
   sessions: { getSessionId: (sessionId: string) => string | null | undefined };
   documentContext?: any;
+  prompt?: string;
 }): Promise<RunnerExecution | null> {
-  const { sessionId, workspacePath, sessions, documentContext } = params;
+  const { sessionId, workspacePath, sessions, documentContext, prompt } = params;
   const loader = ClaudeCodeDeps.runnerExecutionLoader;
   if (!loader || !sessionId || !workspacePath) return null;
   // Same condition buildSdkOptions uses to set `resume` / `forkSession`.
   const resumesConversation =
     !!sessions.getSessionId(sessionId) || !!documentContext?.branchedFromSessionId;
   try {
-    return await loader({ sessionId, workspacePath, resumesConversation });
+    return await loader({ sessionId, workspacePath, resumesConversation, ...(prompt !== undefined ? { prompt } : {}) });
   } catch (error) {
-    throw new RunnerStartError((error as Error)?.message ?? String(error), { cause: error });
+    throw new RunnerStartError((error as Error)?.message ?? String(error), { cause: error, usageLimit: usageLimitOf(error) });
   }
 }

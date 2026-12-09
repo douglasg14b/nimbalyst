@@ -1309,6 +1309,45 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
     ]);
   });
 
+  it('ends a runner start refused at the usage limit like a turn the limit stopped: the card, the reset, the prompt passed to the host', async () => {
+    const { provider } = await makeProvider();
+    const internals = provider as unknown as Record<string, unknown>;
+    delete internals.logError;
+    const nonBlocking = vi.fn();
+    internals.logAgentMessageNonBlocking = nonBlocking;
+    const limit = { limitType: 'five_hour', resetsAtMs: 1_800_000_000_000 };
+    const loader = vi.fn(async () => {
+      throw Object.assign(new Error('Claude usage limit reached (5-hour limit). The runner session was not started.'), { usageLimit: limit });
+    });
+    ClaudeCodeProvider.setRunnerExecutionLoader(loader);
+    let chunks: StreamChunk[];
+    try {
+      chunks = await runTurn(provider, 'build the thing');
+    } finally {
+      ClaudeCodeProvider.setRunnerExecutionLoader(null);
+    }
+
+    expect(loader).toHaveBeenCalledWith(expect.objectContaining({ resumesConversation: false, prompt: 'build the thing' }));
+    expect(queryMock).not.toHaveBeenCalled();
+    expect(chunks.filter((c) => c.type === 'error')).toEqual([expect.objectContaining({
+      error: 'Claude usage limit reached (5-hour limit). The runner session was not started.',
+      usageLimitType: 'five_hour',
+      usageLimitResetsAtMs: 1_800_000_000_000,
+    })]);
+    // The saved error row reaches the transcript with the marker RateLimitWidget renders as the usage-limit card.
+    const output = nonBlocking.mock.calls.find((c) => c[2] === 'output')!;
+    const { ClaudeCodeRawParser } = await import('../../transcript/parsers/ClaudeCodeRawParser');
+    const events = await new ClaudeCodeRawParser().parseMessage(
+      { id: 2, sessionId: 'nimbalyst-session-1', source: 'claude-code', direction: 'output' as const, content: output[3] as string, metadata: output[4] as Record<string, unknown> | undefined, hidden: output[5] === true, createdAt: new Date() },
+      { sessionId: 'nimbalyst-session-1' } as never,
+    );
+    expect(events).toEqual([expect.objectContaining({
+      type: 'system_message',
+      systemType: 'error',
+      text: expect.stringMatching(/^<!-- \[RATE_LIMIT\] limitType=5-hour session resetsAtUnix=1800000000 -->\n\nClaude usage limit reached/),
+    })]);
+  });
+
   // The appended system prompt heads the prompt-cache prefix on every resumed
   // turn (NIM-1988), so `metadata.sessionDirective` is read on the first turn
   // and frozen: a mid-session edit must not reach the second turn.

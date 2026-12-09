@@ -57,6 +57,12 @@ export interface UsageLimitResumeDeps {
   create: (request: CreateWakeupRequest) => Promise<SessionWakeup>;
   cancel: (id: string) => Promise<unknown>;
   now: () => number;
+  /**
+   * The prompt to resume a session with instead of "Continue": a runner
+   * session whose first turn was refused at the limit never reached Claude,
+   * so its own prompt is sent again.
+   */
+  resumePrompt?: (sessionId: string) => Promise<string | null>;
 }
 
 let configuredDeps: UsageLimitResumeDeps | null = null;
@@ -89,10 +95,14 @@ export async function scheduleUsageLimitResume(
     logger.info('Not scheduling usage-limit resume', { sessionId: request.sessionId, reason: plan.skip });
     return plan;
   }
+  const resumePrompt = await deps.resumePrompt?.(request.sessionId).catch((error: unknown) => {
+    logger.warn('Cannot read the session\'s refused prompt; resuming with "Continue"', { sessionId: request.sessionId, error: String(error) });
+    return null;
+  });
   await deps.create({
     sessionId: request.sessionId,
     workspacePath: request.workspacePath,
-    prompt: USAGE_LIMIT_RESUME_PROMPT,
+    prompt: resumePrompt ?? USAGE_LIMIT_RESUME_PROMPT,
     reason: USAGE_LIMIT_RESUME_REASON,
     fireAt: new Date(plan.fireAt),
   });

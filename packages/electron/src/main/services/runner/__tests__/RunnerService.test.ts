@@ -10,7 +10,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { PassThrough, Writable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RunnerService, type PendingPurge, type RunnerSessionRecord } from '../RunnerService';
+import { RunnerService, type PendingPurge, type RunnerServiceDeps, type RunnerSessionRecord } from '../RunnerService';
 import { RunnerGit, githubHttpsUrl, withGithubCredentialHelper } from '../runnerGit';
 import { RunnerKitStore } from '../runnerKitStore';
 
@@ -119,8 +119,10 @@ let settings: { controlUrl: string; clientToken: string | null; claudeToken: str
 let service: RunnerService;
 let kits: RunnerKitStore;
 let clock: number;
+let usageGate: RunnerServiceDeps['usageGate'];
 
 beforeEach(() => {
+  usageGate = undefined;
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-service-'));
   project = path.join(root, 'project');
   makeRepo(project);
@@ -147,6 +149,7 @@ beforeEach(() => {
     tempDir: () => path.join(root, 'tmp'),
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     exitWaitMs: 50,
+    get usageGate() { return usageGate; },
   });
 });
 
@@ -210,6 +213,43 @@ describe('RunnerService turn start', () => {
     settings.clientToken = null;
     await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/Settings > Runners/);
     expect(client.connect).not.toHaveBeenCalled();
+  });
+
+  it('refuses a new session at the usage limit before touching the runner, keeping its prompt for the resume', async () => {
+    addSession('s-1');
+    const limit = { limitType: 'five_hour', resetsAtMs: 1_800_000_000_000 };
+    usageGate = { check: vi.fn(async () => limit), remember: vi.fn() };
+
+    const refused = await service.resolve({ ...ctx('s-1'), prompt: 'Fix the parser' }).catch((e: unknown) => e);
+    expect(refused).toMatchObject({ usageLimit: limit, message: expect.stringMatching(/usage limit reached \(5-hour limit, resets .*\)\. The runner session was not started/) });
+    expect(usageGate.check).toHaveBeenCalledWith('oauth-secret');
+    expect(client.connect).not.toHaveBeenCalled();
+    expect(client.controlRpc).not.toHaveBeenCalled();
+    await expect(service.refusedStartPrompt('s-1')).resolves.toBe('Fix the parser');
+    // Moved off the runner: a resume must not resend the old prompt.
+    const record = sessions.get('s-1')!;
+    sessions.set('s-1', { ...record, metadata: { ...record.metadata, runner: null } });
+    await expect(service.refusedStartPrompt('s-1')).resolves.toBeNull();
+    sessions.set('s-1', record);
+
+    // The limit reset: the start goes ahead and the kept prompt is dropped.
+    usageGate.check = vi.fn(async () => null);
+    await expect(service.resolve({ ...ctx('s-1'), prompt: 'Fix the parser' })).resolves.not.toBeNull();
+    await expect(service.refusedStartPrompt('s-1')).resolves.toBeNull();
+  });
+
+  it('checks a fork\'s first turn but never a turn that continues the session\'s own conversation, and remembers a limit a runner turn hit', async () => {
+    addSession('fork-1');
+    usageGate = { check: vi.fn(async () => ({ limitType: 'seven_day', resetsAtMs: null })), remember: vi.fn() };
+    await expect(service.resolve(ctx('fork-1', true))).rejects.toThrow(/usage limit reached \(weekly limit\)/);
+
+    addSession('s-1');
+    sessions.set('s-1', { ...sessions.get('s-1')!, providerSessionId: 'claude-conversation-1' });
+    usageGate.check = vi.fn(async () => ({ limitType: 'seven_day', resetsAtMs: null }));
+    const execution = await service.resolve(ctx('s-1', true));
+    expect(usageGate.check).not.toHaveBeenCalled();
+    execution!.onUsageLimit!({ limitType: 'five_hour', resetsAtMs: 5 });
+    expect(usageGate.remember).toHaveBeenCalledWith('oauth-secret', { limitType: 'five_hour', resetsAtMs: 5 });
   });
 
   it('sends the base history the mirror lacks, ensures the session, and spawns in its workspace with only the allowlisted env', async () => {

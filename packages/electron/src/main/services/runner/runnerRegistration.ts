@@ -16,8 +16,12 @@ import { RunnerSettingsStore } from './runnerSettings';
 import { RunnerGit } from './runnerGit';
 import { RunnerKitStore } from './runnerKitStore';
 import { RunnerPorts } from './runnerPorts';
+import { RunnerUsageGate, type RememberedUsageLimits } from './runnerUsageGate';
+import { claudeUsageService } from '../ClaudeUsageService';
 
 const PENDING_PURGES_SETTING = 'runnerPendingPurges';
+/** Usage limits runner turns hit, by token hash, until they reset (runnerUsageGate.ts). */
+const USAGE_LIMITS_SETTING = 'runnerUsageLimits';
 
 let settingsStore: RunnerSettingsStore | null = null;
 let service: RunnerService | null = null;
@@ -101,6 +105,14 @@ export function getRunnerService(): RunnerService {
       },
       tempDir: () => path.join(app.getPath('temp'), 'nimbalyst-runner'),
       log: runnerLog,
+      usageGate: new RunnerUsageGate({
+        fetchUsage: (token) => claudeUsageService.fetchUsageForToken(token),
+        log: runnerLog,
+        store: {
+          load: () => getAppSetting<RememberedUsageLimits>(USAGE_LIMITS_SETTING) ?? {},
+          save: (limits) => setAppSetting(USAGE_LIMITS_SETTING, limits),
+        },
+      }),
     });
     // New URL or token: reconnect on next use.
     settings.onChange(() => { void created.resetConnection().then(() => created.refreshState()); });

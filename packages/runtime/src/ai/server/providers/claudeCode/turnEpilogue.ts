@@ -30,6 +30,7 @@ import {
 import { classifyAbnormalChildExit } from './abnormalExit';
 import { RunnerStartError } from './runnerExecution';
 import type { TurnState } from './turnState';
+import { usageLimitSystemMessage } from './usageLimit';
 
 /** The provider members both epilogue paths use. */
 export interface TurnEpilogueHost {
@@ -298,12 +299,18 @@ export async function* handleTurnError(
   console.error(`[CLAUDE-CODE] Yielding error to client`);
   console.error(`[CLAUDE-CODE] Session ID for error logging:`, sessionId);
 
+  // A runner start refused because the usage limit is reached: the saved row
+  // carries the marker, so the transcript shows the usage-limit card, and the
+  // chunk carries the reset like a turn the limit stopped (auto-resume).
+  const usageLimit = isRunnerStart ? (error as RunnerStartError).usageLimit : undefined;
+
   // Log error to database (as 'output' since errors are provider responses)
   if (!sessionId) {
     console.error(`[CLAUDE-CODE] CRITICAL: Cannot log error - sessionId is undefined!`);
   } else {
     console.error(`[CLAUDE-CODE] Logging error to database for session:`, sessionId);
-    host.logError(sessionId, 'claude-code', error, 'catch_block', 'exception', state.hideMessages);
+    const logged = usageLimit ? new Error(usageLimitSystemMessage(usageLimit, error.message, undefined)) : error;
+    host.logError(sessionId, 'claude-code', logged, 'catch_block', 'exception', state.hideMessages);
   }
 
   yield {
@@ -314,6 +321,8 @@ export async function* handleTurnError(
     // crashed turn from a finished one and settles the session as a
     // success with an empty response.
     ...(abnormalExit ? { isProcessCrash: true } : {}),
+    ...(usageLimit?.resetsAtMs != null && { usageLimitResetsAtMs: usageLimit.resetsAtMs }),
+    ...(usageLimit && { usageLimitType: usageLimit.limitType }),
   };
 
   // CRITICAL: Always send completion after error to clean up UI state.

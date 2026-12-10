@@ -18,6 +18,9 @@ import { RunnerKitStore } from './runnerKitStore';
 import { RunnerPorts } from './runnerPorts';
 import { RunnerUsageGate, type RememberedUsageLimits } from './runnerUsageGate';
 import { claudeUsageService } from '../ClaudeUsageService';
+import { connectDockerEngine, dockerEndpoints, type DockerEnginePort } from './local/dockerEngine';
+import { LocalRunnerManager } from './local/localRunner';
+import { LOCAL_RUNNER_SETTING, localRunnerOptions, type LocalRunnerSettingsStorePort } from './local/localRunnerSettings';
 
 const PENDING_PURGES_SETTING = 'runnerPendingPurges';
 /** Usage limits runner turns hit, by token hash, until they reset (runnerUsageGate.ts). */
@@ -26,6 +29,44 @@ const USAGE_LIMITS_SETTING = 'runnerUsageLimits';
 let settingsStore: RunnerSettingsStore | null = null;
 let service: RunnerService | null = null;
 let ports: RunnerPorts | null = null;
+let localRunner: LocalRunnerManager | null = null;
+let engine: { connected: Promise<DockerEnginePort>; at: number } | null = null;
+
+/** How long a found Docker engine is reused before it is looked up again (Docker restarted, context switched). */
+const ENGINE_REUSE_MS = 30_000;
+
+export const localRunnerSettingsStore: LocalRunnerSettingsStorePort = {
+  get: () => getAppSetting<unknown>(LOCAL_RUNNER_SETTING),
+  set: (value) => setAppSetting(LOCAL_RUNNER_SETTING, value),
+};
+
+function dockerEngine(): Promise<DockerEnginePort> {
+  if (!engine || Date.now() - engine.at > ENGINE_REUSE_MS) {
+    const connected = connectDockerEngine(dockerEndpoints({
+      env: process.env,
+      homedir: os.homedir(),
+      platform: process.platform,
+      readFile: (filePath) => fs.readFileSync(filePath, 'utf8'),
+    }));
+    engine = { connected, at: Date.now() };
+    connected.catch(() => {
+      if (engine?.connected === connected) engine = null;
+    });
+  }
+  return engine.connected;
+}
+
+/** The local runner: containers on this machine's Docker engine (local/localRunner.ts). */
+export function getLocalRunner(): LocalRunnerManager {
+  if (!localRunner) {
+    localRunner = new LocalRunnerManager({
+      engine: dockerEngine,
+      options: () => localRunnerOptions(localRunnerSettingsStore),
+      log: runnerLog,
+    });
+  }
+  return localRunner;
+}
 
 const runnerLog = {
   info: (message: string) => logger.aiClaudeCode.info(message),
@@ -113,9 +154,10 @@ export function getRunnerService(): RunnerService {
           save: (limits) => setAppSetting(USAGE_LIMITS_SETTING, limits),
         },
       }),
+      local: getLocalRunner(),
     });
     // New URL or token: reconnect on next use.
-    settings.onChange(() => { void created.resetConnection().then(() => created.refreshState()); });
+    settings.onChange(() => { void created.resetConnection('remote').then(() => created.refreshState()); });
     service = created;
   }
   return service;
@@ -126,7 +168,7 @@ export function getRunnerPorts(): RunnerPorts {
   if (!ports) {
     const runnerService = getRunnerService();
     const created = new RunnerPorts({
-      client: () => runnerService.connectedClient(),
+      client: (runnerId) => runnerService.connectedClient(runnerId),
       sessions: { get: runnerSessionRecord },
       log: runnerLog,
     });

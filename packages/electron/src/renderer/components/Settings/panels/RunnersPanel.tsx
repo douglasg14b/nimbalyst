@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import type { ControlEvent } from '@nimbalyst/runner/protocol';
 import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
-import { runnerBasesAtom, runnerStateAtom, type RunnerRecord } from '../../../store/atoms/runners';
+import { LOCAL_RUNNER_ID, runnerBasesAtom, runnerStateAtom, type RunnerRecord } from '../../../store/atoms/runners';
 import { refreshRunnerState } from '../../../store/listeners/runnerListeners';
+import { LocalRunnerSection } from './LocalRunnerSection';
+import { buttonClass, cellClass, headingClass, hintClass, inputClass, labelClass, sectionClass } from './runnersPanelStyles';
 import {
   RUNNER_BASE_STATE_LABELS,
   RUNNER_VM_STATE_LABELS,
@@ -42,15 +44,6 @@ type RunnerSettingsUpdate = {
   githubTokenFile?: string;
 };
 
-const sectionClass = 'runners-panel-section py-4 border-b border-[var(--nim-border)] last:border-b-0';
-const headingClass = 'text-[13px] font-semibold text-[var(--nim-text)] mb-1';
-const hintClass = 'text-[12px] leading-relaxed text-[var(--nim-text-muted)]';
-const labelClass = 'text-[12px] font-medium text-[var(--nim-text)]';
-const inputClass =
-  'w-full px-2 py-1.5 text-[13px] rounded-md border border-[var(--nim-border)] bg-[var(--nim-bg)] text-[var(--nim-text)] outline-none focus:border-[var(--nim-primary)]';
-const buttonClass =
-  'px-3 py-1.5 text-[13px] rounded-md border border-[var(--nim-border)] bg-[var(--nim-bg)] text-[var(--nim-text)] hover:border-[var(--nim-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors';
-const cellClass = 'px-2 py-1 text-left align-top';
 
 /**
  * Settings > Runners: where runner sessions connect, the runners the control
@@ -114,15 +107,18 @@ export function RunnersPanel() {
     }
   }, [refresh]);
 
-  const onlineRunners = state?.runners.filter((runner) => runner.online).length ?? 0;
+  // The control server's own runners; the local runner has its own section.
+  const remoteRunners = state?.runners.filter((runner) => runner.runnerId !== LOCAL_RUNNER_ID) ?? [];
+  const onlineRunners = remoteRunners.filter((runner) => runner.online).length;
+  const remoteError = state?.connectionErrors?.remote;
   const connectionStatus: { tone: 'ok' | 'error' | 'muted'; text: string } = !settings?.controlUrl
     ? { tone: 'muted', text: 'Not set. Enter the address of your control server.' }
     : !settings.hasClientToken
       ? { tone: 'muted', text: 'Saved. Set the client token below to connect.' }
-      : state?.error
-        ? { tone: 'error', text: `Cannot connect: ${state.error}` }
+      : remoteError
+        ? { tone: 'error', text: `Cannot connect: ${remoteError}` }
         : state?.configured
-          ? { tone: 'ok', text: `Connected. ${onlineRunners} of ${state.runners.length} runner(s) online.` }
+          ? { tone: 'ok', text: `Connected. ${onlineRunners} of ${remoteRunners.length} runner(s) online.` }
           : { tone: 'muted', text: 'Saved. Connecting...' };
 
   const sessionsByRunner = useMemo(() => {
@@ -147,8 +143,11 @@ export function RunnersPanel() {
         </p>
       </div>
 
+      <LocalRunnerSection />
+
       <section className={sectionClass} data-testid="runners-connection-section">
         <h4 className={headingClass}>Control server</h4>
+        <p className={hintClass}>For runners on other machines. Not needed for the local runner.</p>
         <div className="flex flex-col gap-3 mt-2">
           <div className="runners-panel-card rounded-md border border-[var(--nim-border)] p-3 flex flex-col gap-2">
             <label className="flex flex-col gap-1">
@@ -186,6 +185,13 @@ export function RunnersPanel() {
             onClear={() => save({ clientToken: null, clientTokenFile: '' })}
             testId="runners-client-token"
           />
+        </div>
+      </section>
+
+      <section className={sectionClass} data-testid="runners-credentials-section">
+        <h4 className={headingClass}>Tokens for runner sessions</h4>
+        <p className={hintClass}>Used by every runner session, on the local runner and on remote runners.</p>
+        <div className="flex flex-col gap-3 mt-2">
           <CredentialCard
             title="Claude token"
             description="Claude Code on the runner signs in with this (CLAUDE_CODE_OAUTH_TOKEN). Create one with `claude setup-token`."
@@ -226,9 +232,9 @@ export function RunnersPanel() {
           </button>
         </div>
         {!state?.configured ? (
-          <p className={hintClass}>Set the control server URL and client token to see runners.</p>
+          <p className={hintClass}>Set up the local runner, or a control server URL and client token, to see runners.</p>
         ) : state.error ? (
-          <p className="select-text text-[12px] text-[var(--nim-error)]">Cannot reach the control server: {state.error}</p>
+          <p className="select-text text-[12px] text-[var(--nim-error)]">Cannot read every runner: {state.error}</p>
         ) : null}
         {state?.configured && state.runners.length === 0 && !state.error && (
           <p className={hintClass}>The control server knows no runners yet.</p>

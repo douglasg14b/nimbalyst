@@ -50,6 +50,7 @@ import type {
 import type { BlockingUsageLimit } from '@nimbalyst/runtime/ai/server/providers/claudeCode/usageLimit';
 import { runnerMcpServers } from './runnerMcpProxy';
 import {
+  LOCAL_RUNNER_ID,
   RUNNER_SYNC_METADATA_KEY,
   readRunnerIdFromMetadata,
   readRunnerSyncState,
@@ -90,6 +91,28 @@ export interface RunnerSessionPort {
 export interface PendingPurge {
   sessionId: string;
   reason: string;
+  /** The session's runner; entries from before local runners have none and go to the remote control server. */
+  runnerId?: string;
+}
+
+/** A control server to connect to. */
+export interface ControlTarget {
+  url: string;
+  token: string;
+}
+
+/**
+ * Which control server a runner is reached through: the one in Settings >
+ * Runners, or the local runner's own (LOCAL_RUNNER_ID).
+ */
+export type RunnerConnection = 'remote' | 'local';
+const RUNNER_CONNECTIONS: readonly RunnerConnection[] = ['remote', 'local'];
+
+/** The local runner (local/localRunner.ts), as this service needs it. */
+export interface LocalRunnerPort {
+  /** Where its control server listens; null when it is not set up, or stopped and `start` is false. `start` starts it. */
+  target(options: { start: boolean }): Promise<ControlTarget | null>;
+  isSetUp(): Promise<boolean>;
 }
 
 export interface RunnerServiceDeps {
@@ -115,6 +138,8 @@ export interface RunnerServiceDeps {
     check(token: string): Promise<BlockingUsageLimit | null>;
     remember(token: string, limit: BlockingUsageLimit): void;
   };
+  /** The local runner; without it, LOCAL_RUNNER_ID is an ordinary remote runner id. */
+  local?: LocalRunnerPort;
 }
 
 /**
@@ -137,8 +162,10 @@ export interface RunnerStateSnapshot {
   sessions: ControlSessionRecord[];
   /** Prebuilt environments, newest first, deleted ones left out. Empty when the control server predates rev 4. */
   bases: ControlBaseRecord[];
-  /** Set when the control server could not be read. */
+  /** Set when a control server could not be read (every one that failed, joined). */
   error?: string;
+  /** The same errors per connection, for Settings > Runners. */
+  connectionErrors?: Partial<Record<RunnerConnection, string>>;
   /** ISO time of this snapshot. */
   at: string;
 }
@@ -178,9 +205,16 @@ function runnerKey(runnerId: string): string {
   return runnerId.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 50) || 'runner';
 }
 
+/** The synthetic record of a local runner that is set up but stopped: it starts on the next turn. */
+function stoppedLocalRunner(): ControlRunnerRecord {
+  return { runnerId: LOCAL_RUNNER_ID, name: 'Local runner', online: false, lastSeenAt: new Date(0).toISOString(), nimBytes: 0, budgetBytes: 0 };
+}
+
 export class RunnerService {
-  private clientReady: Promise<RunnerControlPort> | null = null;
-  private clientKey = '';
+  /** One control server connection per kind, keyed by URL and token so a change reconnects. */
+  private readonly clients = new Map<RunnerConnection, { ready: Promise<RunnerControlPort>; key: string }>();
+  /** The last good snapshot per connection, kept when a refresh cannot read it. */
+  private readonly lastStates = new Map<RunnerConnection, Pick<RunnerStateSnapshot, 'runners' | 'sessions' | 'bases'>>();
   /** The latest query per session, for reinitialize() after a gap. */
   private readonly queries = new Map<string, Query>();
   /** The latest CLI process per session; turn-end sync waits for its exit. */
@@ -239,7 +273,8 @@ export class RunnerService {
         await this.deps.sessions.mergeMetadata(sessionId, { [RUNNER_REFUSED_PROMPT_METADATA_KEY]: null });
       }
     }
-    const client = await this.getClient(settings);
+    // A stopped local runner is started here.
+    const client = await this.clientForConnection(this.connectionOf(runnerId), { start: true });
     const repoCwd = session.worktreePath || session.workspacePath;
     const repo = await this.prepareRepo(session, repoCwd);
     const envKey = await this.envKeyOrNull(repoCwd, repo.baseSha, sessionId);
@@ -420,8 +455,7 @@ export class RunnerService {
    * Repeated picks within a few minutes observe once. Never throws.
    */
   async prepareEnvironment(workspacePath: string, runnerId: string): Promise<RunnerPrepareResult> {
-    const settings = this.deps.settings.get();
-    if (!settings.controlUrl || !settings.clientToken) return { status: 'not-configured' };
+    if (!(await this.isConfigured(this.connectionOf(runnerId)))) return { status: 'not-configured' };
     const { git, log } = this.deps;
     let repoId: string;
     let head: string;
@@ -436,7 +470,8 @@ export class RunnerService {
     }
     const key = `prepare\n${runnerId}\n${repoId}\n${envKey}\n${head}`;
     return this.observeOnce(key, PREPARE_DEDUPE_MS, envKey, async () => {
-      const client = await this.getClient(settings);
+      // Picking the local runner for a session starts it, so its prebuild can begin.
+      const client = await this.clientForConnection(this.connectionOf(runnerId), { start: true });
       const channel = `prepare-${runnerKey(runnerId)}`;
       const ref = runnerRefs.prepare(runnerKey(runnerId));
       // Git bundles named refs only; this one also keeps HEAD's history alive in the mirror.
@@ -719,15 +754,17 @@ export class RunnerService {
    * failures are kept and retried by `retryPendingPurges` on the next start.
    */
   async purgeSessions(sessions: Array<{ id: string; metadata?: unknown }>, reason: string): Promise<void> {
-    const targets = sessions.filter((s) => readRunnerIdFromMetadata(s.metadata));
-    for (const session of targets) await this.purgeOne(session.id, reason);
+    for (const session of sessions) {
+      const runnerId = readRunnerIdFromMetadata(session.metadata);
+      if (runnerId) await this.purgeOne(session.id, reason, runnerId);
+    }
   }
 
   async retryPendingPurges(): Promise<void> {
     const pending = this.deps.pendingPurges.load();
     if (pending.length === 0) return;
     this.deps.log.info(`[runner] retrying ${pending.length} runner purge(s)`);
-    for (const entry of pending) await this.purgeOne(entry.sessionId, entry.reason);
+    for (const entry of pending) await this.purgeOne(entry.sessionId, entry.reason, entry.runnerId);
   }
 
   /** Purge by session id, reading each binding first (archive paths that only hold ids). Never throws. */
@@ -752,7 +789,7 @@ export class RunnerService {
 
   private readonly purgeListeners = new Set<(sessionId: string) => void>();
 
-  private async purgeOne(sessionId: string, reason: string): Promise<void> {
+  private async purgeOne(sessionId: string, reason: string, runnerId?: string): Promise<void> {
     for (const listener of this.purgeListeners) {
       try {
         listener(sessionId);
@@ -761,11 +798,12 @@ export class RunnerService {
       }
     }
     // Recorded first, so quitting mid-purge still retries it on the next start.
-    this.setPending(sessionId, reason);
+    this.setPending(sessionId, reason, runnerId);
     // Archiving right after a turn: let the copy-back finish before the runner drops the session.
     await this.pendingSync.get(sessionId)?.catch(() => {});
     try {
-      const client = await this.getClient(this.deps.settings.get());
+      // Entries from before local runners name no runner: the remote control server.
+      const client = await this.clientForConnection(runnerId ? this.connectionOf(runnerId) : 'remote', { start: true });
       await client.controlRpc('session.purge', { sessionId, reason });
       this.setPending(sessionId, null);
       this.deps.log.info(`[runner] session ${sessionId} purged on its runner (${reason})`);
@@ -779,54 +817,106 @@ export class RunnerService {
     }
   }
 
-  private setPending(sessionId: string, reason: string | null): void {
+  /**
+   * The local runner was removed with its data: its sessions' pending purges
+   * have nothing left to free. (Removed keeping its data, they stay pending and
+   * run once it is set up again on the same volumes.)
+   */
+  dropPendingPurges(runnerId: string): void {
+    const list = this.deps.pendingPurges.load();
+    const kept = list.filter((entry) => entry.runnerId !== runnerId);
+    if (kept.length !== list.length) this.deps.pendingPurges.save(kept);
+  }
+
+  private setPending(sessionId: string, reason: string | null, runnerId?: string): void {
     const list = this.deps.pendingPurges.load().filter((entry) => entry.sessionId !== sessionId);
-    if (reason) list.push({ sessionId, reason });
+    if (reason) list.push({ sessionId, reason, ...(runnerId ? { runnerId } : {}) });
     this.deps.pendingPurges.save(list);
   }
 
   // ---------------------------------------------------------------- state
 
-  /** Read runners, sessions and prebuilt environments from the control server. Never throws. */
+  /**
+   * Read runners, sessions and prebuilt environments from every control server
+   * set up: the remote one and the local runner's. A local runner that is
+   * stopped shows as an offline runner (a turn on it starts it). Never throws;
+   * a connection that cannot be read keeps its last snapshot and adds an error.
+   */
   async refreshState(): Promise<RunnerStateSnapshot> {
-    const settings = this.deps.settings.get();
     const at = new Date().toISOString();
-    let snapshot: RunnerStateSnapshot;
-    if (!settings.controlUrl || !settings.clientToken) {
-      snapshot = { configured: false, runners: [], sessions: [], bases: [], at };
-    } else {
-      try {
-        const client = await this.getClient(settings);
-        const [runners, sessions, bases] = await Promise.all([
-          client.controlRpc('state.runners', {}),
-          client.controlRpc('state.sessions', {}),
-          // A control server before rev 4 has no bases and rejects the method.
-          client.controlRpc('state.bases', {}).catch((): ControlBaseRecord[] => []),
-        ]);
-        snapshot = { configured: true, runners, sessions, bases: (bases ?? []).filter((b) => b.state !== 'deleted'), at };
-      } catch (error) {
-        snapshot = {
-          configured: true,
-          runners: this.lastState?.runners ?? [],
-          sessions: this.lastState?.sessions ?? [],
-          bases: this.lastState?.bases ?? [],
-          error: message(error),
-          at,
-        };
+    const snapshot: RunnerStateSnapshot = { configured: false, runners: [], sessions: [], bases: [], at };
+    const errors: Partial<Record<RunnerConnection, string>> = {};
+    for (const connection of RUNNER_CONNECTIONS) {
+      if (!(await this.isConfigured(connection))) {
+        this.lastStates.delete(connection);
+        continue;
       }
+      snapshot.configured = true;
+      let part = this.lastStates.get(connection) ?? { runners: [], sessions: [], bases: [] };
+      try {
+        part = await this.readState(connection);
+        this.lastStates.set(connection, part);
+      } catch (error) {
+        errors[connection] = message(error);
+      }
+      snapshot.runners.push(...part.runners);
+      snapshot.sessions.push(...part.sessions);
+      snapshot.bases.push(...part.bases);
+    }
+    if (errors.remote || errors.local) {
+      snapshot.connectionErrors = errors;
+      snapshot.error = [errors.remote, errors.local && `Local runner: ${errors.local}`].filter(Boolean).join('; ');
     }
     this.lastState = snapshot;
     for (const listener of this.stateListeners) listener(snapshot);
     return snapshot;
   }
 
+  private async readState(connection: RunnerConnection): Promise<Pick<RunnerStateSnapshot, 'runners' | 'sessions' | 'bases'>> {
+    let client: RunnerControlPort;
+    try {
+      client = await this.clientForConnection(connection, { start: false });
+    } catch (error) {
+      if ((error as { code?: string }).code === 'local_stopped') return { runners: [stoppedLocalRunner()], sessions: [], bases: [] };
+      throw error;
+    }
+    const [runners, sessions, bases] = await Promise.all([
+      client.controlRpc('state.runners', {}),
+      client.controlRpc('state.sessions', {}),
+      // A control server before rev 4 has no bases and rejects the method.
+      client.controlRpc('state.bases', {}).catch((): ControlBaseRecord[] => []),
+    ]);
+    return { runners, sessions, bases: (bases ?? []).filter((b) => b.state !== 'deleted') };
+  }
+
   getLastState(): RunnerStateSnapshot | null {
     return this.lastState;
   }
 
+  /** A session's events from its runner's control server; without a session, the newest from every control server running. */
   async getEvents(params: { sessionId?: string; limit?: number }): Promise<ControlEvent[]> {
-    const client = await this.getClient(this.deps.settings.get());
-    return client.controlRpc('state.events', params);
+    if (params.sessionId) {
+      const runnerId = readRunnerIdFromMetadata((await this.deps.sessions.get(params.sessionId))?.metadata);
+      const client = await this.clientForConnection(runnerId ? this.connectionOf(runnerId) : 'remote', { start: false });
+      return client.controlRpc('state.events', params);
+    }
+    // Like refreshState: each control server on its own; a stopped local runner has no new events.
+    const events: ControlEvent[] = [];
+    const errors: unknown[] = [];
+    let read = 0;
+    for (const connection of RUNNER_CONNECTIONS) {
+      if (!(await this.isConfigured(connection))) continue;
+      try {
+        const client = await this.clientForConnection(connection, { start: false });
+        events.push(...await client.controlRpc('state.events', params));
+        read += 1;
+      } catch (error) {
+        if ((error as { code?: string }).code !== 'local_stopped') errors.push(error);
+      }
+    }
+    if (read === 0) throw errors[0] ?? new Error('No control server is set up for runner sessions, and the local runner is not set up.');
+    events.sort((a, b) => b.at.localeCompare(a.at));
+    return params.limit ? events.slice(0, params.limit) : events;
   }
 
   onState(listener: (state: RunnerStateSnapshot) => void): () => void {
@@ -845,52 +935,85 @@ export class RunnerService {
 
   // ---------------------------------------------------------------- connection
 
-  /** Drop the connection so the next call reconnects with the current settings. */
-  async resetConnection(): Promise<void> {
-    const ready = this.clientReady;
-    this.clientReady = null;
-    this.clientKey = '';
-    if (ready) await ready.then((client) => client.close()).catch(() => {});
+  /** Drop a connection (both by default) so the next call reconnects with the current settings. */
+  async resetConnection(connection?: RunnerConnection): Promise<void> {
+    for (const name of connection ? [connection] : RUNNER_CONNECTIONS) {
+      const entry = this.clients.get(name);
+      this.clients.delete(name);
+      if (entry) await entry.ready.then((client) => client.close()).catch(() => {});
+    }
   }
 
-  /** The control server client for the current settings, connecting if needed (port forwards use it). */
-  connectedClient(): Promise<RunnerControlPort> {
-    return this.getClient(this.deps.settings.get());
+  /** The control server client a runner is reached through, connecting if needed (port forwards use it). */
+  connectedClient(runnerId: string): Promise<RunnerControlPort> {
+    return this.clientForConnection(this.connectionOf(runnerId), { start: false });
   }
 
-  private getClient(settings: RunnerSettings): Promise<RunnerControlPort> {
+  private connectionOf(runnerId: string): RunnerConnection {
+    return runnerId === LOCAL_RUNNER_ID && this.deps.local ? 'local' : 'remote';
+  }
+
+  private async isConfigured(connection: RunnerConnection): Promise<boolean> {
+    if (connection === 'local') return this.deps.local ? this.deps.local.isSetUp().catch(() => false) : false;
+    const settings = this.deps.settings.get();
+    return !!settings.controlUrl && !!settings.clientToken;
+  }
+
+  private remoteTarget(): ControlTarget {
+    const settings = this.deps.settings.get();
     if (!settings.controlUrl || !settings.clientToken) {
-      return Promise.reject(new Error('No control server is set up for runner sessions. Add its URL and client token in Settings > Runners.'));
+      throw new Error('No control server is set up for runner sessions. Add its URL and client token in Settings > Runners.');
     }
-    const key = `${settings.controlUrl}\n${settings.clientToken}`;
-    if (this.clientReady && this.clientKey !== key) void this.resetConnection();
-    if (!this.clientReady) {
-      const client = this.deps.createClient();
-      client.on('connected', () => this.deps.log.info(`[runner] control server connected ${settings.controlUrl}`));
-      client.on('disconnected', () => this.deps.log.warn('[runner] control server disconnected'));
-      // The client retries an unreachable server forever; a turn must fail instead of hanging.
-      const timeoutMs = this.deps.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const ready = Promise.race([
-        client.connect(settings.controlUrl, settings.clientToken),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`Cannot reach the control server at ${settings.controlUrl} (no answer within ${Math.round(timeoutMs / 1000)} s).`)),
-            timeoutMs,
-          );
-        }),
-      ]).then(() => client).finally(() => clearTimeout(timer));
-      this.clientReady = ready;
-      this.clientKey = key;
-      ready.catch((error) => {
-        if (this.clientReady === ready) {
-          this.clientReady = null;
-          this.clientKey = '';
-        }
-        this.deps.log.error(`[runner] cannot reach control server ${settings.controlUrl}: ${message(error)}`);
-        void client.close().catch(() => {});
-      });
+    return { url: settings.controlUrl, token: settings.clientToken };
+  }
+
+  /**
+   * With `start`, a stopped local runner is started first. A local runner that
+   * cannot be used rejects with code `local_stopped` or `local_not_set_up`.
+   */
+  private async clientForConnection(connection: RunnerConnection, options: { start: boolean }): Promise<RunnerControlPort> {
+    if (connection === 'remote') return this.connect('remote', this.remoteTarget());
+    const target = await this.deps.local!.target(options);
+    if (!target) {
+      const setUp = await this.deps.local!.isSetUp();
+      throw Object.assign(
+        new Error(setUp
+          ? 'The local runner is stopped. Start it in Settings > Runners.'
+          : 'The local runner is not set up on this computer. Set it up in Settings > Runners.'),
+        { code: setUp ? 'local_stopped' : 'local_not_set_up' },
+      );
     }
-    return this.clientReady;
+    return this.connect('local', target);
+  }
+
+  private connect(connection: RunnerConnection, target: ControlTarget): Promise<RunnerControlPort> {
+    const key = `${target.url}\n${target.token}`;
+    const existing = this.clients.get(connection);
+    if (existing && existing.key === key) return existing.ready;
+    if (existing) void this.resetConnection(connection);
+
+    const label = connection === 'local' ? `the local runner's control server (${target.url})` : `the control server at ${target.url}`;
+    const client = this.deps.createClient();
+    client.on('connected', () => this.deps.log.info(`[runner] connected to ${label}`));
+    client.on('disconnected', () => this.deps.log.warn(`[runner] disconnected from ${label}`));
+    // The client retries an unreachable server forever; a turn must fail instead of hanging.
+    const timeoutMs = this.deps.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ready = Promise.race([
+      client.connect(target.url, target.token),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Cannot reach ${label} (no answer within ${Math.round(timeoutMs / 1000)} s).`)),
+          timeoutMs,
+        );
+      }),
+    ]).then(() => client).finally(() => clearTimeout(timer));
+    this.clients.set(connection, { ready, key });
+    ready.catch((error) => {
+      if (this.clients.get(connection)?.ready === ready) this.clients.delete(connection);
+      this.deps.log.error(`[runner] cannot reach ${label}: ${message(error)}`);
+      void client.close().catch(() => {});
+    });
+    return ready;
   }
 }

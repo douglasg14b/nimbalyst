@@ -14,6 +14,7 @@
  */
 
 import { execGit, githubHttpsUrl, type GitExec } from './runnerGit';
+import { LOCAL_RUNNER_ID } from './runnerMetadata';
 
 /** How long `git ls-remote origin` may take before the spawn is refused. */
 export const LS_REMOTE_TIMEOUT_MS = 30_000;
@@ -255,7 +256,8 @@ export async function runnerSpawnWarnings(runnerId: string, timeoutMs = SPAWN_ST
   } else if (status.runners) {
     const runner = status.runners.find((r) => r.runnerId === runnerId);
     if (!runner) warnings.push(`Runner ${runnerId} is not one of the control server's runners (see list_runners), so the child's first turn will fail.`);
-    else if (!runner.online) warnings.push(`Runner ${runnerId} is offline, so the child's first turn will fail until it is back.`);
+    // A stopped local runner is started by the child's first turn.
+    else if (!runner.online && runnerId !== LOCAL_RUNNER_ID) warnings.push(`Runner ${runnerId} is offline, so the child's first turn will fail until it is back.`);
   }
   return warnings;
 }

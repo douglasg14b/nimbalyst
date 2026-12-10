@@ -4,6 +4,11 @@ name: Runner release
 #   runner-v<version>  the versioned release: bundle, manifest, signature, install.sh
 #   runner-latest      a rolling prerelease whose assets are overwritten with the same files;
 #                      runners and install.sh read the manifest from here
+#   GHCR images        ghcr.io/<owner>/nimbalyst-runner-control:<version> and
+#                      ghcr.io/<owner>/nimbalyst-runner:<version> (linux/amd64 and linux/arm64)
+#                      for the desktop's local runner; local-images.json on both releases
+#                      names them by digest. A new GHCR package is private: make both public
+#                      once (package settings) so the desktop can pull them without a login.
 #
 # Runners only install manifests signed by the key pinned at install time
 # (packages/runner/installer/release-signers). The private key is the RUNNER_SIGNING_KEY
@@ -16,8 +21,8 @@ name: Runner release
 # updater (FORK.md) and never read this fork's releases.
 #
 # Manual only, and the file must be on the default branch (fork/main) to be dispatchable.
-# The repository's Actions policy must allow the two actions below at their pinned SHAs;
-# when you bump either, update that allowlist in the same change.
+# The repository's Actions policy must allow the five actions below at their pinned SHAs;
+# when you bump any, update that allowlist in the same change.
 # Setup from scratch: packages/runner/SETUP.md, sections 1 to 3.
 on:
   workflow_dispatch:
@@ -29,6 +34,8 @@ on:
 
 permissions:
   contents: write
+  # Pushing the local runner images to GHCR.
+  packages: write
 
 concurrency:
   group: runner-release
@@ -44,7 +51,8 @@ jobs:
     if: github.repository == 'douglasg14b/nimbalyst'
     runs-on: ubuntu-24.04
     environment: runner-release
-    timeout-minutes: 30
+    # The arm64 image builds run under QEMU.
+    timeout-minutes: 90
     env:
       VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
@@ -160,3 +168,59 @@ jobs:
           for old in $old_bundles; do gh release delete-asset runner-latest "$old" --yes; done
           gh release edit runner-latest --prerelease --latest=false \
             --notes "Rolling channel for Nimbalyst runners. Currently runner $VERSION (runner-v$VERSION, $GITHUB_SHA)."
+
+      # The local runner's images (packages/runner/README.md, "Local runner"): the control
+      # server and the runner, for amd64 and arm64 (Apple Silicon).
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the local runner images
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          meta="$RUNNER_TEMP/local-images"
+          mkdir -p "$meta"
+          declare -A refs
+          for name in control runner; do
+            if [ "$name" = control ]; then
+              ref="ghcr.io/$owner/nimbalyst-runner-control:$VERSION"
+            else
+              ref="ghcr.io/$owner/nimbalyst-runner:$VERSION"
+            fi
+            docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              --file "packages/runner/docker/$name.Dockerfile" \
+              --label "org.opencontainers.image.source=https://github.com/$GH_REPO" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$ref" \
+              --metadata-file "$meta/$name.json" \
+              --push \
+              packages/runner
+            digest="$(jq -r '."containerimage.digest" // empty' "$meta/$name.json")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::buildx reported no digest for $ref"; exit 1
+            fi
+            refs[$name]="$ref@$digest"
+            echo "$name: ${refs[$name]}"
+          done
+          jq -n --arg version "$VERSION" --arg control "${refs[control]}" --arg runner "${refs[runner]}" \
+            '{version: $version, control: $control, runner: $runner}' > "$DIST/local-images.json"
+          cat "$DIST/local-images.json"
+
+      - name: Publish local-images.json
+        run: |
+          gh release upload "runner-v$VERSION" "$DIST/local-images.json"
+          gh release upload runner-latest "$DIST/local-images.json" --clobber

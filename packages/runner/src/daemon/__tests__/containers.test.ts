@@ -70,6 +70,7 @@ interface HarnessOptions {
   dumpe2fs?: CommandResult;
   defaultImage?: string;
   isolation?: Isolation;
+  runcLimits?: boolean;
   readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
 }
 
@@ -135,6 +136,7 @@ async function harness(opts: HarnessOptions = {}) {
   const manager = new ContainerManager({
     run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: opts.isolation ?? 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
     ...(opts.readDevcontainerConfig ? { readDevcontainerConfig: opts.readDevcontainerConfig } : {}),
+    ...(opts.runcLimits !== undefined ? { runcLimits: opts.runcLimits } : {}),
   });
   const sessionFile = (sid: string, img: string) => posix.join(dir, 'sessions', sid, img);
   const baseFile = (bid: string, img: string) => posix.join(dir, 'bases', bid, img);
@@ -182,11 +184,21 @@ describe('session host', () => {
     expect(kata).not.toContain('--cpus');
     expect(kata).not.toContain('--memory');
     expect(kata.at(-1)).toBe('img');
-    // Under runc the host is a container on the runner itself; no size applies.
+    // Kata ignores runcLimits: still only the annotations.
+    expect(sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'kata', kataRuntime: 'k', size, runcLimits: true })).toEqual(kata);
+    // Under runc the host is a container on the runner itself; no size applies unless opted in.
     const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k', size });
     expect(runc).not.toContain('--annotation');
     expect(runc).not.toContain('--cpus');
     expect(runc).not.toContain('--memory');
+  });
+
+  it('limits a runc session host with --cpus and --memory when opted in (SESSION_LIMITS_RUNC)', () => {
+    const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k', size: { cpus: 2.5, memoryMb: 7168.4 }, runcLimits: true });
+    expect(runc.filter((a, i) => runc[i - 1] === '--cpus' || runc[i - 1] === '--memory')).toEqual(['2.5', '7169m']);
+    expect(runc).toContain('--privileged');
+    expect(runc).not.toContain('--annotation');
+    expect(runc.at(-1)).toBe('img');
   });
 
   it('takes the requested size per dimension, else the default, capped at the maximum', () => {
@@ -487,6 +499,23 @@ describe('session.create', () => {
       const h = await harness({ readDevcontainerConfig: async () => (reads++, '{ "hostRequirements": { "cpus": 4 } }') });
       await h.manager.create({ sessionId: 's1', setup: { repo: repo('runner/s1') } });
       expect(reads).toBe(0);
+      expect(runOf(h.calls, 's1')).not.toContain('--annotation');
+      expect(runOf(h.calls, 's1')).not.toContain('--cpus');
+      expect(runOf(h.calls, 's1')).not.toContain('--memory');
+    });
+
+    it('creates a runc session host at the requested size with --cpus/--memory when opted in', async () => {
+      const read: SessionRepoSpec[] = [];
+      const h = await harness({
+        runcLimits: true,
+        readDevcontainerConfig: async (r) => (read.push(r), '{ "hostRequirements": { "cpus": 3, "memory": "6gb" } }'),
+      });
+      await h.manager.create({ sessionId: 's1', setup: { repo: repo('runner/s1') } });
+      await h.manager.create({ sessionId: 's2', setup: {} });
+      expect(read).toEqual([repo('runner/s1')]);
+      const sized = (sid: string) => { const args = runOf(h.calls, sid); return args.filter((a, i) => args[i - 1] === '--cpus' || args[i - 1] === '--memory'); };
+      expect(sized('s1')).toEqual(['3', '6144m']);
+      expect(sized('s2')).toEqual(['2', '4096m']);
       expect(runOf(h.calls, 's1')).not.toContain('--annotation');
     });
   });

@@ -176,11 +176,13 @@ export interface ContainerManagerOptions {
   sizeCacheMs?: number;
   /** Pause between volume removal attempts. Default 1 s. */
   retryDelayMs?: number;
-  /** Session VM default and maximum size (Kata only). Default DEFAULT_SESSION_VM_LIMITS. */
+  /** Session VM default and maximum size (Kata, or runc with runcLimits). Default DEFAULT_SESSION_VM_LIMITS. */
   vmLimits?: SessionVmLimits;
+  /** Under runc, size session hosts too, with `--cpus`/`--memory` (SESSION_LIMITS_RUNC=1). Default off. */
+  runcLimits?: boolean;
   /**
    * The devcontainer.json the setup builds for a repo, from the runner's mirror (null when
-   * there is none); its hostRequirements size a new session VM under Kata. Default: none.
+   * there is none); its hostRequirements size a new session host (Kata, or runc with runcLimits). Default: none.
    */
   readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
   logger?: Logger;
@@ -284,18 +286,20 @@ export const KATA_MEMORY_ANNOTATION = 'io.katacontainers.config.hypervisor.defau
 
 /**
  * `docker run` argv for a session host. Only named volumes; never a runner path.
- * `size` is the session VM's exact size, under Kata only: it is set as the VM's
- * own vCPUs and memory, not as `--cpus`/`--memory`, which Kata would hot-plug on
- * top of its default VM size (1 vCPU and 2048 MiB in Kata 3.x). Under runc the
- * session host is a container on the runner itself, so no size applies.
+ * `size` is the session's exact size. Under Kata it is set as the VM's own vCPUs
+ * and memory, not as `--cpus`/`--memory`, which Kata would hot-plug on top of its
+ * default VM size (1 vCPU and 2048 MiB in Kata 3.x). Under runc the session host
+ * is a container on the runner itself, so a size applies only with `runcLimits`
+ * (SESSION_LIMITS_RUNC=1), as the cgroup limits `--cpus` and `--memory`.
  */
 export function sessionHostRunArgs(opts: {
-  sessionId: string; image: string; isolation: Isolation; kataRuntime: string; registryMirror?: string; size?: { cpus: number; memoryMb: number };
+  sessionId: string; image: string; isolation: Isolation; kataRuntime: string; registryMirror?: string; size?: { cpus: number; memoryMb: number }; runcLimits?: boolean;
 }): string[] {
   const vols = sessionVolumes(opts.sessionId);
-  const size = opts.isolation === 'kata' && opts.size
-    ? ['--annotation', `${KATA_VCPUS_ANNOTATION}=${opts.size.cpus}`, '--annotation', `${KATA_MEMORY_ANNOTATION}=${Math.ceil(opts.size.memoryMb)}`]
-    : [];
+  const size = !opts.size ? []
+    : opts.isolation === 'kata'
+      ? ['--annotation', `${KATA_VCPUS_ANNOTATION}=${opts.size.cpus}`, '--annotation', `${KATA_MEMORY_ANNOTATION}=${Math.ceil(opts.size.memoryMb)}`]
+      : opts.runcLimits ? ['--cpus', String(opts.size.cpus), '--memory', `${Math.ceil(opts.size.memoryMb)}m`] : [];
   return [
     'run', '-d', '--init',
     '--name', `nim-host-${opts.sessionId}`,
@@ -366,6 +370,7 @@ export class ContainerManager implements SessionStore {
       sizeCacheMs: 60_000,
       retryDelayMs: 1000,
       vmLimits: DEFAULT_SESSION_VM_LIMITS,
+      runcLimits: false,
       readDevcontainerConfig: async () => null,
       logger: noopLogger,
       ...opts,
@@ -677,12 +682,12 @@ export class ContainerManager implements SessionStore {
       // A leftover without labels, or a rev 3 host of this session, would block the name. Rev 3 volumes stay until purge.
       await this.docker(['rm', '-f', '-v', `nim-host-${sessionId}`]);
       this.legacyHosts.delete(sessionId);
-      // Under runc no size is applied (see sessionHostRunArgs), so the repo is not read.
-      const size = this.opts.isolation === 'kata' ? await this.vmSize(sessionId, setup.repo) : undefined;
+      // Under runc no size is applied unless runcLimits (see sessionHostRunArgs); otherwise the repo is not read.
+      const size = this.opts.isolation === 'kata' || this.opts.runcLimits ? await this.vmSize(sessionId, setup.repo) : undefined;
       const hostStart = Date.now();
       rec.containerId = ensureOk(await this.docker(sessionHostRunArgs({
         sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime,
-        ...(size ? { size } : {}),
+        ...(size ? { size, runcLimits: this.opts.runcLimits } : {}),
         ...(this.opts.registryMirror ? { registryMirror: this.opts.registryMirror } : {}),
       }), 5 * 60_000), 'docker run (session host)').stdout.trim();
       try {

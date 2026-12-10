@@ -7,9 +7,11 @@
 // (io.containerd.kata.v2), SESSION_HOST_CONTEXT (build context for the session
 // host image, /opt/session-host in the runner image), SESSION_HOST_IMAGE (default
 // nim-session-host:<hash of the build context>; built on first use if missing).
-// Session VM size (ISOLATION=kata only): SESSION_VM_CPUS (2) and SESSION_VM_MEMORY_MB (4096)
+// Session VM size (ISOLATION=kata, or runc with SESSION_LIMITS_RUNC=1): SESSION_VM_CPUS (2) and SESSION_VM_MEMORY_MB (4096)
 // when the repo's devcontainer.json (read from the mirror) sets no hostRequirements, SESSION_VM_MAX_CPUS (6) and
 // SESSION_VM_MAX_MEMORY_MB (12288) cap what it asks for. A bad value logs an error and uses the default.
+// SESSION_LIMITS_RUNC=1 applies the same size under ISOLATION=runc as `docker run --cpus --memory`
+// (the local runner); there the maximums default to this engine's capacity (all CPUs and memory).
 // Revision 3: REGISTRY_MIRROR (pull-through mirror URL for session hosts' dockerd and dev
 // containers' own dockerd), DISK_PATH (filesystem of the Docker data, default /var/lib/docker),
 // Docker Hub cache (with REGISTRY_MIRROR and the installer's nim-registry-mirror container):
@@ -248,12 +250,16 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   if (isolation === 'runc') logger.warn('ISOLATION=runc: session hosts are privileged containers on this runner; never run untrusted code like this', { isolation });
+  const runcLimits = isolation === 'runc' && process.env.SESSION_LIMITS_RUNC === '1';
+  // Under runc the engine's own capacity (what the daemon reports) is the default maximum.
+  const capacityMemoryMb = Math.floor(totalmem() / 1024 / 1024);
   const vmLimits: SessionVmLimits = {
     defaultCpus: positiveIntOrDefault('SESSION_VM_CPUS', DEFAULT_SESSION_VM_LIMITS.defaultCpus),
     defaultMemoryMb: positiveIntOrDefault('SESSION_VM_MEMORY_MB', DEFAULT_SESSION_VM_LIMITS.defaultMemoryMb),
-    // Kata refuses a default_vcpus annotation above the runner's core count, which would fail the session's start.
-    maxCpus: Math.min(positiveIntOrDefault('SESSION_VM_MAX_CPUS', DEFAULT_SESSION_VM_LIMITS.maxCpus), cpus().length),
-    maxMemoryMb: positiveIntOrDefault('SESSION_VM_MAX_MEMORY_MB', DEFAULT_SESSION_VM_LIMITS.maxMemoryMb),
+    // Kata refuses a default_vcpus annotation above the runner's core count, and Docker a --cpus
+    // above the engine's, either of which would fail the session's start.
+    maxCpus: Math.min(positiveIntOrDefault('SESSION_VM_MAX_CPUS', runcLimits ? cpus().length : DEFAULT_SESSION_VM_LIMITS.maxCpus), cpus().length),
+    maxMemoryMb: positiveIntOrDefault('SESSION_VM_MAX_MEMORY_MB', runcLimits ? capacityMemoryMb : DEFAULT_SESSION_VM_LIMITS.maxMemoryMb),
   };
 
   let control: ControlConnection | null = null;
@@ -282,6 +288,7 @@ async function main(): Promise<void> {
     diskPath: process.env.DISK_PATH || '/var/lib/docker',
     sizeCacheMs,
     vmLimits,
+    runcLimits,
     // Called only when a session host is created, after `ops` below exists.
     readDevcontainerConfig: (repo): Promise<string | null> => ops.readDevcontainerConfig(repo),
     logger,
@@ -377,7 +384,7 @@ async function main(): Promise<void> {
   status.start();
   control.start();
   reporter.start();
-  logger.info(`runner ${name} dialing ${controlUrl}`, { runnerName: name, controlUrl, isolation, ...(isolation === 'kata' ? { vmLimits } : {}) });
+  logger.info(`runner ${name} dialing ${controlUrl}`, { runnerName: name, controlUrl, isolation, ...(isolation === 'kata' || runcLimits ? { vmLimits } : {}) });
 
   const metrics = startMetrics({
     storeDir: disks.dir,

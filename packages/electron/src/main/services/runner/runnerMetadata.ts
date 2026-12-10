@@ -13,6 +13,12 @@
 
 export const RUNNER_METADATA_KEY = 'runner';
 export const RUNNER_SYNC_METADATA_KEY = 'runnerSync';
+/**
+ * The runner id of the local runner (local/localRunner.ts): containers on this
+ * machine's Docker engine, reached through its own control server. Not "local",
+ * which the `runner` param of spawn_session already uses for "no runner".
+ */
+export const LOCAL_RUNNER_ID = 'local-runner';
 
 export interface RunnerSessionSetting {
   runnerId: string;

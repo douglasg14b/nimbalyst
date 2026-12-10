@@ -38,8 +38,8 @@ export interface RunnerSessionPorts {
 }
 
 export interface RunnerPortsDeps {
-  /** The connected control server client (RunnerService.connectedClient). */
-  client: () => Promise<RunnerControlPort>;
+  /** The connected client of the control server a runner is reached through (RunnerService.connectedClient). */
+  client: (runnerId: string) => Promise<RunnerControlPort>;
   sessions: Pick<RunnerSessionPort, 'get'>;
   log: RunnerLog;
   /** Options for each tunnel; tests shorten the timers. */
@@ -54,15 +54,15 @@ export class RunnerPorts {
   private readonly tunnels = new Map<string, { runnerId: string; tunnel: SessionPortTunnel }>();
   private readonly problems: RunnerPortsSnapshot['problems'] = {};
   private readonly listeners = new Set<(snapshot: RunnerPortsSnapshot) => void>();
-  /** The client the tunnels open channels on; refreshed on every call that awaits one. */
-  private client: RunnerControlPort | null = null;
+  /** The client each runner's tunnels open channels on; refreshed on every call that awaits one. */
+  private readonly clients = new Map<string, RunnerControlPort>();
 
   constructor(private readonly deps: RunnerPortsDeps) {}
 
   /** The TCP ports listening in a runner session's dev container. Throws for a session that is not a runner session. */
   async listPorts(sessionId: string): Promise<RunnerSessionPorts> {
     const runnerId = await this.runnerIdOf(sessionId);
-    const client = await this.refreshClient();
+    const client = await this.refreshClient(runnerId);
     try {
       const { ports } = await client.rpc(runnerId, 'session.ports', { sessionId });
       return { running: true, ports };
@@ -75,7 +75,7 @@ export class RunnerPorts {
   /** Forwards `port` of the session's dev container to localhost: `localPort` when given (0: any), else the same number when free. */
   async forward(sessionId: string, port: number, localPort?: number): Promise<SessionForward> {
     const runnerId = await this.runnerIdOf(sessionId);
-    await this.refreshClient();
+    await this.refreshClient(runnerId);
     let entry = this.tunnels.get(sessionId);
     if (!entry || entry.runnerId !== runnerId) {
       entry?.tunnel.dispose();
@@ -122,7 +122,7 @@ export class RunnerPorts {
       this.tunnels.delete(sessionId);
       entry.tunnel.dispose();
     }
-    this.client = null;
+    this.clients.clear();
     this.notify();
   }
 
@@ -144,8 +144,9 @@ export class RunnerPorts {
     const tunnel = new SessionPortTunnel({
       ...this.deps.tunnelOptions,
       openChannel: () => {
-        if (!this.client) throw new Error('not connected to the control server');
-        return this.client.openProcess({ runnerId, sessionId, op: 'port.forward', args: [], env: {} });
+        const client = this.clients.get(runnerId);
+        if (!client) throw new Error('not connected to the control server');
+        return client.openProcess({ runnerId, sessionId, op: 'port.forward', args: [], env: {} });
       },
       logger: {
         debug: () => {},
@@ -160,14 +161,15 @@ export class RunnerPorts {
       this.problems[sessionId] = { ...problem, at: new Date().toISOString() };
       this.notify();
       // The client may have been replaced (settings saved, reconnect); the next connection uses a fresh one.
-      void this.refreshClient().catch(() => {});
+      void this.refreshClient(runnerId).catch(() => {});
     });
     return tunnel;
   }
 
-  private async refreshClient(): Promise<RunnerControlPort> {
-    this.client = await this.deps.client();
-    return this.client;
+  private async refreshClient(runnerId: string): Promise<RunnerControlPort> {
+    const client = await this.deps.client(runnerId);
+    this.clients.set(runnerId, client);
+    return client;
   }
 
   private async runnerIdOf(sessionId: string): Promise<string> {

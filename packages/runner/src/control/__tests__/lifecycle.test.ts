@@ -388,6 +388,21 @@ describe('env.observe and prebuilds (rev 4)', () => {
     expect(await r.lifecycle.controlRpc('state.bases', {})).toEqual([expect.objectContaining({ baseId: base!.baseId, state: 'ready' })]);
   });
 
+  it('accepts and ignores the resources a desktop build 6 sends: the runner sizes the VM itself', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([]);
+    const resources = { cpus: 3, memoryMb: 6144 };
+    await r.lifecycle.controlRpc('env.observe', { runnerId: 'r1', repoId: REPO, envKey: ENV, commit: C1, resources });
+    const repo = { repoId: REPO, baseSha: C1, branch: 'runner/s' };
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo: { ...repo, envKey: ENV, resources } });
+    const creates = r.calls.filter((c) => c.method === 'session.create');
+    expect(creates.map((c) => String(c.params.sessionId).slice(0, 3))).toEqual(['pb-', 's1']);
+    expect(creates.at(-1)!.params).toEqual({ sessionId: 's1', setup: { repo }, fromBase: expect.any(String) });
+    expect(creates.some((c) => 'resources' in c.params)).toBe(false);
+    expect(r.store.getEnvironment(REPO, ENV)).not.toHaveProperty('resources');
+  });
+
   it('marks a failed prebuild failed, still purges the builder, and retries only for another commit or after an hour', async () => {
     const r = rig();
     r.hello();

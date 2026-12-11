@@ -5,6 +5,7 @@ vi.mock('electron-log/main', () => ({ default: { scope: () => ({ info: vi.fn() }
 
 import type { SessionWakeup, SessionWakeupsStore } from '../../PGLiteSessionWakeupsStore';
 import {
+  USAGE_LIMIT_RESUME_PROMPT,
   USAGE_LIMIT_RESUME_REASON,
   cancelUsageLimitResume,
   maybeScheduleUsageLimitResume,
@@ -60,6 +61,13 @@ describe('usage-limit resume scheduling', () => {
       sessionId: 's1', workspacePath: '/ws', reason: USAGE_LIMIT_RESUME_REASON,
       fireAt: new Date(NOW + 11 * MINUTE + 30_000),
     }));
+  });
+
+  it('resumes a session whose first turn was refused with its own prompt, others with "Continue"', async () => {
+    const d = { ...deps([]), resumePrompt: async (sessionId: string) => (sessionId === 'refused' ? 'Fix the parser' : null) };
+    await maybeScheduleUsageLimitResume({ sessionId: 'refused', workspacePath: '/ws', resetsAtMs: NOW + MINUTE }, d);
+    await maybeScheduleUsageLimitResume({ sessionId: 's1', workspacePath: '/ws', resetsAtMs: NOW + MINUTE }, d);
+    expect(d.create.mock.calls.map(([request]) => request.prompt)).toEqual(['Fix the parser', USAGE_LIMIT_RESUME_PROMPT]);
   });
 
   it('a new turn cancels the pending resume but leaves a wakeup the agent scheduled', async () => {

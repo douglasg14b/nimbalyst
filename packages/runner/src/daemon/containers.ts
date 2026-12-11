@@ -29,11 +29,12 @@
 import { statfs } from 'node:fs/promises';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { RUNNER_CLAUDE_HOME } from '../protocol/claudeConfig.ts';
-import type { RunnerBaseInfo, RunnerInventorySession, SessionCreateParams, SessionInfo, SessionSetupSpec } from '../protocol/messages.ts';
+import type { RunnerBaseInfo, RunnerInventorySession, SessionCreateParams, SessionInfo, SessionRepoSpec, SessionSetupSpec } from '../protocol/messages.ts';
 import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
 import { DOCKER_IMG, type DiskStore, type StoreTotals } from './diskStore.ts';
 import { DaemonError } from './errors.ts';
 import { inHost, TOOLS_BIN_IN_CONTAINER, type ExecTarget } from './exec.ts';
+import { parseHostRequirements, type SessionResources } from './hostRequirements.ts';
 import { buildSessions, Mutex, parseVolumeSizes } from './inventory.ts';
 
 export const LABEL_SESSION = 'nimbalyst.session';
@@ -65,6 +66,31 @@ export const SETUP_COMMAND = '/usr/local/bin/nim-session-setup';
 export const WORKSPACE_DIR = '/workspaces/project';
 
 export type Isolation = 'kata' | 'runc';
+
+/** Session VM size when the repo asks for none (default) and the most it may get (max); SESSION_VM_* in main.ts. */
+export interface SessionVmLimits {
+  defaultCpus: number;
+  defaultMemoryMb: number;
+  maxCpus: number;
+  maxMemoryMb: number;
+}
+export const DEFAULT_SESSION_VM_LIMITS: SessionVmLimits = { defaultCpus: 2, defaultMemoryMb: 4096, maxCpus: 6, maxMemoryMb: 12288 };
+/** The smallest session VM: a smaller request (or setting) is raised to it. */
+export const MIN_SESSION_VM = { cpus: 1, memoryMb: 2048 };
+
+/**
+ * A session VM's size: per dimension the repo's request when it is a positive
+ * number, else the default; raised to the minimum, then capped at the maximum.
+ * Memory in whole MiB.
+ */
+export function sessionVmSize(requested: SessionResources | undefined, limits: SessionVmLimits): { cpus: number; memoryMb: number } {
+  const pick = (value: unknown, fallback: number, min: number, max: number): number =>
+    Math.min(Math.max(typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback, min), max);
+  return {
+    cpus: pick(requested?.cpus, limits.defaultCpus, MIN_SESSION_VM.cpus, limits.maxCpus),
+    memoryMb: Math.ceil(pick(requested?.memoryMb, limits.defaultMemoryMb, MIN_SESSION_VM.memoryMb, limits.maxMemoryMb)),
+  };
+}
 
 /**
  * Dev container image for workspaces without a devcontainer definition (unless
@@ -151,6 +177,15 @@ export interface ContainerManagerOptions {
   sizeCacheMs?: number;
   /** Pause between volume removal attempts. Default 1 s. */
   retryDelayMs?: number;
+  /** Session VM default and maximum size (Kata, or runc with runcLimits). Default DEFAULT_SESSION_VM_LIMITS. */
+  vmLimits?: SessionVmLimits;
+  /** Under runc, size session hosts too, with `--cpus`/`--memory` (SESSION_LIMITS_RUNC=1). Default off. */
+  runcLimits?: boolean;
+  /**
+   * The devcontainer.json the setup builds for a repo, from the runner's mirror (null when
+   * there is none); its hostRequirements size a new session host (Kata, or runc with runcLimits). Default: none.
+   */
+  readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
   logger?: Logger;
 }
 
@@ -204,7 +239,7 @@ export function setupFromParams(params: SessionCreateParams): SessionSetupSpec {
  * The setup script's argument: the spec with the daemon's defaults filled in,
  * then the host facts, which a spec can never override.
  */
-export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: string; retarget: boolean }): Record<string, unknown> {
+export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: string; retarget: boolean; registryMirror?: string }): Record<string, unknown> {
   const defaultImage = setup.defaultImage ?? opts.defaultImage;
   const defaultDockerfile = setup.defaultDockerfile ?? (defaultImage === BUILTIN_DEFAULT_IMAGE ? DEFAULT_DEV_DOCKERFILE : undefined);
   return {
@@ -221,6 +256,8 @@ export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: str
     ghBinary: HOST_GH_BINARY,
     ghInContainer: GH_IN_CONTAINER,
     idLabel: DEV_LABEL,
+    // A dev container's own dockerd is pointed at it (README "Docker Hub cache").
+    registryMirror: opts.registryMirror ?? '',
   };
 }
 
@@ -240,13 +277,35 @@ export const KATA_HOST_PRIVILEGES = [
   '--device-cgroup-rule', 'c *:* rwm',
 ];
 
-/** `docker run` argv for a session host. Only named volumes; never a runner path. */
-export function sessionHostRunArgs(opts: { sessionId: string; image: string; isolation: Isolation; kataRuntime: string; registryMirror?: string }): string[] {
+/**
+ * Kata annotations that set a session VM's own vCPUs and memory (MiB). The
+ * installer enables them in Kata's config (`kata_size_annotations` in
+ * install-runner.sh); Kata refuses a container with an annotation it has not enabled.
+ */
+export const KATA_VCPUS_ANNOTATION = 'io.katacontainers.config.hypervisor.default_vcpus';
+export const KATA_MEMORY_ANNOTATION = 'io.katacontainers.config.hypervisor.default_memory';
+
+/**
+ * `docker run` argv for a session host. Only named volumes; never a runner path.
+ * `size` is the session's exact size. Under Kata it is set as the VM's own vCPUs
+ * and memory, not as `--cpus`/`--memory`, which Kata would hot-plug on top of its
+ * default VM size (1 vCPU and 2048 MiB in Kata 3.x). Under runc the session host
+ * is a container on the runner itself, so a size applies only with `runcLimits`
+ * (SESSION_LIMITS_RUNC=1), as the cgroup limits `--cpus` and `--memory`.
+ */
+export function sessionHostRunArgs(opts: {
+  sessionId: string; image: string; isolation: Isolation; kataRuntime: string; registryMirror?: string; size?: { cpus: number; memoryMb: number }; runcLimits?: boolean;
+}): string[] {
   const vols = sessionVolumes(opts.sessionId);
+  const size = !opts.size ? []
+    : opts.isolation === 'kata'
+      ? ['--annotation', `${KATA_VCPUS_ANNOTATION}=${opts.size.cpus}`, '--annotation', `${KATA_MEMORY_ANNOTATION}=${Math.ceil(opts.size.memoryMb)}`]
+      : opts.runcLimits ? ['--cpus', String(opts.size.cpus), '--memory', `${Math.ceil(opts.size.memoryMb)}m`] : [];
   return [
     'run', '-d', '--init',
     '--name', `nim-host-${opts.sessionId}`,
     ...(opts.isolation === 'kata' ? ['--runtime', opts.kataRuntime, ...KATA_HOST_PRIVILEGES] : ['--privileged']),
+    ...size,
     '--label', `${LABEL_SESSION}=${opts.sessionId}`,
     '--label', `${LABEL_MANAGED}=1`,
     '--label', `${LABEL_LAYOUT}=${LAYOUT}`,
@@ -311,6 +370,9 @@ export class ContainerManager implements SessionStore {
       diskPath: '/var/lib/docker',
       sizeCacheMs: 60_000,
       retryDelayMs: 1000,
+      vmLimits: DEFAULT_SESSION_VM_LIMITS,
+      runcLimits: false,
+      readDevcontainerConfig: async () => null,
       logger: noopLogger,
       ...opts,
     };
@@ -551,12 +613,40 @@ export class ContainerManager implements SessionStore {
     return (await this.docker(['volume', 'inspect', '--format', '{{.Name}}', volume])).code === 0;
   }
 
+  /**
+   * A new session VM's size: the repo's devcontainer.json hostRequirements at the commit the
+   * setup builds, read from the mirror, else the default; capped at the maximum. Never throws:
+   * a config that cannot be read means the default size.
+   */
+  private async vmSize(sessionId: string, repo: SessionRepoSpec | undefined): Promise<{ cpus: number; memoryMb: number }> {
+    let requested: SessionResources | undefined;
+    let from: string;
+    let failed = false;
+    if (!repo) from = 'no repo in the setup';
+    else {
+      try {
+        const text = await this.opts.readDevcontainerConfig(repo);
+        requested = text === null ? undefined : parseHostRequirements(text);
+        from = text === null ? 'no devcontainer.json' : requested ? 'devcontainer.json hostRequirements' : 'no hostRequirements in devcontainer.json';
+      } catch (err) {
+        failed = true;
+        from = `cannot read devcontainer.json: ${errorMessage(err)}`;
+      }
+    }
+    const size = sessionVmSize(requested, this.opts.vmLimits);
+    this.opts.logger[failed ? 'warn' : 'info'](`session ${sessionId} VM size: ${size.cpus} CPUs, ${size.memoryMb} MB (requested ${requested?.cpus ?? 'default'} CPUs, ${requested?.memoryMb ?? 'default'} MB; ${from})`, {
+      sessionId, requested: requested ?? null, cpus: size.cpus, memoryMb: size.memoryMb, from,
+    });
+    return size;
+  }
+
   private async createOrReuse(sessionId: string, setup: SessionSetupSpec, fromBase: string | undefined): Promise<SessionRecord> {
     await this.refresh();
     // Milliseconds per phase, returned as SessionInfo.timings.
     const timings: Record<string, number> = {};
     const existing = this.records.get(sessionId);
     if (existing && existing.state !== 'starting') {
+      // `docker start` keeps the VM size the host was created with; the repo's size applies to a new host only.
       if (existing.state === 'stopped') {
         const t = Date.now();
         ensureOk(await this.docker(['start', existing.containerId]), 'docker start (session host)');
@@ -593,9 +683,12 @@ export class ContainerManager implements SessionStore {
       // A leftover without labels, or a rev 3 host of this session, would block the name. Rev 3 volumes stay until purge.
       await this.docker(['rm', '-f', '-v', `nim-host-${sessionId}`]);
       this.legacyHosts.delete(sessionId);
+      // Under runc no size is applied unless runcLimits (see sessionHostRunArgs); otherwise the repo is not read.
+      const size = this.opts.isolation === 'kata' || this.opts.runcLimits ? await this.vmSize(sessionId, setup.repo) : undefined;
       const hostStart = Date.now();
       rec.containerId = ensureOk(await this.docker(sessionHostRunArgs({
         sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime,
+        ...(size ? { size, runcLimits: this.opts.runcLimits } : {}),
         ...(this.opts.registryMirror ? { registryMirror: this.opts.registryMirror } : {}),
       }), 5 * 60_000), 'docker run (session host)').stdout.trim();
       try {
@@ -631,7 +724,7 @@ export class ContainerManager implements SessionStore {
    * Returns its phase timings: `setup` (the whole script) and the script's own `setup.*`.
    */
   private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<Record<string, number>> {
-    const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget }));
+    const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget, registryMirror: this.opts.registryMirror }));
     const started = Date.now();
     const r = await this.docker(['exec', rec.containerId, SETUP_COMMAND, arg], 45 * 60_000);
     const elapsed = Date.now() - started;

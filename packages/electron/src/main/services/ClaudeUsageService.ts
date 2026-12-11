@@ -318,6 +318,14 @@ class ClaudeUsageServiceImpl {
     }
   }
 
+  /**
+   * One reading for another account's token (the runner sessions' Claude token).
+   * Not cached, broadcast or recorded; throws when the API gives no reading.
+   */
+  fetchUsageForToken(accessToken: string): Promise<ClaudeUsageData> {
+    return this.fetchUsageData(accessToken);
+  }
+
   private async fetchUsageData(accessToken: string): Promise<ClaudeUsageData> {
     let lastError: Error | null = null;
 

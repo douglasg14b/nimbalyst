@@ -8,15 +8,15 @@
 //   container and prints the result as its one stdout line.
 // - git.export runs in the session host as the workspace's owner, so refs and
 //   objects it writes stay usable by the agent's own git.
-// - git.push and git.mirrorHas run in a short-lived helper container from the
-//   session host image (it carries git), with the `nim-mirrors` volume and no
-//   network. They need no session: the desktop feeds the mirror before
-//   session.ensure. The daemon itself never runs git on the runner.
+// - git.push, git.mirrorHas and readDevcontainerConfig run in a short-lived
+//   helper container from the session host image (it carries git), with the
+//   `nim-mirrors` volume and no network (helperRunArgs; registryCache.ts uses it too). They need no session: the desktop feeds
+//   the mirror before session.ensure. The daemon itself never runs git on the runner.
 import { spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { noopLogger, type Logger } from '../log/logger.ts';
 import { CLAUDE_CONFIG_ENTRIES } from '../protocol/claudeConfig.ts';
-import type { ChannelOp, ChannelOpArgs } from '../protocol/messages.ts';
+import type { ChannelOp, ChannelOpArgs, ListeningPort, SessionRepoSpec } from '../protocol/messages.ts';
 import { checkHooks, dockerHookCheckIO, hookCheckLine } from './claudeConfig/hookCheck.ts';
 import { CONFIG_IMPORT_SCRIPT } from './claudeConfig/importScript.ts';
 import type { CommandRunner } from './command.ts';
@@ -24,11 +24,17 @@ import { COMMIT_SHA, HOST_CLAUDE_HOME, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLU
 import { DaemonError } from './errors.ts';
 import type { ExecHandle, ExecTarget, ExitStatus } from './exec.ts';
 import { Mutex } from './inventory.ts';
+import { listListeningPorts, startPortForwardOp } from './ports.ts';
 
 export type DataOp = Exclude<ChannelOp, 'claude'>;
-export const DATA_OPS: readonly DataOp[] = ['kit.export', 'kit.import', 'git.push', 'git.export', 'config.import'];
-/** Ops whose input is stdin: a detach may have lost bytes, so they are killed, not resumed. */
-export const STDIN_OPS: readonly DataOp[] = ['kit.import', 'git.push', 'config.import'];
+export const DATA_OPS: readonly DataOp[] = ['kit.export', 'kit.import', 'git.push', 'git.export', 'port.forward', 'config.import'];
+/**
+ * Ops whose input is stdin: a detach may have lost bytes, so they are killed, not
+ * resumed. A port forward is a live TCP stream with nothing to replay, so it is too.
+ */
+export const STDIN_OPS: readonly DataOp[] = ['kit.import', 'git.push', 'port.forward', 'config.import'];
+/** Ops that never resume keep only a small replay buffer (it is never read). */
+export const SMALL_REPLAY_BYTES = 64 * 1024;
 
 export interface OpRequest {
   op: DataOp;
@@ -43,6 +49,8 @@ export interface OpRunner {
   start(req: OpRequest): ExecHandle;
   /** Which of `shas` the mirror for repoId lacks. */
   mirrorHas(repoId: string, shas: string[]): Promise<string[]>;
+  /** The TCP ports listening in a running session's dev container. */
+  listPorts(target: ExecTarget): Promise<ListeningPort[]>;
 }
 
 export interface OpIO {
@@ -190,6 +198,23 @@ if [ -d "$m" ]; then exec git -c safe.directory='*' -C "$m" cat-file --batch-che
 while read -r s; do echo "$s missing"; done
 `;
 
+/**
+ * Prints the dev-container config nim-session-setup builds for a repo spec: at the
+ * checkpoint ($4), else the session branch's ($2) head in the mirror, else baseSha ($3),
+ * from .devcontainer/devcontainer.json, else .devcontainer.json. Prints nothing when that
+ * commit has neither; exits 3 when the mirror or the commit is missing.
+ */
+export const DEVCONTAINER_CONFIG_SCRIPT = `m="${HOST_MIRRORS}/$1.git"
+[ -d "$m" ] || { echo "no mirror for repo $1" >&2; exit 3; }
+g() { git -c safe.directory='*' -C "$m" "$@"; }
+c="$4"
+[ -n "$c" ] || c="$(g rev-parse -q --verify "refs/heads/$2^{commit}")" || c="$3"
+g cat-file -e "$c^{commit}" 2>/dev/null || { echo "the mirror lacks $c" >&2; exit 3; }
+for f in .devcontainer/devcontainer.json .devcontainer.json; do
+  if g cat-file -e "$c:$f" 2>/dev/null; then g show "$c:$f"; exit; fi
+done
+`;
+
 const GIT_IDENTITY = ['GIT_AUTHOR_NAME=Nimbalyst', 'GIT_AUTHOR_EMAIL=checkpoint@nimbalyst.invalid', 'GIT_COMMITTER_NAME=Nimbalyst', 'GIT_COMMITTER_EMAIL=checkpoint@nimbalyst.invalid', 'HOME=/tmp'];
 
 export function validateRepoId(repoId: unknown): string {
@@ -213,6 +238,19 @@ export function missingFrom(shas: string[], output: string): string[] {
     if (type === 'commit') commits.add(sha);
   }
   return shas.filter((s) => !commits.has(s));
+}
+
+/**
+ * `docker run` argv for a short-lived helper container from the session host image: no
+ * network, one daemon-owned named volume, `entrypoint` with `args`.
+ */
+export function helperRunArgs(opts: { image: string; volume: string; target: string; readOnly: boolean; entrypoint: string; args: string[] }): string[] {
+  return [
+    'run', '--rm', '-i', '--network', 'none', '--entrypoint', opts.entrypoint,
+    '--label', `${LABEL_MANAGED}=helper`,
+    '--mount', `type=volume,src=${opts.volume},dst=${opts.target}${opts.readOnly ? ',readonly' : ''}`,
+    opts.image, ...opts.args,
+  ];
 }
 
 export interface DockerOpsOptions {
@@ -251,6 +289,10 @@ export class DockerOps implements OpRunner {
           else this.log.warn(`git.push into mirror ${repoId.slice(0, 12)}: exit ${code}`, fields);
           return code;
         }));
+      }
+      case 'port.forward': {
+        if (!req.target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.ensure first`);
+        return startPortForwardOp(req.target, this.docker);
       }
       case 'kit.export':
       case 'kit.import':
@@ -297,13 +339,27 @@ export class DockerOps implements OpRunner {
     return missingFrom(shas, r.stdout);
   }
 
+  /**
+   * The text of the devcontainer.json the session host's setup builds for `repo`
+   * (DEVCONTAINER_CONFIG_SCRIPT), or null when there is none. Throws when the
+   * mirror lacks the repo or the commit, or the helper fails.
+   */
+  async readDevcontainerConfig(repo: SessionRepoSpec): Promise<string | null> {
+    const repoId = validateRepoId(repo.repoId);
+    const [baseSha, checkpointSha = ''] = validateShas([repo.baseSha, ...(repo.checkpointSha === undefined ? [] : [repo.checkpointSha])], 'repo shas');
+    if (typeof repo.branch !== 'string') throw new DaemonError('bad_request', 'repo.branch must be a string');
+    const image = await this.helperImage();
+    const r = await this.run(this.docker, this.helperArgs(image, true, DEVCONTAINER_CONFIG_SCRIPT, [repoId, repo.branch, baseSha, checkpointSha]), { input: '', timeoutMs: 60_000 });
+    if (r.code !== 0) throw new DaemonError('internal', `reading devcontainer.json failed (exit ${r.code}): ${r.stderr.trim()}`);
+    return r.stdout.trim() ? r.stdout : null;
+  }
+
+  listPorts(target: ExecTarget): Promise<ListeningPort[]> {
+    return listListeningPorts(this.run, target, this.docker);
+  }
+
   private helperArgs(image: string, readOnly: boolean, script: string, args: string[]): string[] {
-    return [
-      'run', '--rm', '-i', '--network', 'none', '--entrypoint', 'sh',
-      '--label', `${LABEL_MANAGED}=helper`,
-      '--mount', `type=volume,src=${MIRRORS_VOLUME},dst=${HOST_MIRRORS}${readOnly ? ',readonly' : ''}`,
-      image, '-c', script, 'sh', ...args,
-    ];
+    return helperRunArgs({ image, volume: MIRRORS_VOLUME, target: HOST_MIRRORS, readOnly, entrypoint: 'sh', args: ['-c', script, 'sh', ...args] });
   }
 
   private mirrorLock(repoId: string): Mutex {

@@ -10,9 +10,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { PassThrough, Writable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RunnerService, type PendingPurge, type RunnerSessionRecord } from '../RunnerService';
+import { RunnerService, type PendingPurge, type RunnerServiceDeps, type RunnerSessionRecord } from '../RunnerService';
 import { RunnerGit, githubHttpsUrl, withGithubCredentialHelper } from '../runnerGit';
 import { RunnerKitStore } from '../runnerKitStore';
+import { LOCAL_RUNNER_ID } from '../runnerMetadata';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
@@ -67,6 +68,7 @@ class FakeClient extends EventEmitter {
   timeline: string[] = [];
   bases: any[] = [];
   basesError: Error | null = null;
+  runners: any[] = [];
   controlRpc = vi.fn(async (method: string, params: any, _options?: { timeoutMs?: number }) => {
     this.timeline.push(method);
     if (method === 'session.ensure') {
@@ -74,7 +76,8 @@ class FakeClient extends EventEmitter {
     }
     if (method === 'session.purge' && this.purgeError) throw this.purgeError;
     if (method === 'env.observe') return { base: { baseId: 'b-000000000001', state: 'building' } };
-    if (method === 'state.runners' || method === 'state.sessions') return [];
+    if (method === 'state.runners') return this.runners;
+    if (method === 'state.sessions') return [];
     if (method === 'state.bases') {
       if (this.basesError) throw this.basesError;
       return this.bases;
@@ -123,10 +126,12 @@ let kits: RunnerKitStore;
 let clock: number;
 let claudeSettingsEnv: Record<string, string>;
 let claudeConfig: { configDir: string; memoryDir: string | null; pluginDirs: string[] } | null;
+let usageGate: RunnerServiceDeps['usageGate'];
 
 beforeEach(() => {
   claudeSettingsEnv = {};
   claudeConfig = null;
+  usageGate = undefined;
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-service-'));
   project = path.join(root, 'project');
   makeRepo(project);
@@ -136,7 +141,16 @@ beforeEach(() => {
   settings = { controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth-secret', githubToken: null };
   kits = new RunnerKitStore(() => path.join(root, 'kits'));
   clock = 1_000_000;
-  service = new RunnerService({
+  service = new RunnerService(serviceDeps());
+});
+
+afterEach(() => {
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+/** The deps every test service shares: the fake remote client, the sessions map, the temp repo. */
+function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceDeps {
+  return {
     now: () => clock,
     settings: { get: () => settings },
     createClient: () => client as any,
@@ -155,12 +169,56 @@ beforeEach(() => {
     claudeConfig: async () => claudeConfig,
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     exitWaitMs: 50,
-  });
-});
+    get usageGate() { return usageGate; },
+    ...overrides,
+  };
+}
 
-afterEach(() => {
-  fs.rmSync(root, { recursive: true, force: true });
-});
+/**
+ * A service with a local runner as well as the remote control server. Each
+ * client binds on connect by URL: the local runner's URL goes to the returned
+ * `client`, anything else to the shared remote `client`.
+ */
+function localRunnerService(initial: { setUp?: boolean; running?: boolean }) {
+  const state = { setUp: initial.setUp ?? true, running: initial.running ?? false, starts: 0 };
+  const localClient = new FakeClient();
+  const pick = (url: string) => (url.includes('127.0.0.1:54321') ? localClient : client);
+  /** A client bound to whichever fake its connect URL names; listeners added before connect are passed on. */
+  const routedClient = () => {
+    let bound: FakeClient | null = null;
+    const early: Array<[string, (...args: unknown[]) => void]> = [];
+    return new Proxy({} as FakeClient, {
+      get(_target, prop) {
+        if (prop === 'connect') {
+          return async (url: string, token: string) => {
+            bound = pick(url);
+            for (const [event, listener] of early) bound.on(event, listener);
+            return bound.connect(url, token);
+          };
+        }
+        if (prop === 'on' && !bound) return (event: string, listener: (...args: unknown[]) => void) => { early.push([event, listener]); };
+        const target = bound ?? client;
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  };
+  const service = new RunnerService(serviceDeps({
+    createClient: () => routedClient() as any,
+    local: {
+      isSetUp: async () => state.setUp,
+      target: async ({ start }) => {
+        if (!state.setUp) return null;
+        if (!state.running && start) {
+          state.running = true;
+          state.starts += 1;
+        }
+        return state.running ? { url: 'ws://127.0.0.1:54321/v1/connect', token: 'local-secret' } : null;
+      },
+    },
+  }));
+  return { service, client: localClient, state };
+}
 
 function addSession(id: string, metadata: Record<string, unknown> = { runner: { runnerId: 'runner-1' } }, title = 'Fix the parser') {
   sessions.set(id, { id, title, metadata, providerSessionId: null, workspacePath: project, worktreePath: null });
@@ -218,6 +276,43 @@ describe('RunnerService turn start', () => {
     settings.clientToken = null;
     await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/Settings > Runners/);
     expect(client.connect).not.toHaveBeenCalled();
+  });
+
+  it('refuses a new session at the usage limit before touching the runner, keeping its prompt for the resume', async () => {
+    addSession('s-1');
+    const limit = { limitType: 'five_hour', resetsAtMs: 1_800_000_000_000 };
+    usageGate = { check: vi.fn(async () => limit), remember: vi.fn() };
+
+    const refused = await service.resolve({ ...ctx('s-1'), prompt: 'Fix the parser' }).catch((e: unknown) => e);
+    expect(refused).toMatchObject({ usageLimit: limit, message: expect.stringMatching(/usage limit reached \(5-hour limit, resets .*\)\. The runner session was not started/) });
+    expect(usageGate.check).toHaveBeenCalledWith('oauth-secret');
+    expect(client.connect).not.toHaveBeenCalled();
+    expect(client.controlRpc).not.toHaveBeenCalled();
+    await expect(service.refusedStartPrompt('s-1')).resolves.toBe('Fix the parser');
+    // Moved off the runner: a resume must not resend the old prompt.
+    const record = sessions.get('s-1')!;
+    sessions.set('s-1', { ...record, metadata: { ...record.metadata, runner: null } });
+    await expect(service.refusedStartPrompt('s-1')).resolves.toBeNull();
+    sessions.set('s-1', record);
+
+    // The limit reset: the start goes ahead and the kept prompt is dropped.
+    usageGate.check = vi.fn(async () => null);
+    await expect(service.resolve({ ...ctx('s-1'), prompt: 'Fix the parser' })).resolves.not.toBeNull();
+    await expect(service.refusedStartPrompt('s-1')).resolves.toBeNull();
+  });
+
+  it('checks a fork\'s first turn but never a turn that continues the session\'s own conversation, and remembers a limit a runner turn hit', async () => {
+    addSession('fork-1');
+    usageGate = { check: vi.fn(async () => ({ limitType: 'seven_day', resetsAtMs: null })), remember: vi.fn() };
+    await expect(service.resolve(ctx('fork-1', true))).rejects.toThrow(/usage limit reached \(weekly limit\)/);
+
+    addSession('s-1');
+    sessions.set('s-1', { ...sessions.get('s-1')!, providerSessionId: 'claude-conversation-1' });
+    usageGate.check = vi.fn(async () => ({ limitType: 'seven_day', resetsAtMs: null }));
+    const execution = await service.resolve(ctx('s-1', true));
+    expect(usageGate.check).not.toHaveBeenCalled();
+    execution!.onUsageLimit!({ limitType: 'five_hour', resetsAtMs: 5 });
+    expect(usageGate.remember).toHaveBeenCalledWith('oauth-secret', { limitType: 'five_hour', resetsAtMs: 5 });
   });
 
   it('sends the base history the mirror lacks, ensures the session, and spawns in its workspace with only the allowlisted env', async () => {
@@ -754,9 +849,64 @@ describe('RunnerService prebuilt environments', () => {
   });
 });
 
+describe('RunnerService local runner', () => {
+  it('runs a local runner session through the local runner\'s control server, starting it first', async () => {
+    settings = { ...settings, controlUrl: '', clientToken: null };
+    const local = localRunnerService({ running: false });
+    addSession('s-1', { runner: { runnerId: LOCAL_RUNNER_ID } });
+
+    const execution = await local.service.resolve(ctx('s-1'));
+    expect(execution).not.toBeNull();
+    expect(local.state.starts).toBe(1);
+    expect(local.client.connect).toHaveBeenCalledWith('ws://127.0.0.1:54321/v1/connect', 'local-secret');
+    expect(local.client.timeline).toContain('session.ensure');
+    expect(client.connect).not.toHaveBeenCalled();
+  });
+
+  it('fails a local runner session that is not set up, saying where to set it up', async () => {
+    const local = localRunnerService({ setUp: false });
+    addSession('s-1', { runner: { runnerId: LOCAL_RUNNER_ID } });
+    await expect(local.service.resolve(ctx('s-1'))).rejects.toThrow(/local runner is not set up/);
+  });
+
+  it('lists remote and local runners together, a stopped local runner as offline without starting it', async () => {
+    client.runners = [{ runnerId: 'runner-1', name: 'VM', online: true }];
+    const local = localRunnerService({ running: false });
+    const stopped = await local.service.refreshState();
+    expect(stopped.configured).toBe(true);
+    expect(stopped.runners.map((r) => [r.runnerId, r.online])).toEqual([['runner-1', true], [LOCAL_RUNNER_ID, false]]);
+    expect(local.state.starts).toBe(0);
+
+    local.state.running = true;
+    local.client.runners = [{ runnerId: LOCAL_RUNNER_ID, name: 'Local runner', online: true }];
+    const running = await local.service.refreshState();
+    expect(running.runners.map((r) => [r.runnerId, r.online])).toEqual([['runner-1', true], [LOCAL_RUNNER_ID, true]]);
+
+    // The remote control server failing keeps its last runners and names the failure as its own.
+    client.controlRpc.mockRejectedValueOnce(new Error('connection reset'));
+    const remoteDown = await local.service.refreshState();
+    expect(remoteDown.connectionErrors).toEqual({ remote: 'connection reset' });
+    expect(remoteDown.runners.map((r) => r.runnerId)).toEqual(['runner-1', LOCAL_RUNNER_ID]);
+  });
+
+  it('counts as set up with only the local runner, and prepares only on it', async () => {
+    settings = { ...settings, controlUrl: '', clientToken: null };
+    const local = localRunnerService({ running: true });
+    local.client.runners = [{ runnerId: LOCAL_RUNNER_ID, name: 'Local runner', online: true }];
+    const onlyLocal = await local.service.refreshState();
+    expect(onlyLocal.configured).toBe(true);
+    expect(onlyLocal.error).toBeUndefined();
+    expect(await local.service.prepareEnvironment(project, 'runner-1')).toEqual({ status: 'not-configured' });
+    expect((await local.service.prepareEnvironment(project, LOCAL_RUNNER_ID)).status).toBe('observed');
+  });
+});
+
 describe('RunnerService purge', () => {
   it('purges only runner sessions, keeps failures for a retry, and clears them once the retry succeeds', async () => {
     client.purgeError = new Error('control server unreachable');
+    // Port forwards end on archive even when the purge itself fails.
+    const purging: string[] = [];
+    service.onPurge((id) => purging.push(id));
     await service.purgeSessions([
       { id: 'local-1', metadata: {} },
       { id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } },
@@ -764,7 +914,8 @@ describe('RunnerService purge', () => {
 
     expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge').map(([, p]) => p))
       .toEqual([{ sessionId: 's-1', reason: 'archived' }]);
-    expect(pending).toEqual([{ sessionId: 's-1', reason: 'archived' }]);
+    expect(pending).toEqual([{ sessionId: 's-1', reason: 'archived', runnerId: 'runner-1' }]);
+    expect(purging).toEqual(['s-1']);
 
     client.purgeError = null;
     await service.retryPendingPurges();
@@ -788,6 +939,24 @@ describe('RunnerService purge', () => {
     const order = client.controlRpc.mock.calls.map(([m]) => m);
     expect(order.indexOf('session.kitConfirmed')).toBeGreaterThanOrEqual(0);
     expect(order.indexOf('session.purge')).toBeGreaterThan(order.indexOf('session.kitConfirmed'));
+  });
+
+  it('purges a local runner session through the local runner, and drops the purge once the local runner is gone', async () => {
+    const local = localRunnerService({ running: true });
+    await local.service.purgeSessions([{ id: 's-9', metadata: { runner: { runnerId: LOCAL_RUNNER_ID } } }], 'deleted');
+    expect(local.client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge').map(([, p]) => p))
+      .toEqual([{ sessionId: 's-9', reason: 'deleted' }]);
+    expect(client.controlRpc).not.toHaveBeenCalled();
+
+    // Removed keeping its data: the purge waits for the local runner to be set up again on those volumes.
+    pending = [{ sessionId: 's-8', reason: 'archived', runnerId: LOCAL_RUNNER_ID }];
+    local.state.setUp = false;
+    await local.service.retryPendingPurges();
+    expect(pending.map((p) => p.sessionId)).toEqual(['s-8']);
+    // Removed with its data: nothing of its sessions is left to free; other runners' purges stay.
+    pending = [...pending, { sessionId: 's-7', reason: 'archived', runnerId: 'runner-1' }];
+    local.service.dropPendingPurges(LOCAL_RUNNER_ID);
+    expect(pending.map((p) => p.sessionId)).toEqual(['s-7']);
   });
 
   it('drops a pending purge when the session is used again (unarchived and continued)', async () => {

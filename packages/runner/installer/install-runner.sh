@@ -28,6 +28,11 @@ TOKEN_FILE=""
 RUNNER_NAME=""
 ISOLATION=""
 MIRROR_PORT=""
+VM_CPUS=""
+VM_MEMORY_MB=""
+VM_MAX_CPUS=""
+VM_MAX_MEMORY_MB=""
+REGISTRY_CACHE_MAX_GB=""
 # Pinned versions: a flag wins, then the environment, then the bundle's versions.env.
 KATA_VERSION="${KATA_VERSION:-}"
 CLAUDE_SDK_VERSION="${CLAUDE_SDK_VERSION:-}"
@@ -77,6 +82,13 @@ Usage: install-runner.sh [options]
   --name NAME           runner name shown in Nimbalyst (default: the configured name, else hostname)
   --isolation MODE      kata (default) or runc (local testing only; never untrusted code)
   --mirror-port PORT    port of the pull-through registry mirror on docker0 (default 5000)
+  --vm-cpus N           session VM CPUs when the repo's devcontainer.json sets no hostRequirements (default 2)
+  --vm-memory-mb N      session VM memory in MiB when the repo sets none (default 4096)
+  --vm-max-cpus N       most CPUs a repo's hostRequirements can get (default 6)
+  --vm-max-memory-mb N  most memory in MiB a repo's hostRequirements can get (default 12288)
+  --registry-cache-max-gb N
+                        size cap of the registry mirror's Docker Hub cache in GB; the oldest blobs
+                        are evicted above it (default 30)
   --kata-version VER    Kata Containers release, e.g. 3.x.y (default: the release's versions.env)
   --source DIR          install from a packages/runner checkout as version "dev" (development)
   --upgrade             updater mode: keep all configuration, never touch the store, do not
@@ -109,6 +121,11 @@ while [ $# -gt 0 ]; do
     --name) RUNNER_NAME="$2"; shift 2 ;;
     --isolation) ISOLATION="$2"; shift 2 ;;
     --mirror-port) MIRROR_PORT="$2"; shift 2 ;;
+    --vm-cpus) VM_CPUS="$2"; shift 2 ;;
+    --vm-memory-mb) VM_MEMORY_MB="$2"; shift 2 ;;
+    --vm-max-cpus) VM_MAX_CPUS="$2"; shift 2 ;;
+    --vm-max-memory-mb) VM_MAX_MEMORY_MB="$2"; shift 2 ;;
+    --registry-cache-max-gb) REGISTRY_CACHE_MAX_GB="$2"; shift 2 ;;
     --kata-version) KATA_VERSION="$2"; shift 2 ;;
     --source) SOURCE_DIR="$(cd "$2" && pwd)"; shift 2 ;;
     --upgrade) UPGRADE=1; shift ;;
@@ -141,6 +158,11 @@ load_previous() {
     [ -n "$ISOLATION" ] || ISOLATION="$(previous_value ISOLATION)"
     if [ -z "$MIRROR_PORT" ]; then MIRROR_PORT="$(previous_value REGISTRY_MIRROR | sed -nE 's#^https?://[^/]+:([0-9]+).*#\1#p')"; fi
     [ -n "$AUTO_UPDATE" ] || AUTO_UPDATE="$(previous_value AUTO_UPDATE)"
+    [ -n "$VM_CPUS" ] || VM_CPUS="$(previous_value SESSION_VM_CPUS)"
+    [ -n "$VM_MEMORY_MB" ] || VM_MEMORY_MB="$(previous_value SESSION_VM_MEMORY_MB)"
+    [ -n "$VM_MAX_CPUS" ] || VM_MAX_CPUS="$(previous_value SESSION_VM_MAX_CPUS)"
+    [ -n "$VM_MAX_MEMORY_MB" ] || VM_MAX_MEMORY_MB="$(previous_value SESSION_VM_MAX_MEMORY_MB)"
+    [ -n "$REGISTRY_CACHE_MAX_GB" ] || REGISTRY_CACHE_MAX_GB="$(previous_value REGISTRY_CACHE_MAX_GB)"
   fi
   RUNNER_NAME="${RUNNER_NAME:-$(hostname)}"
   ISOLATION="${ISOLATION:-kata}"
@@ -455,7 +477,8 @@ install_kata() {
 EOF
     systemctl restart containerd
   fi
-  if [ "$UPGRADE" -eq 1 ] && [ "$KATA_CHANGED" -eq 0 ]; then
+  kata_size_annotations
+  if [ "$UPGRADE" -eq 1 ] && [ "$KATA_CHANGED" -eq 0 ] && [ "$KATA_SIZE_CHANGED" -eq 0 ]; then
     log "kata unchanged; skipping the smoke test"
     return 0
   fi
@@ -472,11 +495,58 @@ EOF
     --cap-add ALL \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
     --device-cgroup-rule 'b *:* rwm' --device-cgroup-rule 'c *:* rwm' \
-    alpine:3 ls /dev 2>&1 | tr '\n' ' ')" || die "a Kata container failed to start: $seen"
+    alpine:3 ls /dev 2>&1 | tr '\n' ' ')" || { rm -f "$KATA_SIZE_DROPIN"; die "a Kata container failed to start: $seen"; }
   for disk in $host_disks; do
     case " $seen " in *" $disk "*) log "warning: runner device /dev/$disk is visible inside a Kata container; session VMs must never see the runner's disks" ;; esac
   done
+  # A VM started with the size annotations must have exactly that many vCPUs and at most that
+  # much memory (the guest kernel keeps a little of it), not Kata's default size on top.
+  # A failure removes the drop-in, so the next run writes it again and repeats this check
+  # instead of skipping it as unchanged.
+  local size size_err vcpus mem_kb
+  size_err="$(mktemp)"
+  size="$(docker run --rm --runtime io.containerd.kata.v2 \
+    --annotation io.katacontainers.config.hypervisor.default_vcpus=2 \
+    --annotation io.katacontainers.config.hypervisor.default_memory=1024 \
+    alpine:3 sh -c 'nproc; sed -n "s/^MemTotal: *\([0-9]*\) kB/\1/p" /proc/meminfo' 2>"$size_err" | tr '\n' ' ')" \
+    || { rm -f "$KATA_SIZE_DROPIN"; die "a sized Kata VM failed to start: $(cat "$size_err")"; }
+  rm -f "$size_err"
+  read -r vcpus mem_kb _ <<<"$size"
+  if [ "$vcpus" != 2 ] || ! [[ "$mem_kb" =~ ^[0-9]+$ ]] || [ "$mem_kb" -gt 1048576 ] || [ "$mem_kb" -lt 786432 ]; then
+    rm -f "$KATA_SIZE_DROPIN"
+    die "a Kata VM sized 2 vCPUs and 1024 MiB reported $vcpus vCPUs and $mem_kb kB MemTotal"
+  fi
   log "kata smoke test passed"
+}
+
+KATA_SIZE_CHANGED=0 KATA_SIZE_DROPIN=""
+# Session VM size (sessionHostRunArgs in src/daemon/containers.ts): the daemon sets each
+# session VM's vCPUs and memory with Kata's default_vcpus and default_memory annotations, so
+# the VM is exactly the size the repo asks for. (`docker run --cpus/--memory` would be
+# hot-plugged on top of Kata's default VM of 1 vCPU and 2048 MiB.) Kata refuses an annotation
+# its config does not enable, so a drop-in adds both to the hypervisor's enable_annotations.
+# A drop-in replaces the whole list, so the shipped entries are copied in. Checked on every
+# run: a Kata upgrade replaces /opt/kata, drop-in included.
+kata_size_annotations() {
+  local config section line list wanted
+  config=/etc/kata-containers/configuration.toml
+  [ -f "$config" ] || config=/opt/kata/share/defaults/kata-containers/configuration.toml
+  config="$(readlink -f "$config")"
+  [ -f "$config" ] || die "no Kata configuration at $config"
+  section="$(grep -m1 -oE '^\[hypervisor\.[A-Za-z0-9_-]+\]' "$config")" || die "no [hypervisor.*] section in $config"
+  line="$(grep -m1 -E '^[[:space:]]*enable_annotations[[:space:]]*=' "$config" || true)"
+  list="$(printf '%s' "$line" | sed -nE 's/^[^[]*\[(.*)\][[:space:]]*$/\1/p')"
+  list="${list:+$list, }\"^default_vcpus\$\", \"^default_memory\$\""
+  KATA_SIZE_DROPIN="$(dirname "$config")/config.d/50-nimbalyst-session-size.toml"
+  wanted="# Written by the Nimbalyst runner installer (kata_size_annotations): session VM size.
+$section
+enable_annotations = [$list]"
+  if [ "$(cat "$KATA_SIZE_DROPIN" 2>/dev/null || true)" != "$wanted" ]; then
+    mkdir -p "$(dirname "$KATA_SIZE_DROPIN")"
+    printf '%s\n' "$wanted" > "$KATA_SIZE_DROPIN"
+    log "kata: enabled the session VM size annotations in $KATA_SIZE_DROPIN"
+    KATA_SIZE_CHANGED=1
+  fi
 }
 
 # ---------- registry mirror ----------
@@ -703,7 +773,7 @@ write_env() {
     [ -n "$METRICS_OTLP_URL" ] || METRICS_OTLP_URL="$(previous_value LOG_OTLP_METRICS_URL)"
     [ -n "$MIRROR_URL" ] || MIRROR_URL="$(previous_value REGISTRY_MIRROR)"
     # Settings added by hand (e.g. DOCKER_DISK_BYTES) survive every rewrite.
-    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE)=' || true)"
+    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE|SESSION_VM_CPUS|SESSION_VM_MEMORY_MB|SESSION_VM_MAX_CPUS|SESSION_VM_MAX_MEMORY_MB|REGISTRY_CACHE_MAX_GB)=' || true)"
   fi
   if [ "$LOG_OTLP_URL" = "none" ]; then LOG_OTLP_URL=""; fi
   # Metrics keep "none" literally: empty means "derive from LOG_OTLP_URL" to the daemon.
@@ -741,6 +811,15 @@ LOG_OTLP_STREAM=${LOG_OTLP_STREAM:-nimbalyst_runner}
 LOG_OTLP_METRICS_URL=${METRICS_OTLP_URL}
 # 1 or 0 when chosen with --auto-update / --no-auto-update; empty: on for releases, off for dev.
 AUTO_UPDATE=${AUTO_UPDATE}
+# Session VM size under Kata (--vm-*): default when the repo's devcontainer.json sets no
+# hostRequirements, and the most a repo can get; empty: 2 CPUs / 4096 MiB, at most 6 / 12288.
+SESSION_VM_CPUS=${VM_CPUS}
+SESSION_VM_MEMORY_MB=${VM_MEMORY_MB}
+SESSION_VM_MAX_CPUS=${VM_MAX_CPUS}
+SESSION_VM_MAX_MEMORY_MB=${VM_MAX_MEMORY_MB}
+# Docker Hub cache (--registry-cache-max-gb): the mirror's oldest blobs are evicted above this
+# many GB, and while DISK_PATH has less than 10% free; empty: 30.
+REGISTRY_CACHE_MAX_GB=${REGISTRY_CACHE_MAX_GB}
 EOF
   if [ -n "$kept" ]; then printf '%s\n' "$kept" >> "$ENV_FILE.tmp"; fi
   chmod 0600 "$ENV_FILE.tmp"

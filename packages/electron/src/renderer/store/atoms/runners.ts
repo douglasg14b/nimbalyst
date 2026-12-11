@@ -19,11 +19,49 @@ export interface RunnerStateSnapshot {
   /** Prebuilt environments, newest first; deleted ones are left out by main. */
   bases: RunnerBaseRecord[];
   error?: string;
+  /** The same errors per connection: the control server in Settings > Runners, and the local runner. */
+  connectionErrors?: { remote?: string; local?: string };
   at: string;
 }
 
 /** Null until main answers the first `runner:get-state`. */
 export const runnerStateAtom = atom<RunnerStateSnapshot | null>(null);
+
+/** The local runner's runner id; mirrors LOCAL_RUNNER_ID in main's services/runner/runnerMetadata.ts. */
+export const LOCAL_RUNNER_ID = 'local-runner';
+
+/** Mirrors main's LocalRunnerAction (services/runner/local/localRunner.ts). */
+export type LocalRunnerAction = 'setup' | 'start' | 'stop' | 'remove' | 'apply';
+
+/** Mirrors main's LocalRunnerStatus (services/runner/local/localRunner.ts). */
+export interface LocalRunnerStatus {
+  engine: {
+    reachable: boolean;
+    endpoint?: string;
+    facts?: { version: string; apiVersion: string; os: string; arch: string; operatingSystem: string; cpus: number; memoryBytes: number };
+    error?: string;
+  };
+  setUp: boolean;
+  running: boolean;
+  controlUrl?: string;
+  options: { controlImage: string; runnerImage: string; budgetBytes: number; registryCache: boolean };
+  changePending: boolean;
+  activity: { action: LocalRunnerAction; progress?: string } | null;
+  lastError?: string;
+}
+
+/** Mirrors main's LocalRunnerSettingsView (services/runner/local/localRunnerSettings.ts); empty images mean the defaults. */
+export interface LocalRunnerSettingsView {
+  controlImage: string;
+  runnerImage: string;
+  defaultControlImage: string;
+  defaultRunnerImage: string;
+  budgetGb: number;
+  registryCache: boolean;
+}
+
+/** The local runner (containers on this computer's Docker), pushed by main on `runner:local-status`. Null until read. */
+export const localRunnerStatusAtom = atom<LocalRunnerStatus | null>(null);
 
 /** True when a control server is set up, so runner choices are offered at all. */
 export const runnersConfiguredAtom = atom((get) => get(runnerStateAtom)?.configured === true);
@@ -83,4 +121,34 @@ export const sessionListRunnerIdAtom = atomFamily((sessionId: string) =>
 /** Display name for a runner id; the id itself when the control server does not list it. */
 export const runnerNameAtom = atomFamily((runnerId: string) =>
   atom((get) => get(runnerListAtom).find((r) => r.runnerId === runnerId)?.name || runnerId)
+);
+
+// ---- Port forwards (pushed by main on `runner:ports`; see store/listeners/runnerListeners.ts)
+
+/** Mirrors main's SessionForward (runnerPorts.ts). */
+export interface RunnerSessionForward {
+  sessionId: string;
+  remotePort: number;
+  localPort: number;
+  url: string;
+  connections: number;
+  createdAt: string;
+}
+
+/** Mirrors main's RunnerPortsSnapshot. */
+export interface RunnerPortsSnapshot {
+  forwards: RunnerSessionForward[];
+  problems: Record<string, { message: string; remotePort?: number; at: string }>;
+}
+
+export const runnerPortsAtom = atom<RunnerPortsSnapshot>({ forwards: [], problems: {} });
+
+/** A session's port forwards, by remote port. */
+export const sessionPortForwardsAtom = atomFamily((sessionId: string) =>
+  atom((get) => get(runnerPortsAtom).forwards.filter((f) => f.sessionId === sessionId).sort((a, b) => a.remotePort - b.remotePort))
+);
+
+/** The last forwarding problem of a session (a port nobody listens on, a channel that failed). */
+export const sessionPortProblemAtom = atomFamily((sessionId: string) =>
+  atom((get) => get(runnerPortsAtom).problems[sessionId] ?? null)
 );

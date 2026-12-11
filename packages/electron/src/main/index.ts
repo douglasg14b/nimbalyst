@@ -211,6 +211,7 @@ import { SessionNamingService } from './services/SessionNamingService';
 import { SessionWakeupScheduler } from './services/SessionWakeupScheduler';
 import { createSessionWakeup } from './services/sessionWakeupCreation';
 import { configureUsageLimitAutoResume } from './services/ai/usageLimitAutoResume';
+import { getRunnerService } from './services/runner/runnerRegistration';
 import { getSettingsService } from './services/SettingsService';
 import { getPendingSubmissionStore, getSessionWakeupsStore, repositoryManager } from './services/RepositoryManager';
 import { recoverPendingSubmissionsOnBoot } from './services/ai/pendingSubmissions';
@@ -2902,6 +2903,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
             create: (request) => createSessionWakeup(wakeupsStore, request),
             cancel: (id) => scheduler.cancel(id),
             now: () => Date.now(),
+            resumePrompt: (sessionId) => getRunnerService().refusedStartPrompt(sessionId),
         });
     } catch (error) {
         logger.mcp.error('Failed to start session wakeup scheduler:', error);

@@ -25,10 +25,10 @@ All in the fork's settings on github.com (`douglasg14b/nimbalyst`).
    - In "Allow specified actions and reusable workflows", enter exactly:
 
      ```
-     actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+     actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce,docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1,docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069,docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
      ```
 
-     These are the only external actions `.github/workflows/runner-release.yml` uses, at the commits it pins (`actions/checkout` v7.0.1, `actions/setup-node` v7.2.0). Pinning the SHA in the allowlist allows only those commits.
+     These are the only external actions `.github/workflows/runner-release.yml` uses, at the commits it pins (`actions/checkout` v7.0.1, `actions/setup-node` v7.2.0, `docker/setup-qemu-action` v4.4.0, `docker/setup-buildx-action` v4.4.1, `docker/login-action` v4.8.0). Pinning the SHA in the allowlist allows only those commits.
    - Optional: tick "Require actions to be pinned to a full-length commit SHA".
    - With "Allow only local actions" the release run fails at startup (`startup_failure`, no jobs).
    - **When you bump an action in the workflow, update this list to the new SHA in the same change**, or the next release fails at startup.
@@ -67,6 +67,7 @@ gh workflow run runner-release.yml -f version=0.1.0 --repo douglasg14b/nimbalyst
 - Approve it: the run's page on GitHub shows "Review deployments" for `runner-release`; or `gh run list --workflow runner-release.yml --repo douglasg14b/nimbalyst` for the run id, then approve on its page.
 - Each release needs a strictly higher `X.Y.Z` than every existing `runner-v*`.
 - It publishes `runner-v<version>` and refreshes the rolling prerelease `runner-latest`, which the installer and every runner's updater read. Both are marked not-latest. Fork desktop builds use the inert updater (see [FORK.md](../../FORK.md)), so these releases never reach the desktop app.
+- It then pushes the local runner images (README, "Local runner") to GHCR, `ghcr.io/<owner>/nimbalyst-runner-control:<version>` and `ghcr.io/<owner>/nimbalyst-runner:<version>` for amd64 and arm64, and uploads `local-images.json` (both refs by digest) to `runner-v<version>` and `runner-latest`. The arm64 builds run under QEMU, so this takes a while. After the first release, make both packages public once (the profile's Packages tab > the package > Package settings > Change visibility), or the desktop cannot pull them. A failed image step leaves the release without `local-images.json`, and the version check refuses a rerun of the same version: mint the next one.
 - Merging upstream into the fork changes nothing on runners until you mint a release.
 - Pinned versions (Node, Kata, Claude Code, the GitHub CLI) are in [versions.env](versions.env); see installer/README.md, "Releases and auto-update", for bumping them.
 

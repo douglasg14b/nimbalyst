@@ -120,7 +120,13 @@ describe('buildSdkOptions MCP config (NIM-2372)', () => {
     for (const [key, value] of Object.entries(platformEnv)) vi.stubEnv(key, value);
     for (const key of ['AWS_SECRET_ACCESS_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_API_KEY_HELPER']) vi.stubEnv(key, 'synthetic-secret');
     const { options } = await buildSdkOptions(makeDeps(), makeParams());
-    for (const [key, value] of Object.entries(platformEnv)) expect(options.env?.[key], key).toBe(value);
+    // On Windows, environment names ignore case (https_proxy and HTTPS_PROXY are one variable) and
+    // some, such as NUMBER_OF_PROCESSORS, cannot be overwritten, so compare with the value in effect.
+    const read = (key: string) => options.env?.[key] ?? (process.platform === 'win32'
+      ? Object.entries(options.env ?? {}).find(([name]) => name.toUpperCase() === key.toUpperCase())?.[1]
+      : undefined);
+    for (const key of Object.keys(platformEnv)) expect(read(key), key).toBe(process.env[key]);
+    if (process.platform !== 'win32') for (const [key, value] of Object.entries(platformEnv)) expect(read(key), key).toBe(value);
     for (const key of ['AWS_SECRET_ACCESS_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_API_KEY_HELPER']) expect(options.env?.[key], key).toBeUndefined();
   });
 

@@ -3,22 +3,37 @@
  *
  * - `runner:get-settings` / `runner:save-settings`: control server URL and the
  *   two tokens. Tokens go in, never out: the renderer only sees `has*Token`.
- * - `runner:get-state`: runners and sessions from the control server.
- * - `runner:get-events`: the control server's recent events.
+ * - `runner:get-state`: runners and sessions from every control server set up
+ *   (the remote one and the local runner's).
+ * - `runner:get-events`: the control servers' recent events.
+ * - the local runner (local/localRunner.ts): `runner:local:get-status`,
+ *   `runner:local:get-settings` / `runner:local:save-settings`,
+ *   `runner:local:setup`, `:start`, `:stop`, `:remove { deleteData, force? }`,
+ *   `runner:local:logs { which, tail? }`, and `runner:local-status` (main ->
+ *   renderer) on every change, progress included.
  * - `runner:prepare { workspacePath, runnerId }`: a runner was picked for a new
  *   session; prebuild the project's environment there. Answers a status, never
  *   an error, for a non-git project or an unreachable runner.
- * - `runner:state` (main -> renderer): pushed on every refresh; polled every
- *   30 s while a control server is configured.
- * - the agents' `list_runners` tool (nimbalyst-host).
+ * - `runner:state` (main -> renderer): pushed on every refresh; polled every 30 s.
+ * - the agents' `list_runners` tool (nimbalyst-host), and the runner and
+ *   GitHub token checks behind a runner child's spawn warnings.
+ * - port forwards (runnerPorts.ts): `runner:ports:list { sessionId }` (ports
+ *   listening in the session's dev container), `runner:ports:forward
+ *   { sessionId, port, open? }`, `runner:ports:stop { sessionId, port }`,
+ *   `runner:ports:get-forwards`, and `runner:ports` (main -> renderer) on every
+ *   change; plus the agents' `forward_port` tool (nimbalyst-host).
  */
 
 import { BrowserWindow } from 'electron';
 import { safeHandle } from '../utils/ipcRegistry';
-import { getRunnerService, getRunnerSettingsStore } from '../services/runner/runnerRegistration';
+import { getLocalRunner, getRunnerPorts, getRunnerService, getRunnerSettingsStore, localRunnerSettingsStore } from '../services/runner/runnerRegistration';
+import { localRunnerSettingsView, updateLocalRunnerSettings, type LocalRunnerSettingsUpdate } from '../services/runner/local/localRunnerSettings';
+import { logger } from '../utils/logger';
 import type { RunnerSettingsUpdate } from '../services/runner/runnerSettings';
-import { describeRunnersForAgent } from '../services/runner/runnerMetadata';
-import { setListRunnersFn } from '../mcp/metaAgentServer';
+import { LOCAL_RUNNER_ID, describeRunnersForAgent } from '../services/runner/runnerMetadata';
+import { setForwardPortFn, setListRunnersFn } from '../mcp/metaAgentServer';
+import { systemShell } from '../utils/systemShell';
+import { setRunnerSpawnStatusProvider } from '../services/runner/runnerChildStart';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 
 const STATE_POLL_MS = 30_000;
@@ -47,6 +62,71 @@ export function registerRunnerHandlers(): void {
 
   safeHandle('runner:get-state', () => getRunnerService().refreshState());
 
+  // ---- The local runner (containers on this machine's Docker engine)
+
+  // Status pushes: on every change of the manager (progress included), at most every 500 ms.
+  let pushTimer: ReturnType<typeof setTimeout> | null = null;
+  const pushLocalStatus = () => getLocalRunner().status().then((status) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send('runner:local-status', status);
+    }
+  }).catch((error) => logger.aiClaudeCode.warn(`[local-runner] status push failed: ${errorText(error)}`));
+  const pushLocalStatusSoon = () => {
+    if (pushTimer) return;
+    pushTimer = setTimeout(() => {
+      pushTimer = null;
+      void pushLocalStatus();
+    }, 500);
+  };
+  getLocalRunner().onChange(pushLocalStatusSoon);
+
+  safeHandle('runner:local:get-status', () => getLocalRunner().status());
+
+  safeHandle('runner:local:get-settings', () => localRunnerSettingsView(localRunnerSettingsStore));
+
+  safeHandle('runner:local:save-settings', (_event, update: LocalRunnerSettingsUpdate) => {
+    if (!update || typeof update !== 'object') throw new Error('runner:local:save-settings requires an update object');
+    try {
+      const settings = updateLocalRunnerSettings(localRunnerSettingsStore, update);
+      pushLocalStatusSoon();
+      return { success: true, settings };
+    } catch (error) {
+      return { success: false, error: errorText(error) };
+    }
+  });
+
+  /** A lifecycle action as an IPC answer; the manager logs failures itself. */
+  const localAction = async (action: () => Promise<unknown>) => {
+    try {
+      const result = await action();
+      return { success: true, ...(result && typeof result === 'object' ? result : {}) };
+    } catch (error) {
+      return { success: false, error: errorText(error) };
+    } finally {
+      void getRunnerService().refreshState();
+    }
+  };
+  safeHandle('runner:local:setup', () => localAction(() => getLocalRunner().setUp()));
+  safeHandle('runner:local:start', () => localAction(() => getLocalRunner().start()));
+  safeHandle('runner:local:stop', () => localAction(() => getLocalRunner().stop()));
+  safeHandle('runner:local:remove', (_event, params: { deleteData?: boolean; force?: boolean }) => {
+    if (!params || typeof params.deleteData !== 'boolean') throw new Error('runner:local:remove requires deleteData');
+    const deleteData = params.deleteData;
+    return localAction(async () => {
+      const result = await getLocalRunner().remove({ deleteData, force: params.force === true });
+      if (result.removed && deleteData) getRunnerService().dropPendingPurges(LOCAL_RUNNER_ID);
+      return result;
+    });
+  });
+  safeHandle('runner:local:logs', async (_event, params: { which?: 'control' | 'runner'; tail?: number }) => {
+    if (params?.which !== 'control' && params?.which !== 'runner') throw new Error('runner:local:logs requires which: control or runner');
+    try {
+      return { success: true, text: await getLocalRunner().logs(params.which, Math.min(Math.max(params.tail ?? 300, 1), 5000)) };
+    } catch (error) {
+      return { success: false, error: errorText(error), text: '' };
+    }
+  });
+
   safeHandle('runner:get-events', async (_event, params?: { sessionId?: string; limit?: number }) => {
     try {
       const events = await getRunnerService().getEvents({
@@ -65,10 +145,60 @@ export function registerRunnerHandlers(): void {
     return getRunnerService().prepareEnvironment(params.workspacePath, params.runnerId);
   });
 
+  // ---- Port forwards (a dev server in a runner session, on this machine's localhost)
+
+  safeHandle('runner:ports:list', async (_event, params: { sessionId?: string }) => {
+    if (!params?.sessionId) throw new Error('runner:ports:list requires sessionId');
+    try {
+      return { success: true, ...(await getRunnerPorts().listPorts(params.sessionId)) };
+    } catch (error) {
+      return { success: false, error: errorText(error), running: false, ports: [] };
+    }
+  });
+
+  safeHandle('runner:ports:forward', async (_event, params: { sessionId?: string; port?: number; open?: boolean }) => {
+    if (!params?.sessionId) throw new Error('runner:ports:forward requires sessionId');
+    if (typeof params.port !== 'number') throw new Error('runner:ports:forward requires port');
+    try {
+      const forward = await getRunnerPorts().forward(params.sessionId, params.port);
+      if (params.open) await systemShell.openExternal(forward.url);
+      return { success: true, forward };
+    } catch (error) {
+      return { success: false, error: errorText(error) };
+    }
+  });
+
+  safeHandle('runner:ports:stop', (_event, params: { sessionId?: string; port?: number }) => {
+    if (!params?.sessionId) throw new Error('runner:ports:stop requires sessionId');
+    if (typeof params.port !== 'number') throw new Error('runner:ports:stop requires port');
+    return { success: true, stopped: getRunnerPorts().stop(params.sessionId, params.port) };
+  });
+
+  safeHandle('runner:ports:get-forwards', () => getRunnerPorts().snapshot());
+
+  getRunnerPorts().onChange((snapshot) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send('runner:ports', snapshot);
+    }
+  });
+
   const service = getRunnerService();
+  setForwardPortFn(async (callerSessionId, port) => {
+    const forward = await getRunnerPorts().forward(callerSessionId, port);
+    return forward.url;
+  });
   setListRunnersFn(async (callerSessionId) => {
     const [state, caller] = await Promise.all([service.refreshState(), AISessionsRepository.get(callerSessionId)]);
     return JSON.stringify(describeRunnersForAgent(state, caller?.metadata ?? null), null, 2);
+  });
+  setRunnerSpawnStatusProvider(async () => {
+    const githubTokenSaved = getRunnerSettingsStore().view().githubTokenSource !== null;
+    const state = await service.refreshState();
+    return {
+      githubTokenSaved,
+      runners: state.configured ? state.runners.map((r) => ({ runnerId: r.runnerId, online: r.online })) : null,
+      ...(state.error ? { error: state.error } : {}),
+    };
   });
   service.onState((state) => {
     for (const window of BrowserWindow.getAllWindows()) {
@@ -76,14 +206,11 @@ export function registerRunnerHandlers(): void {
     }
   });
 
-  const poll = setInterval(() => {
-    if (getRunnerSettingsStore().isConfigured()) void service.refreshState();
-  }, STATE_POLL_MS);
+  // Every connection set up (the remote control server, the local runner) is read; one that is not is skipped.
+  const poll = setInterval(() => { void service.refreshState(); }, STATE_POLL_MS);
   poll.unref?.();
 
-  // Purges that failed last run (control server down while archiving).
-  const retry = setTimeout(() => {
-    if (getRunnerSettingsStore().isConfigured()) void service.retryPendingPurges();
-  }, PURGE_RETRY_DELAY_MS);
+  // Purges that failed last run (control server or Docker down while archiving); a no-op with none pending.
+  const retry = setTimeout(() => { void service.retryPendingPurges(); }, PURGE_RETRY_DELAY_MS);
   retry.unref?.();
 }

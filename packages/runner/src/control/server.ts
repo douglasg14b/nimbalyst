@@ -29,7 +29,7 @@ import { ControlMetrics } from './metrics.ts';
 import { OPERATION_KINDS, OPERATION_OUTCOMES, parseSince, summarizeOperations } from './operations.ts';
 import { ControlStore } from './store.ts';
 
-const CHANNEL_OPS: ChannelOp[] = ['claude', 'kit.export', 'kit.import', 'git.push', 'git.export', 'config.import'];
+const CHANNEL_OPS: ChannelOp[] = ['claude', 'kit.export', 'kit.import', 'git.push', 'git.export', 'port.forward', 'config.import'];
 
 export interface ControlServerConfig {
   /** 0 or omitted picks a free port. */

@@ -15,20 +15,86 @@ import { resolveClaudeConfigDir } from '@nimbalyst/runtime/ai/server/providers/c
 import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCode/dependencyInjection';
 import { claudeProjectKey } from './claudeConfig';
 import { deleteSecretFile, readSecretFile, writeSecretFile } from '../../utils/fileUtils';
-import { RunnerService, type PendingPurge } from './RunnerService';
+import { RunnerService, type PendingPurge, type RunnerSessionRecord } from './RunnerService';
 import { RunnerSettingsStore } from './runnerSettings';
 import { RunnerGit } from './runnerGit';
 import { RunnerKitStore } from './runnerKitStore';
+import { RunnerPorts } from './runnerPorts';
+import { RunnerUsageGate, type RememberedUsageLimits } from './runnerUsageGate';
+import { claudeUsageService } from '../ClaudeUsageService';
+import { connectDockerEngine, dockerEndpoints, type DockerEnginePort } from './local/dockerEngine';
+import { LocalRunnerManager } from './local/localRunner';
+import { LOCAL_RUNNER_SETTING, localRunnerOptions, type LocalRunnerSettingsStorePort } from './local/localRunnerSettings';
 
 const PENDING_PURGES_SETTING = 'runnerPendingPurges';
+/** Usage limits runner turns hit, by token hash, until they reset (runnerUsageGate.ts). */
+const USAGE_LIMITS_SETTING = 'runnerUsageLimits';
 
 let settingsStore: RunnerSettingsStore | null = null;
 let service: RunnerService | null = null;
+let ports: RunnerPorts | null = null;
+let localRunner: LocalRunnerManager | null = null;
+let engine: { connected: Promise<DockerEnginePort>; at: number } | null = null;
+
+/** How long a found Docker engine is reused before it is looked up again (Docker restarted, context switched). */
+const ENGINE_REUSE_MS = 30_000;
+
+export const localRunnerSettingsStore: LocalRunnerSettingsStorePort = {
+  get: () => getAppSetting<unknown>(LOCAL_RUNNER_SETTING),
+  set: (value) => setAppSetting(LOCAL_RUNNER_SETTING, value),
+};
+
+function dockerEngine(): Promise<DockerEnginePort> {
+  if (!engine || Date.now() - engine.at > ENGINE_REUSE_MS) {
+    const connected = connectDockerEngine(dockerEndpoints({
+      env: process.env,
+      homedir: os.homedir(),
+      platform: process.platform,
+      readFile: (filePath) => fs.readFileSync(filePath, 'utf8'),
+    }));
+    engine = { connected, at: Date.now() };
+    connected.catch(() => {
+      if (engine?.connected === connected) engine = null;
+    });
+  }
+  return engine.connected;
+}
+
+/** The local runner: containers on this machine's Docker engine (local/localRunner.ts). */
+export function getLocalRunner(): LocalRunnerManager {
+  if (!localRunner) {
+    localRunner = new LocalRunnerManager({
+      engine: dockerEngine,
+      options: () => localRunnerOptions(localRunnerSettingsStore),
+      log: runnerLog,
+    });
+  }
+  return localRunner;
+}
+
+const runnerLog = {
+  info: (message: string) => logger.aiClaudeCode.info(message),
+  warn: (message: string) => logger.aiClaudeCode.warn(message),
+  error: (message: string) => logger.aiClaudeCode.error(message),
+};
 
 function secretsDir(): string {
   const dir = path.join(app.getPath('userData'), 'runner-secrets');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+async function runnerSessionRecord(sessionId: string): Promise<RunnerSessionRecord | null> {
+  const session = await AISessionsRepository.get(sessionId);
+  if (!session) return null;
+  return {
+    id: session.id,
+    title: session.title,
+    metadata: (session.metadata ?? null) as Record<string, unknown> | null,
+    providerSessionId: session.providerSessionId ?? null,
+    workspacePath: session.workspacePath ?? '',
+    worktreePath: session.worktreePath ?? null,
+  };
 }
 
 // Lazy: app.getPath('userData') must not be read at import (MAIN_PROCESS_INIT.md).
@@ -62,18 +128,7 @@ export function getRunnerService(): RunnerService {
       settings,
       createClient: () => new ControlClient(),
       sessions: {
-        get: async (sessionId) => {
-          const session = await AISessionsRepository.get(sessionId);
-          if (!session) return null;
-          return {
-            id: session.id,
-            title: session.title,
-            metadata: (session.metadata ?? null) as Record<string, unknown> | null,
-            providerSessionId: session.providerSessionId ?? null,
-            workspacePath: session.workspacePath ?? '',
-            worktreePath: session.worktreePath ?? null,
-          };
-        },
+        get: runnerSessionRecord,
         mergeMetadata: async (sessionId, patch) => {
           await AISessionsRepository.updateMetadata(sessionId, { metadata: patch });
           // The runner chip reads runnerSync from the loaded session (sessionListListeners).
@@ -102,17 +157,38 @@ export function getRunnerService(): RunnerService {
         const plugins = (await ClaudeCodeDeps.extensionPluginsLoader?.(session.workspacePath)) ?? [];
         return { configDir, memoryDir, pluginDirs: plugins.map((plugin) => plugin.path) };
       },
-      log: {
-        info: (message) => logger.aiClaudeCode.info(message),
-        warn: (message) => logger.aiClaudeCode.warn(message),
-        error: (message) => logger.aiClaudeCode.error(message),
-      },
+      log: runnerLog,
+      usageGate: new RunnerUsageGate({
+        fetchUsage: (token) => claudeUsageService.fetchUsageForToken(token),
+        log: runnerLog,
+        store: {
+          load: () => getAppSetting<RememberedUsageLimits>(USAGE_LIMITS_SETTING) ?? {},
+          save: (limits) => setAppSetting(USAGE_LIMITS_SETTING, limits),
+        },
+      }),
+      local: getLocalRunner(),
     });
     // New URL or token: reconnect on next use.
-    settings.onChange(() => { void created.resetConnection().then(() => created.refreshState()); });
+    settings.onChange(() => { void created.resetConnection('remote').then(() => created.refreshState()); });
     service = created;
   }
   return service;
+}
+
+/** Port forwards for runner sessions. They end when a session is archived or deleted, and when the runner settings change. */
+export function getRunnerPorts(): RunnerPorts {
+  if (!ports) {
+    const runnerService = getRunnerService();
+    const created = new RunnerPorts({
+      client: (runnerId) => runnerService.connectedClient(runnerId),
+      sessions: { get: runnerSessionRecord },
+      log: runnerLog,
+    });
+    runnerService.onPurge((sessionId) => created.closeSession(sessionId));
+    getRunnerSettingsStore().onChange(() => created.closeAll());
+    ports = created;
+  }
+  return ports;
 }
 
 /** For `ClaudeCodeProvider.setRunnerExecutionLoader`. Null (local) unless the session's metadata names a runner. */

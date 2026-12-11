@@ -2,3 +2,5 @@ export { ControlClient, type ControlClientEvents, type ControlClientOptions, typ
 export { RunnerProcess, type DetachReason, type OpenProcessOptions, type RunnerProcessEvents } from './runnerProcess.ts';
 export { createRunnerSpawner, DEFAULT_ENV_ALLOWLIST, type RunnerSpawnerOptions, type SdkSpawnOptions } from './spawner.ts';
 export { ControlClientError, RunnerProcessError, type ControlClientErrorCode, type RunnerProcessErrorCode } from './errors.ts';
+export { PortMux, type MuxTransport, type PortMuxEvents } from './portMux.ts';
+export { SessionPortTunnel, validateRemotePort, type LocalForward, type PortForwardChannel, type SessionPortTunnelEvents, type SessionPortTunnelOptions } from './portForward.ts';

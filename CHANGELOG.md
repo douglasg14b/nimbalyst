@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Extensions that are off by default, such as Memory and Crew, no longer start background processes in every open workspace until you turn them on, and the Memory index and file watcher skip copies of files inside git worktrees, which removes the sustained high CPU use (#2121, #2122).
 
 ### Removed
 <!-- Removed features go here -->

@@ -103,8 +103,18 @@ vi.mock('../ai/claudeCliLauncherSingleton', () => ({
   ClaudeCliLauncherConfig: { setMetaAgentServerPort: vi.fn() },
 }));
 
-const { readHeadShaMock } = vi.hoisted(() => ({ readHeadShaMock: vi.fn(async (_cwd: string) => 'head-sha') }));
-vi.mock('../runner/runnerGit', () => ({ readHeadSha: readHeadShaMock }));
+const { describeCheckoutMock, resolveRequestedBranchMock, runnerSpawnWarningsMock } = vi.hoisted(() => ({
+  describeCheckoutMock: vi.fn(async (cwd: string) => ({ sha: 'head-sha', branch: 'main', subject: 'Head commit', from: 'checkout' as const, cwd, warnings: [] as string[] })),
+  resolveRequestedBranchMock: vi.fn(async (_repoCwd: string, branch: string) => ({ sha: 'branch-tip', branch, subject: 'Branch tip', from: 'branch' as const, warnings: [] as string[] })),
+  runnerSpawnWarningsMock: vi.fn(async (_runnerId: string) => [] as string[]),
+}));
+vi.mock('../runner/runnerChildStart', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../runner/runnerChildStart')>()),
+  describeCheckout: describeCheckoutMock,
+  resolveRequestedBranch: resolveRequestedBranchMock,
+  runnerSpawnWarnings: runnerSpawnWarningsMock,
+  describeRunnerParentStart: async (_repoCwd: string, sha: string, branch: string | null) => ({ sha, branch, subject: '', from: 'runner-parent' as const, warnings: [] }),
+}));
 
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import { database as databaseWorker } from '../../database/PGLiteDatabaseWorker';
@@ -431,36 +441,84 @@ describe('MetaAgentService runner children', () => {
     vi.mocked(AISessionsRepository.create).mockReset();
     vi.mocked(AISessionsRepository.get).mockReset();
     vi.mocked(databaseWorker.query).mockResolvedValue({ rows: [{ in_flight: '0', total: '0' }] } as any);
-    readHeadShaMock.mockClear();
+    describeCheckoutMock.mockClear();
+    resolveRequestedBranchMock.mockClear();
+    runnerSpawnWarningsMock.mockClear();
   });
 
   const created = () => vi.mocked(AISessionsRepository.create).mock.calls[0]?.[0] as any;
+  let aiService: { queuePromptForSession: ReturnType<typeof vi.fn>; triggerQueuedPromptProcessingForSession: ReturnType<typeof vi.fn> };
   const service = () => {
     const s = MetaAgentService.getInstance();
-    (s as any).aiService = { queuePromptForSession: vi.fn(), triggerQueuedPromptProcessingForSession: vi.fn() };
+    aiService = { queuePromptForSession: vi.fn(), triggerQueuedPromptProcessingForSession: vi.fn() };
+    (s as any).aiService = aiService;
     (s as any).persistSyntheticInputMessage = vi.fn(async () => {});
+    (s as any).shouldBypassChildAgentExecutionForTests = () => false;
     return s as any;
   };
 
-  it('inherits the caller runner and starts from the caller worktree HEAD', async () => {
+  it('inherits the caller runner and starts from the caller worktree HEAD, saying so in the result', async () => {
     vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+    runnerSpawnWarningsMock.mockResolvedValueOnce(['Runner runner-a is offline, so the child\'s first turn will fail until it is back.']);
 
-    const result = await service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { childReporting: 'none' });
+    const result = await service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { title: 'Check it', childReporting: 'none' });
 
     expect(created().metadata.runner).toEqual({ runnerId: 'runner-a' });
-    expect(created().metadata.runnerSync).toEqual({ baseSha: 'head-sha' });
-    expect(readHeadShaMock).toHaveBeenCalledWith('/workspace/path/.worktrees/wt-1');
+    expect(created().metadata.runnerSync).toEqual({ baseSha: 'head-sha', branch: expect.stringMatching(/^runner\/check-it-/) });
+    expect(describeCheckoutMock).toHaveBeenCalledWith('/workspace/path/.worktrees/wt-1');
     expect(result.runnerId).toBe('runner-a');
+    expect(result.runnerStart).toMatchObject({
+      sessionBranch: created().metadata.runnerSync.branch,
+      startsAt: 'head-sha',
+      startBranch: 'main',
+      from: 'checkout',
+      warnings: ['Runner runner-a is offline, so the child\'s first turn will fail until it is back.'],
+    });
+    expect(result.runnerStart.note).toContain('spawn again with branch');
+    expect(runnerSpawnWarningsMock).toHaveBeenCalledWith('runner-a');
   });
 
   it('starts a child of a synced runner parent from the parent runner branch, not the local HEAD', async () => {
-    const parent = { ...RUNNER_PARENT, metadata: { runner: { runnerId: 'runner-a' }, runnerSync: { baseSha: 'parent-base', branchSha: 'parent-branch-tip' } } };
+    const parent = { ...RUNNER_PARENT, metadata: { runner: { runnerId: 'runner-a' }, runnerSync: { baseSha: 'parent-base', branchSha: 'parent-branch-tip', branch: 'runner/parent' } } };
     vi.mocked(AISessionsRepository.get).mockResolvedValue(parent as any);
 
-    await service().createChildSessionInternal(parent.id, '/workspace/path', { runner: 'runner-b', childReporting: 'none' });
+    const result = await service().createChildSessionInternal(parent.id, '/workspace/path', { runner: 'runner-b', childReporting: 'none' });
 
-    expect(created().metadata.runnerSync).toEqual({ baseSha: 'parent-branch-tip' });
-    expect(readHeadShaMock).not.toHaveBeenCalled();
+    expect(created().metadata.runnerSync.baseSha).toBe('parent-branch-tip');
+    expect(result.runnerStart).toMatchObject({ from: 'runner-parent', startBranch: 'runner/parent' });
+    expect(describeCheckoutMock).not.toHaveBeenCalled();
+  });
+
+  it('starts from a requested branch, even for a runner parent, and tells the child how to push to it', async () => {
+    const parent = {
+      ...RUNNER_PARENT, worktreeId: null, worktreePath: null,
+      metadata: { runner: { runnerId: 'runner-a' }, runnerSync: { baseSha: 'parent-base', branchSha: 'parent-branch-tip' } },
+    };
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(parent as any);
+
+    const json = await service().spawnSession(parent.id, '/workspace/path', { prompt: 'run the tests', branch: 'feature/x' });
+    const result = JSON.parse(json);
+
+    expect(resolveRequestedBranchMock).toHaveBeenCalledWith('/workspace/path', 'feature/x');
+    expect(created().metadata.runnerSync.baseSha).toBe('branch-tip');
+    expect(result.runnerStart).toMatchObject({ from: 'branch', startBranch: 'feature/x', startsAt: 'branch-tip' });
+    const prompt = aiService.queuePromptForSession.mock.calls[0][1] as string;
+    expect(prompt).toContain('git push origin HEAD:feature/x');
+    expect(prompt).toContain(created().metadata.runnerSync.branch);
+    expect(prompt.startsWith('run the tests\n\n')).toBe(true);
+  });
+
+  it('refuses a requested branch before creating anything: when the branch check fails, or the child would run locally', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+    resolveRequestedBranchMock.mockRejectedValueOnce(new Error('Branch feature/x is not on origin. Push it first'));
+    await expect(
+      service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { branch: 'feature/x', childReporting: 'none' })
+    ).rejects.toThrow(/not on origin/);
+
+    await expect(
+      service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { runner: 'local', branch: 'feature/x', childReporting: 'none' })
+    ).rejects.toThrow(/branch applies only to a child that runs on a runner/);
+    expect(AISessionsRepository.create).not.toHaveBeenCalled();
   });
 
   it('lets an explicit runner win, and "local" make a local child of a runner session', async () => {
@@ -478,7 +536,7 @@ describe('MetaAgentService runner children', () => {
     vi.mocked(AISessionsRepository.get).mockResolvedValue({ ...CLAUDE_PARENT, workspacePath: '/workspace/path', metadata: {} } as any);
     const result = await service().createChildSessionInternal(CLAUDE_PARENT.id, '/workspace/path', { childReporting: 'none' });
     expect(created().metadata.runner).toBeUndefined();
-    expect(readHeadShaMock).not.toHaveBeenCalled();
+    expect(describeCheckoutMock).not.toHaveBeenCalled();
     expect(result.runnerId).toBeNull();
   });
 
@@ -526,7 +584,7 @@ describe('MetaAgentService runner children', () => {
 
   it('refuses a runner child when there is no commit to start from, before creating anything', async () => {
     vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
-    readHeadShaMock.mockRejectedValueOnce(new Error('not a git repository'));
+    describeCheckoutMock.mockRejectedValueOnce(new Error('not a git repository'));
     await expect(
       service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { childReporting: 'none' })
     ).rejects.toThrow(/runner session needs a git repository/);

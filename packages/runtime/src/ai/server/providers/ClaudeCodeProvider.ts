@@ -1666,6 +1666,13 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
                   const errorType = isAuthError ? 'authentication_error' : isBedrockToolError ? 'bedrock_tool_error' : isExpiredSessionError ? 'expired_session_error' : 'api_error';
                   this.logError(sessionId, 'claude-code', new Error(errorMessage), 'result_chunk', errorType, hideMessages);
                   const usageLimit = state.blockingUsageLimit;
+                  if (usageLimit && turnRunnerExecution) {
+                    try {
+                      turnRunnerExecution.onUsageLimit?.(usageLimit);
+                    } catch (error) {
+                      console.error('[CLAUDE-CODE] Runner usage-limit hook failed:', error);
+                    }
+                  }
                   transcriptAdapter?.systemMessage(
                     usageLimit ? usageLimitSystemMessage(usageLimit, errorMessage, this.config.model) : errorMessage,
                     'error',

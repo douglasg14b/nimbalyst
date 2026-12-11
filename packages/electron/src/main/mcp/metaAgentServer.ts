@@ -26,6 +26,7 @@ type CreateSessionArgs = {
   effortLevel?: string;
   reporting?: string;
   runner?: string;
+  branch?: string;
 };
 
 type SpawnSessionArgs = {
@@ -47,12 +48,19 @@ type SpawnSessionArgs = {
   besideCaller?: boolean;
   effortLevel?: string;
   runner?: string;
+  branch?: string;
 };
 
 const RUNNER_SCHEMA = {
   type: "string",
   description:
-    "Optional runner id (Claude Agent sessions only): the new session's Claude Code runs in a VM on that runner instead of this computer. Call list_runners for the ids. Omit to inherit: a child of a runner session runs on the same runner, a child of a local session runs locally. Pass \"local\" to run a child of a runner session locally. A runner child starts from the caller's current commit; uncommitted changes do not travel, and useWorktree creates no local worktree for it.",
+    "Optional runner id (Claude Agent sessions only): the new session's Claude Code runs in a VM on that runner instead of this computer. Call list_runners for the ids. Omit to inherit: a child of a runner session runs on the same runner, a child of a local session runs locally. Pass \"local\" to run a child of a runner session locally. A runner child works on its own runner/<name> branch. Without branch it starts from your runner branch (runner parent) or from the HEAD of your Nimbalyst worktree, else of the project checkout (often main), not from a worktree or branch you switched to yourself. Uncommitted changes do not travel, and useWorktree creates no local worktree for it. The result's runnerStart says which commit the child got.",
+} as const;
+
+const BRANCH_SCHEMA = {
+  type: "string",
+  description:
+    "Runner children only: the branch the child starts from, e.g. the one `git branch --show-current` prints in your working directory. Pass it whenever you work on a branch other than the project checkout's, such as in a git worktree. The branch must be pushed: the spawn is refused, with what to fix, unless it is on origin (GitHub) at the same commit as your local branch. The child starts at that commit on its own branch and is told to push its work with `git push origin HEAD:<branch>`.",
 } as const;
 
 type RespondToPromptArgs = {
@@ -170,6 +178,13 @@ export function setListRunnersFn(fn: ((callerSessionId: string) => Promise<strin
   listRunnersFn = fn;
 }
 
+/** `forward_port`, registered by the runner IPC registration; resolves to the local URL. */
+let forwardPortFn: ((callerSessionId: string, port: number) => Promise<string>) | null = null;
+
+export function setForwardPortFn(fn: ((callerSessionId: string, port: number) => Promise<string>) | null): void {
+  forwardPortFn = fn;
+}
+
 /**
  * OpenAI-shaped tool definition. Mirrors the chat-completions function-calling
  * format that host-supplied tool loops (e.g. the Gemini provider's
@@ -223,6 +238,18 @@ export const META_AGENT_TOOL_DEFS: Array<{
     },
   },
   {
+    name: "forward_port",
+    description:
+      "Only when you run on a runner (list_runners says where you run): make a TCP port something listens on in your dev container reachable on the user's computer, for example a dev server you started to show a UI change or a prototype. Returns the URL for the user (http://localhost:<port>/, the same port number when it is free on their computer); give it to them. Servers bound to localhost or to all interfaces both work. Start the server so it outlives your turn, for example `nohup setsid npm run dev > /tmp/dev.log 2>&1 < /dev/null &`, and wait until it answers before calling this. It keeps running until the session's VM stops after being idle. The user can also open and stop forwards from the runner chip in the session header.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        port: { type: "integer", minimum: 1, maximum: 65535, description: "The port in your dev container." },
+      },
+      required: ["port"],
+    },
+  },
+  {
     name: "create_session",
     description:
       "Create a worker session for part of a task you are coordinating. It nests under you in the session tree, shares your working directory, and is seeded with an initial prompt. Set reporting to \"final\" when you need its result. For unrelated work, or for continuing this work in a fresh session, use spawn_session with isolated=true or besideCaller=true where that tool is available. Pass toolScope to control the child's capabilities: use \"read\" or \"write\" for analyze/research tasks so the child cannot run builds or claim to have run them; \"full\" (default) grants run_command.",
@@ -269,6 +296,7 @@ export const META_AGENT_TOOL_DEFS: Array<{
         },
         reporting: REPORTING_SCHEMA,
         runner: RUNNER_SCHEMA,
+        branch: BRANCH_SCHEMA,
       },
     },
   },
@@ -329,6 +357,7 @@ export const META_AGENT_TOOL_DEFS: Array<{
             "Optional reasoning effort for the new session (e.g. model 'openai-codex:gpt-6-astra' with effortLevel 'medium'). Omit to leave it on the app-wide default — unlike `model` there is no inherit-from-caller mode. Levels above the model's ceiling are clamped down (Claude models stop at max; only some Codex models reach ultra). Use a lower level for mechanical work and a higher one for hard reasoning.",
         },
         runner: RUNNER_SCHEMA,
+        branch: BRANCH_SCHEMA,
       },
       required: ["prompt"],
     },
@@ -629,6 +658,15 @@ export async function dispatchMetaAgentTool(
     case "list_runners":
       if (!listRunnersFn) throw new Error("Runners are not available in this build");
       return listRunnersFn(aiSessionId);
+    case "forward_port": {
+      if (!forwardPortFn) throw new Error("Runners are not available in this build");
+      const port = args?.port;
+      if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("port must be an integer from 1 to 65535");
+      }
+      const url = await forwardPortFn(aiSessionId, port);
+      return `Port ${port} of your dev container is now reachable on the user's computer at ${url} . Give the user this URL.`;
+    }
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

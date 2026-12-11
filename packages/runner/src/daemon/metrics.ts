@@ -1,10 +1,12 @@
 // The runner daemon's OpenTelemetry metrics (README "Metrics"): host health
-// gauges sampled every 30 s from /proc and statfs (hostSampler.ts), sent to the
+// gauges sampled every 30 s from /proc and statfs (hostSampler.ts), plus the
+// Docker Hub cache's size and evictions (registryCache.ts), sent to the
 // OTLP/HTTP metrics endpoint. The only label besides small fixed sets (state,
 // direction) is `runner`. Nothing per session becomes a label.
 import type { LogFields } from '../log/logger.ts';
 import { MetricsRegistry, OtlpMetricsExporter, type GaugePoint } from '../log/metrics.ts';
 import type { HostSampler, HostSnapshot } from './hostSampler.ts';
+import type { RegistryCache } from './registryCache.ts';
 
 /**
  * The metrics endpoint: LOG_OTLP_METRICS_URL, `none` for off, or when it is
@@ -37,6 +39,8 @@ export interface DaemonMetricsOptions {
   rss?: () => number;
   /** Event loop delay over the last interval, in seconds; reset by the call. */
   eventLoopLag?: () => { max: number; p99: number } | null;
+  /** The Docker Hub pull-through cache, when the runner has a registry mirror. */
+  registryCache?: RegistryCache;
   intervalMs?: number;
   fetch?: typeof fetch;
   onError: (msg: string, fields: LogFields) => void;
@@ -116,4 +120,18 @@ export function registerHostGauges(registry: MetricsRegistry, opts: Omit<DaemonM
     });
     g('nimbalyst_runner_daemon_event_loop_lag_p99_seconds', '99th percentile event loop delay of the daemon over the last interval.', 's', () => one(last?.p99));
   }
+  if (opts.registryCache) registerRegistryCacheMetrics(registry, opts.registryCache, opts.runner);
+}
+
+/** The Docker Hub cache's size as of its last measurement, and what eviction removed since the daemon started. */
+export function registerRegistryCacheMetrics(registry: MetricsRegistry, cache: RegistryCache, runner: () => string): void {
+  const one = (value: number | undefined): GaugePoint[] => (value === undefined ? [] : [{ attributes: { runner: runner() }, value }]);
+  registry.gauge({ name: 'nimbalyst_runner_registry_cache_bytes', description: 'Bytes of image blobs in the runner\'s Docker Hub pull-through cache, as of its last measurement.', unit: 'By', labels: ['runner'], int: true }, () => one(cache.state?.bytes));
+  registry.gauge({ name: 'nimbalyst_runner_registry_cache_blobs', description: 'Image blobs in the runner\'s Docker Hub pull-through cache, as of its last measurement.', unit: '{blob}', labels: ['runner'], int: true }, () => one(cache.state?.blobs));
+  const bytes = registry.counter({ name: 'nimbalyst_runner_registry_cache_evicted_bytes_total', description: 'Bytes the daemon evicted from the Docker Hub cache (over its cap or with the disk low).', unit: 'By', labels: ['runner'] });
+  const blobs = registry.counter({ name: 'nimbalyst_runner_registry_cache_evicted_blobs_total', description: 'Blobs the daemon evicted from the Docker Hub cache.', unit: '{blob}', labels: ['runner'] });
+  cache.onEvicted((e) => {
+    bytes.add(e.bytes, { runner: runner() });
+    blobs.add(e.blobs, { runner: runner() });
+  });
 }

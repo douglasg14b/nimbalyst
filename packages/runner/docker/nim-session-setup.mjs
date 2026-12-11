@@ -8,8 +8,13 @@
 //      branch;
 //   2. starts the dev container: `devcontainer up` for a definition, else the
 //      default image; either way an existing container with the id label is
-//      reused, so a base's container serves every clone of it;
+//      reused, so a base's container serves every clone of it. A dev container
+//      that has its own dockerd is pointed at the runner's registry mirror
+//      before any of the repo's lifecycle commands run (`up --skip-post-create`,
+//      then `run-user-commands`);
 //   3. picks the dev container's non-root user and links ~/.claude.
+// `nim-session-setup --mirror-relay <url>` instead relays MIRROR_RELAY_PORT to the
+// mirror; the session host's entrypoint runs it (see startMirrorRelay).
 // The last stdout line is {"devId","user","workspaceDir","timings"} (timings:
 // milliseconds per step that ran: clone, retarget, devcontainer_up,
 // default_container, prepare), or {"error"} with the
@@ -18,6 +23,7 @@
 // Every child process gets an argv array; no user data reaches a shell string.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 export const COMMIT_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -58,6 +64,8 @@ export function validateSpec(raw) {
     ghBinary: path('ghBinary'),
     ghInContainer: path('ghInContainer'),
     retarget: raw.retarget === true,
+    // Checked where it is used: a mirror that cannot be used never fails a session.
+    registryMirror: typeof raw.registryMirror === 'string' ? raw.registryMirror : '',
     idLabel: raw.idLabel,
     defaultImage: raw.defaultImage,
     defaultDockerfile: raw.defaultDockerfile,
@@ -267,6 +275,24 @@ export function devcontainerUpArgs(spec) {
     // No read-only option here; the binaries are root-owned 0755 and the CLI runs as a non-root user.
     ...binaryMounts(spec).flatMap(({ source, target }) => ['--mount', `type=bind,source=${source},target=${target}`]),
     '--update-remote-user-uid-default', 'never',
+    // The lifecycle commands run afterwards, through run-user-commands, once the dev
+    // container's own dockerd (if any) uses the registry mirror.
+    '--skip-post-create',
+    '--log-format', 'json',
+  ];
+}
+
+/**
+ * `devcontainer run-user-commands`' arguments: the lifecycle commands `up` skipped, in the
+ * same container. The CLI keeps its markers in the container, so onCreate and postCreate
+ * still run once per container and postStart once per start (checked against 0.92.0).
+ */
+export function devcontainerUserCommandsArgs(spec, devId) {
+  return [
+    'run-user-commands',
+    '--workspace-folder', spec.workspaceDir,
+    '--container-id', devId,
+    '--id-label', spec.idLabel,
     // Seen by onCreate/updateContent/postCreate/postStart commands (the CLI adds remote env to
     // every lifecycle command), so a repo's scripts can skip host-only steps on a runner.
     '--remote-env', `${RUNNER_ENV}=1`,
@@ -274,7 +300,162 @@ export function devcontainerUpArgs(spec) {
   ];
 }
 
-/** `devcontainer up`; with the stable id label an existing container (a base's) is started, not rebuilt. */
+/** The session host relays this port, on every address it has, to the runner's registry mirror. */
+export const MIRROR_RELAY_PORT = 47500;
+
+/** An http(s) registry mirror URL without path or trailing slash, or null when it is not one. */
+export function mirrorUrl(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  let u;
+  try { u = new URL(raw); } catch { return null; }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password || u.search || u.hash || (u.pathname !== '/' && u.pathname !== '')) return null;
+  return `${u.protocol}//${u.host}`;
+}
+
+/**
+ * The mirror URL for a dev container's own dockerd. Under the runner's defaults the
+ * mirror is on the runner's docker0 address (172.17.0.1), which a dockerd nested two
+ * levels down also picks for its own bridge, so it cannot reach it there. It reaches an
+ * http mirror through the session host's relay instead, at its default gateway (an
+ * address of the session host). With the session host's network (or an https mirror,
+ * whose certificate names the mirror) the URL is used as is.
+ */
+export function devMirrorUrl(mirror, { networkMode, gateway }) {
+  if (networkMode === 'host' || !mirror.startsWith('http://') || !gateway) return mirror;
+  return `http://${gateway.includes(':') ? `[${gateway}]` : gateway}:${MIRROR_RELAY_PORT}`;
+}
+
+/**
+ * /etc/docker/daemon.json with `url` added to registry-mirrors (and, for http, its
+ * host:port to insecure-registries), every other key and entry kept; entries an earlier
+ * run added for another relay address are replaced. `text` null means no file.
+ * Returns { text, changed } or { error } when the file must be left alone.
+ */
+export function mergeDaemonJson(text, url) {
+  let config = {};
+  if (text !== null && text.trim()) {
+    try { config = JSON.parse(text); } catch (err) { return { error: `it is not valid JSON (${err.message})` }; }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return { error: 'it is not a JSON object' };
+  }
+  const mirrors = config['registry-mirrors'] ?? [];
+  const insecure = config['insecure-registries'] ?? [];
+  if (!Array.isArray(mirrors) || !Array.isArray(insecure)) return { error: 'registry-mirrors or insecure-registries is not a list' };
+  const bare = (s) => (typeof s === 'string' ? s.replace(/\/+$/, '') : s);
+  const staleRelay = (s, current) => typeof s === 'string' && s.endsWith(`:${MIRROR_RELAY_PORT}`) && s !== current;
+  const hostPort = url.startsWith('http://') ? url.slice('http://'.length) : null;
+  const nextMirrors = mirrors.filter((m) => !staleRelay(bare(m), url));
+  if (!nextMirrors.some((m) => bare(m) === url)) nextMirrors.push(url);
+  const nextInsecure = insecure.filter((r) => !staleRelay(r, hostPort));
+  if (hostPort && !nextInsecure.includes(hostPort)) nextInsecure.push(hostPort);
+  const changed = JSON.stringify(nextMirrors) !== JSON.stringify(mirrors) || JSON.stringify(nextInsecure) !== JSON.stringify(insecure);
+  const next = { ...config, 'registry-mirrors': nextMirrors };
+  if (nextInsecure.length || 'insecure-registries' in config) next['insecure-registries'] = nextInsecure;
+  return { text: `${JSON.stringify(next, null, 2)}\n`, changed };
+}
+
+/**
+ * Root in the dev container: "absent" without a dockerd binary, "flags" when a running
+ * dockerd sets registry options on its command line (the same keys in daemon.json would
+ * stop it from starting), else "present" and the file, or "missing".
+ */
+export const DOCKERD_PROBE_SCRIPT = `command -v dockerd >/dev/null 2>&1 || { echo absent; exit 0; }
+for p in /proc/[0-9]*; do
+  [ "$(cat "$p/comm" 2>/dev/null)" = dockerd ] || continue
+  if tr '\\000' '\\n' < "$p/cmdline" 2>/dev/null | grep -qE '^--(registry-mirror|insecure-registry)'; then echo flags; exit 0; fi
+done
+if [ -e /etc/docker/daemon.json ]; then echo present; cat /etc/docker/daemon.json || exit 1; else echo missing; fi
+`;
+
+/**
+ * Root in the dev container: writes stdin to /etc/docker/daemon.json atomically, then makes
+ * a running dockerd reload it (SIGHUP; registry-mirrors and insecure-registries are
+ * reloadable) once it answers, since a dockerd still starting may not handle SIGHUP yet.
+ * One that has not started reads the file when it does. Prints what it did.
+ */
+export const DOCKERD_MIRROR_SCRIPT = `set -e
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json.nim-tmp
+mv -f /etc/docker/daemon.json.nim-tmp /etc/docker/daemon.json
+set +e
+pids=""
+for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = dockerd ] && pids="$pids \${p#/proc/}"; done
+[ -n "$pids" ] || { echo "written; dockerd reads it when it starts"; exit 0; }
+i=0
+until docker version >/dev/null 2>&1 || { ! command -v docker >/dev/null 2>&1 && [ -S /var/run/docker.sock ]; }; do
+  i=$((i + 1))
+  [ "$i" -lt 60 ] || { echo "written; dockerd did not answer within 60 s, so it was not reloaded"; exit 0; }
+  sleep 1
+done
+kill -HUP $pids && echo "written; dockerd reloaded"
+`;
+
+/**
+ * Points the dev container's own dockerd, if it has one, at the runner's registry mirror
+ * (devMirrorUrl) through /etc/docker/daemon.json. Idempotent, so reused containers go
+ * through it too. Never fails the session: any problem is logged and the dev container
+ * keeps pulling from Docker Hub.
+ */
+async function pointDockerdAtMirror(spec, devId) {
+  if (!spec.registryMirror) return;
+  const mirror = mirrorUrl(spec.registryMirror);
+  if (!mirror) {
+    log(`registry mirror ${spec.registryMirror} is not an http(s) URL; the dev container's dockerd is left as is`);
+    return;
+  }
+  try {
+    const probe = await run('docker', ['exec', '-u', 'root', devId, 'sh', '-c', DOCKERD_PROBE_SCRIPT], { what: 'dockerd probe', timeoutMs: 60_000 });
+    const [status, ...file] = probe.stdout.split('\n');
+    if (status === 'absent') return;
+    if (status === 'flags') {
+      log('the dev container\'s dockerd sets registry options on its command line; its daemon.json is left as is');
+      return;
+    }
+    const inspected = await run('docker', ['inspect', '--format', '{{.HostConfig.NetworkMode}}|{{range .NetworkSettings.Networks}}{{.Gateway}} {{end}}', devId], { what: 'docker inspect (dev container network)' });
+    const [networkMode = '', gateways = ''] = inspected.stdout.trim().split('|');
+    const url = devMirrorUrl(mirror, { networkMode, gateway: gateways.trim().split(/\s+/).find(Boolean) ?? '' });
+    const merged = mergeDaemonJson(status === 'present' ? file.join('\n') : null, url);
+    if (merged.error) {
+      log(`the dev container's /etc/docker/daemon.json is left as is: ${merged.error}`);
+      return;
+    }
+    if (!merged.changed) {
+      log(`the dev container's dockerd already uses the registry mirror ${url}`);
+      return;
+    }
+    const w = await run('docker', ['exec', '-i', '-u', 'root', devId, 'sh', '-c', DOCKERD_MIRROR_SCRIPT], { input: merged.text, what: 'dockerd mirror config', timeoutMs: 120_000 });
+    log(`the dev container's dockerd uses the registry mirror ${url}: ${w.stdout.trim().split('\n').pop() ?? ''}`);
+  } catch (err) {
+    log(`the dev container's dockerd keeps pulling from Docker Hub: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Relays `port` on every address of the session host to an http mirror. Dev containers
+ * reach it at their default gateway (devMirrorUrl). Inside the session's VM only.
+ */
+export function startMirrorRelay(mirror, port = MIRROR_RELAY_PORT) {
+  const u = new URL(mirror);
+  const target = { host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 80) };
+  const server = net.createServer((client) => {
+    const upstream = net.connect(target);
+    const close = () => { client.destroy(); upstream.destroy(); };
+    for (const s of [client, upstream]) {
+      s.on('error', close);
+      s.on('close', close);
+    }
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+  server.listen(port);
+  return server;
+}
+
+/**
+ * `devcontainer up` without the lifecycle commands, the registry mirror for the dev
+ * container's own dockerd, then the lifecycle commands. With the stable id label an
+ * existing container (a base's) is started, not rebuilt. Either CLI step's failure is
+ * reported the same way.
+ */
 async function devcontainerUp(spec) {
   const started = Date.now();
   const up = await run('devcontainer', devcontainerUpArgs(spec), { what: 'devcontainer up', timeoutMs: 40 * 60_000, allowFail: true });
@@ -289,8 +470,14 @@ async function devcontainerUp(spec) {
   if (!outcome || outcome.outcome !== 'success' || typeof outcome.containerId !== 'string') {
     throw new SetupError(1, `devcontainer up did not report success: ${up.stdout.trim().split('\n').slice(-1)[0] ?? ''}`);
   }
+  const devId = outcome.containerId;
+  await pointDockerdAtMirror(spec, devId);
+  // Both CLI steps share up's 40 minutes, which stay inside the daemon's limit for the whole script.
+  const left = Math.max(60_000, 40 * 60_000 - (Date.now() - started));
+  const cmds = await run('devcontainer', devcontainerUserCommandsArgs(spec, devId), { what: 'devcontainer run-user-commands', timeoutMs: left, allowFail: true });
+  if (cmds.code !== 0) throw new SetupError(1, `devcontainer up failed (exit ${cmds.code}): ${devcontainerFailure(cmds.stdout, cmds.stderr)}`);
   log(`devcontainer up in ${Math.round((Date.now() - started) / 1000)}s`);
-  return { devId: outcome.containerId, userHint: typeof outcome.remoteUser === 'string' ? outcome.remoteUser : '' };
+  return { devId, userHint: typeof outcome.remoteUser === 'string' ? outcome.remoteUser : '' };
 }
 
 /** The default image's container: reused when one with the id label exists, else built (if needed) and run. */
@@ -321,6 +508,7 @@ async function defaultContainer(spec) {
       image, 'sleep', 'infinity',
     ], { what: 'docker run (dev container)', timeoutMs: 15 * 60_000 })).stdout.trim();
   }
+  await pointDockerdAtMirror(spec, devId);
   const userHint = (await run('docker', ['inspect', '--format', '{{.Config.User}}', devId], { allowFail: true })).stdout.trim();
   return { devId, userHint };
 }
@@ -386,6 +574,14 @@ export async function setup(spec) {
 }
 
 async function main() {
+  if (process.argv[2] === '--mirror-relay') {
+    const mirror = mirrorUrl(process.argv[3]);
+    if (!mirror?.startsWith('http://')) throw bad('usage: nim-session-setup --mirror-relay http://<host>:<port>');
+    const server = startMirrorRelay(mirror);
+    server.once('listening', () => log(`relaying port ${MIRROR_RELAY_PORT} to the registry mirror ${mirror}`));
+    await new Promise((_, reject) => server.once('error', reject));
+    return;
+  }
   let raw;
   try {
     raw = JSON.parse(process.argv[2] ?? '');

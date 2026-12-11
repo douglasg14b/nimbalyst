@@ -2,7 +2,7 @@ import React from 'react';
 import { useAtomValue } from 'jotai';
 import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
 import { FloatingPortal, useFloatingMenu } from '../../hooks/useFloatingMenu';
-import { runnerListAtom, runnersConfiguredAtom } from '../../store/atoms/runners';
+import { LOCAL_RUNNER_ID, runnerListAtom, runnersConfiguredAtom } from '../../store/atoms/runners';
 import { activeWorkspacePathAtom } from '../../store/atoms/openProjects';
 
 interface RunnerSelectorProps {
@@ -16,9 +16,9 @@ interface RunnerSelectorProps {
 }
 
 /**
- * Where a Claude Agent session's CLI runs: this computer, or a runner. Shown
- * only while the choice is open (before the first turn) and only once a
- * control server is set up in Settings > Runners.
+ * Where a Claude Agent session's CLI runs: this computer, or a runner (the
+ * local runner in Docker here, or a remote one). Shown only while the choice is
+ * open (before the first turn) and only once a runner is set up in Settings > Runners.
  *
  * Picking a runner asks main to prebuild the project's environment there
  * (`runner:prepare`), so the first message finds it ready.
@@ -37,7 +37,12 @@ export function RunnerSelector({ open, onOpenChange, runnerId, onRunnerChange, w
   const label = runnerId ? current?.name || runnerId : 'Local';
   const options: Array<{ id: string | null; name: string; detail?: string; online?: boolean }> = [
     { id: null, name: 'Local', detail: 'This computer' },
-    ...runners.map((r) => ({ id: r.runnerId, name: r.name || r.runnerId, online: r.online })),
+    ...runners.map((r) => ({
+      id: r.runnerId,
+      name: r.name || r.runnerId,
+      online: r.online,
+      ...(r.runnerId === LOCAL_RUNNER_ID ? { detail: 'Docker on this computer' } : {}),
+    })),
   ];
   if (runnerId && !current) options.push({ id: runnerId, name: runnerId, detail: 'Not listed by the control server' });
 
@@ -90,7 +95,7 @@ export function RunnerSelector({ open, onOpenChange, runnerId, onRunnerChange, w
                     <span className="truncate">{option.name}</span>
                     {option.id && option.online !== undefined && (
                       <span className={`text-[10px] ${option.online ? 'text-[var(--nim-success)]' : 'text-[var(--nim-text-faint)]'}`}>
-                        {option.online ? 'online' : 'offline'}
+                        {option.online ? 'online' : option.id === LOCAL_RUNNER_ID ? 'stopped, starts when used' : 'offline'}
                       </span>
                     )}
                     {option.detail && <span className="text-[10px] text-[var(--nim-text-faint)] truncate">{option.detail}</span>}

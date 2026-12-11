@@ -1,7 +1,8 @@
 // @vitest-environment node
 // The daemon against a tiny in-test control server: handshake, RPCs, channels, and the
 // disconnect rule across a dropped control server connection.
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,10 +10,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 import { noopLogger, type Logger } from '../../log/logger.ts';
+import { MetricsRegistry } from '../../log/metrics.ts';
+import type { CommandRunner } from '../command.ts';
+import { registerRegistryCacheMetrics } from '../metrics.ts';
+import { planEviction, RegistryCache } from '../registryCache.ts';
 import { decodeDataFrame, encodeDataFrame, toBuffer } from '../../protocol/frames.ts';
 import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT, type ControlToRunner, type RunnerToControl } from '../../protocol/messages.ts';
 import { ControlConnection } from '../controlConnection.ts';
 import { RunnerDaemon } from '../daemon.ts';
+import { DEVCONTAINER_CONFIG_SCRIPT, DockerOps } from '../ops.ts';
 import { ProcessManager } from '../processManager.ts';
 import { readReleaseVersion, StatusFile, type DaemonStatus } from '../status.ts';
 import { FakeBackend, FakeOps, FakeStore, waitUntil } from './fakes.ts';
@@ -310,6 +316,31 @@ describe('daemon rev 3: lifecycle, ops and inventory', () => {
     expect(await peer.next('open_failed', m => m.channelId === 2)).toMatchObject({ error: { code: 'not_found' } });
   });
 
+  it('runs a port forward in the running session and kills it when its channel detaches', async () => {
+    const { accept, ops } = await startRig();
+    const peer = await accept(0);
+    peer.send({ type: 'open', channelId: 1, sessionId: 's1', op: 'port.forward', args: [], env: {} });
+    expect(await peer.next('open_failed', m => m.channelId === 1)).toMatchObject({ error: { code: 'not_found' } });
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 2, sessionId: 's1', op: 'port.forward', args: [], env: {} });
+    await peer.next('opened', m => m.channelId === 2);
+    expect(ops.started[0].req).toMatchObject({ op: 'port.forward', target: { hostId: 'ctr-s1' } });
+    // A TCP stream cannot resume: a detach kills the forward instead of keeping it for a reattach.
+    peer.send({ type: 'detach', channelId: 2 });
+    await waitUntil(() => ops.started[0].handle.localKilled);
+  });
+
+  it('answers session.ports for a running session only', async () => {
+    const { accept, ops } = await startRig();
+    const peer = await accept(0);
+    expect(await peer.rpc('p0', 'session.ports', { sessionId: 's1' })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    ops.ports = [{ port: 5173, address: '::1', process: 'node vite' }];
+    expect(await peer.rpc('p1', 'session.ports', { sessionId: 's1' })).toMatchObject({ ok: true, result: { ports: [{ port: 5173, address: '::1', process: 'node vite' }] } });
+    expect(ops.portTargets[0]).toMatchObject({ hostId: 'ctr-s1' });
+    expect(await peer.rpc('p2', 'session.ports', { sessionId: '../x' })).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+  });
+
   it('answers git.mirrorHas and validates its shas', async () => {
     const { accept, ops } = await startRig();
     const peer = await accept(0);
@@ -464,5 +495,127 @@ describe('status file for the updater', () => {
     writeFileSync(join(dir, 'VERSION'), '0.3.1\n');
     expect(readReleaseVersion(join(dir, 'VERSION'))).toBe('0.3.1');
     expect(readReleaseVersion(join(dir, 'missing'))).toBe('dev');
+  });
+});
+
+describe('DockerOps.readDevcontainerConfig', () => {
+  const sha = (c: string) => c.repeat(40);
+  const repo = { repoId: sha('a'), baseSha: sha('b'), branch: 'runner/s' };
+
+  it('reads the mirror read-only without network, passing the repo spec as script arguments', async () => {
+    const calls: string[][] = [];
+    const outputs = ['{ "hostRequirements": { "cpus": 4 } }\n', '', ''];
+    const ops = new DockerOps({ run: async (_cmd, args) => (calls.push(args), { code: 0, stdout: outputs.shift()!, stderr: '' }), helperImage: async () => 'host:x' });
+    expect(await ops.readDevcontainerConfig({ ...repo, checkpointSha: sha('c') })).toBe('{ "hostRequirements": { "cpus": 4 } }\n');
+    expect(calls[0]).toEqual(expect.arrayContaining(['--network', 'none', '--mount', 'type=volume,src=nim-mirrors,dst=/mirrors,readonly']));
+    expect(calls[0].slice(calls[0].indexOf(DEVCONTAINER_CONFIG_SCRIPT) + 1)).toEqual(['sh', sha('a'), 'runner/s', sha('b'), sha('c')]);
+    // No config at that commit.
+    expect(await ops.readDevcontainerConfig(repo)).toBeNull();
+    expect(calls[1].slice(-4)).toEqual([sha('a'), 'runner/s', sha('b'), '']);
+  });
+
+  it('throws when the helper fails or the spec is malformed, without running anything for a bad spec', async () => {
+    let runs = 0;
+    const ops = new DockerOps({ run: async () => (runs++, { code: 3, stdout: '', stderr: 'the mirror lacks bbbb' }), helperImage: async () => 'host:x' });
+    await expect(ops.readDevcontainerConfig(repo)).rejects.toThrow(/exit 3\): the mirror lacks bbbb/);
+    await expect(ops.readDevcontainerConfig({ ...repo, checkpointSha: '--upload-pack=x' })).rejects.toMatchObject({ code: 'bad_request' });
+    expect(runs).toBe(1);
+  });
+});
+
+describe('the Docker Hub cache (RegistryCache)', () => {
+  const digest = (c: string) => c.repeat(64);
+  /** A registry:2 blob tree in a temp dir; each blob's data file aged `ageS` seconds. */
+  function blobTree(blobs: { d: string; bytes: number; ageS: number }[]): string {
+    const root = mkdtempSync(join(tmpdir(), 'nim-blobs-'));
+    dirs.push(root);
+    for (const b of blobs) {
+      const dir = join(root, b.d.slice(0, 2), b.d);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'data'), Buffer.alloc(b.bytes));
+      const t = Date.now() / 1000 - b.ageS;
+      utimesSync(join(dir, 'data'), t, t);
+    }
+    return root;
+  }
+  /** Docker for the cache: the helper's node script runs here, on `root` instead of the volume. */
+  function fakeDocker(root: string, opts: { mirror?: 'running' | 'missing'; stopFails?: boolean } = {}) {
+    const calls: string[] = [];
+    const run: CommandRunner = async (_cmd, args, o) => {
+      calls.push(args[0]);
+      if (args[0] === 'inspect') return opts.mirror === 'missing' ? { code: 1, stdout: '', stderr: 'No such object' } : { code: 0, stdout: 'true\n', stderr: '' };
+      if (args[0] === 'stop' && opts.stopFails) return { code: 1, stdout: '', stderr: 'cannot stop' };
+      if (args[0] !== 'run') return { code: 0, stdout: '', stderr: '' };
+      expect(args).toEqual(expect.arrayContaining(['--network', 'none', '--entrypoint', 'node']));
+      calls[calls.length - 1] = args.some((a) => a.endsWith(',readonly')) ? 'list' : 'delete';
+      const r = spawnSync(process.execPath, ['-e', args[args.indexOf('-e') + 1], root], { input: o?.input ?? '', encoding: 'utf8' });
+      return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
+    };
+    return { run, calls };
+  }
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('measures the blobs and, over the cap, deletes the oldest with the mirror stopped, then starts it again', async () => {
+    const root = blobTree([{ d: digest('a'), bytes: 1000, ageS: 300 }, { d: digest('b'), bytes: 1000, ageS: 200 }, { d: digest('c'), bytes: 1000, ageS: 100 }]);
+    const docker = fakeDocker(root);
+    const logs: string[] = [];
+    const cache = new RegistryCache({ run: docker.run, helperImage: async () => 'host:x', capBytes: 2500, diskPath: '/', diskTotals: async () => ({ total: 1e9, free: 5e8 }), logger: { ...noopLogger, info: (m: string) => logs.push(m) } as Logger });
+    const events: unknown[] = [];
+    cache.onEvicted((e) => events.push(e));
+    await cache.check();
+    expect(docker.calls).toEqual(['inspect', 'list', 'stop', 'delete', 'start']);
+    expect(existsSync(join(root, 'aa', digest('a')))).toBe(false);
+    expect(existsSync(join(root, 'bb', digest('b'))) && existsSync(join(root, 'cc', digest('c')))).toBe(true);
+    expect(events).toEqual([{ reason: 'over_cap', bytes: 1000, blobs: 1 }]);
+    expect(cache.state).toEqual({ bytes: 2000, blobs: 2 });
+    expect(logs.at(-1)).toBe('registry cache: evicted 1 blobs, 1000 bytes freed (over_cap)');
+    // Under the cap now: measured, nothing stopped or deleted.
+    docker.calls.length = 0;
+    await cache.check();
+    expect(docker.calls).toEqual(['inspect', 'list']);
+  });
+
+  it('gives space back when the docker disk is under 10% free, and does nothing without the mirror container', async () => {
+    const blobs = [3, 1, 2].map((age) => ({ digest: digest(String(age)), bytes: 3000, mtimeMs: age }));
+    expect(planEviction(blobs, { capBytes: 1e9, disk: { total: 100_000, free: 5_000 } })).toEqual({ reason: 'low_disk', evict: [blobs[1], blobs[2]] });
+    expect(planEviction(blobs, { capBytes: 1e9, disk: { total: 100_000, free: 20_000 } })).toEqual({ reason: null, evict: [] });
+    expect(planEviction(blobs, { capBytes: 0, disk: null }).evict).toHaveLength(3);
+    const docker = fakeDocker(blobTree([]), { mirror: 'missing' });
+    const cache = new RegistryCache({ run: docker.run, helperImage: async () => 'host:x', capBytes: 1, diskPath: '/' });
+    await cache.check();
+    expect(docker.calls).toEqual(['inspect']);
+    expect(cache.state).toBeNull();
+  });
+
+  it('deletes nothing when the mirror cannot be stopped', async () => {
+    const root = blobTree([{ d: digest('a'), bytes: 10, ageS: 1 }]);
+    const docker = fakeDocker(root, { stopFails: true });
+    const cache = new RegistryCache({ run: docker.run, helperImage: async () => 'host:x', capBytes: 1, diskPath: '/', diskTotals: async () => ({ total: 100, free: 50 }) });
+    await cache.check();
+    expect(docker.calls).toEqual(['inspect', 'list', 'stop']);
+    expect(existsSync(join(root, 'aa', digest('a'), 'data'))).toBe(true);
+  });
+
+  it('exports the cache size as gauges and evictions as counters, labelled by runner only', async () => {
+    const registry = new MetricsRegistry();
+    const root = blobTree([{ d: digest('a'), bytes: 1200, ageS: 200 }, { d: digest('b'), bytes: 3000, ageS: 100 }]);
+    const cache = new RegistryCache({ run: fakeDocker(root).run, helperImage: async () => 'host:x', capBytes: 4000, diskPath: '/', diskTotals: async () => ({ total: 1e9, free: 5e8 }) });
+    registerRegistryCacheMetrics(registry, cache, () => 'r1');
+    expect(registry.collect()).toEqual([]);
+    await cache.check();
+    const points = Object.fromEntries(registry.collect().map((m) => {
+      const p = ((m.gauge ?? m.sum) as { dataPoints: { asInt: string; attributes: { key: string; value: { stringValue: string } }[] }[] }).dataPoints[0];
+      expect(p.attributes).toEqual([{ key: 'runner', value: { stringValue: 'r1' } }]);
+      return [m.name, p.asInt];
+    }));
+    expect(points).toEqual({
+      nimbalyst_runner_registry_cache_bytes: '3000',
+      nimbalyst_runner_registry_cache_blobs: '1',
+      nimbalyst_runner_registry_cache_evicted_bytes_total: '1200',
+      nimbalyst_runner_registry_cache_evicted_blobs_total: '1',
+    });
   });
 });

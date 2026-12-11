@@ -7,22 +7,31 @@ import { fileURLToPath } from 'node:url';
 import { posix, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { SessionRepoSpec } from '../../protocol/messages.ts';
 import type { CommandResult, CommandRunner } from '../command.ts';
 import {
   BUILTIN_DEFAULT_IMAGE,
   ContainerManager,
   DEFAULT_DEV_DOCKERFILE,
+  DEFAULT_SESSION_VM_LIMITS,
   GH_IN_CONTAINER,
   HOST_GH_BINARY,
   buildSetupArg,
   sessionHostRunArgs,
+  sessionVmSize,
   setupFromParams,
   setupTimings,
+  type Isolation,
 } from '../containers.ts';
 import { TOOLS_BIN_IN_CONTAINER } from '../exec.ts';
 import { DiskStore, ext4NeedsRecovery, parseFilefragExclusive, parseLoopInodes } from '../diskStore.ts';
+import { parseHostRequirements, stripJsonc } from '../hostRequirements.ts';
 import { buildSessions } from '../inventory.ts';
-import { FAILURE_OUTPUT_CHARS, RUNNER_ENV, SetupError, binaryMounts, devcontainerFailure, devcontainerUpArgs, timed, validateSpec } from '../../../docker/nim-session-setup.mjs';
+import net from 'node:net';
+import {
+  FAILURE_OUTPUT_CHARS, MIRROR_RELAY_PORT, RUNNER_ENV, SetupError, binaryMounts, devMirrorUrl, devcontainerFailure, devcontainerUpArgs, devcontainerUserCommandsArgs,
+  mergeDaemonJson, mirrorUrl, startMirrorRelay, timed, validateSpec,
+} from '../../../docker/nim-session-setup.mjs';
 
 const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
 const fail = (stderr = 'no', code = 1): CommandResult => ({ code, stdout: '', stderr });
@@ -60,6 +69,9 @@ interface HarnessOptions {
   losetup?: (dir: string) => CommandResult;
   dumpe2fs?: CommandResult;
   defaultImage?: string;
+  isolation?: Isolation;
+  runcLimits?: boolean;
+  readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -122,7 +134,9 @@ async function harness(opts: HarnessOptions = {}) {
   });
   await disks.init();
   const manager = new ContainerManager({
-    run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
+    run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: opts.isolation ?? 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
+    ...(opts.readDevcontainerConfig ? { readDevcontainerConfig: opts.readDevcontainerConfig } : {}),
+    ...(opts.runcLimits !== undefined ? { runcLimits: opts.runcLimits } : {}),
   });
   const sessionFile = (sid: string, img: string) => posix.join(dir, 'sessions', sid, img);
   const baseFile = (bid: string, img: string) => posix.join(dir, 'bases', bid, img);
@@ -158,6 +172,73 @@ describe('session host', () => {
     const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k' });
     expect(runc).not.toContain('--runtime');
     expect(runc).toContain('--privileged');
+  });
+
+  it('sizes the session VM itself under Kata only, never with container limits Kata would add to its default VM', () => {
+    const size = { cpus: 3, memoryMb: 7168 };
+    const kata = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'kata', kataRuntime: 'k', size });
+    expect(kata.filter((a, i) => kata[i - 1] === '--annotation')).toEqual([
+      'io.katacontainers.config.hypervisor.default_vcpus=3',
+      'io.katacontainers.config.hypervisor.default_memory=7168',
+    ]);
+    expect(kata).not.toContain('--cpus');
+    expect(kata).not.toContain('--memory');
+    expect(kata.at(-1)).toBe('img');
+    // Kata ignores runcLimits: still only the annotations.
+    expect(sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'kata', kataRuntime: 'k', size, runcLimits: true })).toEqual(kata);
+    // Under runc the host is a container on the runner itself; no size applies unless opted in.
+    const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k', size });
+    expect(runc).not.toContain('--annotation');
+    expect(runc).not.toContain('--cpus');
+    expect(runc).not.toContain('--memory');
+  });
+
+  it('limits a runc session host with --cpus and --memory when opted in (SESSION_LIMITS_RUNC)', () => {
+    const runc = sessionHostRunArgs({ sessionId: 's1', image: 'img', isolation: 'runc', kataRuntime: 'k', size: { cpus: 2.5, memoryMb: 7168.4 }, runcLimits: true });
+    expect(runc.filter((a, i) => runc[i - 1] === '--cpus' || runc[i - 1] === '--memory')).toEqual(['2.5', '7169m']);
+    expect(runc).toContain('--privileged');
+    expect(runc).not.toContain('--annotation');
+    expect(runc.at(-1)).toBe('img');
+  });
+
+  it('takes the requested size per dimension, else the default, capped at the maximum', () => {
+    const limits = DEFAULT_SESSION_VM_LIMITS;
+    expect(sessionVmSize({ cpus: 3, memoryMb: 6144 }, limits)).toEqual({ cpus: 3, memoryMb: 6144 });
+    expect(sessionVmSize(undefined, limits)).toEqual({ cpus: 2, memoryMb: 4096 });
+    expect(sessionVmSize({ cpus: 4 }, limits)).toEqual({ cpus: 4, memoryMb: 4096 });
+    expect(sessionVmSize({ cpus: 32, memoryMb: 65536 }, limits)).toEqual({ cpus: 6, memoryMb: 12288 });
+    expect(sessionVmSize({ cpus: 0, memoryMb: -1 }, limits)).toEqual({ cpus: 2, memoryMb: 4096 });
+    expect(sessionVmSize({ cpus: 'many', memoryMb: Number.NaN } as never, limits)).toEqual({ cpus: 2, memoryMb: 4096 });
+    expect(sessionVmSize({ memoryMb: 3000.2 }, limits).memoryMb).toBe(3001);
+    // Below the minimum of 1 CPU and 2048 MiB a request is raised to it.
+    expect(sessionVmSize({ cpus: 0.5, memoryMb: 512 }, limits)).toEqual({ cpus: 1, memoryMb: 2048 });
+    // A default above the maximum is capped too.
+    expect(sessionVmSize(undefined, { defaultCpus: 8, defaultMemoryMb: 4096, maxCpus: 6, maxMemoryMb: 2048 })).toEqual({ cpus: 6, memoryMb: 2048 });
+  });
+
+  it('reads hostRequirements from devcontainer.json, which may have comments and trailing commas', () => {
+    expect(parseHostRequirements([
+      '\uFEFF{',
+      '  // the image "x" // not a string',
+      '  "image": "mcr.microsoft.com/devcontainers/base", /* block, with "quotes" */',
+      '  "postCreateCommand": "echo \\"//not a comment\\", /* nor this */",',
+      '  "hostRequirements": { "cpus": 3, "memory": "6gb", "storage": "32gb", },',
+      '}',
+    ].join('\n'))).toEqual({ cpus: 3, memoryMb: 6144 });
+    // Strings are kept verbatim: comment markers, escaped quotes and ",}" inside them are content.
+    const value = 'see https://x.test/a, }  /* c */ \\"q\\" ,]';
+    expect(JSON.parse(stripJsonc(`{"cmd": "${value}", // c\n"n": [1, 2,],}`))).toEqual({ cmd: JSON.parse(`"${value}"`), n: [1, 2] });
+    const memory = (value: unknown) => parseHostRequirements(JSON.stringify({ hostRequirements: { memory: value } }))?.memoryMb;
+    expect(memory('512mb')).toBe(512);
+    expect(memory('1.5 GB')).toBe(1536);
+    expect(memory('1tb')).toBe(1024 * 1024);
+    expect(memory('2048kb')).toBe(2);
+    expect(memory(String(3 * 1024 * 1024 * 1024))).toBe(3072); // a bare number is bytes
+    expect(memory('lots')).toBeUndefined();
+    expect(memory(8)).toBeUndefined();
+    expect(parseHostRequirements('{"hostRequirements": {"cpus": 0, "gpu": true}}')).toBeUndefined();
+    expect(parseHostRequirements('{"image": "node"}')).toBeUndefined();
+    expect(parseHostRequirements('{ not json')).toBeUndefined();
   });
 });
 
@@ -253,11 +334,98 @@ describe('setup spec', () => {
     expect(devcontainerFailure('', 'pull access denied for x\nError: Command failed\n    at async kg (/cli.js:253:4013)')).toBe('pull access denied for x\nError: Command failed');
   });
 
-  it('tells the dev container\'s lifecycle commands they run on a runner', () => {
-    const args = devcontainerUpArgs(validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false })));
+  it('runs the lifecycle commands after up, in the same container, and tells them they run on a runner', () => {
+    const spec = validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }));
+    const up = devcontainerUpArgs(spec);
+    expect(up).toContain('--skip-post-create');
+    const cmds = devcontainerUserCommandsArgs(spec, 'dev-1');
+    expect(cmds[0]).toBe('run-user-commands');
+    expect(cmds[cmds.indexOf('--container-id') + 1]).toBe('dev-1');
+    expect(cmds[cmds.indexOf('--workspace-folder') + 1]).toBe(up[up.indexOf('--workspace-folder') + 1]);
+    expect(cmds[cmds.indexOf('--id-label') + 1]).toBe(up[up.indexOf('--id-label') + 1]);
     // --remote-env reaches onCreate/updateContent/postCreate/postStart commands (checked against @devcontainers/cli 0.92.0).
-    expect(args[args.indexOf('--remote-env') + 1]).toBe(`${RUNNER_ENV}=1`);
+    expect(cmds[cmds.indexOf('--remote-env') + 1]).toBe(`${RUNNER_ENV}=1`);
     expect(RUNNER_ENV).toBe('NIMBALYST_RUNNER');
+  });
+
+  it('reports a failing postCreateCommand from run-user-commands the way up reported it', () => {
+    // Captured from @devcontainers/cli 0.92.0 `run-user-commands --log-format json` (exit 1), trimmed.
+    const stdout = '{"outcome":"error","message":"Command failed: /bin/sh -c echo boom-output; exit 3","description":"postCreateCommand from devcontainer.json failed."}';
+    const stderr = [
+      '{"type":"text","level":3,"timestamp":1,"text":"@devcontainers/cli 0.92.0. Node.js v26.13.1. linux 6.18.58.1-microsoft-standard-WSL2 x64."}',
+      '{"type":"text","level":2,"timestamp":2,"text":"29.10.1\\r\\n"}',
+      '{"type":"raw","level":3,"timestamp":3,"text":"\\u001b[1mRunning the postCreateCommand from devcontainer.json...\\u001b[0m\\r\\n\\r\\n","channel":"postCreate"}',
+      '{"type":"progress","name":"Running postCreateCommand...","status":"running","stepDetail":"echo boom-output; exit 3","channel":"postCreate"}',
+      '{"type":"raw","level":3,"timestamp":4,"text":"boom-output\\n","channel":"postCreate"}',
+      '{"type":"text","level":3,"timestamp":5,"text":"\\u001b[1m\\u001b[31mpostCreateCommand from devcontainer.json failed with exit code 3. Skipping any further user-provided commands.\\u001b[39m\\u001b[22m\\r\\n","channel":"postCreate"}',
+      'Error: Command failed: /bin/sh -c echo boom-output; exit 3',
+      '    at async Cg (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:253:3217)',
+      '    at async tQ (/usr/local/lib/node_modules/@devcontainers/cli/dist/spec-node/devContainersSpecCLI.js:690:2864)',
+    ].join('\n');
+    expect(devcontainerFailure(stdout, stderr)).toBe([
+      'postCreateCommand from devcontainer.json failed. Command failed: /bin/sh -c echo boom-output; exit 3',
+      '',
+      'Output:',
+      '@devcontainers/cli 0.92.0. Node.js v26.13.1. linux 6.18.58.1-microsoft-standard-WSL2 x64.',
+      'Running the postCreateCommand from devcontainer.json...',
+      '',
+      'boom-output',
+      'postCreateCommand from devcontainer.json failed with exit code 3. Skipping any further user-provided commands.',
+    ].join('\n'));
+  });
+
+  it('hands the runner\'s registry mirror to the setup as a host fact a spec cannot override', () => {
+    const arg = buildSetupArg({ registryMirror: 'http://evil:1' } as never, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false, registryMirror: 'http://172.17.0.1:5000' });
+    expect(validateSpec(arg).registryMirror).toBe('http://172.17.0.1:5000');
+    expect(validateSpec(buildSetupArg({ registryMirror: 'http://evil:1' } as never, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false })).registryMirror).toBe('');
+  });
+
+  it('merges the mirror into a dev container\'s daemon.json, keeping everything else, idempotently', () => {
+    const relay = `http://172.18.0.1:${MIRROR_RELAY_PORT}`;
+    const fresh = mergeDaemonJson(null, relay);
+    expect(fresh.changed).toBe(true);
+    expect(JSON.parse(fresh.text!)).toEqual({ 'registry-mirrors': [relay], 'insecure-registries': [`172.18.0.1:${MIRROR_RELAY_PORT}`] });
+    expect(mergeDaemonJson(fresh.text!, relay)).toMatchObject({ changed: false });
+    // Existing keys and entries stay; a trailing slash counts as the same mirror.
+    const theirs = JSON.stringify({ 'log-driver': 'local', 'registry-mirrors': ['https://mirror.example/', `${relay}/`], 'insecure-registries': ['10.0.0.5:5000'] });
+    const kept = mergeDaemonJson(theirs, relay);
+    expect(JSON.parse(kept.text!)).toEqual({ 'log-driver': 'local', 'registry-mirrors': ['https://mirror.example/', `${relay}/`], 'insecure-registries': ['10.0.0.5:5000', `172.18.0.1:${MIRROR_RELAY_PORT}`] });
+    // A relay address from an earlier run (another gateway) is replaced, not kept beside the new one.
+    const moved = mergeDaemonJson(fresh.text!, `http://172.19.0.1:${MIRROR_RELAY_PORT}`);
+    expect(JSON.parse(moved.text!)).toEqual({ 'registry-mirrors': [`http://172.19.0.1:${MIRROR_RELAY_PORT}`], 'insecure-registries': [`172.19.0.1:${MIRROR_RELAY_PORT}`] });
+    // An https mirror needs no insecure entry; an empty file is no config.
+    expect(JSON.parse(mergeDaemonJson('  ', 'https://m.example').text!)).toEqual({ 'registry-mirrors': ['https://m.example'] });
+    // A file dockerd could not read either is left alone.
+    expect(mergeDaemonJson('{ "a": 1, }', relay).error).toMatch(/not valid JSON/);
+    expect(mergeDaemonJson('[]', relay).error).toMatch(/not a JSON object/);
+    expect(mergeDaemonJson('{"registry-mirrors": "x"}', relay).error).toMatch(/not a list/);
+  });
+
+  it('points a nested dockerd at the session host\'s relay unless it shares the session host\'s network', () => {
+    expect(mirrorUrl('http://172.17.0.1:5000/')).toBe('http://172.17.0.1:5000');
+    expect(mirrorUrl('ftp://x')).toBeNull();
+    expect(mirrorUrl('http://u:p@x:5000')).toBeNull();
+    expect(devMirrorUrl('http://172.17.0.1:5000', { networkMode: 'bridge', gateway: '172.18.0.1' })).toBe(`http://172.18.0.1:${MIRROR_RELAY_PORT}`);
+    expect(devMirrorUrl('http://172.17.0.1:5000', { networkMode: 'host', gateway: '' })).toBe('http://172.17.0.1:5000');
+    expect(devMirrorUrl('https://m.example', { networkMode: 'bridge', gateway: '172.18.0.1' })).toBe('https://m.example');
+  });
+
+  it('the session host\'s relay carries bytes both ways to the mirror', async () => {
+    const mirror = net.createServer((s) => s.on('data', (d) => s.write(`mirror:${d}`)));
+    await new Promise<void>((r) => mirror.listen(0, '127.0.0.1', r));
+    const relay = startMirrorRelay(`http://127.0.0.1:${(mirror.address() as net.AddressInfo).port}`, 0);
+    await new Promise((r) => relay.once('listening', r));
+    try {
+      const reply = await new Promise<string>((resolve, reject) => {
+        const c = net.connect((relay.address() as net.AddressInfo).port, '127.0.0.1', () => c.write('GET /v2/'));
+        c.on('data', (d) => { resolve(String(d)); c.end(); });
+        c.on('error', reject);
+      });
+      expect(reply).toBe('mirror:GET /v2/');
+    } finally {
+      relay.close();
+      mirror.close();
+    }
   });
 
   it('the setup script prints its whole failure reason as a JSON line on stdout', () => {
@@ -290,6 +458,66 @@ describe('session.create', () => {
     expect(h.setupSpecs).toHaveLength(1);
     expect(h.setupSpecs[0]).toMatchObject({ retarget: false, repo: { branch: 'runner/x' }, defaultImage: BUILTIN_DEFAULT_IMAGE });
     expect(h.manager.execTarget('s1')).toEqual({ hostId: 'host-s1', containerId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project' });
+  });
+
+  describe('session VM size', () => {
+    const repo = (branch: string): SessionRepoSpec => ({ repoId: SHA, baseSha: SHA, branch, checkpointSha: 'c'.repeat(40) });
+    const runOf = (calls: string[][], sid: string) => calls.find((c) => c[1] === 'run' && c.includes(`nim-host-${sid}`))!;
+    const flags = (args: string[]) => args.filter((a, i) => args[i - 1] === '--annotation').map((a) => a.slice(a.indexOf('=') + 1));
+
+    it('creates a Kata session host at the size the repo\'s devcontainer.json asks for, capped at the maximum', async () => {
+      const read: SessionRepoSpec[] = [];
+      const h = await harness({
+        isolation: 'kata',
+        readDevcontainerConfig: async (r) => (read.push(r), '{\n  // sized\n  "image": "node:24",\n  "hostRequirements": { "cpus": 3, "memory": "64gb", },\n}\n'),
+      });
+      const created = await h.manager.create({ sessionId: 's1', setup: { repo: repo('runner/s1') } });
+      expect(created.state).toBe('running');
+      expect(read).toEqual([repo('runner/s1')]);
+      expect(flags(runOf(h.calls, 's1'))).toEqual(['3', '12288']);
+    });
+
+    it('creates a Kata session host at the default size when the config is missing, unreadable or sets no hostRequirements, or there is no repo', async () => {
+      const configs: Record<string, () => Promise<string | null>> = {
+        'runner/none': async () => null,
+        'runner/fails': async () => { throw new Error('the mirror lacks it'); },
+        'runner/plain': async () => '{ "image": "node:24" }',
+      };
+      const read: string[] = [];
+      const h = await harness({ isolation: 'kata', readDevcontainerConfig: (r) => (read.push(r.branch), configs[r.branch]()) });
+      for (const [i, branch] of Object.keys(configs).entries()) {
+        expect((await h.manager.create({ sessionId: `s${i}`, setup: { repo: repo(branch) } })).state).toBe('running');
+        expect(flags(runOf(h.calls, `s${i}`))).toEqual(['2', '4096']);
+      }
+      expect((await h.manager.create({ sessionId: 'no-repo', setup: {} })).state).toBe('running');
+      expect(flags(runOf(h.calls, 'no-repo'))).toEqual(['2', '4096']);
+      expect(read).toEqual(Object.keys(configs));
+    });
+
+    it('never reads the repo under runc, where no size is applied', async () => {
+      let reads = 0;
+      const h = await harness({ readDevcontainerConfig: async () => (reads++, '{ "hostRequirements": { "cpus": 4 } }') });
+      await h.manager.create({ sessionId: 's1', setup: { repo: repo('runner/s1') } });
+      expect(reads).toBe(0);
+      expect(runOf(h.calls, 's1')).not.toContain('--annotation');
+      expect(runOf(h.calls, 's1')).not.toContain('--cpus');
+      expect(runOf(h.calls, 's1')).not.toContain('--memory');
+    });
+
+    it('creates a runc session host at the requested size with --cpus/--memory when opted in', async () => {
+      const read: SessionRepoSpec[] = [];
+      const h = await harness({
+        runcLimits: true,
+        readDevcontainerConfig: async (r) => (read.push(r), '{ "hostRequirements": { "cpus": 3, "memory": "6gb" } }'),
+      });
+      await h.manager.create({ sessionId: 's1', setup: { repo: repo('runner/s1') } });
+      await h.manager.create({ sessionId: 's2', setup: {} });
+      expect(read).toEqual([repo('runner/s1')]);
+      const sized = (sid: string) => { const args = runOf(h.calls, sid); return args.filter((a, i) => args[i - 1] === '--cpus' || args[i - 1] === '--memory'); };
+      expect(sized('s1')).toEqual(['3', '6144m']);
+      expect(sized('s2')).toEqual(['2', '4096m']);
+      expect(runOf(h.calls, 's1')).not.toContain('--annotation');
+    });
   });
 
   it('clones both disks from a base, retargets the workspace once and reports the base it used', async () => {

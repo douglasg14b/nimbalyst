@@ -10,6 +10,10 @@ import type {
 } from '@nimbalyst/runtime/ai/server/providers/claudeCode/runnerExecution';
 import { logger } from '../../utils/logger';
 import { getAppSetting, setAppSetting } from '../../utils/store';
+import { ClaudeSettingsManager } from '../ClaudeSettingsManager';
+import { resolveClaudeConfigDir } from '@nimbalyst/runtime/ai/server/providers/claudeCode/claudeConfigDir';
+import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCode/dependencyInjection';
+import { claudeProjectKey } from './claudeConfig';
 import { deleteSecretFile, readSecretFile, writeSecretFile } from '../../utils/fileUtils';
 import { RunnerService, type PendingPurge } from './RunnerService';
 import { RunnerSettingsStore } from './runnerSettings';
@@ -90,6 +94,14 @@ export function getRunnerService(): RunnerService {
         save: (list) => setAppSetting(PENDING_PURGES_SETTING, list),
       },
       tempDir: () => path.join(app.getPath('temp'), 'nimbalyst-runner'),
+      claudeSettingsEnv: async () => ClaudeSettingsManager.getInstance().getUserLevelEnv(),
+      claudeConfig: async (session) => {
+        const configDir = resolveClaudeConfigDir(process.env);
+        // The CLI keys a project's auto-memory by the project path, worktree sessions included.
+        const memoryDir = path.join(configDir, 'projects', claudeProjectKey(session.workspacePath), 'memory');
+        const plugins = (await ClaudeCodeDeps.extensionPluginsLoader?.(session.workspacePath)) ?? [];
+        return { configDir, memoryDir, pluginDirs: plugins.map((plugin) => plugin.path) };
+      },
       log: {
         info: (message) => logger.aiClaudeCode.info(message),
         warn: (message) => logger.aiClaudeCode.warn(message),

@@ -61,6 +61,7 @@ class FakeClient extends EventEmitter {
   purgeError: Error | null = null;
   pushed: Buffer[] = [];
   imported: Buffer[] = [];
+  configs: Buffer[] = [];
   opened: Array<{ options: any; process: FakeProcess }> = [];
   /** Control RPCs and channel ops in call order. */
   timeline: string[] = [];
@@ -100,6 +101,7 @@ class FakeClient extends EventEmitter {
     const process: FakeProcess = new FakeProcess((data) => {
       if (op === 'git.push') { this.pushed.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
       if (op === 'kit.import') { this.imported.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
+      if (op === 'config.import') { this.configs.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
     });
     this.opened.push({ options, process });
     const fail = this.failOps.has(op);
@@ -119,8 +121,12 @@ let settings: { controlUrl: string; clientToken: string | null; claudeToken: str
 let service: RunnerService;
 let kits: RunnerKitStore;
 let clock: number;
+let claudeSettingsEnv: Record<string, string>;
+let claudeConfig: { configDir: string; memoryDir: string | null; pluginDirs: string[] } | null;
 
 beforeEach(() => {
+  claudeSettingsEnv = {};
+  claudeConfig = null;
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-service-'));
   project = path.join(root, 'project');
   makeRepo(project);
@@ -145,6 +151,8 @@ beforeEach(() => {
     kits,
     pendingPurges: { load: () => pending, save: (list) => { pending = list; } },
     tempDir: () => path.join(root, 'tmp'),
+    claudeSettingsEnv: async () => claudeSettingsEnv,
+    claudeConfig: async () => claudeConfig,
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     exitWaitMs: 50,
   });
@@ -249,6 +257,78 @@ describe('RunnerService turn start', () => {
       GIT_AUTHOR_NAME: 'Test', GIT_COMMITTER_NAME: 'Test',
       GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_EMAIL: 'test@example.invalid',
     });
+  });
+
+  it('forwards the Claude settings env variables with the value the local CLI would get, but not API keys', async () => {
+    claudeSettingsEnv = {
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000', ANTHROPIC_API_KEY: 'from-settings', ANTHROPIC_AUTH_TOKEN: 'from-settings',
+      Path: 'C:\\tools', HOME: 'C:\\Users\\me', LC_ALL: 'en_US.UTF-8',
+    };
+    addSession('s-env');
+    const execution = await service.resolve(ctx('s-env'));
+    execution!.spawnClaudeCodeProcess({
+      command: 'claude', args: [], cwd: project,
+      env: {
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000', ANTHROPIC_API_KEY: 'local-key', ANTHROPIC_AUTH_TOKEN: 'local-token',
+        Path: 'C:\\tools', HOME: 'C:\\Users\\me', LC_ALL: 'en_US.UTF-8',
+      },
+      signal: new AbortController().signal,
+    } as any);
+    const env = client.opsOf('claude')[0].options.env;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('400000');
+    // Credentials stay local, and this machine's paths would break the runner CLI's start.
+    for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'Path', 'HOME', 'LC_ALL']) expect(env).not.toHaveProperty(name);
+  });
+
+  it('copies the Claude config before the CLI starts, again only after a change or a rebuild, and names the plugins', async () => {
+    const configDir = path.join(root, 'claude-config');
+    fs.mkdirSync(path.join(configDir, 'skills', 'a'), { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'skills', 'a', 'SKILL.md'), 'skill\n');
+    const pluginDir = path.join(root, 'ext', 'planning');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'plugin.json'), '{}');
+    claudeConfig = { configDir, memoryDir: null, pluginDirs: [pluginDir] };
+    addSession('s-cfg');
+
+    const first = await service.resolve(ctx('s-cfg'));
+    expect(client.timeline.slice(-1)).toEqual(['config.import']);
+    expect(client.configs[0].includes(Buffer.from('skills/a/SKILL.md'))).toBe(true);
+    expect(first!.plugins).toEqual([{ type: 'local', path: '/opt/nimbalyst/claude-home/nimbalyst-plugins/planning' }]);
+
+    // Unchanged: not sent again, same plugins.
+    const second = await service.resolve(ctx('s-cfg'));
+    expect(client.configs).toHaveLength(1);
+    expect(second!.plugins).toEqual(first!.plugins);
+
+    fs.writeFileSync(path.join(configDir, 'skills', 'a', 'SKILL.md'), 'skill, edited\n');
+    await service.resolve(ctx('s-cfg'));
+    expect(client.configs).toHaveLength(2);
+
+    // A rebuilt session lost its home volume: sent again, after the conversation is restored.
+    client.rebuilt = true;
+    (await kits.receive('s-cfg', PassThrough.from([Buffer.from('kit')]) as any)).commit();
+    client.timeline.length = 0;
+    await service.resolve(ctx('s-cfg'));
+    expect(client.configs).toHaveLength(3);
+    expect(client.timeline.filter((t) => t === 'kit.import' || t === 'config.import')).toEqual(['kit.import', 'config.import']);
+  });
+
+  it('starts the turn when the control server refuses the Claude config op or the copy fails', async () => {
+    const configDir = path.join(root, 'claude-config');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'CLAUDE.md'), 'rules\n');
+    claudeConfig = { configDir, memoryDir: null, pluginDirs: [] };
+    // A control server older than config.import refuses the open with bad_request.
+    client.interruptOnce.set('config.import', 'bad_request');
+    addSession('s-old-server');
+    const refused = await service.resolve(ctx('s-old-server'));
+    expect(refused?.cwd).toBe('/workspaces/s-old-server');
+    expect(refused!.plugins).toEqual([]);
+    expect(client.opsOf('config.import')).toHaveLength(1); // not retried
+
+    client.failOps.add('config.import');
+    addSession('s-failed-copy');
+    expect((await service.resolve(ctx('s-failed-copy')))?.cwd).toBe('/workspaces/s-failed-copy');
   });
 
   it('gives the CLI the GitHub origin and, only with a GitHub token, GH_TOKEN and a credential helper that reads it', async () => {

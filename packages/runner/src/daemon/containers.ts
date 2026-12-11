@@ -28,6 +28,7 @@
 // after a removal and a base is never deleted while a session clones it.
 import { statfs } from 'node:fs/promises';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
+import { RUNNER_CLAUDE_HOME } from '../protocol/claudeConfig.ts';
 import type { RunnerBaseInfo, RunnerInventorySession, SessionCreateParams, SessionInfo, SessionSetupSpec } from '../protocol/messages.ts';
 import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
 import { DOCKER_IMG, type DiskStore, type StoreTotals } from './diskStore.ts';
@@ -45,8 +46,8 @@ export const DEV_LABEL = 'nimbalyst.devcontainer=1';
 /** Bare mirrors, one per repoId: /mirrors/<repoId>.git inside session hosts and git helpers. */
 export const MIRRORS_VOLUME = 'nim-mirrors';
 export const HOST_MIRRORS = '/mirrors';
-/** Claude state inside the dev container; ~/.claude links here. */
-export const CLAUDE_HOME_MOUNT = '/opt/nimbalyst/claude-home';
+/** Claude state inside the dev container; ~/.claude links here. The desktop rewrites config paths to it. */
+export const CLAUDE_HOME_MOUNT = RUNNER_CLAUDE_HOME;
 export const CLAUDE_IN_CONTAINER = '/usr/local/bin/claude';
 /** Session-host paths (inside the session host image). */
 export const HOST_DISKS = '/nim/disks';

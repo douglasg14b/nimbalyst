@@ -23,6 +23,8 @@ export interface RunnerExecution {
    * CLI gets none.
    */
   mcpServers?(servers: Record<string, unknown>): Record<string, unknown>;
+  /** Plugin folders on the runner (the host copied Nimbalyst's extension plugins there). Without it the runner CLI gets none. */
+  plugins?: Array<{ type: 'local'; path: string }>;
   /** Called with each query started on this execution, so the host can `reinitialize()` it after a control server gap. */
   onQuery?(query: Query): void;
   /**

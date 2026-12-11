@@ -366,10 +366,13 @@ export interface RpcError {
  * a git bundle fetched into the mirror for opArgs.repoId. git.export: writes the
  * checkpoint ref refs/nimbalyst/checkpoints/<sessionId> (temp index, add -A,
  * write-tree, commit-tree on HEAD; HEAD and branch untouched), then stdout is a
- * bundle of the session branch plus that ref excluding opArgs.since. Non-claude
- * ops report success through `exit` code 0.
+ * bundle of the session branch plus that ref excluding opArgs.since.
+ * config.import: stdin is a tar of the user's Claude config (CLAUDE_CONFIG_ENTRIES
+ * plus an optional memory/ folder); each entry replaces its copy in the session's
+ * home volume, memory/ becomes projects/<cwd-key>/memory. Non-claude ops report
+ * success through `exit` code 0.
  */
-export type ChannelOp = 'claude' | 'kit.export' | 'kit.import' | 'git.push' | 'git.export';
+export type ChannelOp = 'claude' | 'kit.export' | 'kit.import' | 'git.push' | 'git.export' | 'config.import';
 export interface ChannelOpArgs {
   repoId?: string;
   /** git.export: commits the desktop already has. */

@@ -412,9 +412,10 @@ export async function buildSdkOptions(
   teammateManager.lastUsedSessionId = sessionId;
   teammateManager.lastUsedPermissionsPath = permissionsPath;
 
-  // Plugins and additional directories are local paths the container cannot see.
+  // Local plugin and additional-directory paths mean nothing on a runner; the
+  // host copies the extension plugins over and names their runner paths.
   if (remote) {
-    options.plugins = [];
+    options.plugins = explicitOnly ? [] : (remote.plugins ?? []);
     options.additionalDirectories = [];
     console.log(`[CLAUDE-CODE] Runner execution on ${remote.describe}, cwd ${remote.cwd}`);
   }

@@ -180,6 +180,12 @@ describe('buildSdkOptions MCP config (NIM-2372)', () => {
 
     const unmapped = await buildSdkOptions(deps, makeParams({ sessionId: 's1', runnerExecution: runner }));
     expect(unmapped.options.mcpServers).toEqual({});
+    expect(unmapped.options.plugins).toEqual([]);
+
+    // Plugins the host copied to the runner, never the local extension plugin paths.
+    const plugins = [{ type: 'local' as const, path: '/opt/nimbalyst/claude-home/nimbalyst-plugins/planning' }];
+    const withPlugins = await buildSdkOptions(deps, makeParams({ sessionId: 's1', runnerExecution: { ...runner, plugins } }));
+    expect(withPlugins.options.plugins).toEqual(plugins);
   });
 });
 

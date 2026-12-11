@@ -99,6 +99,13 @@ const ENV_PREFIX = 'NIMENV_';
 export const TOOLS_BIN_IN_CONTAINER = '/opt/nimbalyst/bin';
 
 /**
+ * The sh line that gives the CLI, and so its hooks, their PATH in the dev
+ * container. The config.import hook check runs under the same line, so a hook
+ * is checked against exactly the PATH it will run with.
+ */
+export const CLI_PATH_PRELUDE = `export PATH="$PATH:${TOOLS_BIN_IN_CONTAINER}"; `;
+
+/**
  * With NIM_GIT_ORIGIN (the desktop's GitHub remote as an https URL): a workspace
  * that is a git work tree without an `origin` gets it, so the agent can fetch and
  * push. Never fails the CLI start and prints nothing; the URL comes from the
@@ -125,8 +132,8 @@ function assertProcessId(processId: string): void {
  * it under its real name and unsets the prefixed copy. This keeps a client
  * variable such as DOCKER_HOST or PATH from changing what either docker CLI
  * does, and the CLI sees exactly the client's names. `exec` keeps `$$` as the
- * CLI's PID inside the dev container. Before it, the wrapper appends
- * TOOLS_BIN_IN_CONTAINER to PATH and, when the client sent NIM_GIT_ORIGIN, runs
+ * CLI's PID inside the dev container. Before it, the wrapper runs
+ * CLI_PATH_PRELUDE and, when the client sent NIM_GIT_ORIGIN, runs
  * the ORIGIN_STEP.
  */
 export function buildDockerExec(spec: ExecSpec, baseEnv: NodeJS.ProcessEnv): { args: string[]; env: NodeJS.ProcessEnv } {
@@ -143,12 +150,11 @@ export function buildDockerExec(spec: ExecSpec, baseEnv: NodeJS.ProcessEnv): { a
   for (const name of names) env[ENV_PREFIX + name] = spec.env[name];
 
   const prelude = names.map(n => `export ${n}="$${ENV_PREFIX}${n}"; unset ${ENV_PREFIX}${n}; `).join('');
-  const path = `export PATH="$PATH:${TOOLS_BIN_IN_CONTAINER}"; `;
   const origin = names.includes('NIM_GIT_ORIGIN') ? ORIGIN_STEP : '';
   // The CLI is a read-only mount the daemon owns; an update would download a full copy into the container.
   // NIMBALYST_RUNNER=1 tells the agent's tools and scripts they run on a runner (the dev container's
   // lifecycle commands get it from nim-session-setup).
-  const script = `${prelude}${path}${origin}export DISABLE_AUTOUPDATER=1; export NIMBALYST_RUNNER=1; echo $$ > ${pidFilePath(spec.processId)}; exec claude "$@"`;
+  const script = `${prelude}${CLI_PATH_PRELUDE}${origin}export DISABLE_AUTOUPDATER=1; export NIMBALYST_RUNNER=1; echo $$ > ${pidFilePath(spec.processId)}; exec claude "$@"`;
   const envFlags = names.flatMap(n => ['-e', ENV_PREFIX + n]);
   const args = inHost(spec.target.hostId, [
     'exec', '-i',

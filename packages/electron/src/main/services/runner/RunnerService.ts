@@ -57,6 +57,7 @@ import {
 } from './runnerMetadata';
 import { runnerRefs, withGithubCredentialHelper, type RunnerGit } from './runnerGit';
 import type { KitReceipt, RunnerKitStore } from './runnerKitStore';
+import { ClaudeConfigSync, type ClaudeConfigSource } from './claudeConfig';
 import type { RunnerSettings } from './runnerSettings';
 
 export interface RunnerLog {
@@ -100,6 +101,10 @@ export interface RunnerServiceDeps {
   pendingPurges: { load(): PendingPurge[]; save(list: PendingPurge[]): void };
   /** Scratch directory for bundles. */
   tempDir: () => string;
+  /** The `env` block of the user's Claude settings (~/.claude/settings.json). */
+  claudeSettingsEnv: () => Promise<Record<string, string>>;
+  /** The user's Claude config to copy into a session; none when absent or null. */
+  claudeConfig?: (session: RunnerSessionRecord) => Promise<ClaudeConfigSource | null>;
   log: RunnerLog;
   /** How long turn-end sync waits for the CLI to exit before copying anyway. */
   exitWaitMs?: number;
@@ -163,6 +168,8 @@ export class RunnerService {
   private clientKey = '';
   /** The latest query per session, for reinitialize() after a gap. */
   private readonly queries = new Map<string, Query>();
+  /** Copies the user's Claude config into sessions; see claudeConfig/. */
+  private readonly claudeConfig: ClaudeConfigSync;
   /** The latest CLI process per session; turn-end sync waits for its exit. */
   private readonly processes = new Map<string, RunnerProcess>();
   /** Turn-end sync in flight per session; the next turn waits for it. */
@@ -174,7 +181,9 @@ export class RunnerService {
   /** env.observe dedupe: key -> the observe in flight. */
   private readonly observing = new Map<string, Promise<RunnerPrepareResult>>();
 
-  constructor(private readonly deps: RunnerServiceDeps) {}
+  constructor(private readonly deps: RunnerServiceDeps) {
+    this.claudeConfig = new ClaudeConfigSync({ source: deps.claudeConfig, settingsEnv: deps.claudeSettingsEnv, log: deps.log });
+  }
 
   // ---------------------------------------------------------------- turns
 
@@ -242,11 +251,20 @@ export class RunnerService {
       }
     }
 
+    // After kit.import, which replaces the home's projects/ folder (memory included).
+    const { plugins, settingsEnvNames } = await this.claudeConfig.sync({
+      runnerId,
+      session,
+      rebuilt: ensured.rebuilt === true,
+      runOp: (op, input, consume) => this.runOp(client, { runnerId, sessionId, op }, { input, consume }),
+    });
+
     const cwd = ensured.session.workspaceDir;
     const extraEnv = await this.cliEnv(repoCwd, settings.claudeToken, settings.githubToken);
     this.deps.log.info(
       `[runner] session ${sessionId} -> runner ${runnerId} cwd ${cwd}${ensured.rebuilt ? ' (rebuilt)' : ''}`
-      + `, GitHub origin ${extraEnv.NIM_GIT_ORIGIN ?? 'none'}, GitHub token ${settings.githubToken ? 'set' : 'not set'}`,
+      + `, GitHub origin ${extraEnv.NIM_GIT_ORIGIN ?? 'none'}, GitHub token ${settings.githubToken ? 'set' : 'not set'}`
+      + `, Claude settings env ${settingsEnvNames.length ? settingsEnvNames.join(' ') : 'none'}`,
     );
     this.notifyStateSoon();
 
@@ -254,7 +272,7 @@ export class RunnerService {
       client: client as ControlClient,
       runnerId,
       sessionId,
-      envAllowlist: DEFAULT_ENV_ALLOWLIST,
+      envAllowlist: [...DEFAULT_ENV_ALLOWLIST, ...settingsEnvNames],
       extraEnv,
       cwd,
       onProcess: (process) => this.watchProcess(sessionId, process),
@@ -264,6 +282,7 @@ export class RunnerService {
       spawnClaudeCodeProcess: spawner,
       describe: `runner ${runnerId}`,
       mcpServers: runnerMcpServers,
+      plugins: plugins.map((path) => ({ type: 'local' as const, path })),
       onQuery: (query) => { this.queries.set(sessionId, query); },
       onTurnEnd: () => this.scheduleTurnEndSync(client, runnerId, sessionId, repoCwd, repo.repoId, envKey),
     };

@@ -3,7 +3,9 @@
 // detaches and reports `exit` for it the same way; exit code 0 is success.
 //
 // - kit.export / kit.import run in the session host as root, on the Claude state
-//   volume (HOST_CLAUDE_HOME/projects).
+//   volume (HOST_CLAUDE_HOME/projects). config.import too, on the user's config
+//   entries in that volume; it then checks the copied hooks in the dev
+//   container and prints the result as its one stdout line.
 // - git.export runs in the session host as the workspace's owner, so refs and
 //   objects it writes stay usable by the agent's own git.
 // - git.push and git.mirrorHas run in a short-lived helper container from the
@@ -13,7 +15,10 @@
 import { spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { noopLogger, type Logger } from '../log/logger.ts';
+import { CLAUDE_CONFIG_ENTRIES } from '../protocol/claudeConfig.ts';
 import type { ChannelOp, ChannelOpArgs } from '../protocol/messages.ts';
+import { checkHooks, dockerHookCheckIO, hookCheckLine } from './claudeConfig/hookCheck.ts';
+import { CONFIG_IMPORT_SCRIPT } from './claudeConfig/importScript.ts';
 import type { CommandRunner } from './command.ts';
 import { COMMIT_SHA, HOST_CLAUDE_HOME, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLUME } from './containers.ts';
 import { DaemonError } from './errors.ts';
@@ -21,9 +26,9 @@ import type { ExecHandle, ExecTarget, ExitStatus } from './exec.ts';
 import { Mutex } from './inventory.ts';
 
 export type DataOp = Exclude<ChannelOp, 'claude'>;
-export const DATA_OPS: readonly DataOp[] = ['kit.export', 'kit.import', 'git.push', 'git.export'];
+export const DATA_OPS: readonly DataOp[] = ['kit.export', 'kit.import', 'git.push', 'git.export', 'config.import'];
 /** Ops whose input is stdin: a detach may have lost bytes, so they are killed, not resumed. */
-export const STDIN_OPS: readonly DataOp[] = ['kit.import', 'git.push'];
+export const STDIN_OPS: readonly DataOp[] = ['kit.import', 'git.push', 'config.import'];
 
 export interface OpRequest {
   op: DataOp;
@@ -249,9 +254,17 @@ export class DockerOps implements OpRunner {
       }
       case 'kit.export':
       case 'kit.import':
+      case 'config.import':
       case 'git.export': {
         const target = req.target;
         if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.ensure first`);
+        if (op === 'config.import') {
+          return opHandle(async (io) => {
+            const code = await pipeChild(this.docker, ['exec', '-i', target.hostId, 'sh', '-c', CONFIG_IMPORT_SCRIPT, 'sh', HOST_CLAUDE_HOME, cwdProjectKey(target.workspaceDir), ...CLAUDE_CONFIG_ENTRIES], io);
+            if (code === 0) io.stdout.write(hookCheckLine(await checkHooks(dockerHookCheckIO({ docker: this.docker, run: this.run, home: HOST_CLAUDE_HOME, target }))));
+            return code;
+          });
+        }
         if (op === 'kit.export') {
           return opHandle((io) => pipeChild(this.docker, ['exec', target.hostId, 'sh', '-c', KIT_EXPORT_SCRIPT, 'sh', HOST_CLAUDE_HOME], { ...io, stdin: undefined }));
         }

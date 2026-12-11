@@ -11,7 +11,9 @@ import * as path from 'path';
 import { PassThrough, Writable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunnerService, type PendingPurge, type RunnerServiceDeps, type RunnerSessionRecord } from '../RunnerService';
-import { RunnerGit, githubHttpsUrl, withGithubCredentialHelper } from '../runnerGit';
+import { DEFAULT_ENV_KEY, RUNTIME_KEY, RunnerGit, githubHttpsUrl, runtimeKey, withGithubCredentialHelper } from '../runnerGit';
+import { RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION } from '@nimbalyst/runner/protocol';
+import { formatEnvKey } from '../../../../renderer/components/Runners/runnerFormat';
 import { RunnerKitStore } from '../runnerKitStore';
 import { LOCAL_RUNNER_ID } from '../runnerMetadata';
 
@@ -331,7 +333,7 @@ describe('RunnerService turn start', () => {
       sessionId: 's-1',
       runnerId: 'runner-1',
       // No dev-container config at the base: the runner's default image environment.
-      repo: { repoId: rootCommit, baseSha: head, branch: 'runner/fix-the-parser-s1', envKey: 'default2' },
+      repo: { repoId: rootCommit, baseSha: head, branch: 'runner/fix-the-parser-s1', envKey: DEFAULT_ENV_KEY },
     });
     expect(sessions.get('s-1')!.metadata!.runnerSync).toEqual({ branch: 'runner/fix-the-parser-s1', baseSha: head });
     expect(execution?.cwd).toBe('/workspaces/s-1');
@@ -562,13 +564,13 @@ describe('RunnerService turn end', () => {
     client.mirror.add(base);
 
     const execution = await service.resolve(ctx('s-1'));
-    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo.envKey).toBe('default2');
+    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo.envKey).toBe(DEFAULT_ENV_KEY);
     execution!.onTurnEnd!();
     await service.whenSynced('s-1');
 
     const tree = git(project, 'rev-parse', `${runnerExport.branchSha}:.devcontainer`);
     const observes = client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p);
-    expect(observes).toEqual([{ runnerId: 'runner-1', repoId: expect.any(String), envKey: `dc2:${tree}`, commit: runnerExport.branchSha }]);
+    expect(observes).toEqual([{ runnerId: 'runner-1', repoId: expect.any(String), envKey: `dc2:${tree}:${RUNTIME_KEY}`, commit: runnerExport.branchSha }]);
     // The mirror must hold the commit before the control server builds from it.
     expect(client.timeline.lastIndexOf('git.push')).toBeGreaterThan(client.timeline.indexOf('session.kitConfirmed'));
     expect(client.timeline.lastIndexOf('git.push')).toBeLessThan(client.timeline.indexOf('env.observe'));
@@ -714,12 +716,29 @@ describe('RunnerGit', () => {
     git(project, 'commit', '-q', '-m', 'folder config');
     const withFolder = git(project, 'rev-parse', 'HEAD');
 
-    expect(await rg.envKey(project, plain)).toBe('default2');
-    expect(await rg.envKey(project, withJson)).toBe(`dcj2:${git(project, 'rev-parse', `${withJson}:.devcontainer.json`)}`);
-    expect(await rg.envKey(project, withFolder)).toBe(`dc2:${git(project, 'rev-parse', `${withFolder}:.devcontainer`)}`);
+    expect(await rg.envKey(project, plain)).toBe(`default2:${RUNTIME_KEY}`);
+    expect(await rg.envKey(project, withJson)).toBe(`dcj2:${git(project, 'rev-parse', `${withJson}:.devcontainer.json`)}:${RUNTIME_KEY}`);
+    expect(await rg.envKey(project, withFolder)).toBe(`dc2:${git(project, 'rev-parse', `${withFolder}:.devcontainer`)}:${RUNTIME_KEY}`);
     // Paths are from the repository root, whatever folder of it the project is.
     fs.mkdirSync(path.join(project, 'sub'));
     expect(await rg.envKey(path.join(project, 'sub'), withFolder)).toBe(await rg.envKey(project, withFolder));
+  });
+
+  it('ends every envKey with a hash of the runtime table, so a new Node pin keys new environments', () => {
+    expect(RUNTIME_KEY).toMatch(/^[0-9a-f]{12}$/);
+    expect(RUNTIME_KEY).toBe(runtimeKey(RUNNER_DEV_CONTAINER_FEATURES));
+    const [[ref, options]] = Object.entries(RUNNER_DEV_CONTAINER_FEATURES);
+    expect(options.version).toBe(RUNNER_NODE_VERSION);
+    expect(runtimeKey({ [ref]: { ...options, version: '26.16.0' } })).not.toBe(RUNTIME_KEY);
+    expect(runtimeKey({ [ref]: { ...options, pnpmVersion: '0.0.1' } })).not.toBe(RUNTIME_KEY);
+    // The longest key (a sha256 repository's tree id) still fits the control server's ENV_KEY.
+    expect(`dcj2:${'a'.repeat(64)}:${RUNTIME_KEY}`).toMatch(/^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/);
+    expect(DEFAULT_ENV_KEY).toBe(`default2:${RUNTIME_KEY}`);
+    // Settings > Runners still names them, and the keys of older bases too.
+    expect(formatEnvKey(DEFAULT_ENV_KEY)).toBe('Default image');
+    expect(formatEnvKey(`dc2:${'ab12cd3'.padEnd(40, '0')}:${RUNTIME_KEY}`)).toBe('dev container ab12cd3');
+    expect(formatEnvKey('default2')).toBe('Default image');
+    expect(formatEnvKey(`dcj2:${'ab12cd3'.padEnd(40, '0')}`)).toBe('dev container ab12cd3');
   });
 
   it('derives the https URL of a GitHub origin and nothing for other remotes or none', async () => {
@@ -787,12 +806,12 @@ describe('RunnerService prebuilt environments', () => {
 
     const result = await service.prepareEnvironment(project, 'runner-1');
 
-    expect(result).toEqual({ status: 'observed', envKey: 'default2', base: { baseId: 'b-000000000001', state: 'building' } });
+    expect(result).toEqual({ status: 'observed', envKey: DEFAULT_ENV_KEY, base: { baseId: 'b-000000000001', state: 'building' } });
     expect(client.opsOf('git.push')).toHaveLength(1);
     expect(client.opsOf('git.push')[0].options).toMatchObject({ runnerId: 'runner-1', sessionId: 'prepare-runner-1', opArgs: { repoId: rootCommit } });
     expect(bundleHeads(client.pushed[0])).toContain(`${head} refs/nimbalyst/prepare/runner-1`);
     expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p))
-      .toEqual([{ runnerId: 'runner-1', repoId: rootCommit, envKey: 'default2', commit: head }]);
+      .toEqual([{ runnerId: 'runner-1', repoId: rootCommit, envKey: DEFAULT_ENV_KEY, commit: head }]);
     expect(client.timeline.indexOf('git.push')).toBeLessThan(client.timeline.indexOf('env.observe'));
 
     // Picking it again right away (or twice at once) observes nothing new.
@@ -800,8 +819,8 @@ describe('RunnerService prebuilt environments', () => {
       service.prepareEnvironment(project, 'runner-1'),
       service.prepareEnvironment(project, 'runner-1'),
     ]);
-    expect(again).toEqual({ status: 'recent', envKey: 'default2' });
-    expect(concurrent).toEqual({ status: 'recent', envKey: 'default2' });
+    expect(again).toEqual({ status: 'recent', envKey: DEFAULT_ENV_KEY });
+    expect(concurrent).toEqual({ status: 'recent', envKey: DEFAULT_ENV_KEY });
     expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe')).toHaveLength(1);
 
     // Another runner, or the same one later, is observed.

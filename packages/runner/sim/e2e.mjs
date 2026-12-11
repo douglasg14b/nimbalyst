@@ -811,6 +811,7 @@ if (phases.includes('envflow')) {
     git(dir, 'commit', '-q', '-m', label);
     const commit = git(dir, 'rev-parse', 'HEAD');
     const repoId = git(dir, 'rev-list', '--max-parents=0', 'HEAD');
+    // The desktop also appends the runtime key (runnerGit.ts RUNTIME_KEY); the control server only compares keys, so the sim leaves it off.
     const envKey = devcontainer ? `dc2:${git(dir, 'rev-parse', 'HEAD:.devcontainer')}` : 'default2';
     git(dir, 'update-ref', `refs/nimbalyst/bases/${label}`, commit);
     git(dir, 'bundle', 'create', '-q', 'push.bundle', `refs/nimbalyst/bases/${label}`);

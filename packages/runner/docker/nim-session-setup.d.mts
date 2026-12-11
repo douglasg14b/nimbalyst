@@ -15,6 +15,8 @@ export interface SetupSpec {
   cliInContainer: string;
   ghBinary: string;
   ghInContainer: string;
+  /** Dev Container Features added to a repo's own config: feature ref to options. */
+  additionalFeatures: Record<string, Record<string, string | boolean>>;
   retarget: boolean;
   /** The runner's registry mirror URL, or '' for none. */
   registryMirror: string;
@@ -28,7 +30,10 @@ export declare const RUNNER_ENV: 'NIMBALYST_RUNNER';
 export declare const FAILURE_OUTPUT_CHARS: number;
 export declare function errorTail(stderr: string, lines?: number): string;
 export declare function devcontainerFailure(stdout: string, stderr: string): string;
-export declare function devcontainerUpArgs(spec: SetupSpec): string[];
+export declare function devcontainerUpArgs(spec: SetupSpec, withFeatures?: boolean): string[];
+export declare function featureFailureSummary(stdout: string, stderr: string): string;
+export interface UpRun { code: number; stdout: string; stderr: string }
+export declare function upWithFeatureFallback(spec: SetupSpec, runUp: (args: string[]) => Promise<UpRun>): Promise<{ up: UpRun; featuresFailed: string }>;
 export declare function devcontainerUserCommandsArgs(spec: SetupSpec, devId: string): string[];
 export declare const MIRROR_RELAY_PORT: number;
 export declare const DOCKERD_PROBE_SCRIPT: string;
@@ -46,5 +51,7 @@ export interface SetupResult {
   workspaceDir: string;
   /** Milliseconds per step that ran. */
   timings: SetupTimings;
+  /** Why `devcontainer up` failed with the runner's Features, when it then succeeded without them. */
+  featuresFailed?: string;
 }
 export declare function timed<T>(timings: Record<string, number>, name: string, fn: () => Promise<T>, now?: () => number): Promise<T>;

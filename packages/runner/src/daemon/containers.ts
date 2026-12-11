@@ -28,7 +28,7 @@
 // after a removal and a base is never deleted while a session clones it.
 import { statfs } from 'node:fs/promises';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
-import { RUNNER_CLAUDE_HOME } from '../protocol/claudeConfig.ts';
+import { RUNNER_CLAUDE_HOME, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION } from '../protocol/claudeConfig.ts';
 import type { RunnerBaseInfo, RunnerInventorySession, SessionCreateParams, SessionInfo, SessionRepoSpec, SessionSetupSpec } from '../protocol/messages.ts';
 import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
 import { DOCKER_IMG, type DiskStore, type StoreTotals } from './diskStore.ts';
@@ -94,13 +94,14 @@ export function sessionVmSize(requested: SessionResources | undefined, limits: S
 
 /**
  * Dev container image for workspaces without a devcontainer definition (unless
- * DEFAULT_IMAGE or the setup spec overrides it): Node 24 slim plus git, so
- * agents can commit. Built inside the session host on first use from
- * DEFAULT_DEV_DOCKERFILE.
+ * DEFAULT_IMAGE or the setup spec overrides it): the runner's Node (RUNNER_NODE_VERSION)
+ * on slim Debian plus git, so agents can commit. It needs no Node Feature. Built inside
+ * the session host on first use from DEFAULT_DEV_DOCKERFILE; the tag follows the Node
+ * version, so a new pin builds a new image.
  */
-export const BUILTIN_DEFAULT_IMAGE = 'nim-default-dev:node24-git-1';
+export const BUILTIN_DEFAULT_IMAGE = `nim-default-dev:node${RUNNER_NODE_VERSION}-git-1`;
 export const DEFAULT_DEV_DOCKERFILE = [
-  'FROM node:24-bookworm-slim',
+  `FROM node:${RUNNER_NODE_VERSION}-bookworm-slim`,
   'RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssh-client && rm -rf /var/lib/apt/lists/*',
   '',
 ].join('\n');
@@ -255,6 +256,8 @@ export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: str
     cliInContainer: CLAUDE_IN_CONTAINER,
     ghBinary: HOST_GH_BINARY,
     ghInContainer: GH_IN_CONTAINER,
+    // Added to a repo's own dev container config (docs/CLAUDE_CONFIG.md "Runtimes").
+    additionalFeatures: RUNNER_DEV_CONTAINER_FEATURES,
     idLabel: DEV_LABEL,
     // A dev container's own dockerd is pointed at it (README "Docker Hub cache").
     registryMirror: opts.registryMirror ?? '',
@@ -743,6 +746,12 @@ export class ContainerManager implements SessionStore {
     rec.devId = out.devId;
     rec.user = out.user;
     if (typeof out.workspaceDir === 'string' && out.workspaceDir) rec.workspaceDir = out.workspaceDir;
+    // The dev container was built without the runner's Features (docs/CLAUDE_CONFIG.md "Runtimes").
+    if (typeof out.featuresFailed === 'string' && out.featuresFailed) {
+      this.opts.logger.warn(`session ${rec.sessionId}: the runner's Node runtime is not available in this environment; its dev container was built without the Node Feature, which failed: ${out.featuresFailed}`, {
+        sessionId: rec.sessionId, featuresFailed: out.featuresFailed,
+      });
+    }
     return { setup: elapsed, ...setupTimings(out.timings) };
   }
 

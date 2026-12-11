@@ -65,8 +65,10 @@ export interface SessionRepoSpec {
   /**
    * Rev 4: content hash of the dev-container config at baseSha, computed by the
    * desktop (`dc2:<tree sha of .devcontainer/>`, `dcj2:<blob sha of
-   * .devcontainer.json>`, or `default2`; the digit is the runner's dev container
-   * layout, so a new layout gets new bases). Keys the control server's environments.
+   * .devcontainer.json>`, or `default2`, then `:<runtime key>`, a hash of
+   * RUNNER_DEV_CONTAINER_FEATURES; the digit is the runner's dev container layout,
+   * so a new layout or a new runtime pin gets new bases). Keys the control server's
+   * environments.
    */
   envKey?: string;
 }

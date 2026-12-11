@@ -15,9 +15,10 @@
 //   3. picks the dev container's non-root user and links ~/.claude.
 // `nim-session-setup --mirror-relay <url>` instead relays MIRROR_RELAY_PORT to the
 // mirror; the session host's entrypoint runs it (see startMirrorRelay).
-// The last stdout line is {"devId","user","workspaceDir","timings"} (timings:
-// milliseconds per step that ran: clone, retarget, devcontainer_up,
-// default_container, prepare), or {"error"} with the
+// The last stdout line is {"devId","user","workspaceDir","timings","featuresFailed"?}
+// (timings: milliseconds per step that ran: clone, retarget, devcontainer_up,
+// default_container, prepare; featuresFailed: why `devcontainer up` failed with the
+// runner's Features, when it then succeeded without them), or {"error"} with the
 // whole reason on a failure; progress goes to stderr. Exit 2: invalid spec.
 // Exit 3: the mirror lacks a commit (git.push it).
 // Every child process gets an argv array; no user data reaches a shell string.
@@ -33,6 +34,9 @@ export const BRANCH = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*\.lock$)(?!.*\/$)(?!.*@\{)
 const IMAGE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$/;
 const ABS_PATH = /^\/[A-Za-z0-9._/-]*$/;
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]*=[A-Za-z0-9._-]*$/;
+/** An OCI Dev Container Feature reference, pinned to a tag or digest. */
+const FEATURE_REF = /^[a-z0-9][a-z0-9._-]*(\.[a-z0-9-]+)+(\/[a-z0-9._-]+)+(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})$/;
+const FEATURE_OPTION = /^[A-Za-z][A-Za-z0-9_]*$/;
 /** Refs fetched from the mirror during a retarget live here and are deleted afterwards. */
 const MIRROR_NS = 'refs/nim-mirror';
 
@@ -74,6 +78,7 @@ export function validateSpec(raw) {
   if (typeof spec.idLabel !== 'string' || !LABEL.test(spec.idLabel)) throw bad('idLabel must be name=value');
   if (typeof spec.defaultImage !== 'string' || !IMAGE.test(spec.defaultImage)) throw bad('defaultImage is not a valid image reference');
   if (spec.defaultDockerfile !== undefined && typeof spec.defaultDockerfile !== 'string') throw bad('defaultDockerfile must be a string');
+  spec.additionalFeatures = validateFeatures(raw.additionalFeatures);
   if (raw.repo !== undefined) {
     const r = raw.repo ?? {};
     if (typeof r !== 'object') throw bad('repo must be an object');
@@ -84,6 +89,19 @@ export function validateSpec(raw) {
     spec.repo = { repoId: r.repoId, baseSha: r.baseSha, branch: r.branch, ...(r.checkpointSha ? { checkpointSha: r.checkpointSha } : {}) };
   }
   return spec;
+}
+
+/** additionalFeatures: { "<feature ref>": { <option>: string | boolean } }, the daemon's runtime table. */
+function validateFeatures(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw bad('additionalFeatures must be an object');
+  for (const [ref, options] of Object.entries(raw)) {
+    if (!FEATURE_REF.test(ref)) throw bad(`additionalFeatures: ${ref} is not a pinned feature reference`);
+    if (!options || typeof options !== 'object' || Array.isArray(options)) throw bad(`additionalFeatures: ${ref} options must be an object`);
+    for (const [key, value] of Object.entries(options)) {
+      if (!FEATURE_OPTION.test(key) || (typeof value !== 'string' && typeof value !== 'boolean')) throw bad(`additionalFeatures: ${ref} option ${key} is invalid`);
+    }
+  }
+  return raw;
 }
 
 /** Set to 1 for a dev container's lifecycle commands (and, by the daemon, for the CLI's processes). */
@@ -111,6 +129,12 @@ const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
  * without stack frames.
  */
 export function devcontainerFailure(stdout, stderr) {
+  const { head, output } = failureParts(stdout, stderr);
+  return [head, output].filter(Boolean).join('\n\nOutput:\n') || 'no output';
+}
+
+/** devcontainerFailure's two parts: the outcome line, and the build and command output. */
+function failureParts(stdout, stderr) {
   let head = '';
   for (const line of stdout.trim().split('\n').reverse()) {
     let value;
@@ -135,7 +159,7 @@ export function devcontainerFailure(stdout, stderr) {
     output = `...\n${nl >= 0 && nl < 200 ? cut.slice(nl + 1) : cut}`;
   }
   if (!output) output = errorTail(stderr, 10);
-  return [head, output].filter(Boolean).join('\n\nOutput:\n') || 'no output';
+  return { head, output };
 }
 
 /**
@@ -265,12 +289,20 @@ function devcontainerDefinition(ws) {
   return existsSync(`${ws}/.devcontainer/devcontainer.json`) || existsSync(`${ws}/.devcontainer.json`);
 }
 
-/** `devcontainer up`'s arguments. */
-export function devcontainerUpArgs(spec) {
+const hasFeatures = (spec) => Object.keys(spec.additionalFeatures).length > 0;
+
+/**
+ * `devcontainer up`'s arguments. `withFeatures` adds the runner's Features (the Node
+ * runtime, docs/CLAUDE_CONFIG.md "Runtimes") on top of the repo's config. They are pinned by
+ * digest, so they never share a key with a Feature the repo declares (the CLI skips an
+ * additional Feature whose key the config already has): both install, the runner's last.
+ */
+export function devcontainerUpArgs(spec, withFeatures = true) {
   return [
     'up',
     '--workspace-folder', spec.workspaceDir,
     '--id-label', spec.idLabel,
+    ...(withFeatures && hasFeatures(spec) ? ['--additional-features', JSON.stringify(spec.additionalFeatures)] : []),
     '--mount', `type=bind,source=${spec.claudeHome},target=${spec.claudeHomeMount}`,
     // No read-only option here; the binaries are root-owned 0755 and the CLI runs as a non-root user.
     ...binaryMounts(spec).flatMap(({ source, target }) => ['--mount', `type=bind,source=${source},target=${target}`]),
@@ -451,6 +483,36 @@ export function startMirrorRelay(mirror, port = MIRROR_RELAY_PORT) {
 }
 
 /**
+ * Why a Feature's install script failed, or '' when the build failed some other way. The
+ * CLI ends a failed install script with `ERROR: Feature "<name>" (<ref>) failed to install!`;
+ * the summary is that line and the one before it (the script's own error), without
+ * buildkit's step prefix.
+ */
+export function featureFailureSummary(stdout, stderr) {
+  const lines = failureParts(stdout, stderr).output.split('\n').map((l) => l.replace(/^#\d+ [\d.]+ /, '').trim()).filter(Boolean);
+  const at = lines.findIndex((l) => l.startsWith('ERROR: Feature '));
+  return at < 0 ? '' : lines.slice(Math.max(0, at - 1), at + 1).join(' | ').slice(0, 600);
+}
+
+/**
+ * `devcontainer up` with the runner's Features, and once more without them when a Feature's
+ * install script failed (a distro it does not support, such as Alpine, which lacks bash).
+ * Any other failure (the repo's own build, a Feature that could not be fetched) is not
+ * retried. `runUp` runs the CLI with the given arguments. Returns the result that counts,
+ * and, when the retry succeeded, the first failure's summary (`featuresFailed`) for the
+ * one report. When the retry fails too, its failure is the one reported.
+ */
+export async function upWithFeatureFallback(spec, runUp) {
+  const first = await runUp(devcontainerUpArgs(spec, true));
+  if (first.code === 0 || !hasFeatures(spec)) return { up: first, featuresFailed: '' };
+  const featuresFailed = featureFailureSummary(first.stdout, first.stderr);
+  if (!featuresFailed) return { up: first, featuresFailed: '' };
+  log(`devcontainer up failed with the runner's Features (exit ${first.code}); retrying without them: ${featuresFailed}`);
+  const up = await runUp(devcontainerUpArgs(spec, false));
+  return { up, featuresFailed: up.code === 0 ? featuresFailed : '' };
+}
+
+/**
  * `devcontainer up` without the lifecycle commands, the registry mirror for the dev
  * container's own dockerd, then the lifecycle commands. With the stable id label an
  * existing container (a base's) is started, not rebuilt. Either CLI step's failure is
@@ -458,7 +520,10 @@ export function startMirrorRelay(mirror, port = MIRROR_RELAY_PORT) {
  */
 async function devcontainerUp(spec) {
   const started = Date.now();
-  const up = await run('devcontainer', devcontainerUpArgs(spec), { what: 'devcontainer up', timeoutMs: 40 * 60_000, allowFail: true });
+  // Both attempts share up's 40 minutes.
+  const { up, featuresFailed } = await upWithFeatureFallback(spec, (args) => run('devcontainer', args, {
+    what: 'devcontainer up', timeoutMs: Math.max(60_000, 40 * 60_000 - (Date.now() - started)), allowFail: true,
+  }));
   if (up.code !== 0) throw new SetupError(1, `devcontainer up failed (exit ${up.code}): ${devcontainerFailure(up.stdout, up.stderr)}`);
   let outcome = null;
   for (const line of up.stdout.trim().split('\n').reverse()) {
@@ -477,7 +542,7 @@ async function devcontainerUp(spec) {
   const cmds = await run('devcontainer', devcontainerUserCommandsArgs(spec, devId), { what: 'devcontainer run-user-commands', timeoutMs: left, allowFail: true });
   if (cmds.code !== 0) throw new SetupError(1, `devcontainer up failed (exit ${cmds.code}): ${devcontainerFailure(cmds.stdout, cmds.stderr)}`);
   log(`devcontainer up in ${Math.round((Date.now() - started) / 1000)}s`);
-  return { devId, userHint: typeof outcome.remoteUser === 'string' ? outcome.remoteUser : '' };
+  return { devId, userHint: typeof outcome.remoteUser === 'string' ? outcome.remoteUser : '', featuresFailed };
 }
 
 /** The default image's container: reused when one with the id label exists, else built (if needed) and run. */
@@ -566,11 +631,11 @@ export async function setup(spec) {
   } else if (spec.retarget && spec.repo) {
     await timed(timings, 'retarget', () => retargetWorkspace(spec));
   }
-  const { devId, userHint } = devcontainerDefinition(ws)
+  const { devId, userHint, featuresFailed } = devcontainerDefinition(ws)
     ? await timed(timings, 'devcontainer_up', () => devcontainerUp(spec))
     : await timed(timings, 'default_container', () => defaultContainer(spec));
   const user = await timed(timings, 'prepare', () => prepare(spec, devId, userHint));
-  return { devId, user, workspaceDir: ws, timings };
+  return { devId, user, workspaceDir: ws, timings, ...(featuresFailed ? { featuresFailed } : {}) };
 }
 
 async function main() {

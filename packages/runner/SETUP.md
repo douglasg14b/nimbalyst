@@ -70,6 +70,9 @@ gh workflow run runner-release.yml -f version=0.1.0 --repo douglasg14b/nimbalyst
 - It then pushes the local runner images (README, "Local runner") to GHCR, `ghcr.io/<owner>/nimbalyst-runner-control:<version>` and `ghcr.io/<owner>/nimbalyst-runner:<version>` for amd64 and arm64, and uploads `local-images.json` (both refs by digest) to `runner-v<version>` and `runner-latest`. The arm64 builds run under QEMU, so this takes a while. After the first release, make both packages public once (the profile's Packages tab > the package > Package settings > Change visibility), or the desktop cannot pull them. A failed image step leaves the release without `local-images.json`, and the version check refuses a rerun of the same version: mint the next one.
 - Merging upstream into the fork changes nothing on runners until you mint a release.
 - Pinned versions (Node, Kata, Claude Code, the GitHub CLI) are in [versions.env](versions.env); see installer/README.md, "Releases and auto-update", for bumping them.
+- The Node.js that runner sessions run (the LTS, with pnpm and nvm) is pinned in `src/protocol/claudeConfig.ts` (`RUNNER_NODE_VERSION`, `RUNNER_DEV_CONTAINER_FEATURES`), not in `versions.env`. It reaches dev containers through the official node Dev Container Feature; see [docs/CLAUDE_CONFIG.md](docs/CLAUDE_CONFIG.md), "Bumping the pin".
+  - Update the runner before the desktop: a new pin changes every environment key the desktop sends.
+  - Runner hosts need outbound access to `ghcr.io`, GitHub, `nodejs.org` and the npm registry for cold environment builds. Without it, sessions build without the Node runtime and the runner log says so once per environment.
 
 ## 4. Tokens
 

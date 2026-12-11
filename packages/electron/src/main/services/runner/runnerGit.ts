@@ -15,6 +15,9 @@
  */
 
 import { execFile } from 'child_process';
+import { createHash } from 'crypto';
+
+import { RUNNER_DEV_CONTAINER_FEATURES } from '@nimbalyst/runner/protocol';
 
 /** `timeoutMs` kills git after that long (network commands); local commands run unbounded. */
 export type GitExec = (cwd: string, args: string[], options?: { timeoutMs?: number }) => Promise<string>;
@@ -51,12 +54,22 @@ export const runnerRefs = {
 };
 
 /**
+ * The runner's runtime table (RUNNER_DEV_CONTAINER_FEATURES, which also pins the Node of the
+ * default image) as 12 hex characters, the last part of every envKey: a new pin there keys
+ * new bases, so prebuilt environments are rebuilt under it with no hand bump.
+ */
+export function runtimeKey(features: typeof RUNNER_DEV_CONTAINER_FEATURES): string {
+  return createHash('sha256').update(JSON.stringify(features)).digest('hex').slice(0, 12);
+}
+export const RUNTIME_KEY = runtimeKey(RUNNER_DEV_CONTAINER_FEATURES);
+
+/**
  * envKey of a commit without a dev-container config: the runner's built-in default image.
  * The digit in every envKey scheme is the runner's dev container layout: bumping it makes
  * the control server build new bases instead of reusing ones whose dev containers lack
  * something every container now gets. 2: the GitHub CLI mount at /opt/nimbalyst/bin/gh.
  */
-export const DEFAULT_ENV_KEY = 'default2';
+export const DEFAULT_ENV_KEY = `default2:${RUNTIME_KEY}`;
 
 /**
  * The https URL of a GitHub remote, rebuilt from its owner and repo (so credentials
@@ -112,9 +125,9 @@ export class RunnerGit {
   /**
    * The dev-container config at a commit, as the control server keys
    * environments: `dc2:<tree sha of .devcontainer/>`, else
-   * `dcj2:<blob sha of .devcontainer.json>`, else `default2`. Paths are from
-   * the repository root, whatever folder of it cwd is. The digit is the dev
-   * container layout (see DEFAULT_ENV_KEY).
+   * `dcj2:<blob sha of .devcontainer.json>`, else `default2`, each followed by
+   * `:<RUNTIME_KEY>`. Paths are from the repository root, whatever folder of it
+   * cwd is. The digit is the dev container layout (see DEFAULT_ENV_KEY).
    */
   async envKey(cwd: string, sha: string): Promise<string> {
     const entries = (await this.git(cwd, ['ls-tree', '--full-tree', sha, '--', '.devcontainer', '.devcontainer.json']))
@@ -123,9 +136,9 @@ export class RunnerGit {
       .filter((m): m is RegExpExecArray => !!m)
       .map(([, type, object, name]) => ({ type, object, name }));
     const dir = entries.find((e) => e.name === '.devcontainer' && e.type === 'tree');
-    if (dir) return `dc2:${dir.object}`;
+    if (dir) return `dc2:${dir.object}:${RUNTIME_KEY}`;
     const file = entries.find((e) => e.name === '.devcontainer.json' && e.type === 'blob');
-    if (file) return `dcj2:${file.object}`;
+    if (file) return `dcj2:${file.object}:${RUNTIME_KEY}`;
     return DEFAULT_ENV_KEY;
   }
 

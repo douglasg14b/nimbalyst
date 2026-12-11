@@ -63,12 +63,17 @@ export function formatRunners(runners: ControlRunnerRecord[]): string {
   ]);
 }
 
+/** The scheme and start of the config hash, plus the runtime key at the end, so bases under different Node pins tell apart. */
+function shortEnvKey(envKey: string): string {
+  return envKey.length <= 30 ? envKey : `${envKey.slice(0, 16)}…${envKey.slice(-12)}`;
+}
+
 export function formatBases(bases: ControlBaseRecord[], now = Date.now()): string {
   if (bases.length === 0) return '(no bases)';
   return table([
     ['BASE', 'RUNNER', 'STATE', 'ENVIRONMENT', 'REPO', 'SIZE', 'EXCLUSIVE', 'USES', 'LAST USED', 'AGE', 'ERROR'],
     ...bases.map((b) => [
-      b.baseId, b.runnerId, b.state, b.envKey.slice(0, 16), b.repoId.slice(0, 10), formatBytes(b.bytes), formatBytes(b.exclusiveBytes),
+      b.baseId, b.runnerId, b.state, shortEnvKey(b.envKey), b.repoId.slice(0, 10), formatBytes(b.bytes), formatBytes(b.exclusiveBytes),
       String(b.useCount), ago(b.lastUsedAt, now), ago(b.createdAt, now), b.lastError ?? '',
     ]),
   ]);

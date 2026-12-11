@@ -37,9 +37,10 @@ export const RUNNER_BASE_STATE_LABELS: Record<string, string> = {
 
 /** An environment key as people read it: "dev container 1a2b3c4" or "Default image". */
 export function formatEnvKey(envKey: string): string {
-  // The digit is the runner's dev container layout (runnerGit.ts DEFAULT_ENV_KEY); older bases may still be listed.
-  if (/^default\d+$/.test(envKey)) return 'Default image';
-  const match = /^(dc|dcj)\d+:([0-9a-f]+)$/.exec(envKey);
+  // The digit is the runner's dev container layout and the optional last part the runtime key
+  // (runnerGit.ts DEFAULT_ENV_KEY, RUNTIME_KEY); older bases without it may still be listed.
+  if (/^default\d+(:[0-9a-f]+)?$/.test(envKey)) return 'Default image';
+  const match = /^(dc|dcj)\d+:([0-9a-f]+)(:[0-9a-f]+)?$/.exec(envKey);
   return match ? `dev container ${match[2].slice(0, 7)}` : envKey;
 }
 

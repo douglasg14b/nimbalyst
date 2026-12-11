@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { SessionRepoSpec } from '../../protocol/messages.ts';
 import type { CommandResult, CommandRunner } from '../command.ts';
+import { noopLogger, type Logger } from '../../log/logger.ts';
+import { RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION } from '../../protocol/claudeConfig.ts';
 import {
   BUILTIN_DEFAULT_IMAGE,
   ContainerManager,
@@ -30,7 +32,7 @@ import { buildSessions } from '../inventory.ts';
 import net from 'node:net';
 import {
   FAILURE_OUTPUT_CHARS, MIRROR_RELAY_PORT, RUNNER_ENV, SetupError, binaryMounts, devMirrorUrl, devcontainerFailure, devcontainerUpArgs, devcontainerUserCommandsArgs,
-  mergeDaemonJson, mirrorUrl, startMirrorRelay, timed, validateSpec,
+  featureFailureSummary, mergeDaemonJson, mirrorUrl, startMirrorRelay, timed, upWithFeatureFallback, validateSpec,
 } from '../../../docker/nim-session-setup.mjs';
 
 const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
@@ -72,6 +74,7 @@ interface HarnessOptions {
   isolation?: Isolation;
   runcLimits?: boolean;
   readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
+  logger?: Logger;
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -137,6 +140,7 @@ async function harness(opts: HarnessOptions = {}) {
     run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: opts.isolation ?? 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
     ...(opts.readDevcontainerConfig ? { readDevcontainerConfig: opts.readDevcontainerConfig } : {}),
     ...(opts.runcLimits !== undefined ? { runcLimits: opts.runcLimits } : {}),
+    ...(opts.logger ? { logger: opts.logger } : {}),
   });
   const sessionFile = (sid: string, img: string) => posix.join(dir, 'sessions', sid, img);
   const baseFile = (bid: string, img: string) => posix.join(dir, 'bases', bid, img);
@@ -259,8 +263,13 @@ describe('setup spec', () => {
       cliInContainer: '/usr/local/bin/claude',
       ghBinary: '/opt/gh/gh',
       ghInContainer: '/opt/nimbalyst/bin/gh',
+      additionalFeatures: RUNNER_DEV_CONTAINER_FEATURES,
     });
     expect(DEFAULT_DEV_DOCKERFILE).toMatch(/install .*\bgit\b/);
+    // The default image runs the runner's Node itself (no Feature), and its tag follows the pin.
+    expect(DEFAULT_DEV_DOCKERFILE.split('\n')[0]).toBe(`FROM node:${RUNNER_NODE_VERSION}-bookworm-slim`);
+    expect(BUILTIN_DEFAULT_IMAGE).toBe(`nim-default-dev:node${RUNNER_NODE_VERSION}-git-1`);
+    expect(buildSetupArg({ additionalFeatures: {} } as never, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }).additionalFeatures).toBe(RUNNER_DEV_CONTAINER_FEATURES);
     // An operator-chosen image is used as is: nothing to build.
     expect(buildSetupArg({}, { defaultImage: 'ops/dev:1', retarget: false })).not.toHaveProperty('defaultDockerfile');
     expect(buildSetupArg({ defaultImage: 'ops/dev:2' }, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }).defaultImage).toBe('ops/dev:2');
@@ -284,6 +293,79 @@ describe('setup spec', () => {
     expect(refused({ defaultImage: '--privileged' })).toBe(2);
     expect(refused({ workspaceDir: '/workspaces/../etc' })).toBe(2);
     expect(refused({ idLabel: '--rm' })).toBe(2);
+    // Features: pinned references with string or boolean options only.
+    expect(refused({ additionalFeatures: undefined })).toBe(2);
+    expect(refused({ additionalFeatures: { 'ghcr.io/devcontainers/features/node': {} } })).toBe(2);
+    expect(refused({ additionalFeatures: { '--privileged': {} } })).toBe(2);
+    expect(refused({ additionalFeatures: { 'ghcr.io/devcontainers/features/node:2.1.2': { version: 26 } } })).toBe(2);
+    expect(refused({ additionalFeatures: { 'ghcr.io/devcontainers/features/node:2.1.2': { 'a b': 'x' } } })).toBe(2);
+    expect(refused({ additionalFeatures: {} })).toBeNull();
+  });
+
+  it('adds the runner\'s Features to devcontainer up, and only there', () => {
+    const spec = validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }));
+    const up = devcontainerUpArgs(spec);
+    expect(JSON.parse(up[up.indexOf('--additional-features') + 1])).toEqual(RUNNER_DEV_CONTAINER_FEATURES);
+    // Pinned by digest, so the key never equals a repo's own `node:<tag>` (the CLI would skip ours).
+    const [nodeRef] = Object.keys(RUNNER_DEV_CONTAINER_FEATURES);
+    expect(nodeRef).toMatch(/^ghcr\.io\/devcontainers\/features\/node@sha256:[0-9a-f]{64}$/);
+    expect(RUNNER_DEV_CONTAINER_FEATURES[nodeRef]).toMatchObject({ version: RUNNER_NODE_VERSION });
+    expect(devcontainerUpArgs(spec, false)).not.toContain('--additional-features');
+    expect(devcontainerUpArgs({ ...spec, additionalFeatures: {} })).not.toContain('--additional-features');
+    expect(devcontainerUserCommandsArgs(spec, 'dev-1')).not.toContain('--additional-features');
+  });
+
+  it('builds without the Features once when the build with them fails, and reports why only when that worked', async () => {
+    const spec = validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }));
+    // Shape captured from @devcontainers/cli 0.92.0 building the node Feature on node:24-alpine, trimmed.
+    const featureFail = {
+      code: 1,
+      stdout: '{"outcome":"error","message":"Command failed: docker buildx build --load --build-arg BUILDKIT_INLINE_CACHE=1","description":"An error occurred setting up the container."}',
+      stderr: [
+        '{"type":"raw","level":3,"text":"#13 0.528 Feature       : Node.js (via nvm), yarn and pnpm.\\n"}',
+        '{"type":"raw","level":3,"text":"#13 0.529 ./devcontainer-features-install.sh: line 34: ./install.sh: not found\\n#13 0.529 ERROR: Feature \\"Node.js (via nvm), yarn and pnpm.\\" (ghcr.io/devcontainers/features/node) failed to install!\\n"}',
+        '{"type":"raw","level":3,"text":"#13 ERROR: process \\"/bin/sh -c cp -ar /tmp/build-features-src/node_0\\" did not complete successfully: exit code: 127\\n"}',
+      ].join('\n'),
+    };
+    const success = { code: 0, stdout: '{"outcome":"success","containerId":"dev-1"}', stderr: '' };
+    const runUp = (...results: Array<{ code: number; stdout: string; stderr: string }>) => {
+      const calls: string[][] = [];
+      return { calls, fn: async (args: string[]) => { calls.push(args); return results[calls.length - 1]; } };
+    };
+    const withFeatures = (args: string[]) => args.includes('--additional-features');
+
+    // The Feature builds: one call.
+    const good = runUp(success);
+    expect(await upWithFeatureFallback(spec, good.fn)).toEqual({ up: success, featuresFailed: '' });
+    expect(good.calls.map(withFeatures)).toEqual([true]);
+
+    // It fails (Alpine): one retry without it, which succeeds and carries the first failure's reason.
+    const alpine = runUp(featureFail, success);
+    const fellBack = await upWithFeatureFallback(spec, alpine.fn);
+    expect(alpine.calls.map(withFeatures)).toEqual([true, false]);
+    expect(fellBack.up).toBe(success);
+    expect(fellBack.featuresFailed).toBe('./devcontainer-features-install.sh: line 34: ./install.sh: not found | ERROR: Feature "Node.js (via nvm), yarn and pnpm." (ghcr.io/devcontainers/features/node) failed to install!');
+    // No outcome line (the CLI was killed): the Feature's ERROR line is still found.
+    expect(featureFailureSummary('', featureFail.stderr)).toBe(fellBack.featuresFailed);
+
+    // Any other failure is not retried: the repo's own build, or a Feature that could not be fetched.
+    const broken = { ...featureFail, stderr: '{"type":"raw","level":3,"text":"Dockerfile parse error\\n"}' };
+    const fetchFail = { code: 1, stdout: '{"outcome":"error","description":"Failed to fetch ghcr.io/devcontainers/features/node"}', stderr: '{"type":"raw","level":3,"text":"connect ETIMEDOUT\\n"}' };
+    for (const failure of [broken, fetchFail]) {
+      const once = runUp(failure, success);
+      expect(await upWithFeatureFallback(spec, once.fn)).toEqual({ up: failure, featuresFailed: '' });
+      expect(once.calls).toHaveLength(1);
+    }
+
+    // The retry fails too: that failure is reported, nothing about Features.
+    const both = runUp(featureFail, broken);
+    expect(await upWithFeatureFallback(spec, both.fn)).toEqual({ up: broken, featuresFailed: '' });
+    expect(both.calls).toHaveLength(2);
+
+    // No Features: no retry.
+    const none = runUp(featureFail);
+    expect(await upWithFeatureFallback({ ...spec, additionalFeatures: {} }, none.fn)).toEqual({ up: featureFail, featuresFailed: '' });
+    expect(none.calls).toHaveLength(1);
   });
 
   it('mounts the Claude binary and the GitHub CLI from the session host into every dev container, gh in the dir PATH ends with', () => {
@@ -601,6 +683,19 @@ describe('session.create', () => {
     // An older script without the line still fails with its stderr tail.
     const old = await harness({ setup: () => fail('devcontainer up failed') });
     await expect(old.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'internal', message: 'session setup failed (exit 1): devcontainer up failed' });
+  });
+
+  it('warns once when setup had to build the dev container without the Node Feature', async () => {
+    const warnings: string[] = [];
+    const logger: Logger = { ...noopLogger, warn: (msg) => { warnings.push(msg); } };
+    const result = { devId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project', timings: {}, featuresFailed: 'An error occurred setting up the container.: bash: not found' };
+    const h = await harness({ logger, setup: () => ok(`${JSON.stringify(result)}\n`) });
+    await h.manager.create({ sessionId: 's-alpine', setup: {} });
+    expect(warnings).toEqual(['session s-alpine: the runner\'s Node runtime is not available in this environment; its dev container was built without the Node Feature, which failed: An error occurred setting up the container.: bash: not found']);
+    // A build with the Feature reports nothing.
+    const quiet = await harness({ logger, setup: () => ok(`${JSON.stringify({ ...result, featuresFailed: undefined })}\n`) });
+    await quiet.manager.create({ sessionId: 's-debian', setup: {} });
+    expect(warnings).toHaveLength(1);
   });
 
   it('reports how long each phase took: disks, the host until dockerd answers, setup and the script\'s own steps', async () => {

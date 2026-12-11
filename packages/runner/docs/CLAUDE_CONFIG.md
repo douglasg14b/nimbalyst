@@ -1,8 +1,8 @@
 # The user's Claude config in runner sessions
 
 Status: design, decisions recorded 2026-12-10.
-- **Built, unreleased:** stage 1 (settings `env` forwarding), the plain config copy, and the hook check (step 2). The first two were held, by decision, until the hook check was built; all three ship together.
-- **Proposed here:** runtimes and skill dependencies.
+- **Built, unreleased:** stage 1 (settings `env` forwarding), the plain config copy, and the hook check (step 2). The first two were held, by decision, until the hook check was built; all three ship together. The Node runtime (step 3, through the Dev Container Feature) is built too, unreleased.
+- **Proposed here:** skill dependencies (a new direction, not yet approved) and the Python runtime.
 
 A runner session's CLI starts with an empty `~/.claude`. This subsystem makes it behave like the user's local CLI by delivering their config: settings, CLAUDE.md, rules, skills, hooks, agents, commands, Nimbalyst's extension plugins and the project's memory. It also gives that config what it needs to run there: hooks known to start, a runtime, installed dependencies.
 
@@ -23,15 +23,16 @@ Call sites outside those folders, kept to one line each and listed here so they 
 - `sdkOptionsBuilder.ts` uses `remote.plugins`.
 - The op name lists: `ChannelOp`, `CHANNEL_OPS` (control server), and `DATA_OPS` and `STDIN_OPS` (daemon).
 - The `config.import` case in `ops.ts` runs the import script in the session host with the home path, the cwd key and `CLAUDE_CONFIG_ENTRIES`. After a good unpack it runs `checkHooks(dockerHookCheckIO(...))` with the session's `ExecTarget` and writes `hookCheckLine(...)` to stdout.
-- `containers.ts` sets `CLAUDE_HOME_MOUNT` to `RUNNER_CLAUDE_HOME`.
-- Session setup (`nim-session-setup.mjs`, `binaryMounts`) mounts the runtimes and the dependency cache into dev containers. New mounts change how dev containers are created, so the envKey version is bumped (`dc2` to `dc3`, as for `gh`) and every prebuilt environment is rebuilt once.
-- The exec prelude (`exec.ts`): `CLI_PATH_PRELUDE` is the CLI's PATH line. The hook check runs under the same constant, so it checks hooks against the PATH they will run with. Step 3 puts the runtime first in it.
-- Pins: one `RUNTIME_*` block in `versions.env`, read generically by the installer and `build-bundle.mjs` (no per-runtime code there).
+- `containers.ts` sets `CLAUDE_HOME_MOUNT` to `RUNNER_CLAUDE_HOME`. `buildSetupArg` passes the runtime table as the setup spec's `additionalFeatures`, a host fact a spec cannot override. The built-in default image is `node:<RUNNER_NODE_VERSION>-bookworm-slim` plus git, tagged `nim-default-dev:node<version>-git-1`. `runSetup` logs the setup result's `featuresFailed` as one warning.
+- Session setup (`nim-session-setup.mjs`): `devcontainerUpArgs` adds `--additional-features <the table as JSON>`. `upWithFeatureFallback` retries `up` once without it and returns `featuresFailed`.
+- `runnerGit.ts` (desktop): `RUNTIME_KEY`, a hash of the runtime table, ends every envKey. `formatEnvKey` (renderer, `runnerFormat.ts`) accepts that suffix when it names an environment in Settings > Runners.
+- The exec prelude (`exec.ts`) is unchanged. `CLI_PATH_PRELUDE` appends the runner's tools to the container's own PATH, which already starts with the Feature's Node. The hook check runs under the same constant.
 
-The current build follows this layout (steps 1 and 2 of the plan):
+The current build follows this layout (steps 1 to 3 of the plan):
 - **Desktop:** `claudeConfig/collect.ts` scans and fingerprints, `settings.ts` rewrites settings paths, `tar.ts` writes the tar, and `sync.ts` holds `ClaudeConfigSync`, the one entry point. `sync()` owns the fingerprint cache, the size cap and the settings env names. It also reads the hook check line, logs it and returns its results.
 - **Runner:** `daemon/claudeConfig/importScript.ts` holds the `config.import` script. `hookCheck.ts` holds the hook check, covering both the TypeScript side (parse, plan, rewrite) and the in-container verdict script.
-- **Protocol:** `protocol/claudeConfig.ts` holds the owned entries, the home path, and `HookCheckResult` and `HookCheckReport`.
+- **Protocol:** `protocol/claudeConfig.ts` holds the owned entries, the home path, `HookCheckResult` and `HookCheckReport`, and the runtime table: `RUNNER_NODE_VERSION` and `RUNNER_DEV_CONTAINER_FEATURES`.
+- **Runtimes:** no runner code beyond the table, the `--additional-features` argument, the fallback and the envKey hash. The Feature installs Node.
 
 ## The data flow
 
@@ -106,34 +107,64 @@ A hook can still start and then fail at run time, for example a missing environm
 
 ## Runtimes
 
-### The supported set
+### The table
 
-A table in `protocol/claudeConfig.ts`, one entry per runtime. Adding a runtime is a new entry plus a pin. The first release has Node only (decided); Python is the planned second entry.
+Node gets into dev containers through the standard Dev Container Feature mechanism, not runner plumbing. The runtime table is `RUNNER_DEV_CONTAINER_FEATURES` in `protocol/claudeConfig.ts`: Feature reference to options, everything pinned exactly. The first release has Node only (decided); Python would be a second row.
 
-| Runtime | Provides | Pinned build | Installs with |
-| --- | --- | --- | --- |
-| `node` | `node`, `npm`, `npx`, `corepack` | The current Node.js LTS, official linux-x64 tarball (glibc). That is Node 26 (Lithium) as of 2026-12-10; the pin moves to each new LTS when it is released. It is pinned separately from the runner daemon's own Node 24. | `npm ci`, `pnpm install --frozen-lockfile`, `yarn install --frozen-lockfile` via corepack |
-| `python` (later) | `python3`, `uv`, `uvx` | python-build-standalone `install_only` (glibc) plus a pinned `uv` | `uv sync --frozen`, or `uv pip install -r requirements.txt` |
+| Feature | Options | Gives |
+| --- | --- | --- |
+| `ghcr.io/devcontainers/features/node@sha256:20ac718c…` (tag `2.1.2`) | `version: RUNNER_NODE_VERSION` (26.15.0, the current LTS), `pnpmVersion: 12.29.0`, `nvmVersion: 0.41.0`. `nodeGypDependencies` stays at its default (true), so native add-ons can be rebuilt against Node 26. | `node`, `npm`, `npx`, `pnpm` and `nvm` under `/usr/local/share/nvm`. The Feature's `containerEnv` puts `/usr/local/share/nvm/current/bin` first on the container's PATH. It also installs `libatomic1`, which Node 25 and later need. |
 
-### How they get there
+`RUNNER_NODE_VERSION` is the single Node pin. The table and the default image both read it. It is pinned separately from the runner daemon's own Node 24.
 
-Like `gh` today:
-- **Download:** the installer downloads each pinned build with a checksum check.
-- **Packaging:** the build goes into the session host image.
-- **Mounting:** session setup mounts it read-only at `/opt/nimbalyst/runtimes/<id>` in every dev container.
+Node 25 and later no longer bundle corepack. The Feature then installs yarn through npm.
 
-The runtime lives on the runner, not in any image, so no dev container image grows. It goes first on PATH for dev container setup and the agent alike (decision 5), so hooks, skills and the project all run the pinned Node.
+### Data flow
 
-### Alpine dev containers
+1. **Table:** `buildSetupArg` (daemon) puts the table in the setup spec as `additionalFeatures`. That is a host fact, so a session's spec cannot override it. `validateSpec` (setup script) accepts only pinned references (a tag or `@sha256:` digest) with string or boolean options.
+2. **Build:** for a repo with its own dev container config, setup runs `devcontainer up --additional-features <the table as JSON>`. The Features are applied on top of the repo's config. A repo that declares the node Feature itself (say version 22) gets both installed. Ours is applied last and is the default `node`, so Node 26 runs everything, setup included (decision 5). That holds only because ours is pinned by digest: the CLI skips an additional Feature whose reference the repo's config already uses, so a tag reference (`node:2.1.2`) would lose to a repo declaring `node:2.1.2` with version 22. Verified locally with CLI 0.92.0: repo `node:1` v22 and repo `node:2.1.2` v22 both end with `node -v` v26.15.0 and v22 still installed. To bump the Feature, take the new tag's digest from ghcr.io (`docker-content-digest` of the tag's manifest).
+3. **No PATH handling of ours:** the Feature's `containerEnv` sets the PATH, and the lifecycle commands and the agent's `docker exec` both inherit it. A repo's own `remoteEnv.PATH` is respected as written: it applies to the lifecycle commands, as it would locally.
+4. **Default image:** repos without a config get the runner's default image. It is `node:<RUNNER_NODE_VERSION>-bookworm-slim` plus git, tagged `nim-default-dev:node<version>-git-1`, and needs no Feature. The official image already has `libatomic.so.1`. An operator's `DEFAULT_IMAGE` (or a spec's `defaultImage`) is used as is: it gets neither the Feature nor the pinned Node.
+5. **No separate prebuild path:** a prebuilt environment is a session's setup, snapshotted as a base. A session cloned from a base reuses the labelled dev container: `up` starts it and builds nothing (verified: 3 s, same container).
 
-Glibc builds cannot run on musl.
-- **Default image:** the runner's default dev container image (for repos without a dev container config) is Debian-based (`node:24` slim plus git), so this only arises when a repo's own config picks an Alpine image.
-- **What happens then:** session setup detects musl and does not mount the runtimes. The hook check then disables hooks that need them, and dependency units are reported as "dev container uses musl".
-- **Later:** musl builds can be added as a second build per runtime, chosen per session. That changes only the runner's disk, not image size.
+This adds about 365 MB to a repo's environment image and about a minute to a cold build.
+
+### The envKey hash
+
+The desktop (`runnerGit.ts`) ends every envKey with `RUNTIME_KEY`: the first 12 hex characters of the sha256 of the table's JSON. The keys are `dc2:<tree>:<RUNTIME_KEY>`, `dcj2:<blob>:<RUNTIME_KEY>` and `default2:<RUNTIME_KEY>`. The table carries the Node version, which the default image also follows. So any pin change gives every repo new keys, and the control server builds new bases under them; old bases age out through the normal purge. No hand bump is needed for an LTS move. The layout digit (2) still marks mount changes.
+
+The longest key, with a sha256 repository's 64-character tree id, is 82 characters, within the control server's `ENV_KEY` limit of 128.
+
+### Bumping the pin
+
+Change `RUNNER_NODE_VERSION` (and `pnpmVersion`, `nvmVersion` or the Feature's own version as wanted) in `protocol/claudeConfig.ts`. Check that `node:<version>-bookworm-slim` exists on Docker Hub. Update the runner before the desktop: the new keys come from the desktop, and a runner that is still old would build bases for them with the old table.
+
+### Distros the Feature does not support
+
+The Feature's install script needs bash and a Debian, Ubuntu, RHEL-family or similar base. On `node:24-alpine` the whole build fails: `./install.sh: not found`, exit 127.
+
+- **Fallback (decided):** only when a Feature's install script failed (the output has the CLI's `ERROR: Feature "<name>" (<ref>) failed to install!` line) does setup run `up` once more without the Features (`upWithFeatureFallback`). Both attempts share `up`'s 40 minutes.
+  - Any other failure is reported at once with no retry: the repo's own broken build fails once, and a Feature that could not be fetched (ghcr.io down) fails the session start instead of silently building without Node 26.
+  - If the retry succeeds, the result carries `featuresFailed`: the Feature's error line and the one before it.
+  - If the retry fails too, that failure is the one reported.
+  - A failing `run-user-commands` never triggers a rebuild.
+- **The one report:** the daemon logs a single warning per environment build: "session <id>: the runner's Node runtime is not available in this environment; its dev container was built without the Node Feature, which failed: <reason>". A later setup that reuses that container (a clone of its base) starts it with no build, no retry and no report.
+- **What runs there:** the image's own `node`, for setup and the agent alike, as before the runner had a runtime. The hook check judges hooks against it.
+- **Sticky:** an outage of GitHub (the nvm installer) or nodejs.org fails inside the install script, so it looks like Alpine and still falls back. Such an environment is snapshotted as a base without Node 26 and stays so until the base is purged or the pin changes.
+
+### Network needs
+
+A cold build fetches:
+- the Feature from `ghcr.io`;
+- nvm from GitHub (`github.com` for its tags, `raw.githubusercontent.com` for its installer);
+- Node from `nodejs.org`;
+- pnpm and yarn from the npm registry.
+
+The runner's registry mirror covers Docker Hub only, not ghcr.io. A runner that cannot reach these hosts fails the Feature, and so takes the fallback: no Node runtime, reported once per environment.
 
 ### Native modules
 
-A skill dependency with native code is built against the pinned runtime. Pure-JS and pure-Python dependencies load under any recent interpreter.
+Native add-ons in a repo's `node_modules` are built during setup by Node 26, and the agent runs the same Node, so they load. A skill dependency with native code would be built against it too. Pure-JS dependencies load under any recent Node.
 
 ## Skill dependencies
 
@@ -147,7 +178,19 @@ A skill dependency with native code is built against the pinned runtime. Pure-JS
 
 Step 4 is accepted only when both skills complete a real run in a runner session.
 
+### Proposed direction for step 4 (not yet approved)
+
+Proposed after the Feature rework, to replace the unit and link design below. Nothing of it is built.
+
+- **No custom units and no symlink cache:** no `deps.install` op, no install helper container, and no links from `config.import`.
+- **Bare installs in the session:** a skill's dependencies are installed with plain `npm install` or `pnpm install` inside the session's dev container, by Node 26 from the Feature, as a user would locally.
+- **A transparent per-runner cache:** one runner volume mounted into every dev container. npm and pnpm are pointed at it through their standard settings, `npm_config_cache` and pnpm's store dir (`npm_config_store_dir`, or `store-dir` in an npmrc). A second session's install of the same lockfile then mostly copies from the cache instead of downloading.
+- **pnpm copies across filesystems:** pnpm hard-links from its store only on the same filesystem. The cache volume is a different filesystem from the workspace, so pnpm copies (`package-import-method` falls back to copy). That saves the download, not the disk.
+- **Open:** the live-visibility risk below does not apply, because nothing is written to the volume from outside a running session. Cache cleanup and its size cap are still to be decided.
+
 ### Dependency units
+
+The rest of this section is the earlier design, superseded if the proposal above is approved.
 
 Detection is generic: any folder in the copy that holds a manifest is a unit, whether it is a skill, a hook folder or a plugin. A manifest is a `package.json` (Python's `requirements.txt` and `pyproject.toml` come with the Python runtime), with its lockfile when there is one. The copy never includes `node_modules`, `.venv` or `.git`.
 
@@ -156,7 +199,7 @@ A unit's key is a hash of four things: the runtime id and pinned version, the pa
 ### Install once per runner
 
 - **Inputs:** `deps.install` carries a tar of each missing unit's manifest and lockfile. It is a no-session stdin op, so a background warm-up works before any session exists.
-- **Where:** a short-lived helper container with network, built from the runner's default dev container image (Debian, already present, so no new image pin). The pinned runtime is mounted at its usual path, and the unit is installed directly at its final cache path, so anything that embeds absolute paths matches what sessions see.
+- **Where:** a short-lived helper container with network, built from the runner's default dev container image (Debian with the pinned Node, already present, so no new image pin). The unit is installed directly at its final cache path, so anything that embeds absolute paths matches what sessions see.
 - **Cache:** one runner volume, `nim-claude-deps`, at `<runtime>-<version>/<key>/`, shared by every session. A skill costs one install per lockfile change per runner, not per session.
 - **Records:** each install is a row in the control server's `operations` table (`deps.install`, with duration and outcome) and feeds the `nimbalyst_runner_*` duration metric.
 - **Cleanup:** units no copy has referenced for 30 days are removed by the daemon's cleanup.
@@ -190,11 +233,18 @@ The desktop logs it (names and counts only, never file contents) and shows the l
    - `config.import`: removes failing hooks and returns the results.
    - Desktop: report.
    - Release point: the held build ships with this step.
-3. **The Node runtime:** LTS pin, session host image, mount, PATH first for setup and agent (decision 5), musl detection, envKey bump.
-4. **Dependency units:**
-   - First, the live-visibility test.
-   - Desktop: detection and manifest.
-   - Runner: `deps.install`, the cache volume, the install helper, links in `config.import`, cleanup, and the operations rows.
+3. **The Node runtime (built, unreleased):** the official node Feature through `--additional-features`, the runtime table, the envKey hash, the retry without the Feature and its one report, and the default image on Node 26.
+   - This replaced a first build that bundled a pinned Node tarball in the session host image. That build mounted it into every dev container with shims first on PATH, and injected PATH into the lifecycle commands. All of that is removed.
+   - Verified locally on 2026-12-10, through a session host image built from this tree (dind) running `nim-session-setup` with the real `buildSetupArg` spec and `@devcontainers/cli` 0.92.0:
+     - **`node:24-bookworm-slim` repo config:** built with the Feature in 147 s, and no `featuresFailed`. A `postCreateCommand` saw `/usr/local/share/nvm/current/bin/node v26.15.0`, `pnpm 12.29.0` and `NIMBALYST_RUNNER=1`. The agent's `docker exec` with `CLI_PATH_PRELUDE` got the same Node and pnpm, and `libatomic.so.1` was present. A second setup reused the container in 3 s.
+     - **`node:24-alpine` repo config:** the Feature build failed and the retry without it succeeded, both attempts in 25 s from a cold session host. The result carried `featuresFailed: "./devcontainer-features-install.sh: line 34: ./install.sh: not found | ERROR: Feature \"Node.js (via nvm), yarn and pnpm.\" (ghcr.io/devcontainers/features/node) failed to install! ..."`. The postCreate and the agent ran the image's v24.24.0. A second setup reused the container in 2 s, with no retry and no report.
+     - **No config:** built `nim-default-dev:node26.15.0-git-1`, and the agent ran v26.15.0 with git 2.39.5.
+   - Not yet verified:
+     - a real runner: Kata, and whether runner hosts reach ghcr.io, github.com and nodejs.org;
+     - arm64;
+     - this repo's own `pnpm install` and `pnpm test` under Node 26;
+     - the daemon's warning on a real runner (it is covered by a unit test with the captured result).
+4. **Skill dependencies:** see "Proposed direction for step 4". It is not yet approved, and nothing is planned until it is.
    - Accepted when both real skills complete a run remotely.
 5. **Background warm-up and the Settings > Runners report.**
 6. **Python runtime.**
@@ -206,12 +256,11 @@ Each step ships as runner release, then control server, then desktop. A desktop 
 1. **Unrunnable hooks:** checked before work starts; a hook that cannot start is disabled for the session and reported once. No run-time wrapper, no per-call errors.
 2. **Runtimes in the first release:** Node only.
 3. **Install timing:** warm up in the background; a session start waits up to 3 minutes for units still installing.
-4. **Alpine dev containers:** the default image is already Debian; Alpine images a repo chooses get no runtimes, and what needs them is reported.
-5. **Node for everything, setup included.** The pinned LTS goes first on PATH for both dev container setup and the agent.
-   - **Why setup too:** compiled add-ons (`better-sqlite3`, for example) built by one Node major do not load in another. Setup builds them during `devcontainer up`, outside the agent's PATH, so setup has to use the pinned Node as well.
-   - **Accepted cost:** every project runs the pinned Node on runners, even one whose image picked an older Node (this repo's image picks Node 24). A project that cannot run on the current LTS behaves differently on a runner than locally.
-   - **Mechanism:**
-     - `devcontainer up` gets `--remote-env PATH=/opt/nimbalyst/runtimes/node/bin:<the image's PATH>`, with the image's PATH read from its config at setup.
-     - The exec prelude prepends the same folder for the agent.
-     - The envKey bump rebuilds prebuilt environments under it.
-   - **To verify in step 3:** that `--remote-env` PATH reaches lifecycle commands, and that this repo's `pnpm install` and `pnpm test` pass under it.
+4. **Alpine and other distros the Feature does not support:** setup retries the build once without the Feature and reports once that the Node runtime is not available in that environment. The container then runs the image's own `node`, as before. The default image is Debian on the pinned Node.
+5. **Node for everything, setup included.** The pinned LTS is the container's default `node` for both dev container setup and the agent.
+   - **Why setup too:** compiled add-ons (`better-sqlite3`, for example) built by one Node major do not load in another. Setup builds them during `devcontainer up`, so setup has to use the pinned Node as well.
+   - **Accepted cost:** every project runs the pinned Node on runners, even one whose image or own node Feature picked an older Node (this repo's image picks Node 24). A project that cannot run on the current LTS behaves differently on a runner than locally.
+   - **Mechanism:** the official node Feature, added with `--additional-features` from the one runtime table, version pinned exactly. Its `containerEnv` PATH reaches the lifecycle commands and the agent alike. A repo's own `remoteEnv.PATH` is respected, with no PATH injection by the runner.
+   - **Rebuilds:** the envKey ends with a hash of the table, so a new pin rebuilds prebuilt environments with no hand bump.
+6. **The default image needs no Feature:** it is built from the official `node:<pinned version>-bookworm-slim`, and its tag follows the version.
+7. **Pins:** `pnpmVersion` and `nvmVersion` are pinned exactly too. `nodeGypDependencies` stays at its default (true), so native add-ons can be rebuilt against the pinned Node.

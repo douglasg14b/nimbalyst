@@ -10,11 +10,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { SessionRepoSpec } from '../../protocol/messages.ts';
 import type { CommandResult, CommandRunner } from '../command.ts';
 import { noopLogger, type Logger } from '../../log/logger.ts';
-import { RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION } from '../../protocol/claudeConfig.ts';
+import {
+  RUNNER_COREPACK_VERSION, RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION,
+} from '../../protocol/claudeConfig.ts';
 import {
   BUILTIN_DEFAULT_IMAGE,
   ContainerManager,
-  DEFAULT_DEV_DOCKERFILE,
   DEFAULT_SESSION_VM_LIMITS,
   GH_IN_CONTAINER,
   HOST_GH_BINARY,
@@ -32,7 +33,7 @@ import { buildSessions } from '../inventory.ts';
 import net from 'node:net';
 import {
   FAILURE_OUTPUT_CHARS, MIRROR_RELAY_PORT, RUNNER_ENV, SetupError, binaryMounts, devMirrorUrl, devcontainerFailure, devcontainerUpArgs, devcontainerUserCommandsArgs,
-  featureFailureSummary, mergeDaemonJson, mirrorUrl, startMirrorRelay, timed, upWithFeatureFallback, validateSpec,
+  featureFailureSummary, mergeDaemonJson, mirrorUrl, missingFeatures, startMirrorRelay, timed, upWithFeatureFallback, validateSpec,
 } from '../../../docker/nim-session-setup.mjs';
 
 const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
@@ -252,7 +253,7 @@ describe('setup spec', () => {
     expect(arg).toMatchObject({
       repo: { repoId: SHA, baseSha: SHA, branch: 'b' },
       defaultImage: BUILTIN_DEFAULT_IMAGE,
-      defaultDockerfile: DEFAULT_DEV_DOCKERFILE,
+      defaultDockerfile: RUNNER_DEFAULT_DEV_DOCKERFILE,
       retarget: true,
       workspaceDir: '/workspaces/project',
       idLabel: 'nimbalyst.devcontainer=1',
@@ -265,10 +266,13 @@ describe('setup spec', () => {
       ghInContainer: '/opt/nimbalyst/bin/gh',
       additionalFeatures: RUNNER_DEV_CONTAINER_FEATURES,
     });
-    expect(DEFAULT_DEV_DOCKERFILE).toMatch(/install .*\bgit\b/);
-    // The default image runs the runner's Node itself (no Feature), and its tag follows the pin.
-    expect(DEFAULT_DEV_DOCKERFILE.split('\n')[0]).toBe(`FROM node:${RUNNER_NODE_VERSION}-bookworm-slim`);
-    expect(BUILTIN_DEFAULT_IMAGE).toBe(`nim-default-dev:node${RUNNER_NODE_VERSION}-git-1`);
+    expect(RUNNER_DEFAULT_DEV_DOCKERFILE).toMatch(/install .*\bgit\b/);
+    // The default image runs the runner's Node and Corepack itself (no Features), at the pins the
+    // Features use; its tag is a hash of its Dockerfile, so a new pin builds a new image.
+    expect(RUNNER_DEFAULT_DEV_DOCKERFILE.split('\n')[0]).toBe(`FROM node:${RUNNER_NODE_VERSION}-bookworm-slim`);
+    expect(RUNNER_DEFAULT_DEV_DOCKERFILE).toContain(`npm install -g corepack@${RUNNER_COREPACK_VERSION} `);
+    expect(RUNNER_DEFAULT_DEV_DOCKERFILE).toMatch(/&& corepack enable\n$/);
+    expect(BUILTIN_DEFAULT_IMAGE).toMatch(/^nim-default-dev:[0-9a-f]{12}$/);
     expect(buildSetupArg({ additionalFeatures: {} } as never, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }).additionalFeatures).toBe(RUNNER_DEV_CONTAINER_FEATURES);
     // An operator-chosen image is used as is: nothing to build.
     expect(buildSetupArg({}, { defaultImage: 'ops/dev:1', retarget: false })).not.toHaveProperty('defaultDockerfile');
@@ -313,6 +317,11 @@ describe('setup spec', () => {
     expect(devcontainerUpArgs(spec, false)).not.toContain('--additional-features');
     expect(devcontainerUpArgs({ ...spec, additionalFeatures: {} })).not.toContain('--additional-features');
     expect(devcontainerUserCommandsArgs(spec, 'dev-1')).not.toContain('--additional-features');
+    // Corepack is the only pnpm, and the node Feature puts yarn in with apt so Corepack's install does not clash.
+    expect(RUNNER_DEV_CONTAINER_FEATURES[nodeRef]).toMatchObject({ pnpmVersion: 'none', installYarnUsingApt: true });
+    const corepack = Object.keys(RUNNER_DEV_CONTAINER_FEATURES).find((ref) => ref.includes('/corepack@'))!;
+    expect(corepack).toMatch(/^ghcr\.io\/devcontainers-extra\/features\/corepack@sha256:[0-9a-f]{64}$/);
+    expect(RUNNER_DEV_CONTAINER_FEATURES[corepack].version).toBe(RUNNER_COREPACK_VERSION);
   });
 
   it('builds without the Features once when the build with them fails, and reports why only when that worked', async () => {
@@ -685,17 +694,38 @@ describe('session.create', () => {
     await expect(old.manager.create({ sessionId: 's1' })).rejects.toMatchObject({ code: 'internal', message: 'session setup failed (exit 1): devcontainer up failed' });
   });
 
-  it('warns once when setup had to build the dev container without the Node Feature', async () => {
+  it('warns once when setup had to build the dev container without the Features, and passes what is missing on every setup', async () => {
     const warnings: string[] = [];
     const logger: Logger = { ...noopLogger, warn: (msg) => { warnings.push(msg); } };
-    const result = { devId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project', timings: {}, featuresFailed: 'An error occurred setting up the container.: bash: not found' };
+    const node = Object.keys(RUNNER_DEV_CONTAINER_FEATURES)[0];
+    const result = { devId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project', timings: {}, featuresMissing: [node], featuresFailed: 'An error occurred setting up the container.: bash: not found' };
     const h = await harness({ logger, setup: () => ok(`${JSON.stringify(result)}\n`) });
-    await h.manager.create({ sessionId: 's-alpine', setup: {} });
-    expect(warnings).toEqual(['session s-alpine: the runner\'s Node runtime is not available in this environment; its dev container was built without the Node Feature, which failed: An error occurred setting up the container.: bash: not found']);
-    // A build with the Feature reports nothing.
-    const quiet = await harness({ logger, setup: () => ok(`${JSON.stringify({ ...result, featuresFailed: undefined })}\n`) });
-    await quiet.manager.create({ sessionId: 's-debian', setup: {} });
+    const built = await h.manager.create({ sessionId: 's-alpine', setup: {} });
+    expect(warnings).toEqual(['session s-alpine: the runner\'s runtimes are not available in this environment; its dev container was built without the runner\'s Dev Container Features, which failed: An error occurred setting up the container.: bash: not found']);
+    expect(built).toMatchObject({ featuresMissing: [node], featuresFailed: result.featuresFailed });
+    // A clone of that environment reuses its container: no build, no warning, but still missing.
+    const reused = await harness({ logger, setup: () => ok(`${JSON.stringify({ ...result, featuresFailed: undefined })}\n`) });
+    const clone = await reused.manager.create({ sessionId: 's-clone', setup: {} });
     expect(warnings).toHaveLength(1);
+    expect(clone.featuresMissing).toEqual([node]);
+    expect(clone.featuresFailed).toBeUndefined();
+    // A container with the Features reports nothing.
+    const quiet = await harness({ logger, setup: () => ok(`${JSON.stringify({ ...result, featuresMissing: undefined, featuresFailed: undefined })}\n`) });
+    const debian = await quiet.manager.create({ sessionId: 's-debian', setup: {} });
+    expect(warnings).toHaveLength(1);
+    expect(debian.featuresMissing).toBeUndefined();
+  });
+
+  it('the setup script reads the Features a dev container lacks from its devcontainer.metadata label', () => {
+    const spec = validateSpec(buildSetupArg({}, { defaultImage: BUILTIN_DEFAULT_IMAGE, retarget: false }));
+    const refs = Object.keys(RUNNER_DEV_CONTAINER_FEATURES);
+    // Shape captured from @devcontainers/cli 0.92.0: one entry per applied Feature, by its exact reference.
+    const withAll = JSON.stringify([...refs.map((id) => ({ id })), { remoteUser: 'node' }]);
+    expect(missingFeatures(withAll, spec)).toEqual([]);
+    expect(missingFeatures(JSON.stringify([{ remoteUser: 'node' }]), spec)).toEqual(refs);
+    // A label that cannot be read reports nothing missing: only a known build without them is reported.
+    expect(missingFeatures('', spec)).toEqual([]);
+    expect(missingFeatures('{"id":1}', spec)).toEqual([]);
   });
 
   it('reports how long each phase took: disks, the host until dockerd answers, setup and the script\'s own steps', async () => {

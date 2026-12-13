@@ -26,6 +26,12 @@ export interface RunnerExecution {
   mcpServers?(servers: Record<string, unknown>): Record<string, unknown>;
   /** Plugin folders on the runner (the host copied Nimbalyst's extension plugins there). Without it the runner CLI gets none. */
   plugins?: Array<{ type: 'local'; path: string }>;
+  /**
+   * Problems that do not stop the turn (a disabled hook, a failed skill dependency
+   * install, ...), one line each, shown once in the session's transcript after the
+   * turn's prompt. The host already filtered out the ones the session has shown.
+   */
+  notices?: string[];
   /** Called with each query started on this execution, so the host can `reinitialize()` it after a control server gap. */
   onQuery?(query: Query): void;
   /**

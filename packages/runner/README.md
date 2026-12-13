@@ -319,17 +319,17 @@ Every Docker Hub pull in a session goes through the runner's pull-through regist
 - **Workspace.** Each session gets a named volume, `nim-ws-<sessionId>`, mounted at `/workspaces/<sessionId>`. With `repo`, the workspace is cloned from the runner's mirror (see "Repo" under Revision 3).
 - **Container start.**
   - **With `.devcontainer/devcontainer.json`:** the daemon runs `devcontainer up` (`@devcontainers/cli`).
-  - **Otherwise:** it runs `docker run -d` with `image`, defaulting to the built-in default image (`node:<RUNNER_NODE_VERSION>-bookworm-slim` plus git). An operator's `DEFAULT_IMAGE`, or a spec's `defaultImage`, is used as is and gets no Node Feature.
+  - **Otherwise:** it runs `docker run -d` with `image`, defaulting to the built-in default image (`node:<RUNNER_NODE_VERSION>-bookworm-slim` plus git and Corepack, `RUNNER_DEFAULT_DEV_DOCKERFILE`). An operator's `DEFAULT_IMAGE`, or a spec's `defaultImage`, is used as is and gets no Features.
   - **Labels:** both get `nimbalyst.session=<sessionId>` and `nimbalyst.managed=1`, so a restarted daemon can rediscover its containers.
 - **Claude Code state.** A named volume, `nim-home-<sessionId>`, is mounted at `/opt/nimbalyst/claude-home`, and the container user's `~/.claude` is a symlink to it. The user is only known once the container is running. This keeps `resume` working across process and daemon restarts.
 - **The CLI.** The runner image carries the pinned native binary (`@anthropic-ai/claude-agent-sdk-linux-x64@<sdk version>`, or `-linux-arm64` in the arm64 runner image; 0.3.329 now). The daemon copies it into the container as `/usr/local/bin/claude` on create, instead of installing it per session.
 - **The GitHub CLI.** Mounted the same way, at `/opt/nimbalyst/bin/gh`; see "GitHub access in sessions".
 - **The Node runtime.** Every session runs the current Node.js LTS (`RUNNER_NODE_VERSION` in `src/protocol/claudeConfig.ts`, 26.15.0 now), setup included. See [docs/CLAUDE_CONFIG.md](docs/CLAUDE_CONFIG.md), "Runtimes".
-  - **A repo's own dev container** gets it through the official Dev Container Feature `ghcr.io/devcontainers/features/node`, pinned with pnpm and nvm in `RUNNER_DEV_CONTAINER_FEATURES` and added with `devcontainer up --additional-features`. The Feature's `containerEnv` puts it first on PATH.
-  - **The default image** is built from `node:<version>-bookworm-slim`.
-  - **Rebuilds:** the desktop ends every environment key with a hash of that table, so a new pin builds new prebuilt environments.
-  - **Unsupported distros:** where the Feature cannot build (Alpine), setup builds once more without it, and the daemon logs one warning that the Node runtime is not available in that environment.
-  - **Network:** a cold build fetches from `ghcr.io`, GitHub (nvm), `nodejs.org` and the npm registry. The registry mirror does not cover these.
+  - **A repo's own dev container** gets it through the official Dev Container Feature `ghcr.io/devcontainers/features/node` (with nvm), plus Corepack through the community Feature `ghcr.io/devcontainers-extra/features/corepack` as the only pnpm. Both are pinned by digest in `RUNNER_DEV_CONTAINER_FEATURES` and added with `devcontainer up --additional-features`. The node Feature's `containerEnv` puts Node first on PATH.
+  - **The default image** is built from `node:<version>-bookworm-slim` and installs Corepack itself, at the same `RUNNER_COREPACK_VERSION`.
+  - **Rebuilds:** the desktop ends every environment key with a hash of that table and the default image's Dockerfile, so a new pin builds new prebuilt environments.
+  - **Unsupported distros:** where the Features cannot build (Alpine, RHEL-family), setup builds once more without them, and the daemon logs one warning that the Node runtime is not available in that environment.
+  - **Network:** a cold build fetches from `ghcr.io`, GitHub (nvm, nanolayer), `nodejs.org`, `dl.yarnpkg.com` (apt, Debian and Ubuntu) and the npm registry. The registry mirror does not cover these.
 - **Environment.** It is only what the client sent in `open.env`, plus `PATH` ending in `/opt/nimbalyst/bin`, `DISABLE_AUTOUPDATER=1` and `NIMBALYST_RUNNER=1`. The desktop is responsible for the allowlist and for passing `CLAUDE_CODE_OAUTH_TOKEN` (and, optionally, `GH_TOKEN`, the credential helper and `NIM_GIT_ORIGIN`).
 
 ## Client

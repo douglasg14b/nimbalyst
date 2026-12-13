@@ -138,10 +138,12 @@ describe('session.ensure', () => {
   it('does not report rebuilt when the runner still had the workspace', async () => {
     const r = rig();
     r.hello();
-    r.replies['session.create'] = (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: false });
+    r.replies['session.create'] = (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: false, featuresMissing: ['ghcr.io/x/node@sha256:1'] });
     r.inventory([inv('s1', 'stopped', { ws: 1 })]);
     const out = await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1' });
     expect(out.rebuilt).toBe(false);
+    // The runner's facts about the dev container reach the desktop unchanged.
+    expect(out.session.featuresMissing).toEqual(['ghcr.io/x/node@sha256:1']);
     expect(r.kinds('s1')).toEqual(['session.adopted', 'session.started']);
   });
 

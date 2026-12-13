@@ -6,6 +6,7 @@ import * as path from 'path';
 import { Readable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { claudeProjectKey, scanClaudeConfig } from '../collect';
+import { environmentNotice } from '../notices';
 import { rewriteConfigPaths } from '../settings';
 import { ClaudeConfigSync } from '../sync';
 import { buildClaudeConfigTar } from '../tar';
@@ -107,19 +108,24 @@ describe('Claude config bundle', () => {
 });
 
 describe('Claude config sync: the runner hook check', () => {
-  const session = { id: 's-1', title: 't', metadata: {}, providerSessionId: null, workspacePath: '/p', worktreePath: null };
   const disabled = { file: 'settings.json', event: 'PreToolUse', command: 'node C:\\tools\\x.js', ok: false, reason: 'C:\\tools\\x.js is a Windows path' };
   const passing = { file: 'settings.json', event: 'Stop', command: 'node ~/.claude/hooks/ok.js', ok: true };
 
-  function syncWith(stdout: string) {
+  /** A sync whose session metadata persists the way the session store does (a shallow merge), across sync instances. */
+  function syncWith(stdout: string, metadata: Record<string, unknown> = {}) {
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const sync = new ClaudeConfigSync({ source: async () => ({ configDir, memoryDir: null, pluginDirs: [] }), settingsEnv: async () => ({}), log });
+    const session = { id: 's-1', title: 't', metadata, providerSessionId: null, workspacePath: '/p', worktreePath: null };
+    const sync = new ClaudeConfigSync({
+      source: async () => ({ configDir, memoryDir: null, pluginDirs: [] }), settingsEnv: async () => ({}), log,
+      rememberNotices: async (_id, value) => { Object.assign(metadata, value); },
+    });
     const runOp = vi.fn(async (_op: 'config.import', input: () => Readable, consume: (stdout: Readable) => Promise<unknown>) => {
       for await (const _chunk of input()) { /* the runner reads the tar */ }
       await consume(Readable.from([Buffer.from(stdout)]));
     });
-    const run = (rebuilt = false) => sync.sync({ runnerId: 'r-1', session, rebuilt, runOp });
-    return { log, runOp, run };
+    const run = (rebuilt = false, environment?: { featuresMissing?: string[]; featuresFailed?: string }) =>
+      sync.sync({ runnerId: 'r-1', session, rebuilt, runOp, ...(environment ? { environment } : {}) });
+    return { log, runOp, run, metadata };
   }
 
   it('reports each hook the runner disabled once per copy and returns the results', async () => {
@@ -141,7 +147,67 @@ describe('Claude config sync: the runner hook check', () => {
   it('has no report from a runner older than the check', async () => {
     write(path.join(configDir, 'CLAUDE.md'), 'rules\n');
     const { log, run } = syncWith('');
-    expect((await run()).hooks).toEqual([]);
+    const result = await run();
+    expect(result.hooks).toEqual([]);
+    expect(result.skillDeps).toEqual([]);
+    expect(result.notices).toEqual([]);
     expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it('shows each problem that does not stop the turn once per session, across copies and app restarts', async () => {
+    const lockHash = 'c'.repeat(64);
+    const failedDeps = { dir: 'skills/local-review', tool: 'npm', lockHash, state: 'failed', reason: 'npm error code ETARGET' };
+    const kept = { dir: 'skills/fix-pr-feedback', tool: 'npm', lockHash, state: 'kept' };
+    const line = `${JSON.stringify({ hookCheck: { hooks: [disabled, passing] }, skillDeps: { installs: [failedDeps, kept] } })}\n`;
+    const node = 'ghcr.io/devcontainers/features/node@sha256:20ac718cc67e7999a9d3fbb8387f1a3a5d53ecbd41fe7c075ebadb8e9b431b17';
+    const alpine = { featuresMissing: [node], featuresFailed: './install.sh: not found' };
+    write(path.join(configDir, 'CLAUDE.md'), 'rules\n');
+    const first = syncWith(line);
+
+    const result = await first.run(false, alpine);
+    expect(result.skillDeps).toEqual([failedDeps, kept]);
+    expect(result.notices).toEqual([
+      'Runner: this session\'s dev container was built without the runner\'s Dev Container Features (node), so the runner\'s Node 26.15.0 is not available and the image\'s own runtimes are used: ./install.sh: not found',
+      'Runner: the PreToolUse hook "node C:\\tools\\x.js" from settings.json is disabled in this session; it cannot start in the runner\'s dev container: C:\\tools\\x.js is a Windows path',
+      'Runner: the dependencies of skills/local-review could not be installed (npm ci): npm error code ETARGET. It runs without them in this session; the install is tried again when its lockfile changes or the session is rebuilt.',
+    ]);
+    expect(first.log.warn.mock.calls.map(([m]) => m as string).some((m) => m.includes('the dependencies of skills/local-review (npm) could not be installed on runner r-1'))).toBe(true);
+
+    // The config changes and is copied again with the same problems; a clone of the environment
+    // reports the missing Feature without the reason: nothing new to show.
+    write(path.join(configDir, 'CLAUDE.md'), 'rules, edited\n');
+    const again = await first.run(false, { featuresMissing: [node] });
+    expect(first.runOp).toHaveBeenCalledTimes(2);
+    expect(again.notices).toEqual([]);
+
+    // An app restart (a new sync, so a new copy) reads what was shown from the session's metadata.
+    const restarted = syncWith(line, first.metadata);
+    expect((await restarted.run(true, alpine)).notices).toEqual([]);
+
+    // A new problem still shows: the copy itself failing.
+    write(path.join(configDir, 'CLAUDE.md'), 'rules, edited twice\n');
+    const failing = syncWith(line, first.metadata);
+    failing.runOp.mockRejectedValue(new Error('runner_offline: runner r-1 is not connected'));
+    expect((await failing.run()).notices).toEqual([
+      'Runner: your Claude config could not be copied to this session: runner_offline: runner r-1 is not connected. The CLI runs with the copy it already has.',
+    ]);
+    expect((await failing.run()).notices).toEqual([]);
+
+    // A container built before Corepack joined the table has the runner's Node: only Corepack is named.
+    const corepack = 'ghcr.io/devcontainers-extra/features/corepack@sha256:5142e3f736841bf4cd1b9d8e6a2e51885cab510d5f014eac10be9b0627a9bf97';
+    expect(environmentNotice({ featuresMissing: [corepack] })?.text).toBe(
+      'Runner: this session\'s dev container was built without the runner\'s Dev Container Features (corepack), so the runner\'s Corepack (its pnpm) is not available',
+    );
+    expect(environmentNotice({ featuresMissing: [node, corepack] })?.text).toMatch(/Features \(node, corepack\), so the runner's Node 26\.15\.0 is not available/);
+  });
+
+  it('tells the session about an install the time limit left unstarted and about an install step that did not run', async () => {
+    const pending = { dir: 'skills/b', tool: 'pnpm', lockHash: 'e'.repeat(64), state: 'pending', reason: 'not started: the installs before it used up the time limit' };
+    write(path.join(configDir, 'CLAUDE.md'), 'rules\n');
+    const { run } = syncWith(`${JSON.stringify({ hookCheck: { hooks: [] }, skillDeps: { installs: [pending], error: '1 folder(s) were not installed (exit 137: killed)' } })}\n`);
+    expect((await run()).notices).toEqual([
+      'Runner: the dependencies of skills/b were not installed: not started: the installs before it used up the time limit. It runs without them until then.',
+      'Runner: skill dependencies could not all be installed in this session: 1 folder(s) were not installed (exit 137: killed)',
+    ]);
   });
 });

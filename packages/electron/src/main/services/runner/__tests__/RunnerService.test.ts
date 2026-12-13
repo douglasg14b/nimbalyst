@@ -12,7 +12,7 @@ import { PassThrough, Writable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunnerService, type PendingPurge, type RunnerServiceDeps, type RunnerSessionRecord } from '../RunnerService';
 import { DEFAULT_ENV_KEY, RUNTIME_KEY, RunnerGit, githubHttpsUrl, runtimeKey, withGithubCredentialHelper } from '../runnerGit';
-import { RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION } from '@nimbalyst/runner/protocol';
+import { RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION } from '@nimbalyst/runner/protocol';
 import { formatEnvKey } from '../../../../renderer/components/Runners/runnerFormat';
 import { RunnerKitStore } from '../runnerKitStore';
 import { LOCAL_RUNNER_ID } from '../runnerMetadata';
@@ -71,10 +71,12 @@ class FakeClient extends EventEmitter {
   bases: any[] = [];
   basesError: Error | null = null;
   runners: any[] = [];
+  /** Extra SessionInfo fields session.ensure returns (e.g. featuresMissing). */
+  sessionExtra: Record<string, unknown> = {};
   controlRpc = vi.fn(async (method: string, params: any, _options?: { timeoutMs?: number }) => {
     this.timeline.push(method);
     if (method === 'session.ensure') {
-      return { session: { sessionId: params.sessionId, workspaceDir: `/workspaces/${params.sessionId}` }, record: {}, rebuilt: this.rebuilt };
+      return { session: { sessionId: params.sessionId, workspaceDir: `/workspaces/${params.sessionId}`, ...this.sessionExtra }, record: {}, rebuilt: this.rebuilt };
     }
     if (method === 'session.purge' && this.purgeError) throw this.purgeError;
     if (method === 'env.observe') return { base: { baseId: 'b-000000000001', state: 'building' } };
@@ -425,7 +427,15 @@ describe('RunnerService turn start', () => {
 
     client.failOps.add('config.import');
     addSession('s-failed-copy');
-    expect((await service.resolve(ctx('s-failed-copy')))?.cwd).toBe('/workspaces/s-failed-copy');
+    // The failure, and a dev container built without the runner's Features, show once in the session.
+    client.sessionExtra = { featuresMissing: ['ghcr.io/devcontainers/features/node@sha256:' + 'd'.repeat(64)] };
+    const failed = await service.resolve(ctx('s-failed-copy'));
+    expect(failed?.cwd).toBe('/workspaces/s-failed-copy');
+    expect(failed!.notices).toEqual([
+      expect.stringMatching(/^Runner: this session's dev container was built without the runner's Dev Container Features \(node\)/),
+      expect.stringMatching(/^Runner: your Claude config could not be copied to this session: /),
+    ]);
+    expect((await service.resolve(ctx('s-failed-copy')))!.notices).toBeUndefined();
   });
 
   it('gives the CLI the GitHub origin and, only with a GitHub token, GH_TOKEN and a credential helper that reads it', async () => {
@@ -724,13 +734,14 @@ describe('RunnerGit', () => {
     expect(await rg.envKey(path.join(project, 'sub'), withFolder)).toBe(await rg.envKey(project, withFolder));
   });
 
-  it('ends every envKey with a hash of the runtime table, so a new Node pin keys new environments', () => {
+  it('ends every envKey with a hash of the runtime pins, so a new Node, Corepack or default image keys new environments', () => {
     expect(RUNTIME_KEY).toMatch(/^[0-9a-f]{12}$/);
-    expect(RUNTIME_KEY).toBe(runtimeKey(RUNNER_DEV_CONTAINER_FEATURES));
-    const [[ref, options]] = Object.entries(RUNNER_DEV_CONTAINER_FEATURES);
+    expect(RUNTIME_KEY).toBe(runtimeKey(RUNNER_DEV_CONTAINER_FEATURES, RUNNER_DEFAULT_DEV_DOCKERFILE));
+    const [[ref, options], [corepackRef, corepackOptions]] = Object.entries(RUNNER_DEV_CONTAINER_FEATURES);
     expect(options.version).toBe(RUNNER_NODE_VERSION);
-    expect(runtimeKey({ [ref]: { ...options, version: '26.16.0' } })).not.toBe(RUNTIME_KEY);
-    expect(runtimeKey({ [ref]: { ...options, pnpmVersion: '0.0.1' } })).not.toBe(RUNTIME_KEY);
+    expect(runtimeKey({ ...RUNNER_DEV_CONTAINER_FEATURES, [ref]: { ...options, version: '26.16.0' } })).not.toBe(RUNTIME_KEY);
+    expect(runtimeKey({ ...RUNNER_DEV_CONTAINER_FEATURES, [corepackRef]: { ...corepackOptions, version: '0.38.0' } })).not.toBe(RUNTIME_KEY);
+    expect(runtimeKey(RUNNER_DEV_CONTAINER_FEATURES, RUNNER_DEFAULT_DEV_DOCKERFILE.replace('bookworm-slim', 'trixie-slim'))).not.toBe(RUNTIME_KEY);
     // The longest key (a sha256 repository's tree id) still fits the control server's ENV_KEY.
     expect(`dcj2:${'a'.repeat(64)}:${RUNTIME_KEY}`).toMatch(/^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/);
     expect(DEFAULT_ENV_KEY).toBe(`default2:${RUNTIME_KEY}`);

@@ -34,6 +34,7 @@ export declare function devcontainerUpArgs(spec: SetupSpec, withFeatures?: boole
 export declare function featureFailureSummary(stdout: string, stderr: string): string;
 export interface UpRun { code: number; stdout: string; stderr: string }
 export declare function upWithFeatureFallback(spec: SetupSpec, runUp: (args: string[]) => Promise<UpRun>): Promise<{ up: UpRun; featuresFailed: string }>;
+export declare function missingFeatures(labelText: string, spec: SetupSpec): string[];
 export declare function devcontainerUserCommandsArgs(spec: SetupSpec, devId: string): string[];
 export declare const MIRROR_RELAY_PORT: number;
 export declare const DOCKERD_PROBE_SCRIPT: string;
@@ -51,6 +52,8 @@ export interface SetupResult {
   workspaceDir: string;
   /** Milliseconds per step that ran. */
   timings: SetupTimings;
+  /** The runner's Features the dev container lacks (its devcontainer.metadata label); set on every setup, a reused container included. */
+  featuresMissing?: string[];
   /** Why `devcontainer up` failed with the runner's Features, when it then succeeded without them. */
   featuresFailed?: string;
 }

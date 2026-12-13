@@ -420,11 +420,6 @@ export async function checkHooks(io: HookCheckIO): Promise<HookCheckReport> {
   return { hooks: results, ...(errors.length > 0 ? { error: errors.join('; ') } : {}) };
 }
 
-/** config.import's stdout line for a report. */
-export function hookCheckLine(report: HookCheckReport): string {
-  return `${JSON.stringify({ hookCheck: report })}\n`;
-}
-
 /**
  * The check on a running session: settings are read and written in the session
  * host (as root, in its Claude home volume), and the verdict script runs in the

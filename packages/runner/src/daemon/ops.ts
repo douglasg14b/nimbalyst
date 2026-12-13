@@ -15,10 +15,11 @@
 import { spawn } from 'node:child_process';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { noopLogger, type Logger } from '../log/logger.ts';
-import { CLAUDE_CONFIG_ENTRIES } from '../protocol/claudeConfig.ts';
+import { CLAUDE_CONFIG_ENTRIES, RUNNER_CLAUDE_HOME } from '../protocol/claudeConfig.ts';
 import type { ChannelOp, ChannelOpArgs, ListeningPort, SessionRepoSpec } from '../protocol/messages.ts';
-import { checkHooks, dockerHookCheckIO, hookCheckLine } from './claudeConfig/hookCheck.ts';
-import { CONFIG_IMPORT_SCRIPT } from './claudeConfig/importScript.ts';
+import { checkHooks, dockerHookCheckIO } from './claudeConfig/hookCheck.ts';
+import { CONFIG_IMPORT_SCRIPT, configImportLine } from './claudeConfig/importScript.ts';
+import { dockerSkillDepsIO, installSkillDeps } from './claudeConfig/skillDeps.ts';
 import type { CommandRunner } from './command.ts';
 import { COMMIT_SHA, HOST_CLAUDE_HOME, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLUME } from './containers.ts';
 import { DaemonError } from './errors.ts';
@@ -267,6 +268,7 @@ export class DockerOps implements OpRunner {
   private readonly docker: string;
   private readonly log: Logger;
   private readonly mirrorLocks = new Map<string, Mutex>();
+  private readonly configLocks = new Map<string, Mutex>();
 
   constructor(opts: DockerOpsOptions) {
     this.run = opts.run;
@@ -280,7 +282,7 @@ export class DockerOps implements OpRunner {
     switch (op) {
       case 'git.push': {
         const repoId = validateRepoId(opArgs.repoId);
-        return opHandle((io) => this.mirrorLock(repoId).run(async () => {
+        return opHandle((io) => lockOf(this.mirrorLocks, repoId).run(async () => {
           const image = await this.helperImage();
           await this.run(this.docker, ['volume', 'create', '--label', `${LABEL_MANAGED}=1`, MIRRORS_VOLUME]);
           const code = await pipeChild(this.docker, this.helperArgs(image, false, GIT_PUSH_SCRIPT, [repoId]), { ...io, stdout: io.stderr });
@@ -301,11 +303,19 @@ export class DockerOps implements OpRunner {
         const target = req.target;
         if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.ensure first`);
         if (op === 'config.import') {
-          return opHandle(async (io) => {
+          // One import per session at a time: a retried import (the desktop re-runs it after a lost
+          // channel) waits for the previous one, whose install the in-container time limit bounds,
+          // instead of replacing the entries under it.
+          return opHandle((io) => lockOf(this.configLocks, sessionId).run(async () => {
             const code = await pipeChild(this.docker, ['exec', '-i', target.hostId, 'sh', '-c', CONFIG_IMPORT_SCRIPT, 'sh', HOST_CLAUDE_HOME, cwdProjectKey(target.workspaceDir), ...CLAUDE_CONFIG_ENTRIES], io);
-            if (code === 0) io.stdout.write(hookCheckLine(await checkHooks(dockerHookCheckIO({ docker: this.docker, run: this.run, home: HOST_CLAUDE_HOME, target }))));
+            if (code !== 0) return code;
+            const hooks = await checkHooks(dockerHookCheckIO({ docker: this.docker, run: this.run, home: HOST_CLAUDE_HOME, target }));
+            // Nobody reads the report of an abandoned import; the next import installs.
+            if (io.signal.aborted) return code;
+            const deps = await installSkillDeps(dockerSkillDepsIO({ docker: this.docker, run: this.run, home: HOST_CLAUDE_HOME, containerHome: RUNNER_CLAUDE_HOME, entries: CLAUDE_CONFIG_ENTRIES, target }));
+            io.stdout.write(configImportLine(hooks, deps));
             return code;
-          });
+          }));
         }
         if (op === 'kit.export') {
           return opHandle((io) => pipeChild(this.docker, ['exec', target.hostId, 'sh', '-c', KIT_EXPORT_SCRIPT, 'sh', HOST_CLAUDE_HOME], { ...io, stdin: undefined }));
@@ -361,13 +371,14 @@ export class DockerOps implements OpRunner {
   private helperArgs(image: string, readOnly: boolean, script: string, args: string[]): string[] {
     return helperRunArgs({ image, volume: MIRRORS_VOLUME, target: HOST_MIRRORS, readOnly, entrypoint: 'sh', args: ['-c', script, 'sh', ...args] });
   }
+}
 
-  private mirrorLock(repoId: string): Mutex {
-    let lock = this.mirrorLocks.get(repoId);
-    if (!lock) {
-      lock = new Mutex();
-      this.mirrorLocks.set(repoId, lock);
-    }
-    return lock;
+/** The key's lock in `locks`, made on first use. */
+function lockOf(locks: Map<string, Mutex>, key: string): Mutex {
+  let lock = locks.get(key);
+  if (!lock) {
+    lock = new Mutex();
+    locks.set(key, lock);
   }
+  return lock;
 }

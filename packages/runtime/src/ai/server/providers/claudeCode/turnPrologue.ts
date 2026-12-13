@@ -473,6 +473,18 @@ export async function buildTurnQuery(
       }
     }), metadataToLog, state.hideMessages, undefined, true /* searchable */);
 
+    // Runner problems that do not stop the turn, each shown once (the host filtered the
+    // ones already shown). The CLI's own warnings use this shape, so the transcript
+    // renders them the same way. Never hidden: the host will not offer them again.
+    for (const notice of runnerExecution?.notices ?? []) {
+      await host.logAgentMessage(sessionId, 'claude-code', 'output', JSON.stringify({
+        type: 'system',
+        subtype: 'informational',
+        level: 'warning',
+        content: notice,
+      }), undefined, false, undefined, false);
+    }
+
     if (prepared.preflightAttachmentDenyRule && !state.hideMessages) {
       const firstAttachment = attachments?.[0];
       await host.logAgentMessage(sessionId, 'claude-code', 'output', JSON.stringify({

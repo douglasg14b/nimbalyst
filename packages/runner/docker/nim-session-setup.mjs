@@ -464,15 +464,28 @@ async function pointDockerdAtMirror(spec, devId) {
 }
 
 /**
+ * How long the relay waits to reach the mirror before dropping the dev container's
+ * connection. The mirror is on the same host, so a connect that takes longer means it is
+ * unreachable (a firewall dropping the packets); dropping the connection makes the nested
+ * dockerd fall back to Docker Hub at once instead of waiting out the kernel's SYN retries.
+ */
+export const MIRROR_CONNECT_TIMEOUT_MS = 3000;
+
+/**
  * Relays `port` on every address of the session host to an http mirror. Dev containers
  * reach it at their default gateway (devMirrorUrl). Inside the session's VM only.
  */
-export function startMirrorRelay(mirror, port = MIRROR_RELAY_PORT) {
+export function startMirrorRelay(mirror, port = MIRROR_RELAY_PORT, connectTimeoutMs = MIRROR_CONNECT_TIMEOUT_MS) {
   const u = new URL(mirror);
   const target = { host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 80) };
   const server = net.createServer((client) => {
     const upstream = net.connect(target);
-    const close = () => { client.destroy(); upstream.destroy(); };
+    const timer = setTimeout(() => {
+      log(`the registry mirror ${mirror} did not accept a connection within ${connectTimeoutMs} ms; the dev container's dockerd falls back to Docker Hub`);
+      close();
+    }, connectTimeoutMs);
+    upstream.once('connect', () => clearTimeout(timer));
+    const close = () => { clearTimeout(timer); client.destroy(); upstream.destroy(); };
     for (const s of [client, upstream]) {
       s.on('error', close);
       s.on('close', close);

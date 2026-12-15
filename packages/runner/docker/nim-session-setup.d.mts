@@ -42,7 +42,8 @@ export declare const DOCKERD_MIRROR_SCRIPT: string;
 export declare function mirrorUrl(raw: unknown): string | null;
 export declare function devMirrorUrl(mirror: string, network: { networkMode: string; gateway: string }): string;
 export declare function mergeDaemonJson(text: string | null, url: string): { text: string; changed: boolean; error?: undefined } | { error: string; text?: undefined; changed?: undefined };
-export declare function startMirrorRelay(mirror: string, port?: number): import('node:net').Server;
+export declare const MIRROR_CONNECT_TIMEOUT_MS: number;
+export declare function startMirrorRelay(mirror: string, port?: number, connectTimeoutMs?: number): import('node:net').Server;
 export declare function binaryMounts(spec: SetupSpec): Array<{ source: string; target: string }>;
 /** Step names in the result's `timings`: clone, retarget, devcontainer_up, default_container, prepare. */
 export type SetupTimings = Partial<Record<'clone' | 'retarget' | 'devcontainer_up' | 'default_container' | 'prepare', number>>;

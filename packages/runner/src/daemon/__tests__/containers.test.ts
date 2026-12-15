@@ -519,6 +519,23 @@ describe('setup spec', () => {
     }
   });
 
+  it('the relay drops the dev container\'s connection when the mirror cannot be reached, so its dockerd falls back', async () => {
+    // TEST-NET-1 is never routed: the connect is dropped (or refused) rather than answered.
+    const relay = startMirrorRelay('http://192.0.2.1:5000', 0, 200);
+    await new Promise((r) => relay.once('listening', r));
+    try {
+      const started = Date.now();
+      await new Promise<void>((resolve) => {
+        const c = net.connect((relay.address() as net.AddressInfo).port, '127.0.0.1', () => c.write('GET /v2/ HTTP/1.1\r\n\r\n'));
+        c.on('error', () => {});
+        c.on('close', () => resolve());
+      });
+      expect(Date.now() - started).toBeLessThan(3000);
+    } finally {
+      relay.close();
+    }
+  });
+
   it('the setup script prints its whole failure reason as a JSON line on stdout', () => {
     const script = fileURLToPath(new URL('../../../docker/nim-session-setup.mjs', import.meta.url));
     const r = spawnSync(process.execPath, [script, JSON.stringify({ workspaceDir: 'relative' })], { encoding: 'utf8' });

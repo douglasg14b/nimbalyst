@@ -1254,6 +1254,32 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
     expect(order).toEqual(['complete', 'turn-end']);
   });
 
+  it('writes a runner execution\'s notices into the transcript after the prompt, as warnings, and the turn goes on', async () => {
+    const { provider, stubs } = await makeProvider();
+    const notice = 'Runner: the dependencies of skills/local-review could not be installed (npm ci): npm error code ETARGET.';
+    const runner = { cwd: '/workspaces/nimbalyst-session-1', spawnClaudeCodeProcess: vi.fn() as never, describe: 'runner test', notices: [notice] };
+    ClaudeCodeProvider.setRunnerExecutionLoader(async () => runner);
+    queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, { type: 'result', subtype: 'success', is_error: false, num_turns: 1 }]));
+    try {
+      await runTurn(provider, 'review my change');
+    } finally {
+      ClaudeCodeProvider.setRunnerExecutionLoader(null);
+    }
+
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    const calls = stubs.logAgentMessage.mock.calls;
+    const promptAt = calls.findIndex((c) => c[2] === 'input' && String(c[3]).includes('review my change'));
+    const noticeAt = calls.findIndex((c) => c[2] === 'output' && String(c[3]).includes('skills/local-review'));
+    expect(promptAt).toBeGreaterThanOrEqual(0);
+    expect(noticeAt).toBeGreaterThan(promptAt);
+    expect(calls[noticeAt][5]).toBe(false);
+    const { ClaudeCodeRawParser } = await import('../../transcript/parsers/ClaudeCodeRawParser');
+    const row = { id: 1, sessionId: 'nimbalyst-session-1', source: 'claude-code', direction: 'output' as const, content: calls[noticeAt][3] as string, metadata: undefined, hidden: false, createdAt: new Date() };
+    expect(await new ClaudeCodeRawParser().parseMessage(row, { sessionId: row.sessionId } as never)).toEqual([
+      expect.objectContaining({ type: 'system_message', systemType: 'error', text: notice }),
+    ]);
+  });
+
   it('yields the runner failure as an error and starts no local query', async () => {
     const { provider } = await makeProvider();
     ClaudeCodeProvider.setRunnerExecutionLoader(async () => { throw new Error('control server unreachable'); });

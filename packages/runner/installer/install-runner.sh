@@ -560,14 +560,41 @@ install_mirror() {
   if docker inspect nim-registry-mirror >/dev/null 2>&1; then
     log "registry mirror present ($MIRROR_URL)"
     docker start nim-registry-mirror >/dev/null
-    return
+  else
+    log "starting the pull-through registry mirror on $MIRROR_URL (bridge only, not the LAN)"
+    docker run -d --restart=always --name nim-registry-mirror \
+      -p "${bridge}:${MIRROR_PORT}:5000" \
+      -v nim-registry-mirror:/var/lib/registry \
+      -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
+      registry:2 >/dev/null
   fi
-  log "starting the pull-through registry mirror on $MIRROR_URL (bridge only, not the LAN)"
-  docker run -d --restart=always --name nim-registry-mirror \
-    -p "${bridge}:${MIRROR_PORT}:5000" \
-    -v nim-registry-mirror:/var/lib/registry \
-    -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
-    registry:2 >/dev/null
+  open_mirror_in_ufw "$bridge"
+  check_mirror
+}
+
+# A container's connection to the host's own docker0 address is local delivery (UFW's
+# INPUT chain), not forwarded through Docker's rules, so UFW's default inbound deny drops
+# it silently and every pull through the mirror hangs until it times out. Allow exactly
+# that: in on docker0, to the mirror's address and port. Nothing is opened to the LAN.
+# Runs on --upgrade too, so existing runners get the rule with their next update.
+open_mirror_in_ufw() {
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw status 2>/dev/null | grep '^Status: active' >/dev/null || return 0
+  ufw allow in on docker0 to "$1" port "$MIRROR_PORT" proto tcp comment 'nimbalyst registry mirror' >/dev/null
+  log "ufw: docker0 may reach the registry mirror ($1:$MIRROR_PORT/tcp)"
+}
+
+# Session pulls go through the mirror; check that a container on docker0 reaches it.
+check_mirror() {
+  local i
+  for i in 1 2 3 4 5; do
+    if docker run --rm alpine:3 wget -q -O /dev/null -T 5 "$MIRROR_URL/v2/" >/dev/null 2>&1; then
+      log "containers reach the registry mirror ($MIRROR_URL)"
+      return 0
+    fi
+    sleep 2
+  done
+  log "warning: a container cannot reach the registry mirror at $MIRROR_URL; sessions pull from Docker Hub instead (check the host firewall for traffic from docker0 to that port)"
 }
 
 # ---------- daemon ----------
@@ -867,13 +894,10 @@ EOF
 
 # ---------- network ----------
 
-# The runner needs no inbound port: the daemon dials the control server, and the
-# registry mirror listens on docker0 only. With ufw active nothing is opened;
-# this only checks the two outbound paths sessions depend on.
+# The runner needs no inbound port from the LAN: the daemon dials the control server,
+# and the registry mirror listens on docker0 only (install_mirror opens it to docker0
+# when ufw is active). This only checks the two outbound paths sessions depend on.
 check_network() {
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
-    log "ufw is active; no inbound rule is needed (the daemon dials out)"
-  fi
   local url health
   url="$(sed -n 's/^CONTROL_URL=//p' "$ENV_FILE" | head -n1)"
   health="$(printf '%s' "$url" | sed -E 's#^ws://#http://#; s#^wss://#https://#; s#^(https?://[^/]+).*#\1/healthz#')"

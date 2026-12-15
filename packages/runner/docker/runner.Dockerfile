@@ -23,7 +23,10 @@ ARG GH_SHA256_ARM64=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa22
 # The glibc linux-x64 or linux-arm64 Claude Code binary. It goes into the session host
 # image and from there into the (Debian) dev containers; it never runs on this Alpine runner.
 # TARGETARCH has no default here: BuildKit would not override one.
-FROM node:24-alpine AS claude
+# The download stages (claude, gh, deps) run on the build machine's own platform and only
+# fetch files for TARGETARCH: nothing in them has to run as the target. Under QEMU (the
+# release's arm64 build) Node crashed with an illegal instruction in `npm pack`.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS claude
 ARG CLAUDE_SDK_VERSION
 ARG TARGETARCH
 WORKDIR /pack
@@ -36,7 +39,7 @@ RUN case "${TARGETARCH:-amd64}" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) ec
 # The GitHub CLI (a static binary), verified against its pinned sha256 like the
 # installer does. It takes the same path as the Claude binary: session host image,
 # then a mount in every dev container.
-FROM alpine:3 AS gh
+FROM --platform=$BUILDPLATFORM alpine:3 AS gh
 ARG GH_VERSION
 ARG GH_SHA256
 ARG GH_SHA256_ARM64
@@ -48,6 +51,12 @@ RUN arch="${TARGETARCH:-amd64}" \
  && echo "${sha}  gh.tar.gz" | sha256sum -c - \
  && tar -xzf gh.tar.gz \
  && install -m 0755 "gh_${GH_VERSION}_linux_${arch}/bin/gh" /pack/gh
+
+# The daemon's dependencies (ws, plain JavaScript, no install scripts), so the same files serve both architectures.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS deps
+WORKDIR /opt/runner
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund
 
 FROM node:24-alpine AS node
 
@@ -64,7 +73,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 WORKDIR /opt/runner
 COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+COPY --from=deps /opt/runner/node_modules ./node_modules
 COPY src ./src
 
 # Build context for the session host image.

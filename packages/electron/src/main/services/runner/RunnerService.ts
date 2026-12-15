@@ -236,7 +236,10 @@ export class RunnerService {
   private readonly observing = new Map<string, Promise<RunnerPrepareResult>>();
 
   constructor(private readonly deps: RunnerServiceDeps) {
-    this.claudeConfig = new ClaudeConfigSync({ source: deps.claudeConfig, settingsEnv: deps.claudeSettingsEnv, log: deps.log });
+    this.claudeConfig = new ClaudeConfigSync({
+      source: deps.claudeConfig, settingsEnv: deps.claudeSettingsEnv, log: deps.log,
+      rememberNotices: (sessionId, value) => deps.sessions.mergeMetadata(sessionId, value),
+    });
   }
 
   // ---------------------------------------------------------------- turns
@@ -323,10 +326,11 @@ export class RunnerService {
     }
 
     // After kit.import, which replaces the home's projects/ folder (memory included).
-    const { plugins, settingsEnvNames } = await this.claudeConfig.sync({
+    const { plugins, settingsEnvNames, notices } = await this.claudeConfig.sync({
       runnerId,
       session,
       rebuilt: ensured.rebuilt === true,
+      environment: { featuresMissing: ensured.session.featuresMissing, featuresFailed: ensured.session.featuresFailed },
       runOp: (op, input, consume) => this.runOp(client, { runnerId, sessionId, op }, { input, consume }),
     });
 
@@ -354,6 +358,7 @@ export class RunnerService {
       describe: `runner ${runnerId}`,
       mcpServers: runnerMcpServers,
       plugins: plugins.map((path) => ({ type: 'local' as const, path })),
+      ...(notices.length ? { notices } : {}),
       onQuery: (query) => { this.queries.set(sessionId, query); },
       onTurnEnd: () => this.scheduleTurnEndSync(client, runnerId, sessionId, repoCwd, repo.repoId, envKey),
       onUsageLimit: (limit) => this.deps.usageGate?.remember(claudeToken, limit),

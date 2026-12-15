@@ -121,6 +121,16 @@ export interface SessionInfo {
    * setup.default_container, setup.prepare. Only phases that ran are present.
    */
   timings?: Record<string, number>;
+  /**
+   * session.create only, when its setup ran: the runner's Dev Container Features
+   * (RUNNER_DEV_CONTAINER_FEATURES) the session's dev container lacks, because it
+   * was built without them. Read from the container on every setup, so a clone of a
+   * base built that way reports it too. The default environment gets no Features
+   * and reports nothing.
+   */
+  featuresMissing?: string[];
+  /** With featuresMissing, when this call's build fell back: why the Features failed to install. */
+  featuresFailed?: string;
 }
 
 /** Rev 4: a prebuilt environment snapshot on a runner; the id is opaque to the daemon. */

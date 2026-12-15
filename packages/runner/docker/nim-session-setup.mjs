@@ -6,19 +6,21 @@
 //   1. makes the workspace: clones it from the repo's mirror when missing, or,
 //      for a workspace cloned from a base (retarget), moves it to the session's
 //      branch;
-//   2. starts the dev container: `devcontainer up` for a definition, else the
-//      default image; either way an existing container with the id label is
-//      reused, so a base's container serves every clone of it. A dev container
+//   2. starts the dev container: `devcontainer up` with the runner's Features for a
+//      definition, else the default image; either way an existing container with
+//      the id label is reused, so a base's container serves every clone of it. A dev container
 //      that has its own dockerd is pointed at the runner's registry mirror
 //      before any of the repo's lifecycle commands run (`up --skip-post-create`,
 //      then `run-user-commands`);
 //   3. picks the dev container's non-root user and links ~/.claude.
 // `nim-session-setup --mirror-relay <url>` instead relays MIRROR_RELAY_PORT to the
 // mirror; the session host's entrypoint runs it (see startMirrorRelay).
-// The last stdout line is {"devId","user","workspaceDir","timings","featuresFailed"?}
+// The last stdout line is {"devId","user","workspaceDir","timings","featuresMissing"?,"featuresFailed"?}
 // (timings: milliseconds per step that ran: clone, retarget, devcontainer_up,
-// default_container, prepare; featuresFailed: why `devcontainer up` failed with the
-// runner's Features, when it then succeeded without them), or {"error"} with the
+// default_container, prepare; featuresMissing: the runner's Features the dev
+// container lacks, read from its devcontainer.metadata label; featuresFailed: why
+// `devcontainer up` failed with the runner's Features, when it then succeeded
+// without them), or {"error"} with the
 // whole reason on a failure; progress goes to stderr. Exit 2: invalid spec.
 // Exit 3: the mirror lacks a commit (git.push it).
 // Every child process gets an argv array; no user data reaches a shell string.
@@ -462,15 +464,28 @@ async function pointDockerdAtMirror(spec, devId) {
 }
 
 /**
+ * How long the relay waits to reach the mirror before dropping the dev container's
+ * connection. The mirror is on the same host, so a connect that takes longer means it is
+ * unreachable (a firewall dropping the packets); dropping the connection makes the nested
+ * dockerd fall back to Docker Hub at once instead of waiting out the kernel's SYN retries.
+ */
+export const MIRROR_CONNECT_TIMEOUT_MS = 3000;
+
+/**
  * Relays `port` on every address of the session host to an http mirror. Dev containers
  * reach it at their default gateway (devMirrorUrl). Inside the session's VM only.
  */
-export function startMirrorRelay(mirror, port = MIRROR_RELAY_PORT) {
+export function startMirrorRelay(mirror, port = MIRROR_RELAY_PORT, connectTimeoutMs = MIRROR_CONNECT_TIMEOUT_MS) {
   const u = new URL(mirror);
   const target = { host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 80) };
   const server = net.createServer((client) => {
     const upstream = net.connect(target);
-    const close = () => { client.destroy(); upstream.destroy(); };
+    const timer = setTimeout(() => {
+      log(`the registry mirror ${mirror} did not accept a connection within ${connectTimeoutMs} ms; the dev container's dockerd falls back to Docker Hub`);
+      close();
+    }, connectTimeoutMs);
+    upstream.once('connect', () => clearTimeout(timer));
+    const close = () => { clearTimeout(timer); client.destroy(); upstream.destroy(); };
     for (const s of [client, upstream]) {
       s.on('error', close);
       s.on('close', close);
@@ -513,6 +528,24 @@ export async function upWithFeatureFallback(spec, runUp) {
 }
 
 /**
+ * The runner's Features the dev container lacks, from its `devcontainer.metadata` label
+ * (the CLI lists every Feature it applied there by reference). The container keeps the
+ * label, so a reused container (a clone of a base) answers the same as its first build.
+ * An unreadable label lacks none: only a container known to be built without them is reported.
+ */
+export function missingFeatures(labelText, spec) {
+  let entries;
+  try {
+    entries = JSON.parse(labelText);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(entries)) return [];
+  const applied = new Set(entries.map((e) => (e && typeof e === 'object' ? e.id : undefined)).filter((id) => typeof id === 'string'));
+  return Object.keys(spec.additionalFeatures).filter((ref) => !applied.has(ref));
+}
+
+/**
  * `devcontainer up` without the lifecycle commands, the registry mirror for the dev
  * container's own dockerd, then the lifecycle commands. With the stable id label an
  * existing container (a base's) is started, not rebuilt. Either CLI step's failure is
@@ -542,10 +575,18 @@ async function devcontainerUp(spec) {
   const cmds = await run('devcontainer', devcontainerUserCommandsArgs(spec, devId), { what: 'devcontainer run-user-commands', timeoutMs: left, allowFail: true });
   if (cmds.code !== 0) throw new SetupError(1, `devcontainer up failed (exit ${cmds.code}): ${devcontainerFailure(cmds.stdout, cmds.stderr)}`);
   log(`devcontainer up in ${Math.round((Date.now() - started) / 1000)}s`);
-  return { devId, userHint: typeof outcome.remoteUser === 'string' ? outcome.remoteUser : '', featuresFailed };
+  const label = hasFeatures(spec)
+    ? (await run('docker', ['inspect', '--format', '{{index .Config.Labels "devcontainer.metadata"}}', devId], { allowFail: true })).stdout.trim()
+    : '';
+  const featuresMissing = hasFeatures(spec) ? missingFeatures(label, spec) : [];
+  return { devId, userHint: typeof outcome.remoteUser === 'string' ? outcome.remoteUser : '', featuresFailed, featuresMissing };
 }
 
-/** The default image's container: reused when one with the id label exists, else built (if needed) and run. */
+/**
+ * The default image's container: reused when one with the id label exists, else built (if
+ * needed) and run. It gets no Features: the runner's own image carries Node and Corepack, and
+ * an operator's image is used as is.
+ */
 async function defaultContainer(spec) {
   const listed = await run('docker', ['ps', '-a', '--no-trunc', '--filter', `label=${spec.idLabel}`, '--format', '{{.ID}}\t{{.State}}']);
   const rows = listed.stdout.split('\n').map((l) => l.trim().split('\t')).filter(([id]) => id);
@@ -631,11 +672,15 @@ export async function setup(spec) {
   } else if (spec.retarget && spec.repo) {
     await timed(timings, 'retarget', () => retargetWorkspace(spec));
   }
-  const { devId, userHint, featuresFailed } = devcontainerDefinition(ws)
+  const { devId, userHint, featuresFailed, featuresMissing } = devcontainerDefinition(ws)
     ? await timed(timings, 'devcontainer_up', () => devcontainerUp(spec))
     : await timed(timings, 'default_container', () => defaultContainer(spec));
   const user = await timed(timings, 'prepare', () => prepare(spec, devId, userHint));
-  return { devId, user, workspaceDir: ws, timings, ...(featuresFailed ? { featuresFailed } : {}) };
+  return {
+    devId, user, workspaceDir: ws, timings,
+    ...(featuresMissing?.length ? { featuresMissing } : {}),
+    ...(featuresFailed ? { featuresFailed } : {}),
+  };
 }
 
 async function main() {

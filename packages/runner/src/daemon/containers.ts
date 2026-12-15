@@ -26,9 +26,10 @@
 // stop/slim/purge/snapshot/base deletion, disk preparation and the inventory
 // hold one exclusive lock, so an inventory never mixes sizes from before and
 // after a removal and a base is never deleted while a session clones it.
+import { createHash } from 'node:crypto';
 import { statfs } from 'node:fs/promises';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
-import { RUNNER_CLAUDE_HOME, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION } from '../protocol/claudeConfig.ts';
+import { RUNNER_CLAUDE_HOME, RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES } from '../protocol/claudeConfig.ts';
 import type { RunnerBaseInfo, RunnerInventorySession, SessionCreateParams, SessionInfo, SessionRepoSpec, SessionSetupSpec } from '../protocol/messages.ts';
 import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
 import { DOCKER_IMG, type DiskStore, type StoreTotals } from './diskStore.ts';
@@ -94,17 +95,12 @@ export function sessionVmSize(requested: SessionResources | undefined, limits: S
 
 /**
  * Dev container image for workspaces without a devcontainer definition (unless
- * DEFAULT_IMAGE or the setup spec overrides it): the runner's Node (RUNNER_NODE_VERSION)
- * on slim Debian plus git, so agents can commit. It needs no Node Feature. Built inside
- * the session host on first use from DEFAULT_DEV_DOCKERFILE; the tag follows the Node
- * version, so a new pin builds a new image.
+ * DEFAULT_IMAGE or the setup spec overrides it), built from RUNNER_DEFAULT_DEV_DOCKERFILE:
+ * the runner's Node on slim Debian plus git, so agents can commit, and the runner's
+ * Corepack. It needs no Features. Built inside the session host on first use; the tag is a
+ * hash of the Dockerfile, so a new pin builds a new image.
  */
-export const BUILTIN_DEFAULT_IMAGE = `nim-default-dev:node${RUNNER_NODE_VERSION}-git-1`;
-export const DEFAULT_DEV_DOCKERFILE = [
-  `FROM node:${RUNNER_NODE_VERSION}-bookworm-slim`,
-  'RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssh-client && rm -rf /var/lib/apt/lists/*',
-  '',
-].join('\n');
+export const BUILTIN_DEFAULT_IMAGE = `nim-default-dev:${createHash('sha256').update(RUNNER_DEFAULT_DEV_DOCKERFILE).digest('hex').slice(0, 12)}`;
 
 export interface SessionRecord {
   sessionId: string;
@@ -122,7 +118,13 @@ export interface SessionRecord {
   fromBase?: string;
   /** Only on the record create() returns: milliseconds per phase of that call (SessionInfo.timings). */
   timings?: Record<string, number>;
+  /** Only on the record create() returns, when its setup ran: SessionInfo.featuresMissing and featuresFailed. */
+  featuresMissing?: string[];
+  featuresFailed?: string;
 }
+
+/** What a setup run reports about the runner's Features (SessionInfo.featuresMissing, featuresFailed). */
+type SetupFeatures = Pick<SessionRecord, 'featuresMissing' | 'featuresFailed'>;
 
 export interface StoreInventory {
   disk: { total: number; free: number };
@@ -242,7 +244,7 @@ export function setupFromParams(params: SessionCreateParams): SessionSetupSpec {
  */
 export function buildSetupArg(setup: SessionSetupSpec, opts: { defaultImage: string; retarget: boolean; registryMirror?: string }): Record<string, unknown> {
   const defaultImage = setup.defaultImage ?? opts.defaultImage;
-  const defaultDockerfile = setup.defaultDockerfile ?? (defaultImage === BUILTIN_DEFAULT_IMAGE ? DEFAULT_DEV_DOCKERFILE : undefined);
+  const defaultDockerfile = setup.defaultDockerfile ?? (defaultImage === BUILTIN_DEFAULT_IMAGE ? RUNNER_DEFAULT_DEV_DOCKERFILE : undefined);
   return {
     ...setup,
     defaultImage,
@@ -661,12 +663,15 @@ export class ContainerManager implements SessionStore {
       }
       // A base clone carries the base's dev container, so a host left by an interrupted create still needs its retarget.
       const retarget = await this.disks.retargetPending(sessionId);
+      let features: SetupFeatures = {};
       if (retarget || !(await this.locateDev(existing))) {
         // Otherwise: the session host survived but its dev container did not; make a new one.
-        Object.assign(timings, await this.runSetup(existing, setup, retarget));
+        const ran = await this.runSetup(existing, setup, retarget);
+        Object.assign(timings, ran.timings);
+        features = ran.features;
         if (retarget) await this.disks.clearRetarget(sessionId);
       }
-      return { ...existing, freshWorkspace: false, timings };
+      return { ...existing, freshWorkspace: false, timings, ...features };
     }
     const builds = this.imageBuilds;
     const imageWait = Date.now();
@@ -674,6 +679,7 @@ export class ContainerManager implements SessionStore {
     if (this.imageBuilds !== builds) timings.host_image_build = Date.now() - imageWait;
     const rec: SessionRecord = { sessionId, containerId: '', devId: '', workspaceDir: WORKSPACE_DIR, state: 'starting', user: '' };
     this.records.set(sessionId, rec);
+    let features: SetupFeatures = {};
     try {
       const diskStart = Date.now();
       const prepared = await this.exclusive.run(() => this.disks.prepareSession(sessionId, fromBase));
@@ -698,7 +704,9 @@ export class ContainerManager implements SessionStore {
         // Until the session host's dockerd answers: under Kata, the microVM's boot.
         await this.waitForHostDocker(rec.containerId);
         timings.host_start = Date.now() - hostStart;
-        Object.assign(timings, await this.runSetup(rec, setup, prepared.retarget));
+        const ran = await this.runSetup(rec, setup, prepared.retarget);
+        Object.assign(timings, ran.timings);
+        features = ran.features;
         if (prepared.retarget) await this.disks.clearRetarget(sessionId);
       } catch (err) {
         await this.docker(['rm', '-f', '-v', rec.containerId]);
@@ -714,7 +722,7 @@ export class ContainerManager implements SessionStore {
         freshWorkspace: prepared.freshWorkspace,
         baseId: prepared.clonedFrom,
       });
-      return { ...rec, freshWorkspace: prepared.freshWorkspace, ...(prepared.clonedFrom ? { fromBase: prepared.clonedFrom } : {}), timings };
+      return { ...rec, freshWorkspace: prepared.freshWorkspace, ...(prepared.clonedFrom ? { fromBase: prepared.clonedFrom } : {}), timings, ...features };
     } catch (err) {
       this.records.delete(sessionId);
       throw err;
@@ -724,9 +732,10 @@ export class ContainerManager implements SessionStore {
   /**
    * Runs the session host's setup script: workspace, dev container and its
    * user. Exit 2 is a bad spec, exit 3 a commit the mirror lacks (git.push it).
-   * Returns its phase timings: `setup` (the whole script) and the script's own `setup.*`.
+   * Returns its phase timings (`setup`, the whole script, and the script's own
+   * `setup.*`) and the runner's Features the dev container lacks.
    */
-  private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<Record<string, number>> {
+  private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<{ timings: Record<string, number>; features: SetupFeatures }> {
     const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget, registryMirror: this.opts.registryMirror }));
     const started = Date.now();
     const r = await this.docker(['exec', rec.containerId, SETUP_COMMAND, arg], 45 * 60_000);
@@ -747,12 +756,16 @@ export class ContainerManager implements SessionStore {
     rec.user = out.user;
     if (typeof out.workspaceDir === 'string' && out.workspaceDir) rec.workspaceDir = out.workspaceDir;
     // The dev container was built without the runner's Features (docs/CLAUDE_CONFIG.md "Runtimes").
-    if (typeof out.featuresFailed === 'string' && out.featuresFailed) {
-      this.opts.logger.warn(`session ${rec.sessionId}: the runner's Node runtime is not available in this environment; its dev container was built without the Node Feature, which failed: ${out.featuresFailed}`, {
-        sessionId: rec.sessionId, featuresFailed: out.featuresFailed,
+    // Logged once, by the build that fell back; every setup passes the facts on to the desktop.
+    const featuresFailed = typeof out.featuresFailed === 'string' && out.featuresFailed ? out.featuresFailed : undefined;
+    const featuresMissing = Array.isArray(out.featuresMissing) ? out.featuresMissing.filter((f): f is string => typeof f === 'string' && !!f) : [];
+    if (featuresFailed) {
+      this.opts.logger.warn(`session ${rec.sessionId}: the runner's runtimes are not available in this environment; its dev container was built without the runner's Dev Container Features, which failed: ${featuresFailed}`, {
+        sessionId: rec.sessionId, featuresFailed,
       });
     }
-    return { setup: elapsed, ...setupTimings(out.timings) };
+    const features: SetupFeatures = featuresMissing.length ? { featuresMissing, ...(featuresFailed ? { featuresFailed } : {}) } : {};
+    return { timings: { setup: elapsed, ...setupTimings(out.timings) }, features };
   }
 
   /** Finds the dev container inside a running session host (starting it if stopped) and its user. */

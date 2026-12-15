@@ -17,7 +17,7 @@
 import { execFile } from 'child_process';
 import { createHash } from 'crypto';
 
-import { RUNNER_DEV_CONTAINER_FEATURES } from '@nimbalyst/runner/protocol';
+import { RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES } from '@nimbalyst/runner/protocol';
 
 /** `timeoutMs` kills git after that long (network commands); local commands run unbounded. */
 export type GitExec = (cwd: string, args: string[], options?: { timeoutMs?: number }) => Promise<string>;
@@ -54,12 +54,13 @@ export const runnerRefs = {
 };
 
 /**
- * The runner's runtime table (RUNNER_DEV_CONTAINER_FEATURES, which also pins the Node of the
- * default image) as 12 hex characters, the last part of every envKey: a new pin there keys
- * new bases, so prebuilt environments are rebuilt under it with no hand bump.
+ * The runner's runtime pins as 12 hex characters, the last part of every envKey: the Features
+ * table (RUNNER_DEV_CONTAINER_FEATURES, every dev container's Node and Corepack) and the
+ * default image's Dockerfile (RUNNER_DEFAULT_DEV_DOCKERFILE). A new pin in either keys new
+ * bases, so prebuilt environments are rebuilt under it with no hand bump.
  */
-export function runtimeKey(features: typeof RUNNER_DEV_CONTAINER_FEATURES): string {
-  return createHash('sha256').update(JSON.stringify(features)).digest('hex').slice(0, 12);
+export function runtimeKey(features: typeof RUNNER_DEV_CONTAINER_FEATURES, defaultDockerfile: string = RUNNER_DEFAULT_DEV_DOCKERFILE): string {
+  return createHash('sha256').update(JSON.stringify({ features, defaultDockerfile })).digest('hex').slice(0, 12);
 }
 export const RUNTIME_KEY = runtimeKey(RUNNER_DEV_CONTAINER_FEATURES);
 

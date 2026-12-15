@@ -19,6 +19,7 @@ import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT, type ControlToRunner, ty
 import { ControlConnection } from '../controlConnection.ts';
 import { RunnerDaemon } from '../daemon.ts';
 import { DEVCONTAINER_CONFIG_SCRIPT, DockerOps } from '../ops.ts';
+import { SKILL_DEPS_LIST_SCRIPT } from '../claudeConfig/skillDeps.ts';
 import { ProcessManager } from '../processManager.ts';
 import { readReleaseVersion, StatusFile, type DaemonStatus } from '../status.ts';
 import { FakeBackend, FakeOps, FakeStore, waitUntil } from './fakes.ts';
@@ -398,12 +399,18 @@ describe('daemon rev 4: bases', () => {
     expect(await peer.rpc('c', 'session.create', { sessionId: 's1', fromBase: 'b-1', setup: {} })).toMatchObject({ ok: true, result: { fromBase: 'b-1', freshWorkspace: true } });
   });
 
-  it('session.create returns the phase timings of the call', async () => {
+  it('session.create returns the phase timings of the call and the Features its dev container lacks', async () => {
     const { accept, store } = await startRig();
     const peer = await accept(0);
     const create = store.create.bind(store);
-    store.create = async (params) => ({ ...(await create(params)), timings: { host_start: 900, setup: 4000, 'setup.devcontainer_up': 3500 } });
-    expect(await peer.rpc('c', 'session.create', { sessionId: 's1' })).toMatchObject({ ok: true, result: { timings: { host_start: 900, setup: 4000, 'setup.devcontainer_up': 3500 } } });
+    store.create = async (params) => ({
+      ...(await create(params)), timings: { host_start: 900, setup: 4000, 'setup.devcontainer_up': 3500 },
+      featuresMissing: ['ghcr.io/x/node@sha256:1'], featuresFailed: './install.sh: not found',
+    });
+    expect(await peer.rpc('c', 'session.create', { sessionId: 's1' })).toMatchObject({
+      ok: true,
+      result: { timings: { host_start: 900, setup: 4000, 'setup.devcontainer_up': 3500 }, featuresMissing: ['ghcr.io/x/node@sha256:1'], featuresFailed: './install.sh: not found' },
+    });
   });
 });
 
@@ -520,6 +527,56 @@ describe('DockerOps.readDevcontainerConfig', () => {
     await expect(ops.readDevcontainerConfig(repo)).rejects.toThrow(/exit 3\): the mirror lacks bbbb/);
     await expect(ops.readDevcontainerConfig({ ...repo, checkpointSha: '--upload-pack=x' })).rejects.toMatchObject({ code: 'bad_request' });
     expect(runs).toBe(1);
+  });
+});
+
+describe('DockerOps config.import', () => {
+  // A docker that accepts anything: the import step's `docker exec` succeeds at once, and the
+  // hook check and the installs go through the fake runner below.
+  const anyDocker = (() => {
+    const r = spawnSync('sh', ['-c', 'p=$(which true) && { cygpath -w "$p" 2>/dev/null || echo "$p"; }'], { encoding: 'utf8', windowsHide: true });
+    return r.status === 0 ? r.stdout.trim() : '';
+  })();
+
+  it.skipIf(!anyDocker)('runs one import per session at a time: a retried import waits for the running one', async () => {
+    const calls: string[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let firstList = true;
+    const run: CommandRunner = async (_cmd, args) => {
+      const listing = args.includes(SKILL_DEPS_LIST_SCRIPT);
+      calls.push(listing ? 'list' : 'other');
+      // The first import's install step is still running.
+      if (listing && firstList) {
+        firstList = false;
+        await held;
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const ops = new DockerOps({ run, docker: anyDocker, helperImage: async () => 'host:x' });
+    const target = { hostId: 'host-1', containerId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project' };
+    const start = () => {
+      const handle = ops.start({ op: 'config.import', sessionId: 's1', opArgs: {}, target });
+      handle.stdin.end();
+      handle.stdout.resume();
+      handle.stderr.resume();
+      return handle.closed;
+    };
+    const first = start();
+    await waitUntil(() => calls.includes('list'));
+    const before = calls.length;
+    const second = start();
+    let secondDone = false;
+    void second.then(() => { secondDone = true; });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // Nothing of the second import ran while the first one's install held the session.
+    expect(calls).toHaveLength(before);
+    expect(secondDone).toBe(false);
+    release();
+    expect(await first).toEqual({ code: 0, signal: null });
+    expect(await second).toEqual({ code: 0, signal: null });
+    expect(calls.length).toBeGreaterThan(before);
+    expect(calls.filter((c) => c === 'list')).toHaveLength(2);
   });
 });
 

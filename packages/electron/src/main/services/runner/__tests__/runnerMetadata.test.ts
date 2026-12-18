@@ -159,6 +159,24 @@ describe('RunnerSettingsStore', () => {
     expect(b.values.get('runnerClaudeTokenFile')).toBeUndefined();
   });
 
+  it('refuses an Anthropic API key as the Claude token, and accepts an OAuth token', () => {
+    const b = backend({ '/key-file': 'sk-ant-api03-from-file\n' });
+    const store = new RunnerSettingsStore(b);
+
+    for (const apiKey of ['sk-ant-api03-abc', ' sk-ant-usr-abc ']) {
+      expect(() => store.update({ claudeToken: apiKey })).toThrow(/API key.*sk-ant-oat/s);
+    }
+    expect(b.secrets.size).toBe(0);
+
+    // A key read from a file is saved (the path may be written before the file) but never reported as usable.
+    const view = store.update({ claudeTokenFile: '/key-file' });
+    expect(view).toMatchObject({ hasClaudeToken: false, claudeTokenSource: 'file' });
+    expect(view.claudeTokenError).toMatch(/API key/);
+
+    expect(store.update({ claudeToken: 'sk-ant-oat01-abc' })).toMatchObject({ hasClaudeToken: true, claudeTokenSource: 'stored' });
+    expect(store.view().claudeTokenError).toBeUndefined();
+  });
+
   it('rejects a URL that is not a WebSocket URL', () => {
     expect(() => new RunnerSettingsStore(backend()).update({ controlUrl: 'http://control' })).toThrow(/ws:\/\//);
   });

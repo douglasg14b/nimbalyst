@@ -24,6 +24,21 @@ export const RUNNER_CLAUDE_TOKEN_FILE_SETTING = 'runnerClaudeTokenFile';
 export const RUNNER_GITHUB_TOKEN_SECRET = 'runner-github-token';
 export const RUNNER_GITHUB_TOKEN_FILE_SETTING = 'runnerGithubTokenFile';
 
+/**
+ * Why a Claude token cannot be used for runner sessions, or null when it can.
+ * Runner sessions must bill the Claude subscription (an OAuth token from
+ * `claude setup-token`, `sk-ant-oat...`). An Anthropic API key (`sk-ant-api...`,
+ * `sk-ant-usr...`) is also accepted by Claude Code, silently, and bills the API
+ * account instead, so every `sk-ant-` token that is not an OAuth token is refused.
+ */
+export function claudeTokenProblem(token: string): string | null {
+  const trimmed = token.trim();
+  if (/^sk-ant-/i.test(trimmed) && !/^sk-ant-oat/i.test(trimmed)) {
+    return 'This looks like an Anthropic API key, which bills your API account. Runner sessions need an OAuth token (starts with sk-ant-oat); create one with `claude setup-token`.';
+  }
+  return null;
+}
+
 export interface RunnerSettings {
   controlUrl: string;
   clientToken: string | null;
@@ -51,6 +66,8 @@ export interface RunnerSettingsView {
   clientTokenFileError?: string;
   claudeTokenFileError?: string;
   githubTokenFileError?: string;
+  /** Set when the saved Claude token (stored or from the file) is an API key rather than an OAuth token. */
+  claudeTokenError?: string;
 }
 
 /** `null` clears a secret; `undefined` leaves it alone. An empty file path clears it. */
@@ -117,10 +134,11 @@ export class RunnerSettingsStore {
     const client = this.resolve(RUNNER_CLIENT_TOKEN_SECRET, RUNNER_CLIENT_TOKEN_FILE_SETTING);
     const claude = this.resolve(RUNNER_CLAUDE_TOKEN_SECRET, RUNNER_CLAUDE_TOKEN_FILE_SETTING);
     const github = this.resolve(RUNNER_GITHUB_TOKEN_SECRET, RUNNER_GITHUB_TOKEN_FILE_SETTING);
+    const claudeError = claude.token ? claudeTokenProblem(claude.token) : null;
     return {
       controlUrl: typeof url === 'string' ? url.trim() : '',
       hasClientToken: !!client.token,
-      hasClaudeToken: !!claude.token,
+      hasClaudeToken: !!claude.token && !claudeError,
       hasGithubToken: !!github.token,
       clientTokenSource: client.source,
       claudeTokenSource: claude.source,
@@ -130,6 +148,7 @@ export class RunnerSettingsStore {
       githubTokenFile: github.file,
       ...(client.fileError && { clientTokenFileError: client.fileError }),
       ...(claude.fileError && { claudeTokenFileError: claude.fileError }),
+      ...(claudeError && { claudeTokenError: claudeError }),
       ...(github.fileError && { githubTokenFileError: github.fileError }),
     };
   }
@@ -141,6 +160,9 @@ export class RunnerSettingsStore {
   }
 
   update(update: RunnerSettingsUpdate): RunnerSettingsView {
+    // Before any write, so a refused token leaves everything as it was.
+    const claudeProblem = update.claudeToken ? claudeTokenProblem(update.claudeToken) : null;
+    if (claudeProblem) throw new Error(claudeProblem);
     if (update.controlUrl !== undefined) {
       const url = update.controlUrl.trim();
       if (url && !/^wss?:\/\//i.test(url)) throw new Error('The control server URL must start with ws:// or wss://');

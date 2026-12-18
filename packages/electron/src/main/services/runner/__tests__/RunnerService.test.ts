@@ -282,6 +282,15 @@ describe('RunnerService turn start', () => {
     expect(client.connect).not.toHaveBeenCalled();
   });
 
+  it('refuses an Anthropic API key as the Claude token before touching the runner', async () => {
+    addSession('s-1');
+    for (const apiKey of ['sk-ant-api03-abc', 'sk-ant-usr-abc']) {
+      settings.claudeToken = apiKey;
+      await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/API key.*Settings > Runners/s);
+    }
+    expect(client.connect).not.toHaveBeenCalled();
+  });
+
   it('refuses a new session at the usage limit before touching the runner, keeping its prompt for the resume', async () => {
     addSession('s-1');
     const limit = { limitType: 'five_hour', resetsAtMs: 1_800_000_000_000 };

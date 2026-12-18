@@ -31,6 +31,7 @@ interface RunnerSettingsView {
   githubTokenFile: string;
   clientTokenFileError?: string;
   claudeTokenFileError?: string;
+  claudeTokenError?: string;
   githubTokenFileError?: string;
 }
 
@@ -194,12 +195,12 @@ export function RunnersPanel() {
         <div className="flex flex-col gap-3 mt-2">
           <CredentialCard
             title="Claude token"
-            description="Claude Code on the runner signs in with this (CLAUDE_CODE_OAUTH_TOKEN). Create one with `claude setup-token`."
+            description="Claude Code on the runner signs in with this (CLAUDE_CODE_OAUTH_TOKEN). It must be an OAuth token (sk-ant-oat...), not an API key. Create one with `claude setup-token`."
             filePlaceholder="e.g. ~/.claude-oauth-token"
             source={settings?.claudeTokenSource ?? null}
             ready={settings?.hasClaudeToken === true}
             savedFile={settings?.claudeTokenFile ?? ''}
-            fileError={settings?.claudeTokenFileError}
+            fileError={settings?.claudeTokenFileError ?? settings?.claudeTokenError}
             disabled={saving}
             onSaveFile={(claudeTokenFile) => save({ claudeTokenFile })}
             onSaveToken={(claudeToken) => save({ claudeToken })}

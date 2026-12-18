@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- Bug fixes go here -->
 - Extensions that are off by default, such as Memory and Crew, no longer start background processes in every open workspace until you turn them on, and the Memory index and file watcher skip copies of files inside git worktrees, which removes the sustained high CPU use (#2121, #2122).
 - A running session no longer keeps the GPU busy: spinners and pulsing status indicators now animate at about 10 frames a second and pause while the window is in the background (#2191).
+- Runner sessions now refuse an Anthropic API key as the Claude token, which would have silently billed your API account. Settings > Runners rejects it and asks for an OAuth token from `claude setup-token`, and a saved key can no longer start a session.
 
 ### Removed
 <!-- Removed features go here -->

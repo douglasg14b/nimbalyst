@@ -60,7 +60,7 @@ import {
 import { runnerRefs, withGithubCredentialHelper, type RunnerGit } from './runnerGit';
 import type { KitReceipt, RunnerKitStore } from './runnerKitStore';
 import { ClaudeConfigSync, type ClaudeConfigSource } from './claudeConfig';
-import type { RunnerSettings } from './runnerSettings';
+import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
 
 export interface RunnerLog {
   info(message: string): void;
@@ -270,6 +270,9 @@ export class RunnerService {
       throw new Error('This is a runner session, but no Claude token for runner sessions is saved. Add it in Settings > Runners.');
     }
     const claudeToken = settings.claudeToken;
+    // The last gate before the token reaches a runner; it also covers tokens saved before saving refused API keys.
+    const tokenProblem = claudeTokenProblem(claudeToken);
+    if (tokenProblem) throw new Error(`The Claude token for runner sessions was refused. ${tokenProblem} Fix it in Settings > Runners.`);
     // A new session only (a fork's first turn included): a follow-up turn in its own running conversation is not checked.
     const newSession = !ctx.resumesConversation || !session.providerSessionId;
     if (newSession && this.deps.usageGate) {

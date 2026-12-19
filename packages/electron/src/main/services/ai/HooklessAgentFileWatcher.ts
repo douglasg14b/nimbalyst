@@ -55,6 +55,7 @@ import {
 } from '../WorkspaceFileAttributionPolicy';
 import { sessionEditQuota } from '../SessionEditQuota';
 import { shellBeforeContentLedger } from './shellBeforeContentLedger';
+import { isShellEditAttributionEnabled } from './shellEditAttributionSetting';
 import { notifySessionFilesUpdated } from '../sessionFilesNotify';
 import { pathContainsExcludedDir } from '../../utils/fileFilters';
 import { isFileInWorkspaceOrWorktree } from '../../utils/workspaceDetection';
@@ -82,6 +83,15 @@ export function setShellWindowLifecycle(value: ShellWindowLifecycle | undefined)
 }
 export function isShellWindowLifecycleConfigured(): boolean {
   return !!shellWindowLifecycle;
+}
+
+/**
+ * Whether a new session or turn may use `'shell-window'` attribution: the host
+ * has a shell tracker and the user has not turned shell edit attribution off.
+ * When false, Claude Code keeps the fuzzy watcher and is never registered.
+ */
+export function isShellWindowAttributionAvailable(): boolean {
+  return isShellWindowLifecycleConfigured() && isShellEditAttributionEnabled();
 }
 
 export class HooklessAgentFileWatcher {

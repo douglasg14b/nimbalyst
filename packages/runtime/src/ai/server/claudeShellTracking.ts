@@ -12,8 +12,12 @@
  */
 
 export interface ClaudeShellTrackingSink {
-  /** Opens a window before the command runs. Resolves once the baseline is captured. */
-  pre(sessionId: string, toolUseId: string): Promise<void>;
+  /**
+   * Opens a window before the command runs. Resolves once the baseline is
+   * captured. `command` is the Bash command text, so the host can skip the
+   * baseline for a command that only reads.
+   */
+  pre(sessionId: string, toolUseId: string, command?: string): Promise<void>;
   /** Closes a window. Unknown ids are ignored. */
   post(sessionId: string, toolUseId: string): Promise<void>;
   /** Closes every window of the session's turn, including backgrounded commands, synchronously; settles once they have persisted. */
@@ -55,7 +59,7 @@ export async function claudeShellPre(sessionId: string | undefined, toolUseId: s
     if (!ids) background.set(sessionId, ids = new Set());
     ids.add(toolUseId);
   }
-  await capped(sink.pre(sessionId, toolUseId).catch(() => {}));
+  await capped(sink.pre(sessionId, toolUseId, typeof args.command === 'string' ? args.command : undefined).catch(() => {}));
 }
 
 /** Waits for `work` at most PRE_HOOK_CAP_MS; the work itself keeps running. */

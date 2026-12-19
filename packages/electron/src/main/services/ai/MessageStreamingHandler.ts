@@ -155,7 +155,7 @@ import type Store from 'electron-store';
 import type { AIService } from './AIService';
 import type { HooklessAgentFileWatcher } from './HooklessAgentFileWatcher';
 import type { WorkspaceFileAttributionMode } from '../WorkspaceFileAttributionPolicy';
-import { isShellWindowLifecycleConfigured } from './HooklessAgentFileWatcher';
+import { isShellWindowAttributionAvailable } from './HooklessAgentFileWatcher';
 import {
   attributionModeForProvider,
   fileChangeFidelityForProviderType,
@@ -179,7 +179,8 @@ function resolveWorkspaceFileAttributionMode(
   const liveProvider = provider as (AIProvider & {
     getFileChangeFidelity?: () => FileChangeFidelity;
   }) | null | undefined;
-  const shellWindow = isShellWindowLifecycleConfigured();
+  // False when shell edit attribution is turned off: Claude Code then keeps the fuzzy watcher.
+  const shellWindow = isShellWindowAttributionAvailable();
   const live = liveProvider?.getFileChangeFidelity?.();
   if (live) return attributionModeForProvider(providerName, live, shellWindow);
 

@@ -9,9 +9,13 @@ const fixture = vi.hoisted(() => ({
   initialState: 'watching',
 }));
 // Hoisted so the mock factory below can read it without a TDZ hazard.
-const packageRoot = vi.hoisted(() => ({
-  value: new URL('../../../../../', import.meta.url).pathname.replace(/\/$/, ''),
-}));
+// fileURLToPath, not URL.pathname: the pathname is `/C:/...` and percent-encoded on Windows.
+const packageRoot = await vi.hoisted(async () => {
+  const { fileURLToPath } = await import('node:url');
+  return { value: fileURLToPath(new URL('../../../../../', import.meta.url)).replace(/[\\/]$/, '') };
+});
+const shellEditAttribution = vi.hoisted(() => ({ enabled: true }));
+vi.mock('../shellEditAttributionSetting', () => ({ isShellEditAttributionEnabled: () => shellEditAttribution.enabled }));
 vi.mock('electron', () => ({ app: { isPackaged: false } }));
 vi.mock('@nimbalyst/runtime/storage/repositories/SessionFilesRepository', () => ({ SessionFilesRepository: { addFileLink: vi.fn() } }));
 vi.mock('@nimbalyst/runtime/ai/server', () => ({ OpenAICodexProvider: { setShellTrackingHost: vi.fn() } }));
@@ -34,7 +38,7 @@ vi.mock('../../SessionEditQuota', () => ({ sessionEditQuota: { tryReserve: async
 vi.mock('../../WorkspaceAttributionThrottle', () => ({ workspaceAttributionThrottle: { tryAcquire: () => true } }));
 vi.mock('../../sessionFilesNotify', () => ({ notifySessionFilesUpdated: vi.fn() }));
 vi.mock('../../../utils/logger', () => ({ logger: { main: { warn: vi.fn(), debug: vi.fn() } } }));
-vi.mock('../ShellCheckoutBaseline', () => ({ prepareShellCheckoutBaseline: async () => undefined }));
+vi.mock('../ShellCheckoutBaseline', () => ({ prepareShellCheckoutBaseline: async () => undefined, shellBaselineGitLaunches: () => 0 }));
 vi.mock('../shellCoverageStore', () => ({ createShellCoverageStore: () => ({ load: async () => undefined, save: async () => {} }) }));
 vi.mock('../../../database/PGLiteDatabaseWorker', () => ({ database: {} }));
 
@@ -42,6 +46,7 @@ import { prepareShellTracking, shellFileAttribution, shellTrackingCoverage } fro
 
 let registration: Awaited<ReturnType<typeof prepareShellTracking>>;
 afterEach(async () => {
+  shellEditAttribution.enabled = true;
   registration?.dispose();
   await shellFileAttribution.drain(['host-test']);
   await shellTrackingCoverage.flush(['host-test']);
@@ -105,16 +110,34 @@ it('passes MCP start typing to attribution without marking a pending writer', as
   expect(coverage.reasons).toEqual({});
 });
 
+// #2198: with shell edit attribution off, Codex gets no hooks and no snapshot, and no coverage gap is recorded.
+it('starts no hook server when shell edit attribution is off', async () => {
+  shellEditAttribution.enabled = false;
+  const register = vi.spyOn(shellFileAttribution, 'register');
+  const unavailable = vi.spyOn(shellTrackingCoverage, 'unavailable');
+  registration = await prepareShellTracking('off-test', '/workspace');
+  expect(registration).toBeUndefined();
+  expect(register).not.toHaveBeenCalled();
+  expect(unavailable).not.toHaveBeenCalled();
+
+  shellEditAttribution.enabled = true;
+  registration = await prepareShellTracking('off-test', '/workspace');
+  expect(registration?.env.NIMBALYST_SHELL_HOOK_URL).toMatch(/^http:/);
+  expect(register).toHaveBeenCalledOnce();
+});
+
 it('accepts a watcher still running its first scan and treats only ready as recovered', async () => {
   // The bus publishes `watching` once the initial scan is ready; events already flow while it runs.
   fixture.initialState = 'starting';
-  registration = await prepareShellTracking('scan-test', '/scanning-workspace');
+  // path.resolve so the expected workspace holds on Windows too.
+  const workspace = path.resolve('/scanning-workspace');
+  registration = await prepareShellTracking('scan-test', workspace);
   expect(registration!.env.NIMBALYST_SHELL_HOOK_URL).toMatch(/^http:/);
   const recovered = vi.spyOn(shellFileAttribution, 'watcherRecovered');
   fixture.health!({ state: 'recovering', generation: 2, reason: 'ENOSPC' });
   fixture.health!({ state: 'starting', generation: 3 });
   expect(recovered).not.toHaveBeenCalled();
   fixture.health!({ state: 'watching', generation: 3 });
-  expect(recovered).toHaveBeenCalledExactlyOnceWith('/scanning-workspace');
+  expect(recovered).toHaveBeenCalledExactlyOnceWith(workspace);
   await shellTrackingCoverage.flush(['scan-test']);
 });

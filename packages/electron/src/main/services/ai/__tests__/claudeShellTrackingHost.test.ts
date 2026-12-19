@@ -9,6 +9,7 @@ const fixture = vi.hoisted(() => ({
   policySessions: [] as string[],
 }));
 vi.mock('electron', () => ({ app: { isPackaged: false } }));
+vi.mock('../shellEditAttributionSetting', () => ({ isShellEditAttributionEnabled: () => true }));
 vi.mock('@nimbalyst/runtime/storage/repositories/SessionFilesRepository', () => ({ SessionFilesRepository: { addFileLink: vi.fn(async () => {}) } }));
 vi.mock('@nimbalyst/runtime/ai/server', () => ({ OpenAICodexProvider: { setShellTrackingHost: vi.fn() } }));
 vi.mock('../../../utils/appPaths', () => ({ getPackageRoot: () => '/nonexistent' }));
@@ -25,7 +26,7 @@ vi.mock('../../SessionEditQuota', () => ({ sessionEditQuota: { tryReserve: async
 vi.mock('../../sessionFilesNotify', () => ({ notifySessionFilesUpdated: vi.fn() }));
 vi.mock('../../../utils/logger', () => ({ logger: { main: { warn: vi.fn(), debug: vi.fn(), info: vi.fn() } } }));
 const checkout = vi.hoisted(() => ({ prepare: async (): Promise<any> => undefined }));
-vi.mock('../ShellCheckoutBaseline', () => ({ prepareShellCheckoutBaseline: () => checkout.prepare() }));
+vi.mock('../ShellCheckoutBaseline', () => ({ prepareShellCheckoutBaseline: () => checkout.prepare(), shellBaselineGitLaunches: () => 0 }));
 vi.mock('../shellCoverageStore', () => ({ createShellCoverageStore: () => ({ load: async () => undefined, save: async () => {} }) }));
 vi.mock('../../../database/PGLiteDatabaseWorker', () => ({ database: {} }));
 vi.mock('../../../HistoryManager', () => ({ historyManager: { getPendingTags: vi.fn(async () => []), createTag: vi.fn(async () => {}) } }));
@@ -205,6 +206,24 @@ it('does not install a window when the turn ends during baseline capture', async
   finishCapture();
   await pre;
   expect(shellFileAttribution.getStats().activeWindows).toBe(0);
+});
+
+// A read-only command skips the pre-Bash Git snapshot (#2198), but its window
+// stays open: a misjudged writer is still attributed like any single-owner edit.
+it('skips the checkout snapshot for a read-only command and still links what it writes', async () => {
+  await register('claude-a');
+  const prepare = vi.fn(async () => undefined);
+  checkout.prepare = prepare;
+  const file = path.join(workspace, 'misjudged.ts');
+  await claudeShellPre('claude-a', 'read', { command: 'cat misjudged.ts | head -5' });
+  expect(prepare).not.toHaveBeenCalled();
+  await pause(5);
+  await fs.writeFile(file, 'written anyway');
+  fixture.observed.get(workspace)!('add', file, Date.now());
+  claudeShellPost('claude-a', 'read');
+  expect(await takeClaudeShellAttributedFiles('claude-a')).toEqual([file]);
+  await claudeShellPre('claude-a', 'write', { command: "sed -i 's/a/b/' misjudged.ts" });
+  expect(prepare).toHaveBeenCalledTimes(1);
 });
 
 it('closes a backgrounded command whose launch failed', async () => {

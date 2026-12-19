@@ -48,6 +48,17 @@ function gitFor(baseDir: string): SimpleGit {
 }
 
 /**
+ * `gitFor` for read-only commands. GIT_OPTIONAL_LOCKS=0 is the environment
+ * equivalent of the `--no-optional-locks` flag simple-git gives no way to
+ * pass: it stops a status from refreshing (and so locking and rewriting)
+ * `.git/index`, where it would contend with concurrent git writers (NIM-2285)
+ * and look like a repo change to GitRefWatcher's index poll (#2198).
+ */
+function readOnlyGitFor(baseDir: string): SimpleGit {
+  return createGit(baseDir, {}, { ...sanitizeGitRepositoryEnv(process.env), GIT_OPTIONAL_LOCKS: '0' });
+}
+
+/**
  * Thrown when a workspace's git repository has no commits yet, so HEAD
  * does not resolve to a tree-ish. Worktree operations cannot proceed.
  */
@@ -464,7 +475,8 @@ export class GitWorktreeService {
 
     // logger.info('Getting worktree status', { worktreePath, baseBranchOverride });
 
-    const git: SimpleGit = gitFor(worktreePath);
+    // Every command below only reads.
+    const git: SimpleGit = readOnlyGitFor(worktreePath);
 
     try {
       // git.status() already provides the current branch via .current,
@@ -2417,11 +2429,7 @@ ${newLines.map(line => '+' + line).join('\n')}`;
 
     // logger.info('Getting changed files', { worktreePath });
 
-    // GIT_OPTIONAL_LOCKS=0 is the environment equivalent of the
-    // `--no-optional-locks` flag simple-git gives no way to pass: it stops
-    // this read-only status from refreshing (and so locking) `.git/index`,
-    // where it would contend with concurrent git writers (NIM-2285).
-    const git: SimpleGit = createGit(worktreePath, {}, { ...sanitizeGitRepositoryEnv(process.env), GIT_OPTIONAL_LOCKS: '0' });
+    const git: SimpleGit = readOnlyGitFor(worktreePath);
 
     try {
       // Get only uncommitted changes from git status

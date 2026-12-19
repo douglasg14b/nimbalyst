@@ -290,6 +290,7 @@ import { reconcileRecoveryOnStartup } from './database/recovery';
 import { resolveDatabaseUserDataPath } from './database/userDataPath';
 import { resolveTrackerDeepLinkId } from './services/tracker/resolveTrackerDeepLinkId';
 import { AnalyticsService } from "./services/analytics/AnalyticsService.ts";
+import { setGitSpawnStormReporter } from "./utils/gitSpawnTrace.ts";
 import { registerAnalyticsHandlers } from "./ipc/AnalyticsHandlers.ts";
 import { registerFeatureUsageHandlers } from "./ipc/FeatureUsageHandlers.ts";
 import { FeatureUsageService, FEATURES } from "./services/FeatureUsageService.ts";
@@ -463,6 +464,8 @@ const appStartTime = Date.now();
 // Single instance lock removed - allow multiple instances to run
 
 const analytics = AnalyticsService.getInstance();
+// The git launch monitor loads before analytics can, so it reports storms through this sink.
+setGitSpawnStormReporter((event) => analytics.sendEvent('git_spawn_storm', { ...event }));
 
 /**
  * Check for pending restart continuations and queue continuation prompts.

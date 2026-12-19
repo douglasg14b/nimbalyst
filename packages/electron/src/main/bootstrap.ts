@@ -36,6 +36,10 @@ import './hostEnvironment';
 // abort the process natively on this Node version (#1979). Must also stay
 // above `./index.js`.
 import './services/sync/nodeAesGcm';
+// Always-on git launch monitor: storm warnings, dashboard counters, and the
+// NIMBALYST_GIT_SPAWN_TRACE output. Must stay above `./index.js` so it sees
+// the first spawns.
+import './utils/gitSpawnTrace';
 
 // CRITICAL: Strip inherited API keys from process.env before ANY downstream code
 // (SDKs, providers, services) can observe them. See CLAUDE.md, section

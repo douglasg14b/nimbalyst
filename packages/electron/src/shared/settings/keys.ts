@@ -274,6 +274,15 @@ export const SETTINGS_REGISTRY = {
     { store: 'app-settings', path: 'externalSessionFollowEnabled' },
     false,
   ),
+  /**
+   * Git snapshot around each agent shell command to credit its edits (#2198).
+   * Main reads the same path with `getAppSetting`; absent means on.
+   */
+  'agent.shellEditAttribution': setting(
+    z.boolean(),
+    { store: 'app-settings', path: 'agentShellEditAttribution' },
+    true,
+  ),
   /** Width (px) of the gutter's agent sessions attention popover. */
   'agent.sessionsPopoverWidth': setting(
     z.number(),

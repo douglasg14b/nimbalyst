@@ -50,7 +50,7 @@ it('shares one decreasing deadline across inventory, content and common-director
   vi.mocked(execFile).mockImplementation(((_command, args, options, callback) => {
     timeouts.push(options.timeout!);
     now += 100;
-    const stdout = args[2] === 'worktree' ? `worktree ${root}\0` :
+    const stdout = args[3] === 'worktree' ? `worktree ${root}\0` :
       args.includes('--git-common-dir') ? root : args.includes('HEAD') ? 'a'.repeat(40) : '';
     callback(null, stdout, '');
     return null!;
@@ -87,7 +87,7 @@ it.each(['inventory', 'content'])('reports a timed-out %s git call and abstains 
     expect(await fs.realpath(git('rev-parse', '--show-toplevel').trim())).toBe(root);
     await fs.writeFile(file, 'baseline\n'); git('add', '.'); git('commit', '-qm', 'baseline');
     vi.mocked(execFile).mockImplementation(((command, args, options, callback) => {
-      if (args[2] === (site === 'inventory' ? 'worktree' : 'rev-parse')) {
+      if (args[3] === (site === 'inventory' ? 'worktree' : 'rev-parse')) {
         callback(Object.assign(new Error('git capture timed out: injected load'), { killed: true, signal: 'SIGTERM' }), '', '');
         return null!;
       }
@@ -260,6 +260,104 @@ it.each(['alone', 'external session', 'overlapping shell'])('ignores cold-cache 
   } finally {
     if (generation) await service.release(generation);
     if (other) await service.release(other);
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+/** Counts git launches through the mocked execFile while `work` runs. */
+async function countGit<T>(work: () => Promise<T>): Promise<{ value: T; argv: string[][] }> {
+  const realExec = vi.mocked(execFile).getMockImplementation()!;
+  const argv: string[][] = [];
+  vi.mocked(execFile).mockImplementation(((command, args, options, callback) => {
+    if (command === 'git') argv.push([...args]);
+    return (realExec as GitExec)(command, args, options, callback);
+  }) as GitExec as typeof execFile);
+  try { return { value: await work(), argv }; }
+  finally { vi.mocked(execFile).mockImplementation(realExec); }
+}
+
+async function worktreeFixture(): Promise<{ root: string; git: (cwd: string, ...args: string[]) => string }> {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'nim-observable-roots-')));
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  git(root, 'init', '-q');
+  git(root, 'config', 'user.email', 'fixture@example.invalid');
+  git(root, 'config', 'user.name', 'Fixture');
+  await fs.writeFile(path.join(root, 'tracked.ts'), 'committed\n');
+  git(root, 'add', '.'); git(root, 'commit', '-qm', 'baseline');
+  for (const name of ['one', 'two']) git(root, 'worktree', 'add', '-q', '-b', name, path.join(root, '.claude', 'worktrees', name));
+  return { root, git };
+}
+
+// The event bus drops everything under `.claude/worktrees/` for a root
+// workspace, so snapshotting those worktrees was dead work (#2198).
+it('snapshots only worktree roots the workspace watcher can observe', async () => {
+  const { root } = await worktreeFixture();
+  try {
+    const { value: baseline, argv } = await countGit(() => prepareShellCheckoutBaseline(root));
+    expect(argv).toHaveLength(2 + 3);
+    expect(argv.every(args => args[0] === '--no-optional-locks' && args[1] === '-C')).toBe(true);
+    expect(argv.filter(args => args.includes('.claude'))).toEqual([]);
+    expect(baseline!.roots).toMatchObject({ snapshotted: 1, inventory: 3 });
+    // A session whose workspace is the worktree itself snapshots its own checkout.
+    const own = path.join(root, '.claude', 'worktrees', 'one');
+    const { value: worktree, argv: worktreeArgv } = await countGit(() => prepareShellCheckoutBaseline(own));
+    expect(worktreeArgv).toHaveLength(2 + 3);
+    expect(worktree!.roots).toMatchObject({ snapshotted: 1, inventory: 3 });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+// Consecutive commands that change nothing must not launch Git (#2198); any
+// sign the snapshot may be stale re-captures that root.
+it('reuses an unchanged root snapshot and re-captures after an event, a HEAD move or watcher loss', async () => {
+  const { root, git } = await worktreeFixture();
+  const tracked = path.join(root, 'tracked.ts');
+  let emit!: (file: string) => void;
+  const prepare = vi.fn(prepareShellCheckoutBaseline);
+  const service = new ShellFileAttribution({
+    subscribe: async (_root, changed) => { emit = changed; return () => {}; },
+    prepareCheckout: prepare,
+    read: async file => ({ fingerprint: contentFingerprint(await fs.readFile(file)), modifiedAt: Date.now() }),
+    knownWrite: () => false, otherSessions: () => [], persist: async () => 'persisted' as const, settleMs: 0,
+  });
+  const generation = await service.register('writer', root);
+  let step = 0;
+  /** Git launched by the pre-hook of one command. */
+  const command = async (during?: () => Promise<void>) => {
+    const id = `command-${step++}`;
+    const { argv } = await countGit(() => service.pre(generation, id, 'Bash'));
+    await during?.();
+    await service.completed(generation, id);
+    return argv.length;
+  };
+  const lastRoots = async () => (await prepare.mock.results.at(-1)!.value)!.roots;
+  try {
+    expect(await command()).toBe(2 + 3);
+    expect(await lastRoots()).toEqual({ snapshotted: 1, inventory: 3, reused: 0 });
+    expect(await command()).toBe(0);
+    expect(await lastRoots()).toEqual({ snapshotted: 1, inventory: 3, reused: 1 });
+    // A command that writes under the root: only that root is re-captured, the inventory stays cached.
+    expect(await command(async () => { await fs.writeFile(tracked, 'edited\n'); emit(tracked); })).toBe(0);
+    expect(await command()).toBe(3);
+    expect(await command()).toBe(0);
+    // An event between commands, with no window open, counts too.
+    emit(tracked);
+    expect(await command()).toBe(3);
+    // A commit moves HEAD without touching the worktree; read from Git's files.
+    git(root, 'commit', '-qam', 'moved HEAD');
+    expect(await command()).toBe(3);
+    expect(await command()).toBe(0);
+    service.watcherLost(root);
+    service.watcherRecovered(root);
+    expect(await command()).toBe(3);
+    expect(await command()).toBe(0);
+    // A new worktree changes the inventory stamp: list again, still no snapshot of the sibling.
+    git(root, 'worktree', 'add', '-q', '-b', 'three', path.join(root, '.claude', 'worktrees', 'three'));
+    expect(await command()).toBe(2);
+    expect(await lastRoots()).toEqual({ snapshotted: 1, inventory: 4, reused: 1 });
+  } finally {
+    await service.release(generation);
     await fs.rm(root, { recursive: true, force: true });
   }
 });

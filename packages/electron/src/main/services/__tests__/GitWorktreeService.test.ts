@@ -398,6 +398,23 @@ describe('GitWorktreeService.getWorktreeStatus isMerged', () => {
     expect(status.isMerged).toBe(false);
   });
 
+  it('reads status without rewriting the index (GIT_OPTIONAL_LOCKS=0, #2198)', async () => {
+    // A tracked file whose mtime no longer matches the index: a status run with
+    // optional locks refreshes that stat data and writes the index back.
+    fs.writeFileSync(path.join(featPath, 'tracked.txt'), 'same content\n');
+    git(featPath, ['add', 'tracked.txt']);
+    commit(featPath, 'add tracked file');
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(path.join(featPath, 'tracked.txt'), later, later);
+    const indexPath = path.resolve(featPath, git(featPath, ['rev-parse', '--git-path', 'index']).trim());
+    const indexBefore = fs.readFileSync(indexPath);
+
+    const status = await service.getWorktreeStatus(featPath, 'main');
+
+    expect(status.hasUncommittedChanges).toBe(false);
+    expect(fs.readFileSync(indexPath).equals(indexBefore)).toBe(true);
+  });
+
   it('reports the branch merged once the base contains it, whatever the color and column config', async () => {
     assertGitSandbox(repo, tmpDir);
     git(repo, ['merge', '-q', '--ff-only', 'worktree/feat']);

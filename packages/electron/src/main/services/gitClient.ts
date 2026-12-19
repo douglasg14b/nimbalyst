@@ -1,5 +1,6 @@
 import { simpleGit, type SimpleGit, type SimpleGitOptions } from 'simple-git';
 import { GIT_INHERITED_ENV_UNSAFE } from './gitInheritedEnvUnsafe';
+import { traceSimpleGit } from '../utils/gitSpawnTrace';
 
 export type GitEnv = Record<string, string | undefined>;
 
@@ -27,5 +28,5 @@ export function createGit(baseDir?: string, options: Partial<SimpleGitOptions> =
   const unsafe = env ? { ...GIT_INHERITED_ENV_UNSAFE, ...options.unsafe } : options.unsafe;
   const resolved: Partial<SimpleGitOptions> = { ...options, allowEnvironment, ...(unsafe ? { unsafe } : {}) };
   const git = baseDir === undefined ? simpleGit(resolved) : simpleGit(baseDir, resolved);
-  return env ? git.env(env as Record<string, string>) : git;
+  return traceSimpleGit(env ? git.env(env as Record<string, string>) : git);
 }

@@ -8,6 +8,7 @@ import { windows, windowStates } from './windowState';
 import * as workspaceEventBus from '../file/WorkspaceEventBus';
 import { database } from '../database/PGLiteDatabaseWorker';
 import { windowControlsOverlayOptions } from './windowChrome';
+import { getGitSpawnStats } from '../utils/gitSpawnTrace';
 
 let developerDashboardWindow: BrowserWindow | null = null;
 
@@ -72,7 +73,7 @@ safeHandle('dev:render-profiler', async (_event, action: 'start' | 'stop' | 'sna
 });
 
 /**
- * Combined system stats for the developer dashboard: file watchers, process metrics, window state.
+ * Combined system stats for the developer dashboard: file watchers, process metrics, git launches, window state.
  */
 safeHandle('dev:get-system-stats', async () => {
     const busStats = workspaceEventBus.getStats();
@@ -128,6 +129,7 @@ safeHandle('dev:get-system-stats', async () => {
         database: {
             queryStats: dbQueryStats,
         },
+        gitSpawns: getGitSpawnStats(),
         windows: windowList,
     };
 });

@@ -10,12 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- Settings > Agent features has a new "Attribute edits made through shell commands" toggle, on by default. Turning it off stops the git snapshot taken around each agent shell command. The trade-off is that the session's edited-files list, its diffs and change review, and commit proposals may work less well or not at all (#2198).
 
 ### Changed
 <!-- Changes to existing functionality go here -->
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Agent shell commands no longer start a burst of git processes before each run, which froze the app for most of a second on Windows in projects with many worktrees. Read-only commands such as `cat` and `ls` now start no git process at all, and the snapshot skips worktrees the app cannot watch and reuses the last one when nothing changed (#2198).
 - Extensions that are off by default, such as Memory and Crew, no longer start background processes in every open workspace until you turn them on, and the Memory index and file watcher skip copies of files inside git worktrees, which removes the sustained high CPU use (#2121, #2122).
 - A running session no longer keeps the GPU busy: spinners and pulsing status indicators now animate at about 10 frames a second and pause while the window is in the background (#2191).
 - Runner sessions now refuse an Anthropic API key as the Claude token, which would have silently billed your API account. Settings > Runners rejects it and asks for an OAuth token from `claude setup-token`, and a saved key can no longer start a session.

@@ -76,6 +76,29 @@ describe('GitStatusService executeGitStatus', () => {
     expect(execFileMock).toHaveBeenCalledTimes(2);
   });
 
+  it('runs one git status per repo for every status API inside the TTL, and again after clearCache (#2198)', async () => {
+    execFileMock.mockImplementation((_file, _args, _options, callback) => {
+      queueMicrotask(() => callback(null, ' M a.ts\n M b.ts\n', ''));
+    });
+    const service = new GitStatusService();
+    const statusLaunches = () => execFileMock.mock.calls.filter(([, args]) => (args as string[]).includes('status')).length;
+
+    await expect(service.getFileStatus(workspacePath, ['a.ts'])).resolves.toEqual({
+      'a.ts': expect.objectContaining({ status: 'modified' }),
+    });
+    await expect(service.getFileStatus(workspacePath, ['b.ts', 'c.ts'])).resolves.toEqual({
+      'b.ts': expect.objectContaining({ status: 'modified' }),
+      'c.ts': { filePath: 'c.ts', status: 'unchanged' },
+    });
+    await expect(service.getUncommittedFiles(workspacePath)).resolves.toHaveLength(2);
+    expect(statusLaunches()).toBe(1);
+
+    // Invalidation reaches the shared output whatever separator form the caller uses.
+    service.clearCache(`${workspacePath.replace(/\\/g, '/')}/`);
+    await service.getFileStatus(workspacePath, ['c.ts']);
+    expect(statusLaunches()).toBe(2);
+  });
+
   it('does not repopulate a cleared status cache when a pending command completes', async () => {
     let completeStatus: ((error: Error | null, stdout: string, stderr: string) => void) | undefined;
     execFileMock.mockImplementationOnce((_file, _args, _options, callback) => {

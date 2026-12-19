@@ -4,6 +4,7 @@ import { setClaudeShellTrackingSink } from '@nimbalyst/runtime/ai/server/claudeS
 import { logger } from '../../utils/logger';
 import { shellFileAttribution, shellTrackingCoverage } from './codexShellTrackingHost';
 import { shellBeforeContentLedger } from './shellBeforeContentLedger';
+import { isClearlyReadOnlyShellCommand } from './shellReadOnlyCommand';
 
 /**
  * Drives the shared `ShellFileAttribution` tracker from Claude Code's
@@ -98,7 +99,7 @@ function endTurn(sessionId: string): Promise<void> {
 export function configureClaudeShellTracking(): void {
   setClaudeShellTrackingSink({
     isTracking: (sessionId) => registrations.has(sessionId),
-    async pre(sessionId, toolUseId) {
+    async pre(sessionId, toolUseId, command) {
       const entry = await resolved(sessionId);
       if (!entry) return;
       // Claude reports no turn ids to its hooks; a turn begins at its first command.
@@ -108,8 +109,10 @@ export function configureClaudeShellTracking(): void {
       }
       // The turn id lets the tracker drop this window if the turn ends while
       // the baseline is still being captured. No agentType: subagent Bash runs
-      // through the parent's hooks and is the parent's edit.
-      await shellFileAttribution.pre(entry.generation, toolUseId, 'Bash', { turnId: entry.registration.turnId });
+      // through the parent's hooks and is the parent's edit. A command that
+      // only reads skips the checkout snapshot (#2198).
+      await shellFileAttribution.pre(entry.generation, toolUseId, 'Bash', { turnId: entry.registration.turnId },
+        { readOnly: command !== undefined && isClearlyReadOnlyShellCommand(command) });
     },
     async post(sessionId, toolUseId) {
       const entry = await resolved(sessionId);

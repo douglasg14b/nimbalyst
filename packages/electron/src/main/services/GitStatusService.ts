@@ -119,6 +119,11 @@ export class GitStatusService {
   // this generation prevents an older command from repopulating an invalidated
   // cache entry after it completes.
   private cacheGeneration = 0;
+  // Raw `git status --porcelain` output per repo root, shared by every status
+  // API for CACHE_TTL_MS. Callers asking about different file lists, and the
+  // whole-repo APIs, all parse the same output, so a repo costs one status
+  // launch per change instead of one per caller (#2198).
+  private readonly rawStatusCache = new Map<string, { output: string; timestamp: number }>();
   // Coalesce same-repository cache misses from independent status APIs. This
   // holds only the child-process result; each caller still parses and caches
   // its own result shape.
@@ -182,7 +187,9 @@ export class GitStatusService {
 
     // Cache key includes every owning root we are about to query, so a
     // call mixing files from two different nested repos is cached
-    // separately from a call that hits only one of them.
+    // separately from a call that hits only one of them. The git status
+    // itself is shared per root by `executeGitStatus`; this per-list cache
+    // still saves the parse and any untracked-directory `ls-files` expansion.
     const sortedRoots = Array.from(filesByRoot.keys()).sort();
     const sortedFiles = [...filePaths].sort().join(',');
     const cacheKey = `${workspacePath}\0${sortedRoots.join('\0')}\0${sortedFiles}`;
@@ -193,11 +200,13 @@ export class GitStatusService {
 
     const result: GitStatusResult = {};
     const cacheGeneration = this.cacheGeneration;
+    let producedAt = Date.now();
 
     for (const [rootPath, rootFiles] of filesByRoot) {
       let statusMap: Map<string, FileGitStatus>;
       try {
         const statusOutput = await this.executeGitStatus(rootPath);
+        producedAt = Math.min(producedAt, this.statusProducedAt(rootPath));
         statusMap = this.parseGitStatus(statusOutput);
       } catch (error) {
         logEbadfDiagnostic('GitStatusService', error);
@@ -285,22 +294,32 @@ export class GitStatusService {
 
     // Cache the result
     if (this.cacheGeneration === cacheGeneration) {
-      this.cache.set(cacheKey, { status: result, timestamp: Date.now() });
+      this.cache.set(cacheKey, { status: result, timestamp: producedAt });
     }
 
     return result;
   }
 
   /**
-   * Execute git status --porcelain command and return raw output
+   * Raw `git status --porcelain` output for a repo root, from the shared
+   * per-root cache when it is younger than CACHE_TTL_MS.
    * @private
    */
   private async executeGitStatus(workspacePath: string): Promise<string> {
-    const inFlight = this.inFlightGitStatus.get(workspacePath);
+    // getFileStatus passes resolved roots; the other APIs pass the caller's
+    // string. Key by the resolved form so both share, and clearCache matches.
+    const root = resolve(workspacePath);
+    const cached = this.rawStatusCache.get(root);
+    if (cached && Date.now() - cached.timestamp < this.CACHE_TTL_MS) {
+      return cached.output;
+    }
+
+    const inFlight = this.inFlightGitStatus.get(root);
     if (inFlight) {
       return inFlight;
     }
 
+    const cacheGeneration = this.cacheGeneration;
     let statusPromise: Promise<string>;
     statusPromise = new Promise<string>((resolve, reject) => {
       // `--no-optional-locks` keeps this read-only call from refreshing (and so
@@ -316,16 +335,30 @@ export class GitStatusService {
           reject(error);
           return;
         }
+        // A clearCache while this ran means the output may predate the change.
+        if (this.cacheGeneration === cacheGeneration) {
+          this.rawStatusCache.set(root, { output: stdout, timestamp: Date.now() });
+        }
         resolve(stdout);
       });
     }).finally(() => {
-      if (this.inFlightGitStatus.get(workspacePath) === statusPromise) {
-        this.inFlightGitStatus.delete(workspacePath);
+      if (this.inFlightGitStatus.get(root) === statusPromise) {
+        this.inFlightGitStatus.delete(root);
       }
     });
-    this.inFlightGitStatus.set(workspacePath, statusPromise);
+    this.inFlightGitStatus.set(root, statusPromise);
     // IMPORTANT: Don't trim() here as it removes the leading space from status codes.
     return statusPromise;
+  }
+
+  /**
+   * When the shared status output for `root` was produced. Results derived
+   * from it are cached with this time, so they expire with the output rather
+   * than a full TTL after a late reader parsed it.
+   * @private
+   */
+  private statusProducedAt(root: string): number {
+    return this.rawStatusCache.get(resolve(root))?.timestamp ?? Date.now();
   }
 
   /**
@@ -607,7 +640,7 @@ export class GitStatusService {
         }
       }
       if (this.cacheGeneration === cacheGeneration) {
-        this.cache.set(cacheKey, { status: cacheResult, timestamp: Date.now() });
+        this.cache.set(cacheKey, { status: cacheResult, timestamp: this.statusProducedAt(workspacePath) });
       }
 
       return uncommittedFiles;
@@ -947,7 +980,7 @@ export class GitStatusService {
 
       // Cache the result
       if (this.cacheGeneration === cacheGeneration) {
-        this.cache.set(cacheKey, { status: result, timestamp: Date.now() });
+        this.cache.set(cacheKey, { status: result, timestamp: this.statusProducedAt(workspacePath) });
       }
 
       return result;
@@ -1056,9 +1089,17 @@ export class GitStatusService {
         }
       }
       keysToDelete.forEach(key => this.cache.delete(key));
+      // Raw status is keyed by resolved repo root: the workspace itself or a nested repo inside it.
+      const resolvedWorkspace = resolve(workspacePath);
+      for (const root of [...this.rawStatusCache.keys()]) {
+        if (root === resolvedWorkspace || root.startsWith(resolvedWorkspace + path.sep)) {
+          this.rawStatusCache.delete(root);
+        }
+      }
     } else {
       // Clear entire cache
       this.cache.clear();
+      this.rawStatusCache.clear();
     }
   }
 

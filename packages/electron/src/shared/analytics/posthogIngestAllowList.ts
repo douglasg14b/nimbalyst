@@ -106,6 +106,10 @@ export const INGESTED_ALWAYS = [
   // before any of it arrives.
   'dictation_started',
   'dictation_inserted',
+  // Git launch storms that freeze the main thread (#2198): at most one per
+  // hour per app session. Added here 2026-12-14; the PostHog transformation
+  // must gain the same name before any of it arrives.
+  'git_spawn_storm',
 ] as const;
 
 /**

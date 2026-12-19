@@ -332,6 +332,15 @@ export const SETTINGS_REGISTRY = {
     false,
   ),
   /**
+   * Git snapshot around each agent shell command to credit its edits (#2198).
+   * Main reads the same path with `getAppSetting`; absent means on.
+   */
+  'agent.shellEditAttribution': setting(
+    z.boolean(),
+    { store: 'app-settings', path: 'agentShellEditAttribution' },
+    true,
+  ),
+  /**
    * Child sessions one agent may have running at once through spawn_session /
    * create_session. Read at enforcement time (#1931, #2102).
    */

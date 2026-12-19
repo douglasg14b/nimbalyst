@@ -58,10 +58,29 @@ vi.mock('../../../file/WorkspaceEventBus', () => ({
   }),
 }));
 
-import { extractFilePathsFromCommand, HooklessAgentFileWatcher, setShellWindowLifecycle, setWatcherLossReporter } from '../HooklessAgentFileWatcher';
+// The real setting helper runs against the app-settings store, so the stored
+// path is checked against the registry key the toggle writes.
+const appSettings = vi.hoisted(() => new Map<string, unknown>());
+vi.mock('../../../utils/store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../utils/store')>()),
+  getAppSetting: (key: string) => appSettings.get(key),
+}));
+
+import {
+  extractFilePathsFromCommand,
+  HooklessAgentFileWatcher,
+  isShellWindowAttributionAvailable,
+  setShellWindowLifecycle,
+  setWatcherLossReporter,
+} from '../HooklessAgentFileWatcher';
 import { logger } from '../../../utils/logger';
 import { FileSnapshotCache } from '../../../file/FileSnapshotCache';
 import { workspaceFileAttributionPolicy } from '../../WorkspaceFileAttributionPolicy';
+import {
+  attributionModeForProvider,
+  fileChangeFidelityForProviderType,
+} from '@nimbalyst/runtime/ai/server/providerFileTracking';
+import { SETTINGS_REGISTRY } from '../../../../shared/settings/keys';
 
 describe('HooklessAgentFileWatcher attribution modes', () => {
   it('does not create a filesystem watcher for listener-disabled sessions', async () => {
@@ -127,6 +146,38 @@ describe('HooklessAgentFileWatcher attribution modes', () => {
     } finally {
       setShellWindowLifecycle(undefined);
       await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // #2198: turning shell edit attribution off skips the per-command git
+  // snapshot. Claude Code keeps the fuzzy watcher instead of losing Bash edits.
+  it('falls back to fuzzy and stops registering Claude Code when shell edit attribution is off', async () => {
+    const lifecycle = { register: vi.fn(async () => {}), release: vi.fn(async () => {}) };
+    setShellWindowLifecycle(lifecycle);
+    // The mode the streaming handler derives for a Claude Code turn.
+    const claudeMode = () => attributionModeForProvider(
+      'claude-code', fileChangeFidelityForProviderType('claude-code'), isShellWindowAttributionAvailable(),
+    );
+    const settingPath = SETTINGS_REGISTRY['agent.shellEditAttribution'].storage.path;
+    try {
+      // Absent on existing installs: on.
+      expect(claudeMode()).toBe('shell-window');
+      appSettings.set(settingPath, false);
+      expect(claudeMode()).toBe('fuzzy');
+
+      // A session registered before the toggle is released on its next turn and not registered again.
+      const watcher = new HooklessAgentFileWatcher();
+      (watcher as any).watchers.set('claude-off', {
+        cache: new FileSnapshotCache(), watcher: { stop: vi.fn(), reportOpenOutage: vi.fn() }, workspacePath: '/workspace', attributionMode: 'shell-window',
+      });
+      await watcher.ensureForSession('claude-off', '/workspace', { attributionMode: claudeMode() });
+      expect(lifecycle.release).toHaveBeenCalledWith('claude-off');
+      expect(lifecycle.register).not.toHaveBeenCalled();
+      expect(workspaceFileAttributionPolicy.isShellWindow('claude-off')).toBe(false);
+      await watcher.stopForSession('claude-off');
+    } finally {
+      appSettings.clear();
+      setShellWindowLifecycle(undefined);
     }
   });
 });

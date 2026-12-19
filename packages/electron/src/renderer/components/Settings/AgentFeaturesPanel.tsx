@@ -112,6 +112,10 @@ export function AgentFeaturesPanel() {
     settingAtom('ai.claudeInChromeEnabled'),
   ) as [boolean, (value: boolean) => void];
 
+  const [shellEditAttribution, setShellEditAttribution] = useAtom(
+    settingAtom('agent.shellEditAttribution'),
+  ) as [boolean, (value: boolean) => void];
+
   const [aiDebugSettings] = useAtom(aiDebugSettingsAtom);
   const [, updateAIDebugSettings] = useAtom(setAIDebugSettingsAtom);
   const { showToolCalls, chatShowToolCalls, aiDebugLogging } = aiDebugSettings;
@@ -359,6 +363,16 @@ export function AgentFeaturesPanel() {
           description="Let Claude Code sessions control your Chrome browser through the Claude in Chrome extension. Requires the extension to be installed and signed in. Applies to new sessions; existing sessions pick it up on their next message."
           testId="claude-in-chrome-toggle"
         />
+
+        <div className="shell-edit-attribution-setting">
+          <SettingsToggle
+            checked={shellEditAttribution}
+            onChange={(checked) => setShellEditAttribution(checked)}
+            name="Attribute edits made through shell commands"
+            description="Takes a quick git snapshot around each shell command so the files it changes are credited to the session. Turning this off stops the snapshots, but features that rely on knowing what a session changed may work less well or not at all: the session's edited-files list, its diffs and change review, and commit proposals. Claude Code shell edits are then matched by a less precise method; Codex shell edits are not credited. Applies to new sessions and turns."
+            testId="shell-edit-attribution-toggle"
+          />
+        </div>
 
         <div className="agent-busy-send-behavior flex items-start justify-between gap-4 py-3">
           <div className="flex-1 min-w-0">

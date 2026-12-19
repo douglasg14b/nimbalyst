@@ -20,7 +20,10 @@ import { ExcludedShellCandidate, ShellFileAttribution, type ShellFileEvidence, t
 import { historyManager } from '../../HistoryManager';
 import { recordClaudeShellAttributedFile } from '@nimbalyst/runtime/ai/server/claudeShellTracking';
 import { shellBeforeContentLedger } from './shellBeforeContentLedger';
-import { prepareShellCheckoutBaseline } from './ShellCheckoutBaseline';
+import { isShellEditAttributionEnabled } from './shellEditAttributionSetting';
+import { prepareShellCheckoutBaseline, shellBaselineGitLaunches, type ShellCheckoutBaseline, type ShellSnapshotCache } from './ShellCheckoutBaseline';
+import { SHELL_BASELINE_CAPTURE_MS } from './ShellContentBaseline';
+import { GIT_SPAWN_TRACE_ENABLED } from '../../utils/gitSpawnTrace';
 import { ShellTrackingCoverage } from './ShellTrackingCoverage';
 import { createShellCoverageStore } from './shellCoverageStore';
 import { database } from '../../database/PGLiteDatabaseWorker';
@@ -45,6 +48,43 @@ export async function getShellTrackingCoverage(sessionIds: string[], drain = fal
     }
   }
   return shellTrackingCoverage.readMany(sessionIds);
+}
+
+/**
+ * The pre-Bash snapshot, with one `[ShellHook]` line per pre-hook: git
+ * launches, roots captured out of the observable ones, inventory size, roots
+ * reused from the previous capture, duration and outcome (#2198). Logged when
+ * slow, or always under NIMBALYST_GIT_SPAWN_TRACE. Launch counts are
+ * module-wide deltas, so captures overlapping across sessions can inflate each
+ * other's count.
+ */
+export async function loggedShellCheckoutBaseline(workspace: string, cache?: ShellSnapshotCache): Promise<ShellCheckoutBaseline | undefined> {
+  const start = Date.now();
+  const launchesBefore = shellBaselineGitLaunches();
+  let baseline: ShellCheckoutBaseline | undefined;
+  let outcome = 'completed';
+  try {
+    baseline = await prepareShellCheckoutBaseline(workspace, cache);
+    if (!baseline) outcome = 'not-a-repo';
+    else if (baseline.roots && baseline.roots.snapshotted > 0 && baseline.roots.reused === baseline.roots.snapshotted) outcome = 'reused';
+    return baseline;
+  } catch (error) {
+    outcome = /budget exhausted|timed out/.test(String(error)) ? 'timeout' : 'failed';
+    throw error;
+  } finally {
+    const ms = Date.now() - start;
+    // The pre hook stops waiting at the budget; a capture that settles later is discarded.
+    if ((outcome === 'completed' || outcome === 'reused') && ms > SHELL_BASELINE_CAPTURE_MS) outcome = 'late';
+    const roots = baseline?.roots;
+    logShellSnapshot(workspace, ms, shellBaselineGitLaunches() - launchesBefore, outcome, roots
+      ? `roots=${roots.snapshotted - roots.reused}/${roots.snapshotted} inventory=${roots.inventory} reused=${roots.reused}`
+      : 'roots=-');
+  }
+}
+
+function logShellSnapshot(workspace: string, ms: number, launches: number, outcome: string, roots: string): void {
+  if (ms > 250 || GIT_SPAWN_TRACE_ENABLED)
+    logger.main.info(`[ShellHook] snapshot ${ms}ms launches=${launches} ${roots} outcome=${outcome} workspace=${path.basename(workspace)}`);
 }
 
 export const shellFileAttribution = new ShellFileAttribution({
@@ -73,7 +113,8 @@ export const shellFileAttribution = new ShellFileAttribution({
     }
     return () => unsubscribe(workspace, id);
   },
-  prepareCheckout: prepareShellCheckoutBaseline,
+  prepareCheckout: loggedShellCheckoutBaseline,
+  snapshotSkipped: (workspace) => logShellSnapshot(workspace, 0, 0, 'skipped-read-only', 'roots=-'),
   activity: (generation, id, active) => shellTrackingCoverage.tool(generation, id, active),
   drainEvents: drainWorkspaceEvents,
   observation: (generation, healthy) => shellTrackingCoverage.observation(generation, healthy),
@@ -170,6 +211,9 @@ async function tagShellBaseline(evidence: ShellFileEvidence, context: ShellPersi
 
 /** One loopback endpoint per owned Codex process; no port-wide cleanup. */
 export async function prepareShellTracking(sessionId: string, workspace: string) {
+  // Turned off by the user: no hooks, the same as a host without a tracker.
+  // Not a coverage gap, so nothing is recorded.
+  if (!isShellEditAttributionEnabled()) return undefined;
   const script = app.isPackaged
     ? path.join(process.resourcesPath, 'codex-shell-hook.cjs')
     : path.join(getPackageRoot(), 'resources', 'codex-shell-hook.cjs');
@@ -210,6 +254,7 @@ export async function prepareShellTracking(sessionId: string, workspace: string)
           sessionId, event: p.event, tool: p.tool, toolUseId: p.id, hookSessionId: p.session_id,
           hookTurnId: p.turn_id, currentTurnId: shellTrackingCoverage.currentTurn(generation), agentType: p.agent_type,
         }));
+      // Codex hook payloads carry no command text, so the read-only snapshot skip (#2198) does not apply.
       if (p.event === 'PreToolUse') await shellFileAttribution.pre(generation, p.id, p.tool, identity);
       else if (p.event === 'PostToolUse') await shellFileAttribution.post(generation, p.id, { ...identity, tool: p.tool });
       else throw new Error('Unsupported event');

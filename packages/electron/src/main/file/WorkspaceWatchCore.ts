@@ -187,17 +187,8 @@ function describeWatchLimitFailure(workspacePath: string, nextRetryAt: number | 
 // Filtering
 // ---------------------------------------------------------------------------
 
-/**
- * Fast pre-filter for paths that should ALWAYS be ignored regardless of
- * .gitignore. Only .git internals, macOS system dirs, and OS junk files.
- *
- * Everything else (node_modules, dist, build, etc.) is determined by .gitignore
- * or the fallback patterns. This keeps the hardcoded list minimal and correct.
- */
-function shouldIgnoreHardcoded(relativePath: string): boolean {
-  const segments = relativePath.split('/').filter(Boolean);
-  if (segments.length === 0) return false;
-
+/** The directory rules of `shouldIgnoreHardcoded`: nothing under a matching directory is ever delivered. */
+function isIgnoredDirectoryPath(segments: string[], relativePath: string): boolean {
   // Ignore macOS system/protected top-level directories
   if (IGNORED_TOP_DIRS.has(segments[0])) {
     return true;
@@ -210,7 +201,32 @@ function shouldIgnoreHardcoded(relativePath: string): boolean {
     }
   }
 
-  if (pathContainsExcludedDir(relativePath)) {
+  return pathContainsExcludedDir(relativePath);
+}
+
+/**
+ * Whether the watcher can deliver events from inside `directory` for a
+ * workspace rooted at `workspaceRoot`. A worktree under `.claude/worktrees/` is
+ * not observable from the project root, so a shell snapshot of it is never used (#2198).
+ */
+export function isObservableWorkspaceDirectory(workspaceRoot: string, directory: string): boolean {
+  const relative = normalizeToForwardSlash(path.relative(workspaceRoot, directory));
+  const segments = relative.split('/').filter(Boolean);
+  return segments.length === 0 || !isIgnoredDirectoryPath(segments, relative);
+}
+
+/**
+ * Fast pre-filter for paths that should ALWAYS be ignored regardless of
+ * .gitignore. Only .git internals, macOS system dirs, and OS junk files.
+ *
+ * Everything else (node_modules, dist, build, etc.) is determined by .gitignore
+ * or the fallback patterns. This keeps the hardcoded list minimal and correct.
+ */
+function shouldIgnoreHardcoded(relativePath: string): boolean {
+  const segments = relativePath.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+
+  if (isIgnoredDirectoryPath(segments, relativePath)) {
     return true;
   }
 

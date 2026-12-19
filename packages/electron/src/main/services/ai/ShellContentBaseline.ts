@@ -20,15 +20,16 @@ export async function prepareShellContentBaseline(root: string, captureGit: Git,
   // below, whereas throwing turned a large untracked tree into a fault on every command.
   const paths = [...new Set((dirty + untracked).split('\0').filter(Boolean))];
   const before = new Map<string, string | null | undefined>();
-  let bytes = 0;
-  const fingerprint = async (relative: string) => {
+  // The byte budget belongs to one fingerprint pass: windows sharing a reused
+  // snapshot (#2198) each reconcile with their own budget.
+  const fingerprint = async (relative: string, budget: { bytes: number }) => {
     const file = path.join(root, relative);
     try {
       const stat = await fs.lstat(file);
       // Git submodules, symlinks and special files cannot supply a byte baseline.
       if (!stat.isFile()) return undefined;
-      if (bytes + stat.size > 64 * 1024 * 1024) return undefined;
-      bytes += stat.size;
+      if (budget.bytes + stat.size > 64 * 1024 * 1024) return undefined;
+      budget.bytes += stat.size;
       return contentFingerprint(await fs.readFile(file));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
@@ -38,8 +39,9 @@ export async function prepareShellContentBaseline(root: string, captureGit: Git,
   // Large unrelated dirty files must not disable every tool in the workspace.
   // Uncaptured paths abstain individually if this command later touches them.
   for (const file of paths.slice(512)) before.set(file, undefined);
+  const captureBudget = { bytes: 0 };
   for (let start = 0; start < Math.min(paths.length, 512); start += 16)
-    await Promise.all(paths.slice(start, start + 16).map(async file => before.set(file, await fingerprint(file))));
+    await Promise.all(paths.slice(start, start + 16).map(async file => before.set(file, await fingerprint(file, captureBudget))));
   /**
    * Pre-command content of a file. For a file tracked and clean at capture,
    * the pinned revision's blob. For a dirty or untracked file only a
@@ -68,10 +70,10 @@ export async function prepareShellContentBaseline(root: string, captureGit: Git,
     if (tracked.size > 100_000) throw new Error('Content tree exceeds tracking capacity');
     const changed = new Set(diff.split('\0').filter(Boolean));
     const results = new Map<string, 'edit' | 'unchanged'>();
-    bytes = 0;
+    const budget = { bytes: 0 };
     for (const candidate of candidates) {
       const relative = path.relative(observedRoot, candidate.filePath).split(path.sep).join('/');
-      const after = await fingerprint(relative);
+      const after = await fingerprint(relative, budget);
       if (after === undefined || (before.has(relative) && before.get(relative) === undefined)) continue;
       const unchanged = before.has(relative) ? before.get(relative) === after : tracked.has(relative) && !changed.has(relative);
       // An identical final file is a no-op even if callbacks saw a transient
@@ -80,5 +82,6 @@ export async function prepareShellContentBaseline(root: string, captureGit: Git,
       else if (after === candidate.fingerprint) results.set(candidate.filePath, 'edit');
     }
     return results;
-  }, { baselineContent });
+  }, { baselineContent, revision });
 }
+export type ShellContentBaseline = Awaited<ReturnType<typeof prepareShellContentBaseline>>;

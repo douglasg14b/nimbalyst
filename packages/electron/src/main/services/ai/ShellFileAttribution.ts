@@ -1,7 +1,7 @@
 import type { ShellCoverageReason } from '@nimbalyst/runtime/ai/shellTrackingCoverage';
 import type { CodexShellToolKind } from '@nimbalyst/runtime/ai/server/protocols/codexAppServer/shellTracking';
 import type { OtherWriterEvidence } from '@nimbalyst/runtime/ai/server/agentToolActivity';
-import type { ShellCheckoutBaseline } from './ShellCheckoutBaseline';
+import type { ShellCheckoutBaseline, ShellSnapshotCache } from './ShellCheckoutBaseline';
 import { SHELL_BASELINE_CAPTURE_MS } from './ShellContentBaseline';
 import { boundedDrain, type ShellHookDiagnostics } from './ShellTrackingCoverage';
 import path from 'node:path';
@@ -25,7 +25,10 @@ export class ExcludedShellCandidate extends Error {}
 export interface ShellHookIdentity { sessionId?: string; turnId?: string; agentType?: string }
 export interface ShellAttributionDependencies {
   subscribe(workspace: string, changed: (file: string, observedAt?: number) => void): Promise<() => void>;
-  prepareCheckout?(workspace: string): Promise<ShellCheckoutBaseline | undefined>;
+  /** `cache` lives as long as the workspace subscription and lets unchanged roots skip Git (#2198). */
+  prepareCheckout?(workspace: string, cache?: ShellSnapshotCache): Promise<ShellCheckoutBaseline | undefined>;
+  /** A Bash pre-hook that skipped the snapshot because its command only reads. Diagnostics only. */
+  snapshotSkipped?(workspace: string): void;
   drainEvents?(workspace: string): Promise<void>;
   activity?(generation: string, id: string, active: boolean): Promise<void>;
   observation?(generation: string, healthy: boolean): void;
@@ -44,12 +47,20 @@ export interface ShellAttributionDependencies {
   /** How long a pre-hook waits for earlier windows to retire before this command abstains alone. */
   preDrainMs?: number;
 }
+interface SnapshotState { cache: ShellSnapshotCache; events: Map<string, number>; health: number }
 const mayWriteFiles = (tool: string) => tool === 'Bash' || tool === 'apply_patch' || tool === 'Uninstrumented';
 const baselineFailure = (hook: ShellHookDiagnostics | undefined, site: string, error: unknown): ShellHookDiagnostics =>
   ({ ...hook, error: `${site}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 200) });
 export class ShellFileAttribution {
   private readonly sessions = new Map<string, { sessionId: string; workspace: string }>();
-  private readonly workspaces = new Map<string, Promise<() => void>>();
+  /**
+   * Per workspace: the watcher subscription, and the snapshot state reused
+   * across commands (#2198). The state holds the cache handed to
+   * `prepareCheckout`, the event sequence number last seen under each watched
+   * root, and the sequence number of the last watcher health change. A
+   * sequence, not a clock: only delivery order matters, and test clocks stand still.
+   */
+  private readonly workspaces = new Map<string, { subscription: Promise<() => void>; snapshot: SnapshotState }>();
   private readonly windows = new Map<
     string,
     {
@@ -71,6 +82,7 @@ export class ShellFileAttribution {
   private readonly stats = { ambiguous: 0, suppressed: 0, overflow: 0 };
   private readonly disabled = new Set<string>();
   private readonly unhealthy = new Set<string>();
+  private sequence = 0;
   private pending = 0;
   private queue: Promise<void> = Promise.resolve();
   private readonly now: () => number;
@@ -84,13 +96,14 @@ export class ShellFileAttribution {
     this.sessions.set(generation, { sessionId, workspace });
     this.terminal.set(generation, new Set());
     this.observed.set(generation, new Set());
-    if (!this.workspaces.has(workspace))
-      this.workspaces.set(
-        workspace,
-        this.deps.subscribe(workspace, (file, observedAt) => this.changed(workspace, file, observedAt))
-      );
+    if (!this.workspaces.has(workspace)) {
+      // Snapshot state exists before subscribing, so no delivered event can miss it.
+      const entry = { subscription: Promise.resolve(() => {}), snapshot: this.snapshotState(workspace) };
+      this.workspaces.set(workspace, entry);
+      entry.subscription = this.deps.subscribe(workspace, (file, observedAt) => this.changed(workspace, file, observedAt));
+    }
     try {
-      await this.workspaces.get(workspace);
+      await this.workspaces.get(workspace)!.subscription;
     } catch (error) {
       this.sessions.delete(generation);
       this.terminal.delete(generation);
@@ -100,7 +113,29 @@ export class ShellFileAttribution {
     }
     return generation;
   }
-  async pre(generation: string, id: string, tool: string, identity: ShellHookIdentity = {}): Promise<void> {
+  private snapshotState(workspace: string): SnapshotState {
+    const events = new Map<string, number>();
+    const state: SnapshotState = {
+      events,
+      health: 0,
+      cache: {
+        roots: new Map(),
+        watch: (root) => {
+          if (this.unhealthy.has(workspace)) return undefined;
+          if (!events.has(root)) events.set(root, 0);
+          return ++this.sequence;
+        },
+        unchangedSince: (root, mark) =>
+          !this.unhealthy.has(workspace) && state.health < mark && (events.get(root) ?? Infinity) < mark,
+      },
+    };
+    return state;
+  }
+  /**
+   * `readOnly`: the command was classified as only reading, so it skips the
+   * checkout snapshot; its window, coverage and reconciliation are unchanged.
+   */
+  async pre(generation: string, id: string, tool: string, identity: ShellHookIdentity = {}, options: { readOnly?: boolean } = {}): Promise<void> {
     if (!this.sessions.has(generation) || !id || id.length > 256) return;
     const hook = this.hookDiagnostics(generation, tool, identity);
     if (this.foreignHook(generation, id, hook)) return;
@@ -125,8 +160,12 @@ export class ShellFileAttribution {
     }
     let checkout: ShellCheckoutBaseline | undefined;
     let captureFailure: ShellHookDiagnostics | undefined;
-    const captured = tool !== 'Bash' || !drained || await boundedDrain(
-      Promise.resolve().then(() => this.deps.prepareCheckout?.(this.sessions.get(generation)!.workspace))
+    const workspace = this.sessions.get(generation)!.workspace;
+    // Only a drained Bash command that may write needs the snapshot; a read-only one skips it with no checkout.
+    const needsCheckout = tool === 'Bash' && drained && options.readOnly !== true;
+    if (tool === 'Bash' && drained && !needsCheckout) this.deps.snapshotSkipped?.(workspace);
+    const captured = !needsCheckout || await boundedDrain(
+      Promise.resolve().then(() => this.deps.prepareCheckout?.(workspace, this.workspaces.get(workspace)?.snapshot.cache))
         .then(value => { checkout = value; }, error => { captureFailure = baselineFailure(hook, 'capture failed', error); throw error; }),
       SHELL_BASELINE_CAPTURE_MS);
     if (!this.sessions.has(generation) || this.terminal.get(generation)?.has(id)) return;
@@ -163,6 +202,7 @@ export class ShellFileAttribution {
   }
   watcherLost(workspace: string): void {
     this.unhealthy.add(workspace);
+    this.snapshotHealthChanged(workspace);
     const affected = new Set<string>();
     for (const window of this.windows.values()) {
       if (this.sessions.get(window.generation)?.workspace === workspace) {
@@ -176,8 +216,16 @@ export class ShellFileAttribution {
     }
     for (const file of this.cache.keys()) if (this.contains(workspace, file)) this.cache.delete(file);
   }
+  /** Events may have been missed: no snapshot taken before now is reusable. */
+  private snapshotHealthChanged(workspace: string): void {
+    const state = this.workspaces.get(workspace)?.snapshot;
+    if (!state) return;
+    state.health = ++this.sequence;
+    state.cache.roots.clear();
+  }
   watcherRecovered(workspace: string): void {
     this.unhealthy.delete(workspace);
+    this.snapshotHealthChanged(workspace);
     for (const [generation, session] of this.sessions) if (session.workspace === workspace)
       this.deps.observation?.(generation, true);
     // Interrupted windows remain ineligible until their own terminal boundary.
@@ -348,7 +396,7 @@ export class ShellFileAttribution {
     for (const [key, w] of this.windows) if (w.generation === generation) this.windows.delete(key);
     await boundedDrain(this.flush(), 1500);
     if (s && ![...this.sessions.values()].some((x) => x.workspace === s.workspace)) {
-      const release = await this.workspaces.get(s.workspace);
+      const release = await this.workspaces.get(s.workspace)?.subscription;
       release?.();
       this.workspaces.delete(s.workspace);
       for (const file of this.cache.keys()) if (this.contains(s.workspace, file)) this.cache.delete(file);
@@ -369,6 +417,13 @@ export class ShellFileAttribution {
   private changed(workspace: string, rawPath: string, observedAt = this.now()): void {
     const filePath = path.resolve(rawPath);
     if (!this.contains(workspace, filePath)) return;
+    // Every delivered event, idle or not, invalidates the snapshot of its root.
+    const snapshot = this.workspaces.get(workspace)?.snapshot;
+    if (snapshot?.events.size) {
+      const sequence = ++this.sequence;
+      for (const root of snapshot.events.keys())
+        if (this.contains(root, filePath)) snapshot.events.set(root, sequence);
+    }
     if (this.pending >= 16_384) {
       this.stats.overflow++;
       for (const [generation, s] of this.sessions)

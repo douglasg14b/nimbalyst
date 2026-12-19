@@ -9,7 +9,8 @@
  */
 
 import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
-import { useAtom, useAtomValue } from 'jotai';
+import { useAtom, useAtomValue, useStore } from 'jotai';
+import { questionSubmissionAtom, retireQuestionSubmission, runQuestionSubmission, settledQuestionSubmissionAtom } from './questionSubmission';
 import type { CustomToolWidgetProps } from './index';
 import { interactiveWidgetHostAtom } from '../../../../store/atoms/interactiveWidgetHost';
 import {
@@ -30,6 +31,7 @@ import {
   WidgetStatusPill,
 } from './shared/InteractiveWidgetChrome';
 import { erroredQuestionOutcome, parseAnswers, parseCancelledResult } from './askUserQuestionResult';
+import { useRegisterQuestionWidget } from './questionWidgetMounts';
 
 // Shared with the feedback surfaces via InteractiveWidgetChrome; the glyph
 // itself stays local because it is this widget's identity.
@@ -109,33 +111,30 @@ export const AskUserQuestionWidget: React.FC<CustomToolWidgetProps> = ({
   superseded,
 }) => {
   const toolCall = message.toolCall;
-  const questionId = toolCall?.providerToolCallId || '';
-
-  // A question without a stable ID can't be submitted (host.askUserQuestionSubmit
-  // keys off it) and draft state would collide with other no-ID widgets. Fail loud
-  // rather than rendering a widget that can't do anything useful.
-  if (!toolCall || !questionId) {
-    if (toolCall && !questionId) {
-      console.warn('[AskUserQuestionWidget] missing providerToolCallId on tool call; skipping render');
-    }
-    return null;
-  }
+  // Every hook below runs on every render, with or without an id (#2126). The
+  // early return used to sit above the hooks, so a row whose id dropped out for
+  // a render lost the widget's local state: a submitted answer went back to an
+  // answerable form. Keep the last id this widget saw for the gap.
+  const lastQuestionIdRef = useRef('');
+  if (toolCall?.providerToolCallId) lastQuestionIdRef.current = toolCall.providerToolCallId;
+  const questionId = toolCall?.providerToolCallId || lastQuestionIdRef.current;
+  useRegisterQuestionWidget(questionId);
 
   // Get host from atom (set by SessionTranscript)
   const host = useAtomValue(interactiveWidgetHostAtom(sessionId));
 
-  const questions = parseQuestions(toolCall.arguments);
+  const questions = useMemo(() => parseQuestions(toolCall?.arguments), [toolCall?.arguments]);
 
   // Parse result to determine completion state
-  const rawResult = toolCall.result;
+  const rawResult = toolCall?.result;
   // An errored result is never read for answers (#1577); see erroredQuestionOutcome.
   const errored = useMemo(
-    () => erroredQuestionOutcome(toolCall),
-    [toolCall.isError, toolCall.status, rawResult],
+    () => (toolCall ? erroredQuestionOutcome(toolCall) : null),
+    [toolCall?.isError, toolCall?.status, rawResult],
   );
   const parsedAnswers = useMemo(
-    () => (errored ? {} : parseAnswers(toolCall.arguments, rawResult)),
-    [errored, toolCall.arguments, rawResult],
+    () => (errored || !toolCall ? {} : parseAnswers(toolCall.arguments, rawResult)),
+    [errored, toolCall?.arguments, rawResult],
   );
   const hasResult = rawResult !== undefined && rawResult !== null && rawResult !== '';
 
@@ -193,9 +192,15 @@ export const AskUserQuestionWidget: React.FC<CustomToolWidgetProps> = ({
     primedRef.current = true;
   }, [questions, parsedAnswers, draft, setDraft]);
 
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [hasResponded, setHasResponded] = useState(false);
-  const [localResult, setLocalResult] = useState<{ answers: Record<string, string>; cancelled?: boolean } | null>(null);
+  // Shared per tool call id, so every instance of this form agrees (#2126).
+  const jotaiStore = useStore();
+  const submission = useAtomValue(hasResult ? settledQuestionSubmissionAtom : questionSubmissionAtom(questionId));
+  useEffect(() => {
+    if (hasResult && questionId) retireQuestionSubmission(questionId);
+  }, [hasResult, questionId]);
+  const isSubmitting = submission.isSubmitting;
+  const localResult = submission.localResult as { answers: Record<string, string>; cancelled?: boolean } | null;
+  const hasResponded = localResult !== null;
   const otherInputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
 
   // Handle option toggle
@@ -286,40 +291,25 @@ export const AskUserQuestionWidget: React.FC<CustomToolWidgetProps> = ({
       return;
     }
 
-    setIsSubmitting(true);
-    setLocalResult({ answers });
-    setHasResponded(true);
-
-    try {
-      await host.askUserQuestionSubmit(questionId, answers);
-      // Resolved: drop the draft atom so we don't leak memory for completed questions.
-      clearAskUserQuestionDraft(questionId);
-    } catch (error) {
-      console.error('[AskUserQuestionWidget] Failed to submit:', error);
-      setLocalResult(null);
-      setHasResponded(false);
-    } finally {
-      setIsSubmitting(false);
-    }
-  }, [host, questionId, questions, selections, otherSelected, otherText, hasResponded, isPending]);
+    // Recorded as submitted only after main accepted it (#2126).
+    await runQuestionSubmission(jotaiStore, questionId, { answers }, () => host.askUserQuestionSubmit(questionId, answers), () => clearAskUserQuestionDraft(questionId));
+  }, [host, questionId, questions, selections, otherSelected, otherText, hasResponded, isPending, jotaiStore]);
 
   // Handle cancel
   const handleCancel = useCallback(async () => {
     if (!host || hasResponded || !isPending) return;
 
-    setIsSubmitting(true);
-    setLocalResult({ answers: {}, cancelled: true });
-    setHasResponded(true);
+    await runQuestionSubmission(jotaiStore, questionId, { answers: {}, cancelled: true }, () => host.askUserQuestionCancel(questionId), () => clearAskUserQuestionDraft(questionId));
+  }, [host, questionId, hasResponded, isPending, jotaiStore]);
 
-    try {
-      await host.askUserQuestionCancel(questionId);
-      clearAskUserQuestionDraft(questionId);
-    } catch (error) {
-      console.error('[AskUserQuestionWidget] Failed to cancel:', error);
-    } finally {
-      setIsSubmitting(false);
+  // A question without a stable ID can't be submitted (host.askUserQuestionSubmit
+  // keys off it) and draft state would collide with other no-ID widgets.
+  if (!toolCall || !questionId) {
+    if (toolCall) {
+      console.warn('[AskUserQuestionWidget] missing providerToolCallId on tool call; skipping render');
     }
-  }, [host, questionId, hasResponded, isPending]);
+    return null;
+  }
 
   // If no questions, show nothing
   if (questions.length === 0) {
@@ -475,7 +465,7 @@ export const AskUserQuestionWidget: React.FC<CustomToolWidgetProps> = ({
     >
       <InteractiveWidgetHeader
         icon={<QuestionMarkIcon />}
-        title="Questions from Claude"
+        title="Questions"
         trailing={
           !host ? (
             <span data-testid="ask-user-question-pending" className="text-xs text-nim-muted">Waiting...</span>
@@ -568,6 +558,12 @@ export const AskUserQuestionWidget: React.FC<CustomToolWidgetProps> = ({
             </WidgetBlock>
           );
         })}
+
+        {submission.error && (
+          <WidgetNoteRow rootClassName="ask-user-question-error text-[var(--nim-error)]" testId="ask-user-question-error">
+            {submission.error}
+          </WidgetNoteRow>
+        )}
 
         {/* Action buttons */}
         <WidgetFooter>

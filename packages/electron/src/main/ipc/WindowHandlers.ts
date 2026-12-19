@@ -14,6 +14,8 @@ import { getPackageRoot } from '../utils/appPaths';
 import { resolveImageExtension } from '../utils/imageFormat';
 import { resolveWorkspaceAttachmentStagingDirectory } from '../services/attachments/attachmentStagingRoot';
 import { registerConsoleLinkHandlers, routeConsoleLink } from '../services/consoleLinks/consoleLinkHandlers';
+import { getOnboardingState } from '../utils/store';
+import { isStartPageFirstRunPreview, isStartPageSafeMode } from '../window/startPageState';
 
 /** Timestamp of last app_foregrounded event, used to throttle to once per 30 minutes */
 let lastForegroundedEventAt = 0;
@@ -41,6 +43,18 @@ export function registerWindowHandlers() {
 
         const state = windowStates.get(windowId);
         if (!state) return null;
+
+        if (state.mode === 'empty') {
+            // The start page. The first-run setup shows until the first
+            // project opens, not only on the first launch.
+            const firstRunPreview = isStartPageFirstRunPreview(event.sender.id);
+            return {
+                mode: 'empty',
+                setupPending: firstRunPreview || getOnboardingState().unifiedOnboardingCompleted !== true,
+                safeMode: isStartPageSafeMode(),
+                firstRunPreview,
+            };
+        }
 
         if (state.mode === 'workspace' && state.workspacePath) {
             const { openProjectPaths, activeWorkspacePath } = getInitialRailState(state, state.workspacePath);
@@ -258,10 +272,9 @@ export function registerWindowHandlers() {
         // Emit app_foregrounded for DAU tracking when a window gains focus,
         // throttled to once per 30 minutes to keep event volume low
         const now = Date.now();
-        if (now - lastForegroundedEventAt >= FOREGROUND_THROTTLE_MS) {
-            lastForegroundedEventAt = now;
-            AnalyticsService.getInstance().sendEvent('app_foregrounded');
-        }
+        const posthog = now - lastForegroundedEventAt >= FOREGROUND_THROTTLE_MS;
+        if (posthog) lastForegroundedEventAt = now;
+        AnalyticsService.getInstance().sendEvent('app_foregrounded', undefined, { posthog });
     });
 
     // Catch the day rolling over under an app that is focused but idle. Gated on

@@ -1,5 +1,6 @@
 import { getProviderCredentials } from '../../credentials/providerCredentials';
-import { findOwnedBackendTool } from '../../../mcp/backendToolRegistry';
+import { waitForOwnedBackendTool } from '../../../mcp/backendToolRegistry';
+import { getPrivilegedExtensionHost } from '../../../extensions/PrivilegedExtensionHost';
 import { resolveBackendWorkspacePath } from '../../../mcp/mcpWorkspaceResolver';
 import { handleBackendTool } from '../../../mcp/tools/backendToolHandler';
 import { safeHandle } from '../../../utils/ipcRegistry';
@@ -9,9 +10,13 @@ import { resolveRequestWorkspacePath, windowStates } from '../../../window/windo
 import { extensionPromptRequiresConfiguredApiKey, extractModelForProvider, safeSend } from '.././aiServiceUtils';
 import { getLocalHostDeviceId, stampSessionHost } from '.././sessionHostAttribution';
 import { type AIServiceContext } from './AIServiceContext';
+import { resolveModelForRun } from '../resolveModelForRun';
+import { withModelFamilies } from '@nimbalyst/runtime/ai/modelFamilies';
+import { isModelEnabled } from '../modelEnablementFilter';
 import { AIProvider, ModelRegistry, ProviderFactory } from '@nimbalyst/runtime/ai/server';
 import { type AIProviderType, type Message, ModelIdentifier, type ProviderConfig } from '@nimbalyst/runtime/ai/server/types';
 import { BrowserWindow } from 'electron';
+import { replaceDeprecatedSelection } from '@nimbalyst/runtime/ai/retiredProviders';
 
 /**
  * The extension SDK's AI surface: prompt dispatch, backend tool calls, model
@@ -20,6 +25,12 @@ import { BrowserWindow } from 'electron';
  * The three helpers below the registrar were private methods on AIService that
  * only these handlers used.
  */
+/**
+ * How long a backend tool call waits for the caller's module to finish
+ * starting (including a pending first-use consent prompt) before failing.
+ */
+const BACKEND_MODULE_START_WAIT_MS = 30_000;
+
 export function registerExtensionChatHandlers(ctx: AIServiceContext): void {
   // Extension SDK: Send a prompt and wait for the full response
   safeHandle('extensions:ai-send-prompt', async (
@@ -27,7 +38,12 @@ export function registerExtensionChatHandlers(ctx: AIServiceContext): void {
     options: { prompt: string; sessionName?: string; provider?: string; model?: string; workspacePath?: string }
   ) => {
     const { prompt, sessionName } = options;
-    const provider = (options.provider || 'claude-code') as AIProviderType;
+    // An automation saved with a deprecated provider runs on its replacement.
+    const requested = replaceDeprecatedSelection(
+      options.provider || ModelIdentifier.tryParse(options.model ?? '')?.provider || 'claude-code',
+      options.model,
+    );
+    const provider = requested.provider as AIProviderType;
     if (!prompt) {
       throw new Error('prompt is required');
     }
@@ -63,7 +79,8 @@ export function registerExtensionChatHandlers(ctx: AIServiceContext): void {
     }
 
     // Use explicitly requested model, or fall back to provider default
-    const model = options.model || await ModelRegistry.getDefaultModel(provider);
+    const model = await resolveModelForRun(ctx, provider,
+      requested.model || await ModelRegistry.getDefaultModel(provider), workspacePath);
     const providerConfig: any = {
       maxTokens: ctx.getProviderSetting(provider, 'maxTokens'),
       temperature: ctx.getProviderSetting(provider, 'temperature'),
@@ -151,8 +168,15 @@ export function registerExtensionChatHandlers(ctx: AIServiceContext): void {
     const resolved = await resolveBackendWorkspacePath(workspacePath);
 
     // Enforce caller ownership of the tool. Fail closed: an unknown tool and a
-    // cross-extension call both reject without dispatching.
-    const entry = findOwnedBackendTool(resolved, toolName, callerExtensionId);
+    // cross-extension call both reject without dispatching. An editor that
+    // mounts while its module is still starting waits for it (#2074).
+    const entry = await waitForOwnedBackendTool(
+      resolved,
+      toolName,
+      callerExtensionId,
+      getPrivilegedExtensionHost(),
+      BACKEND_MODULE_START_WAIT_MS
+    );
     if (!entry) {
       throw new Error(`Backend tool not available to this extension: ${toolName}`);
     }
@@ -195,13 +219,9 @@ export function registerExtensionChatHandlers(ctx: AIServiceContext): void {
       try {
         // CHAT_PROVIDERS above is claude/openai/lmstudio -- none project-scoped.
         const models = await ModelRegistry.getModelsForProvider(provider, undefined, apiKey, baseUrl);
-        const enabledModelIds = settings?.models as string[] | undefined;
-
-        for (const model of models) {
-          // If provider has specific model selections, filter to those
-          if (enabledModelIds && enabledModelIds.length > 0 && !enabledModelIds.includes(model.id)) {
-            continue;
-          }
+        for (const model of withModelFamilies(models, m => isModelEnabled(m, {
+          enabled: true, models: settings?.models, hiddenModels: settings?.hiddenModels,
+        }))) {
           allModels.push({
             id: model.id,
             name: model.name,
@@ -375,8 +395,9 @@ async function resolveExtensionChatProvider(
     throw new Error(`API key not configured for provider ${providerType}. Configure it in Settings > AI.`);
   }
 
-  // Resolve model
-  if (!modelId) {
+  if (modelId) {
+    modelId = await resolveModelForRun(ctx, providerType, modelId);
+  } else {
     const defaultModel = await ModelRegistry.getDefaultModel(providerType);
     const extracted = extractModelForProvider(defaultModel, providerType);
     modelId = extracted || defaultModel;

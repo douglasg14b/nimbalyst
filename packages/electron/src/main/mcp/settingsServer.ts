@@ -79,7 +79,7 @@ const TOOLS = [
         workspacePath: { type: "string", description: "Absolute workspace path." },
         enableSessionSync: {
           type: "boolean",
-          description: "Set true to add this project to session sync, false to remove. Omit to leave unchanged.",
+          description: "Set true to sync this project's sessions to the phone, false to stop. In all-projects mode (settings_get_overview sessionSync.projectMode = 'all') false adds the project to the exclusions and true removes it from them; in selected mode it adds or removes the project from the selection. Omit to leave unchanged.",
         },
         enableDocumentSync: {
           type: "boolean",
@@ -145,7 +145,7 @@ const TOOLS = [
   {
     name: "ai_set_default_model",
     description:
-      "Set the default AI model for new sessions, in the form 'provider:model' (e.g. 'claude-code:sonnet'). The provider must already be configured.",
+      "Set the default AI model for new sessions, in the form 'provider:model' (e.g. 'claude-code:sonnet'). The provider must already be configured. Call ai_list_models for the ids this install offers.",
     inputSchema: {
       type: "object",
       properties: { providerModel: { type: "string" } },

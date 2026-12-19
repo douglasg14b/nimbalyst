@@ -2,6 +2,12 @@
 
 This document explains how Nimbalyst customizes the system prompt and tool definitions that Claude Code agents see during AI sessions. It covers the full pipeline from prompt assembly to MCP tool injection.
 
+## Inspect or change the default instructions
+
+Open **Settings → Extensions → Tools & Token Cost**, then select **View instructions** beside **Core**. Choose **Claude Agent** or **Claude Code CLI** to see its built-in text for a new regular session. **Edit** saves a replacement across projects. **Turn off** skips that guidance and retains your saved text. **Restore default** resumes using Nimbalyst's current built-in instructions. Each new session captures these choices when it is created, including empty chats that may switch providers before the first message.
+
+Core tool availability and the provider's own instructions are configured separately. The editable text excludes session-specific sections, which are always added: session naming (name, tags and phase) for both agents, and for Claude Agent the worktree, repository snapshot, voice instructions, or a directive supplied when the session was created. To see what the provider reports for the latest turn, enable **Show actual prompt additions in chat** and expand **System Prompt Addition** in the transcript. The CLI uses its own interactive process and does not report per-turn additions to this viewer.
+
 ## Architecture Overview
 
 Nimbalyst customizes agent behavior through three complementary mechanisms:
@@ -288,8 +294,8 @@ addTagDescription += ` Existing tags in this workspace: ${tagList}. Use existing
 | Tool | Description |
 | --- | --- |
 | `settings_get_overview`, `appearance_*`, `ai_*`, `analytics_set_enabled`, `features_toggle`, `extension_set_enabled`, `sync_set_for_project`, `workspace_create` / `workspace_open` / `workspace_set_trust` | App / workspace settings (no API keys or secrets). |
-| `get_session_summary`, `get_workstream_overview`, `get_workstream_edited_files`, `list_recent_sessions`, `update_session_board`, `schedule_wakeup` | Cross-session context. |
-| `create_session`, `spawn_session`, `send_prompt`, `respond_to_prompt`, `get_session_status`, `get_session_result`, `list_spawned_sessions`, `list_worktrees` | Child-session orchestration. |
+| `get_session_summary`, `get_workstream_overview`, `get_workstream_edited_files`, `list_recent_sessions`, `update_session_board`, `update_session_boards`, `schedule_wakeup` | Cross-session context. |
+| `create_session`, `spawn_session`, `send_prompt`, `respond_to_prompt`, `get_session_status`, `get_session_result`, `list_spawned_sessions`, `list_worktrees`, `ai_list_models` | Child-session orchestration. |
 
 ### nimbalyst-trackers
 

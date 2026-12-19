@@ -1,6 +1,6 @@
 {
   "name": "@nimbalyst/electron",
-  "version": "0.84.5",
+  "version": "0.86.4",
   "private": true,
   "license": "MIT",
   "author": "Nimbalyst Team",
@@ -52,7 +52,7 @@
     "marketing:screenshots:grep": "playwright test --config=marketing/playwright.marketing.config.ts --grep"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.329",
+    "@anthropic-ai/claude-agent-sdk": "0.3.336",
     "@anthropic-ai/sdk": "^0.115.0",
     "@electric-sql/pglite": "0.3.14",
     "@electron-toolkit/utils": "^4.0.0",
@@ -73,7 +73,7 @@
     "@nimbalyst/runtime": "workspace:*",
     "@nimbalyst/tracker-engine": "workspace:*",
     "@nimbalyst/tracker-schema": "workspace:*",
-    "@openai/codex-sdk": "^0.171.0",
+    "@openai/codex-sdk": "^0.177.1",
     "@revolist/react-datagrid": "4.21.4",
     "@revolist/revogrid": "4.21.4",
     "@types/glob": "^8.1.0",
@@ -82,6 +82,7 @@
     "@types/node-fetch": "^2.6.13",
     "@types/uuid": "^10.0.0",
     "@types/ws": "^8.18.1",
+    "@usercurrent/sdk-electron": "0.1.1",
     "@vscode/ripgrep": "^1.17.1",
     "abort-controller": "^3.0.0",
     "adm-zip": "^0.6.1",
@@ -122,7 +123,6 @@
     "pathe": "^2.0.3",
     "pdfjs-dist": "^4.10.38",
     "pkce-challenge": "^5.0.0",
-    "posthog-js": "1.380.0",
     "posthog-node": "^5.10.0",
     "prismjs": "^1.30.0",
     "qrcode": "^1.5.4",
@@ -224,6 +224,7 @@
     "files": [
       "out",
       "icon.png",
+      "icon.ico",
       "nimbalyst-logo.png",
       "!node_modules/**/*",
       "node_modules/@anthropic-ai/claude-agent-sdk/**/*",
@@ -303,6 +304,10 @@
       {
         "from": "out/sqlite-recovery-verify-worker.bundle.js",
         "to": "sqlite-recovery-verify-worker.bundle.js"
+      },
+      {
+        "from": "out/sqlite-storage-analysis-worker.bundle.js",
+        "to": "sqlite-storage-analysis-worker.bundle.js"
       },
       {
         "from": "out/history-diff-worker.bundle.js",

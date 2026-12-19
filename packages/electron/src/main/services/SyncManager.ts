@@ -7,12 +7,12 @@ import { getProviderCredentials, subscribeProviderCredentialChanges } from './cr
 /** Manages optional personal sync, provider lifecycle, and session-store wrapping. */
 
 import type { SessionStore } from '@nimbalyst/runtime';
-import { asPersonalMemberId } from '@nimbalyst/runtime';
+import { asPersonalMemberId } from '@nimbalyst/runtime/auth/jwtScopes';
 import type { PersonalJwt, PersonalMemberId } from '@nimbalyst/runtime/auth/jwtScopes';
 import type { DeviceInfo } from '@nimbalyst/runtime/sync';
 import * as syncModule from '@nimbalyst/runtime/sync';
 import { deriveEncryptionKey, personalSyncEncryptionSalt } from '@nimbalyst/runtime/sync';
-import { getSessionSyncConfig, setSessionSyncConfig, getReleaseChannel, getDefaultAIModel, getAlphaFeatures, getPreferredAgentLanguage, getAttachmentStagingConfig, store, type SessionSyncConfig } from '../utils/store';
+import { getSessionSyncConfig, setSessionSyncConfig, getReleaseChannel, getAlphaFeatures, getPreferredAgentLanguage, getAttachmentStagingConfig, type SessionSyncConfig } from '../utils/store';
 import { logger } from '../utils/logger';
 import { getCredentials } from './CredentialService';
 import { getStytchUserId, isAuthenticated, getPersonalOrgId, getPersonalUserId, resolvePersonalUserId, getPersonalSessionJwt, refreshPersonalSessionDetailed } from './StytchAuthService';
@@ -23,10 +23,14 @@ import { getProjectFileSyncService } from './ProjectFileSyncService';
 import { startProjectFileSync, stopAllProjectFileSync } from '../file/WorkspaceWatcher';
 import { listOpenWorkspacePaths } from '../window/windowState';
 import { createProjectConfigSync } from './sync/projectConfigSync';
+import { listProjectConfigPaths } from './sync/projectSyncCandidates';
 import { createPendingSessionDeletesStorage } from './sync/pendingSessionDeletesStorage';
 import { projectConfigSources } from './sync/projectConfigSources';
 import { nextMobileSettingsVersion } from './sync/mobileSettingsVersion';
-import { createMobileJoinDetector } from './sync/mobileJoinDetector';
+import { getMobileModelCatalog } from './sync/mobileModelCatalog';
+import { watchMobileDevices } from './sync/mobileDeviceWatch';
+import { startProjectConfigEligibility } from './sync/projectConfigEligibility';
+import { otherDeviceGate, otherDeviceGatedProvider } from './sync/otherDeviceGate';
 import { createEnabledProjectFilter, createLiveSessionSyncFilter, createTranscriptSyncDisabledPredicate, isSessionMidTurn } from './sync/projectSyncFilter';
 import { transcriptBackfill } from './sync/transcriptBackfill';
 import { reconcileSessionIndex } from './sync/indexReconciliation';
@@ -90,6 +94,8 @@ const statusListeners = new Set<SyncStatusListener>();
 let personalSyncGateUnsubscribe: (() => void) | null = null;
 let indexReadyUnsubscribe: (() => void) | null = null;
 let hierarchySyncUnsubscribe: (() => void) | null = null;
+let deviceWatchUnsubscribe: (() => void) | null = null;
+let eligibilityUnsubscribe: (() => void) | null = null;
 
 export function getSyncStatusSnapshot(): SessionSyncStatus {
   return {
@@ -265,6 +271,7 @@ export async function initializeSync(baseStore: SessionStore): Promise<SessionSt
 
   const config = getSessionSyncConfig();
   logger.main.info('[SyncManager] config:', JSON.stringify(config));
+  const firstRun = otherDeviceGate.recordFirstRun(config); // Before the enabled check: first launch of this version decides who is presumed open.
 
   if (!config?.enabled) {
     logger.main.info('[SyncManager] Session sync not enabled in config');
@@ -518,7 +525,7 @@ export async function initializeSync(baseStore: SessionStore): Promise<SessionSt
     });
     logger.main.info('[SyncManager] Created CollabV3 sync provider with device:', initialDeviceInfo.name);
 
-    const messageSyncHandler = createMessageSyncHandler(provider, {
+    const messageSyncHandler = createMessageSyncHandler(otherDeviceGatedProvider(provider), {
       outbox: {},
       shouldSync: createLiveSessionSyncFilter(async (sessionId) => (await baseStore.get(sessionId))?.workspacePath),
     });
@@ -543,8 +550,11 @@ export async function initializeSync(baseStore: SessionStore): Promise<SessionSt
 
     // Store state
     state.provider = provider;
+    // First sight of another device: the catch-up a newly enabled project gets (full reconcile + config).
+    otherDeviceGate.setAccount(personalUserId, () => { void projectConfigSync.refresh().catch(error => logger.main.warn('[SyncManager] Failed to publish project config after first other device', error)); void triggerIncrementalSync({ force: true }); }, personalOrgId, firstRun);
+    const startupPass = otherDeviceGate.beginPass(); // This start's reconcile may only mark this account (a switch retires it).
     hierarchySyncUnsubscribe?.();
-    hierarchySyncUnsubscribe = registerSessionHierarchyPublication(provider);
+    hierarchySyncUnsubscribe = registerSessionHierarchyPublication(otherDeviceGatedProvider(provider));
     remoteSessions.setProvider(provider, encryptionKey);
     state.config = config;
     state.messageSyncHandler = messageSyncHandler;
@@ -560,7 +570,7 @@ export async function initializeSync(baseStore: SessionStore): Promise<SessionSt
     }) ?? null;
 
     // Wrap store with sync capabilities
-    const syncedStore = createSyncedSessionStore(baseStore, provider, {
+    const syncedStore = createSyncedSessionStore(baseStore, otherDeviceGatedProvider(provider), {
       autoConnect: true,
     });
     // Config discovery owns its retry/logging and must not delay session startup.
@@ -578,6 +588,7 @@ export async function initializeSync(baseStore: SessionStore): Promise<SessionSt
           logger.main.warn('[SyncManager] Provider missing required sync methods');
           return;
         }
+        if (!otherDeviceGate.isOpen()) return; // No other device yet: first sight runs this pass.
 
         // Step 1: Fetch the server's current index
         const fetchStart = performance.now();
@@ -634,10 +645,11 @@ export async function initializeSync(baseStore: SessionStore): Promise<SessionSt
           isProjectEnabled: createEnabledProjectFilter(),
           isMidTurn: isSessionMidTurn,
           forceIndexOnlySessionIds: staleExecutingIds,
-          backfill: transcriptBackfill,
+          backfill: transcriptBackfill, localDeviceId: provider.getLocalDeviceInfo?.()?.deviceId,
           warn: (message, error) => logger.main.warn(message, error),
         });
 
+        otherDeviceGate.markReconciled(startupPass); // Live writes may follow the catch-up now.
         const { sessionsNeedingIndexUpdate, sessionsNeedingMessageSync } = result;
         const archiveMismatches = sessionsNeedingIndexUpdate.filter(s => {
           const server = serverSessionMap.get(s.id);
@@ -670,35 +682,17 @@ export async function initializeSync(baseStore: SessionStore): Promise<SessionSt
       }
     }, 3000); // Wait a bit for index connection to be established
 
-    // Sync settings whenever a mobile device connects (joins or reconnects)
-    const mobileJoins = createMobileJoinDetector();
-    let isFirstCallback = true;
-    if (provider.onDeviceStatusChange) {
-      provider.onDeviceStatusChange((devices) => {
-        for (const device of mobileJoins(devices)) {
-          logger.main.info(`[SyncManager] Mobile device connected: ${device.name}, syncing settings...`);
-          // On first callback, add a small delay to ensure WebSocket is fully ready
-          // This handles the case where mobile connected before desktop registered the listener
-          const delay = isFirstCallback ? 1000 : 0;
-          setTimeout(async () => {
-            // Sync settings to the mobile device
-            if (state.provider !== provider) return;
-            try {
-              const results = await Promise.allSettled([syncSettingsToMobile(), projectConfigSync.refresh()]);
-              const operations = ['settings', 'project config'];
-              results.forEach((result, index) => {
-                if (result.status === 'rejected') logger.main.warn(`[SyncManager] Failed to refresh mobile device ${operations[index]}:`, result.reason);
-              });
-              if (state.provider === provider) await triggerIncrementalSync({ force: true, onlyMissing: true });
-            } catch (error) {
-              logger.main.warn('[SyncManager] Failed to refresh mobile device settings or project config:', error);
-            }
-          }, delay);
-        }
-
-        isFirstCallback = false;
-      });
-    }
+    // Device list: other-device gate first, then settings/config/missing rows for a joining phone.
+    eligibilityUnsubscribe?.(); // All mode: publish config for a project that becomes eligible mid-connection.
+    eligibilityUnsubscribe = startProjectConfigEligibility(path => projectConfigSync.refresh(path), (message, error) => logger.main.warn(message, error));
+    deviceWatchUnsubscribe?.();
+    deviceWatchUnsubscribe = watchMobileDevices(provider, {
+      isCurrent: () => state.provider === provider,
+      refreshMobile: () => Promise.allSettled([syncSettingsToMobile(), projectConfigSync.refresh()]),
+      syncMissing: () => triggerIncrementalSync({ force: true, onlyMissing: true }),
+      observeDevices: devices => otherDeviceGate.observeDevices(devices, provider.getLocalDeviceInfo?.()?.deviceId),
+      info: message => logger.main.info(message), warn: (message, error) => logger.main.warn(message, error),
+    });
 
     // Initialize ProjectFileSyncService for mobile .md sync (alpha channel only)
     if (getReleaseChannel() === 'alpha') {
@@ -739,7 +733,8 @@ export async function initializeSync(baseStore: SessionStore): Promise<SessionSt
  * Get the current sync provider (if sync is enabled).
  */
 export function getSyncProvider(): import('@nimbalyst/runtime/sync').SyncProvider | null {
-  return state.provider;
+  // Callers publish this desktop's own sessions: no other device, no upload (otherDeviceGate.ts).
+  return otherDeviceGatedProvider(state.provider);
 }
 
 /**
@@ -821,6 +816,7 @@ export function getPersonalDocSyncConfig(): {
  * Shutdown sync and disconnect all sessions.
  */
 export function shutdownSync(): void {
+  otherDeviceGate.setAccount(null); // With or without a provider: retires every pass, retry and first-run ticket.
   projectConfigSync.stop();
   remoteSessions.setProvider(null);
   shutdownSleepPrevention();
@@ -848,6 +844,7 @@ export function shutdownSync(): void {
     indexReadyUnsubscribe = null;
     hierarchySyncUnsubscribe?.();
     hierarchySyncUnsubscribe = null;
+    deviceWatchUnsubscribe?.(); deviceWatchUnsubscribe = null; eligibilityUnsubscribe?.(); eligibilityUnsubscribe = null;
     state.provider.disconnectAll();
     state.provider = null;
     state.config = null;
@@ -884,6 +881,8 @@ export async function triggerIncrementalSync(options: { force?: boolean; onlyMis
     logger.main.warn('[SyncManager] Provider missing required sync methods');
     return;
   }
+  if (!otherDeviceGate.isOpen()) return; // No other device yet: nothing session-related is uploaded.
+  const pass = otherDeviceGate.beginPass();
 
   // Skip if a sync is already in flight
   if (incrementalSyncInFlight) {
@@ -941,10 +940,11 @@ export async function triggerIncrementalSync(options: { force?: boolean; onlyMis
       getMessagesForSync: getSessionMessagesForSyncBatch,
       isProjectEnabled: createEnabledProjectFilter(),
       isMidTurn: isSessionMidTurn,
-      backfill: transcriptBackfill,
+      backfill: transcriptBackfill, localDeviceId: provider.getLocalDeviceInfo?.()?.deviceId,
       warn: (message, error) => logger.main.warn(message, error),
       onlyMissing: options.onlyMissing,
     });
+    if (!options.onlyMissing) otherDeviceGate.markReconciled(pass); // Live writes may follow the catch-up now.
     if (result.indexOnlySessions.length > 0 || result.sessionsNeedingMessageSync.length > 0) {
       logger.main.info(`[SyncManager] triggered sync: ${result.sessionsNeedingIndexUpdate.length} need index update, ${result.sessionsNeedingMessageSync.length} need message sync, ${result.indexOnlySessions.length} index-only`);
     }
@@ -976,55 +976,6 @@ async function getVoiceModeSettings(): Promise<{ voice?: string; submitDelayMs?:
 }
 
 /**
- * Get available AI models for syncing to mobile.
- * Uses the same filtering logic as the ai:getModels IPC handler.
- */
-async function getAvailableModelsForMobile(): Promise<{ models: Array<{ id: string; name: string; provider: string }>; defaultModel?: string }> {
-  try {
-    const { ModelRegistry } = await import('@nimbalyst/runtime/ai/server/ModelRegistry');
-
-    const aiStore = new Store<Record<string, unknown>>({ name: 'ai-settings' });
-    const apiKeys = getProviderCredentials().availableKeys();
-    const providerSettings = aiStore.get('providerSettings', {}) as Record<string, { enabled?: boolean; models?: string[]; baseUrl?: string }>;
-
-    // Build enabled provider set to avoid fetching from disabled providers (e.g., LMStudio network call)
-    const enabledSet = new Set<string>();
-    if (providerSettings['claude']?.enabled === true && !!apiKeys['anthropic']) enabledSet.add('claude');
-    if (providerSettings['claude-code']?.enabled !== false) enabledSet.add('claude-code');
-    if (providerSettings['openai']?.enabled === true && !!apiKeys['openai']) enabledSet.add('openai');
-    if (providerSettings['openai-codex']?.enabled === true) enabledSet.add('openai-codex');
-    if (providerSettings['openai-codex-acp']?.enabled === true) enabledSet.add('openai-codex-acp');
-    if (providerSettings['lmstudio']?.enabled === true) enabledSet.add('lmstudio');
-
-    const modelsConfig = {
-      ...apiKeys,
-      lmstudio_url: providerSettings['lmstudio']?.baseUrl || 'http://127.0.0.1:8234'
-    };
-    // Mobile syncs one account-wide model list, not a per-project one, and
-    // `enabledSet` above never includes opencode -- the only project-scoped lane.
-    const allModels = await ModelRegistry.getAllModels(modelsConfig, undefined, enabledSet as Set<any>);
-    // Filter to enabled models (model-level filtering for specific model selection)
-    const enabledModels = allModels.filter(model => {
-      const ps = providerSettings[model.provider] as { enabled?: boolean; models?: string[]; hiddenModels?: string[] } | undefined;
-      // Denylist wins: a hidden model never syncs to mobile, even if allow-listed.
-      if (ps?.hiddenModels?.includes(model.id)) return false;
-      // If specific models are selected for this provider, filter
-      if (ps?.models && ps.models.length > 0) {
-        return ps.models.includes(model.id);
-      }
-      return true;
-    });
-
-    const models = enabledModels.map(m => ({ id: m.id, name: m.name, provider: m.provider }));
-    const defaultModel = getDefaultAIModel() || 'claude-code:opus-1m';
-    return { models, defaultModel };
-  } catch (err) {
-    logger.main.warn('[SyncManager] Failed to fetch models for mobile sync:', err);
-    return { models: [] };
-  }
-}
-
-/**
  * Sync sensitive settings to mobile devices.
  * Syncs the OpenAI API key, voice mode settings, and available AI models.
  *
@@ -1047,8 +998,8 @@ export async function syncSettingsToMobile(_legacyOpenaiApiKey?: string): Promis
   // Get voice mode settings
   const voiceModeSettings = await getVoiceModeSettings();
 
-  // Get available AI models for the mobile model picker
-  const { models: availableModels, defaultModel } = await getAvailableModelsForMobile();
+  // Model catalog: picker models with short labels, provider labels, and labels for unoffered ids.
+  const { availableModels, defaultModel, providers, modelLabels } = await getMobileModelCatalog();
 
   // Whether the desktop "meta-agent" alpha feature is enabled (gates the mobile Meta Agent UI)
   const metaAgentEnabled = getAlphaFeatures()['meta-agent'] ?? false;
@@ -1072,6 +1023,8 @@ export async function syncSettingsToMobile(_legacyOpenaiApiKey?: string): Promis
       } : undefined,
       availableModels,
       defaultModel,
+      providers,
+      modelLabels,
       metaAgentEnabled,
       preferredAgentLanguage,
       version: settingsVersion,
@@ -1089,8 +1042,8 @@ export async function syncSettingsToMobile(_legacyOpenaiApiKey?: string): Promis
 export const projectConfigSync = createProjectConfigSync({
   ...projectConfigSources,
   getProvider: () => state.provider,
-  getEnabledProjects: () => store.get('sessionSync')?.enabledProjects ?? [],
-  isProjectEnabled: path => createEnabledProjectFilter()(path),
+  getEnabledProjects: listProjectConfigPaths,
+  isProjectEnabled: path => otherDeviceGate.isOpen() && createEnabledProjectFilter()(path),
   warn: (message, error) => logger.main.warn(message, error),
 });
 

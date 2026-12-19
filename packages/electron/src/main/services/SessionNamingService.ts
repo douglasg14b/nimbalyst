@@ -1,6 +1,6 @@
 import { BrowserWindow } from 'electron';
 import { SessionManager, setPreferredAgentLanguage as setRuntimePreferredAgentLanguage } from '@nimbalyst/runtime/ai/server';
-import { AISessionsRepository } from '@nimbalyst/runtime';
+import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import { setClaudeCliAutoNameApplyTitleFn } from './ai/claudeCliSessionAutoNameSingleton';
 import {
   setUpdateSessionTitleFn,
@@ -203,6 +203,7 @@ export class SessionNamingService {
 
     // Normal (non-blitz) session: update title and propagate to worktree.
     await sessionManager.updateSessionTitle(sessionId, title, { force: true, markAsNamed: true });
+    TrayManager.getInstance().onSessionTitleChanged(sessionId, title);
     for (const window of windows) {
       window.webContents.send('session:title-updated', { sessionId, title });
     }

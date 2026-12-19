@@ -23,6 +23,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import { randomUUID } from 'crypto';
+import { DEFAULT_GEMINI_MODEL_KEY, isDesktopFlashSelection, resolveDesktopFlashSelection } from './geminiAntigravityModels';
 import { acquireSpawnLock, releaseSpawnLock } from './spawnLock';
 
 const SERVICE = 'exa.language_server_pb.LanguageServerService';
@@ -50,6 +51,8 @@ export interface AntigravityModelInfo {
   /** Human label, e.g. "Gemini 3.5 Flash (High)". */
   displayName: string;
   apiProvider?: string;
+  tieredFlash?: boolean;
+  disabled?: boolean;
   /**
    * The model's context window, from the server's `ModelDetails.maxTokens`.
    *
@@ -74,6 +77,18 @@ export interface AntigravityModelInfo {
 export interface AntigravityServerConfig {
   overrideIdeVersion?: string;
   spawnPortCandidates?: readonly number[];
+}
+
+export interface AntigravityAuthStatusResponse {
+  authResult?: {
+    hasValidAuth?: boolean;
+    uiMessage?: string;
+  };
+}
+
+export interface AntigravityLoginSessionResponse {
+  active?: boolean;
+  authUrl?: string;
 }
 
 export class AntigravityVersionGateError extends Error {
@@ -101,6 +116,8 @@ export class AntigravityServerManager {
   private startPromise: Promise<AntigravityEndpoint> | null = null;
   /** Cache of key -> enum, valid for the current endpoint only. */
   private enumCache = new Map<string, string>();
+  private endpointListeners = new Set<(ep: AntigravityEndpoint) => void>();
+  private exitCleanupRegistered = false;
 
   // Injected configuration. Falls back to the hardcoded defaults when the
   // host hasn't called configure() (dev harness, unit tests).
@@ -168,20 +185,62 @@ export class AntigravityServerManager {
       this.enumCache.clear();
 
       const attached = await this.discoverRunningHub();
-      if (attached) {
-        this.endpoint = attached;
-        return attached;
-      }
-
-      const spawned = await this.spawnStandaloneSerialized();
-      this.endpoint = spawned;
-      return spawned;
+      // Registered before the spawn, not after it: the child exists for the
+      // whole health wait (up to a minute), and a quit during that wait must
+      // stop it too. Harmless when the spawn path ends up attaching to a
+      // sibling's server, because stop() only kills a child of this process.
+      if (!attached) this.registerExitCleanup();
+      const established = attached ?? (await this.spawnStandaloneSerialized());
+      this.endpoint = established;
+      this.notifyEndpointEstablished(established);
+      return established;
     })();
 
     try {
       return await this.startPromise;
     } finally {
       this.startPromise = null;
+    }
+  }
+
+  /**
+   * Run `listener` each time ensureRunning() establishes a new endpoint, i.e.
+   * when a session (or model discovery) attaches to or starts a server. The
+   * model catalog uses this to drop a list it cached while no server was up
+   * (#1895). Returns an unsubscribe function.
+   */
+  onEndpointEstablished(listener: (ep: AntigravityEndpoint) => void): () => void {
+    this.endpointListeners.add(listener);
+    return () => this.endpointListeners.delete(listener);
+  }
+
+  /**
+   * Stop a server this process spawned when the process exits. Registered
+   * in ensureRunning, where every start goes through, so a server started by a session,
+   * by model discovery or by the sign-in flow has the same owner and the same
+   * cleanup (#1895). Once per manager. stop() kills only a child this
+   * process spawned, so it does not depend on the cached endpoint, which the
+   * usage poller may have cleared while the child is still alive.
+   */
+  private registerExitCleanup(): void {
+    if (this.exitCleanupRegistered) return;
+    this.exitCleanupRegistered = true;
+    process.once('exit', () => {
+      try {
+        this.stop();
+      } catch {
+        /* best effort */
+      }
+    });
+  }
+
+  private notifyEndpointEstablished(ep: AntigravityEndpoint): void {
+    for (const listener of this.endpointListeners) {
+      try {
+        listener(ep);
+      } catch {
+        /* a listener must never fail the start */
+      }
     }
   }
 
@@ -218,6 +277,11 @@ export class AntigravityServerManager {
    */
   clearEndpoint(): void {
     this.endpoint = null;
+    this.enumCache.clear();
+  }
+
+  /** Clear the cached model key -> enum mapping without dropping the active endpoint. */
+  clearEnumCache(): void {
     this.enumCache.clear();
   }
 
@@ -399,9 +463,10 @@ export class AntigravityServerManager {
   async getAvailableModels(ep?: AntigravityEndpoint): Promise<Map<string, AntigravityModelInfo>> {
     const endpoint = ep ?? (await this.ensureRunning());
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const data = await this.rpc<{ response?: { models?: Record<string, any> } }>(
+    const data = await this.rpc<{ response?: { models?: Record<string, any>; tieredModelIds?: { flash?: string[] } } }>(
       'GetAvailableModels', {}, endpoint, 30_000);
     const models = data.response?.models ?? {};
+    const flashSlots = new Set(data.response?.tieredModelIds?.flash ?? []);
     const out = new Map<string, AntigravityModelInfo>();
     for (const [key, v] of Object.entries(models)) {
       out.set(key, {
@@ -409,6 +474,8 @@ export class AntigravityServerManager {
         enum: v.model,
         displayName: v.displayName ?? v.label ?? '',
         apiProvider: v.apiProvider,
+        tieredFlash: flashSlots.has(key),
+        disabled: v.disabled === true,
         contextWindowTokens: v.maxTokens,
         maxOutputTokens: v.maxOutputTokens,
       });
@@ -432,10 +499,20 @@ export class AntigravityServerManager {
       return byKey.enum;
     }
     for (const info of catalog.values()) {
-      if (info.displayName.toLowerCase() === keyOrDisplayName.toLowerCase() && info.enum) {
+      if (info.displayName && info.displayName.toLowerCase() === keyOrDisplayName.toLowerCase() && info.enum) {
         this.enumCache.set(keyOrDisplayName, info.enum);
         return info.enum;
       }
+    }
+    if (isDesktopFlashSelection(keyOrDisplayName)) {
+      const userStatus = await this.getUserStatus(endpoint).catch(() => null);
+      const replacement = resolveDesktopFlashSelection(keyOrDisplayName, catalog, userStatus);
+      if (replacement) {
+        this.enumCache.set(keyOrDisplayName, replacement);
+        return replacement;
+      }
+      const label = keyOrDisplayName === DEFAULT_GEMINI_MODEL_KEY ? 'Gemini' : 'Gemini Flash';
+      throw new Error(`No compatible ${label} model is available through Antigravity Desktop. Refresh the model picker and select an available model.`);
     }
     throw new Error(
       `Antigravity model ${keyOrDisplayName} not found; available keys: ` +
@@ -449,6 +526,40 @@ export class AntigravityServerManager {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const data = await this.rpc<{ userStatus?: any }>('GetUserStatus', {}, endpoint, 15_000);
     return data.userStatus ?? {};
+  }
+
+  /** Query Google OAuth authentication state from the language server. */
+  async getAuthStatus(ep?: AntigravityEndpoint): Promise<AntigravityAuthStatusResponse> {
+    const endpoint = ep ?? (await this.ensureRunning());
+    return await this.rpc<AntigravityAuthStatusResponse>('GetAuthStatus', {}, endpoint, 15_000);
+  }
+
+  /**
+   * Initiate the Antigravity language server's native Google OAuth login flow.
+   * The server opens the system browser with PKCE + loopback callback and resolves
+   * once login completes or is cancelled.
+   */
+  async startGoogleLogin(ep?: AntigravityEndpoint): Promise<AntigravityAuthStatusResponse> {
+    const endpoint = ep ?? (await this.ensureRunning());
+    return await this.rpc<AntigravityAuthStatusResponse>('Login', {}, endpoint, 5 * 60_000);
+  }
+
+  /** Inspect an in-flight Google login session (including its browser authUrl). */
+  async getLoginSession(ep?: AntigravityEndpoint): Promise<AntigravityLoginSessionResponse> {
+    const endpoint = ep ?? (await this.ensureRunning());
+    return await this.rpc<AntigravityLoginSessionResponse>('GetLoginSession', {}, endpoint, 10_000);
+  }
+
+  /** Cancel an in-flight Google login session on the language server. */
+  async cancelGoogleLogin(ep?: AntigravityEndpoint): Promise<void> {
+    const endpoint = ep ?? (await this.ensureRunning());
+    await this.rpc('CancelLogin', {}, endpoint, 10_000);
+  }
+
+  /** Sign out of the active Google account in the Antigravity language server. */
+  async googleLogout(ep?: AntigravityEndpoint): Promise<void> {
+    const endpoint = ep ?? (await this.ensureRunning());
+    await this.rpc('AuthLogout', {}, endpoint, 15_000);
   }
 
   // ---- mode A: discover a running hub ------------------------------------
@@ -538,7 +649,18 @@ export class AntigravityServerManager {
     // Prefer the most recently written daemon metadata file first.
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
+    // Skip our own owned standalone language_server so discovery never treats it
+    // as an external IDE hub (which could otherwise trigger stop() on ourselves).
+    const ownedPid = this.child && this.child.exitCode === null ? this.child.pid : undefined;
+    const ownedPort = this.endpoint?.owned ? this.endpoint.httpsPort : undefined;
+
     for (const candidate of candidates) {
+      if (ownedPid !== undefined && candidate.pid === ownedPid) {
+        continue;
+      }
+      if (ownedPort !== undefined && candidate.httpsPort === ownedPort) {
+        continue;
+      }
       if (candidate.pid !== undefined && !this.isPidAlive(candidate.pid)) {
         continue;
       }

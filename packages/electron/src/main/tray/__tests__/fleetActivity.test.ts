@@ -7,6 +7,7 @@ import {
   FLEET_ACTIVITY_UNREAD_WINDOW_MS,
   isFleetActive,
   rankFleetActivityRows,
+  RecentFinishes,
 } from '../fleetActivity';
 import {
   FLEET_PUBLISH_DEBOUNCE_MS,
@@ -68,16 +69,37 @@ describe('rankFleetActivityRows', () => {
     expect(rows[0].sessionId).toBe('tap');
   });
 
-  // The mockup's rule: running sessions collapse into the footer count. A row
-  // that says "still working" costs the space of a row that says "waiting".
-  it('gives no row to a healthy running session, and one to a stalled one', () => {
+  it('ranks stalled sessions ahead of healthy running sessions and uses startedAt for running', () => {
     const { rows } = rankFleetActivityRows([
-      session({ sessionId: 'busy', updatedAt: NOW - 60_000 }),
+      session({ sessionId: 'busy', startedAt: NOW - 120_000, updatedAt: NOW - 60_000 }),
       session({ sessionId: 'silent', updatedAt: NOW - STALL_AFTER_MS }),
     ], NOW);
 
-    expect(rows).toHaveLength(1);
+    expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ sessionId: 'silent', state: 'stalled', since: NOW - STALL_AFTER_MS });
+    expect(rows[1]).toMatchObject({ sessionId: 'busy', state: 'running', since: NOW - 120_000 });
+  });
+
+  it('fills remaining slots with running (oldest first) and recently finished unread (newest first)', () => {
+    const { rows, overflow } = rankFleetActivityRows([
+      session({ sessionId: 'older-done', status: 'completed', hasUnread: true, completedAt: NOW - 300_000 }),
+      session({ sessionId: 'newer-done', status: 'completed', hasUnread: true, completedAt: NOW - 60_000 }),
+      session({
+        sessionId: 'expired-done',
+        status: 'completed',
+        hasUnread: true,
+        completedAt: NOW - FLEET_ACTIVITY_UNREAD_WINDOW_MS - 1,
+      }),
+      session({ sessionId: 'running-1', startedAt: NOW - 180_000 }),
+    ], NOW);
+
+    expect(rows.map((row) => [row.sessionId, row.state])).toEqual([
+      ['running-1', 'running'],
+      ['newer-done', 'completed'],
+      ['older-done', 'completed'],
+    ]);
+    expect(rows[1].since).toBe(NOW - 60_000);
+    expect(overflow).toBe(0);
   });
 
   // The phone renders the elapsed time from `since`, so a stalled row has to
@@ -127,7 +149,7 @@ describe('buildFleetActivityPayload', () => {
       revision: 7,
       updatedAt: NOW,
     });
-    expect(payload.rows.map((row) => row.sessionId)).toEqual(['ask', 'crashed']);
+    expect(payload.rows.map((row) => row.sessionId)).toEqual(['ask', 'crashed', 'busy']);
     expect(payload.rows[0].project).toBe('nimbalyst');
   });
 
@@ -158,6 +180,29 @@ describe('buildFleetActivityPayload', () => {
     const quiet = buildFleetActivityPayload(deriveFleetSnapshot(sessions, 4, { now: later }), sessions, later);
     expect(isFleetActive(quiet)).toBe(false);
   });
+
+  // TrayManager only sets hasUnread when no project window has focus, and evicts
+  // a read completed session from its cache. Either one used to make the last
+  // finish a quiet snapshot, and the server dismissed the card before the
+  // phone ever showed the session as finished (NIM-7934).
+  it('keeps a finished session on the card for the window even after it is read and evicted', () => {
+    const recent = new RecentFinishes();
+    const done = session({ sessionId: 'done', status: 'completed', completedAt: NOW - 60_000 });
+    recent.record(done);
+
+    // Finished with a window focused, then evicted from the live cache.
+    const sessions = recent.withLive([], NOW);
+    const payload = buildFleetActivityPayload(deriveFleetSnapshot([], 1, { now: NOW }), sessions, NOW);
+    expect(payload.rows.map((row) => [row.sessionId, row.state])).toEqual([['done', 'completed']]);
+    expect(isFleetActive(payload)).toBe(true);
+
+    // The live entry wins while the session is still cached, e.g. running again.
+    const rerun = session({ sessionId: 'done', status: 'running', startedAt: NOW });
+    expect(recent.withLive([rerun], NOW)).toEqual([rerun]);
+
+    const after = NOW - 60_000 + FLEET_ACTIVITY_UNREAD_WINDOW_MS;
+    expect(recent.withLive([], after)).toEqual([]);
+  });
 });
 
 describe('publish decisions', () => {
@@ -176,14 +221,18 @@ describe('publish decisions', () => {
     expect(fleetActivityChanged(payload(before, 1), payload(after, 2))).toBe(true);
   });
 
-  it('calls a new blocked session urgent and a new running session not', () => {
+  it('calls a new blocked session urgent and a new running or finished session not', () => {
     const idle = payload([], 1);
     const running = payload([session({ sessionId: 'busy' })], 2);
-    const waiting = payload([session({ sessionId: 'busy' }), blocked('ask', 'approval', NOW)], 3);
+    const twoRunning = payload([session({ sessionId: 'busy' }), session({ sessionId: 'busy-2' })], 3);
+    const finished = payload([session({ sessionId: 'busy', status: 'completed', hasUnread: true, completedAt: NOW })], 4);
+    const waiting = payload([session({ sessionId: 'busy' }), blocked('ask', 'approval', NOW)], 5);
 
     // The activity appearing at all is worth the short window: it is the moment
     // the surface teaches the user it exists.
     expect(isUrgentFleetChange(idle, running)).toBe(true);
+    expect(isUrgentFleetChange(running, twoRunning)).toBe(false);
+    expect(isUrgentFleetChange(running, finished)).toBe(false);
     expect(isUrgentFleetChange(running, waiting)).toBe(true);
     expect(isUrgentFleetChange(waiting, running)).toBe(false);
     expect(isUrgentFleetChange(running, idle)).toBe(false);

@@ -1,4 +1,5 @@
 import { safeHandle } from '../utils/ipcRegistry';
+import { readDatabaseStorageSummary } from './DatabaseBrowserSqliteHandlers';
 import { database } from '../database/initialize';
 import {
     previewReclaimClaudeCodeRawLog,
@@ -11,6 +12,27 @@ export function registerDatabaseBrowserHandlers() {
     // back -- `main/index.ts` registers `registerDatabaseBrowserSqliteHandlers`
     // INSTEAD, so nothing here is reachable. Storage-maintenance handlers live
     // in that module; do not add new handlers here expecting them to run.
+
+    // Prompt image retention is SQLite-only. Answer with the same shape the
+    // SQLite handlers use so the Storage settings can say why, instead of
+    // surfacing a missing-handler error.
+    const unsupportedPromptImages = {
+        success: false,
+        unsupported: true,
+        imageCount: 0,
+        payloadBytes: 0,
+        error: 'Removing saved prompt images needs the SQLite database backend, which this install is not using.',
+    };
+    safeHandle('database:promptImageRetention:preview', async () => unsupportedPromptImages);
+    safeHandle('database:promptImageRetention:run', async () => unsupportedPromptImages);
+    safeHandle('database:storageSummary', async () => readDatabaseStorageSummary(null));
+    const unsupportedStorage = async () => ({
+        success: false, unsupported: true, error: 'Database storage analysis requires SQLite.',
+    });
+    safeHandle('database:storageFiles', unsupportedStorage);
+    safeHandle('database:storageAnalysis', unsupportedStorage);
+    safeHandle('database:storageAnalysisProgress', unsupportedStorage);
+    safeHandle('database:storageAnalysisCancel', unsupportedStorage);
 
     // Maintenance: preview how many claude-code rows still carry trimmable
     // tool_use_result / thinking-signature dead weight.

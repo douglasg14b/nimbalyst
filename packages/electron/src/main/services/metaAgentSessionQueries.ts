@@ -9,11 +9,26 @@
  */
 
 import { database as databaseWorker } from '../database/PGLiteDatabaseWorker';
+import { automaticChildUpdateFilter } from './ai/automaticChildUpdates';
 
-/** Controllable "max parallel" limit: children currently running. */
-const MAX_IN_FLIGHT = 4;
-/** Non-controllable ceiling on children ever created by one parent. */
-const LIFETIME_BACKSTOP = 50;
+/**
+ * Settings > Agent Features labels, named in refusals so the agent can tell
+ * the user which setting to raise (#1931, #2102).
+ */
+export const MAX_CONCURRENT_SETTING_LABEL = 'Max concurrent child sessions';
+export const MAX_LIFETIME_SETTING_LABEL = 'Max child sessions per agent';
+
+/** Read per call so a changed setting applies to the next spawn. Defaults 4 and 50. */
+async function readSpawnLimits(): Promise<{ maxInFlight: number; lifetimeBackstop: number }> {
+  // Loaded lazily: SettingsService pulls in electron-store, which the query
+  // helpers here do not otherwise need.
+  const { getSettingsService } = await import('./SettingsService');
+  const settings = getSettingsService();
+  return {
+    maxInFlight: settings.get('agent.maxConcurrentChildSessions'),
+    lifetimeBackstop: settings.get('agent.maxLifetimeChildSessions'),
+  };
+}
 
 export async function getSessionStatusRow(sessionId: string, workspaceId: string): Promise<any | null> {
   const { rows } = await databaseWorker.query<any>(
@@ -42,12 +57,12 @@ export async function getSpawnedSessionRows(metaSessionId: string, workspaceId: 
 /**
  * Two independent gates on how many children a parent can spawn.
  *
- * `MAX_IN_FLIGHT` counts children currently active (running /
+ * The concurrent limit (`agent.maxConcurrentChildSessions`) counts children currently active (running /
  * waiting_for_input) or with a durable pending/executing prompt. Deferred
  * launches remain charged while queue-drive waits for a window or provider.
  * A finished child with no queued work frees a slot for another launch.
  *
- * `LIFETIME_BACKSTOP` bounds ALL children ever created (any status,
+ * The lifetime limit (`agent.maxLifetimeChildSessions`) bounds ALL children ever created (any status,
  * non-archived). An in-flight count alone does NOT bound SEQUENTIAL re-spawn
  * runaways: a completion-wakeup re-drives the parent, a weak model spawns
  * another child, the child settles in milliseconds, so the in-flight count
@@ -55,13 +70,13 @@ export async function getSpawnedSessionRows(metaSessionId: string, workspaceId: 
  * low lifetime cap on normal use. Mirrors the created_by_session_id query in
  * `getSpawnedSessionRows`.
  */
-export async function assertChildSpawnCapacity(workspaceId: string, metaSessionId: string, db: Pick<typeof databaseWorker, 'query'> = databaseWorker, pendingIds: string[] = []): Promise<void> {
+export async function assertChildSpawnCapacity(workspaceId: string, metaSessionId: string, db: Pick<typeof databaseWorker, 'query'> = databaseWorker, pendingIds: string[] = [], automatic = true): Promise<void> {
   // SUM(CASE ...) rather than COUNT(*) FILTER (...) so the aggregate is
   // portable across both PGLite and better-sqlite3 (see DATABASE.md).
   const { rows } = await db.query<{ in_flight: string; total: string }>(
     `SELECT
          SUM(CASE WHEN status IN ('running', 'waiting_for_input')
-                   OR EXISTS (SELECT 1 FROM queued_prompts q WHERE q.session_id = ai_sessions.id AND q.status IN ('pending', 'executing'))
+                   OR EXISTS (SELECT 1 FROM queued_prompts q WHERE q.session_id = ai_sessions.id AND q.status IN ('pending', 'executing')${automaticChildUpdateFilter(automatic, 'q')})
                   THEN 1 ELSE 0 END)::text AS in_flight,
          SUM(CASE WHEN CAST(metadata->>'managerReassignedByUser' AS TEXT) IN ('true', '1')
                    AND (metadata->>'originalSpawnerSessionId' IS NULL OR metadata->>'originalSpawnerSessionId' <> created_by_session_id)
@@ -76,15 +91,18 @@ export async function assertChildSpawnCapacity(workspaceId: string, metaSessionI
 
   const inFlightCount = Number(rows[0]?.in_flight ?? '0') + pendingIds.length;
   const totalCount = Number(rows[0]?.total ?? '0') + pendingIds.length;
-  if (inFlightCount >= MAX_IN_FLIGHT) {
+  const { maxInFlight, lifetimeBackstop } = await readSpawnLimits();
+  if (inFlightCount >= maxInFlight) {
     throw new Error(
-      `Too many child sessions running at once (${inFlightCount}/${MAX_IN_FLIGHT} in flight). ` +
-      `Wait for a spawned session to finish before spawning more.`
+      `Too many child sessions running at once (${inFlightCount}/${maxInFlight} in flight). ` +
+      `Wait for a spawned session to finish before spawning more. ` +
+      `The user can raise this limit in Settings > Agent Features > "${MAX_CONCURRENT_SETTING_LABEL}".`
     );
   }
-  if (totalCount >= LIFETIME_BACKSTOP) {
+  if (totalCount >= lifetimeBackstop) {
     throw new Error(
-      `Meta-agent lifetime spawn backstop reached (${LIFETIME_BACKSTOP} total children spawned by this parent); refusing to spawn more`
+      `Meta-agent lifetime spawn backstop reached (${lifetimeBackstop} total children spawned by this parent); refusing to spawn more. ` +
+      `Archiving finished child sessions frees capacity, and the user can raise this limit in Settings > Agent Features > "${MAX_LIFETIME_SETTING_LABEL}".`
     );
   }
 }
@@ -93,11 +111,11 @@ const pendingSpawns = new Map<string, Set<string>>();
 const reservationLanes = new Map<string, Promise<unknown>>();
 
 /** Reserve before side effects; inserted rows are excluded while their reservation counts them. */
-export async function reserveChildSpawnCapacity(workspaceId: string, managerId: string, childId: string, db: Pick<typeof databaseWorker, 'query'> = databaseWorker): Promise<() => void> {
+export async function reserveChildSpawnCapacity(workspaceId: string, managerId: string, childId: string, db: Pick<typeof databaseWorker, 'query'> = databaseWorker, automaticChildReporting: () => boolean = () => true): Promise<() => void> {
   const key = JSON.stringify([workspaceId, managerId]);
   const reserve = (reservationLanes.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
     const pending = pendingSpawns.get(key) ?? new Set<string>();
-    await assertChildSpawnCapacity(workspaceId, managerId, db, [...pending]);
+    await assertChildSpawnCapacity(workspaceId, managerId, db, [...pending], automaticChildReporting());
     pending.add(childId);
     pendingSpawns.set(key, pending);
     return () => { pending.delete(childId); if (!pending.size && pendingSpawns.get(key) === pending) pendingSpawns.delete(key); };

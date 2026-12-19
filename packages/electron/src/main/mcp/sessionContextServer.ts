@@ -11,10 +11,8 @@
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { database } from '../database/PGLiteDatabaseWorker';
 import { findSessionTreeRoot, readSessionSubtree } from '../services/sessionHierarchy';
-import {
-  AISessionsRepository,
-  SessionFilesRepository,
-} from "@nimbalyst/runtime";
+import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AISessionsRepository";
+import { SessionFilesRepository } from "@nimbalyst/runtime/storage/repositories/SessionFilesRepository";
 import type { SessionMeta } from "@nimbalyst/runtime";
 import {
   appendPendingPromptSection,
@@ -30,6 +28,8 @@ import {
   LIST_CITABLE_INPUTS_TOOL_SCHEMA,
 } from "../services/pageCitations/listCitableInputs";
 import { handleListCitableInputs } from "../services/pageCitations/listCitableInputsHandler";
+import { applySessionArchivePin } from "./sessionBoardArchivePin";
+import { applySessionBoardBatch, formatSessionBoardBatchResults } from "./sessionBoardBatch";
 
 // ─── Utilities ──────────────────────────────────────────────────────
 
@@ -826,7 +826,7 @@ export const SESSION_CONTEXT_TOOL_SCHEMAS = [
   {
     name: "update_session_board",
     description:
-      "Update a session's kanban board metadata (phase and/or tags). Phase controls which column the session appears in on the Sessions Board. Tags are free-form strings for categorization. Either field can be provided independently.",
+      "Update a session's kanban board metadata (phase and/or tags), or archive/pin it. Phase controls which column the session appears in on the Sessions Board. Tags are free-form strings for categorization. Each field can be provided independently.",
     inputSchema: {
       type: "object",
       properties: {
@@ -854,8 +854,60 @@ export const SESSION_CONTEXT_TOOL_SCHEMAS = [
           description:
             "Array of tag strings. Pass an empty array to clear tags. Omit to leave unchanged.",
         },
+        archived: {
+          type: "boolean",
+          description: "true archives the session (and stops its children); false unarchives. Omit to leave unchanged.",
+        },
+        pinned: {
+          type: "boolean",
+          description: "true pins the session in the session list; false unpins. Omit to leave unchanged.",
+        },
       },
       required: ["sessionId"],
+    },
+  },
+  {
+    name: "update_session_boards",
+    description:
+      "Batch form of update_session_board: change phase, tags, archive or pin state for many sessions in one call (up to 500). Each entry is applied independently; the result lists ok or the error per session, so one bad entry does not fail the rest. Prefer this over repeated update_session_board calls when updating more than a few sessions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        updates: {
+          type: "array",
+          maxItems: 500,
+          items: {
+            type: "object",
+            properties: {
+              sessionId: { type: "string", description: "ID of the session to update." },
+              phase: {
+                type: ["string", "null"],
+                enum: ["backlog", "planning", "implementing", "validating", "complete", null],
+                description: "Phase to set. null removes the session from the board. Omit to leave unchanged.",
+              },
+              tags: {
+                type: "array",
+                items: { type: "string" },
+                description: "Replaces the whole tag list. Cannot be combined with addTags/removeTags.",
+              },
+              addTags: {
+                type: "array",
+                items: { type: "string" },
+                description: "Tags to add, keeping existing ones.",
+              },
+              removeTags: {
+                type: "array",
+                items: { type: "string" },
+                description: "Tags to remove, keeping the rest.",
+              },
+              archived: { type: "boolean", description: "true archives (and stops its children); false unarchives." },
+              pinned: { type: "boolean", description: "true pins; false unpins." },
+            },
+            required: ["sessionId"],
+          },
+        },
+      },
+      required: ["updates"],
     },
   },
   LIST_CITABLE_INPUTS_TOOL_SCHEMA,
@@ -1000,10 +1052,44 @@ export async function dispatchSessionContextTool(
         return { content: [{ type: "text", text: result }], isError: false };
       }
 
+      case "update_session_boards": {
+        const { BrowserWindow } = await import("electron");
+        const { ProviderFactory } = await import("@nimbalyst/runtime/ai/server");
+        try {
+          const results = await applySessionBoardBatch({
+            getSession: (id) => AISessionsRepository.get(id),
+            getMany: (ids) => AISessionsRepository.getMany(ids) as any,
+            updateMetadata: (id, update) => AISessionsRepository.updateMetadata(id, update as any),
+            updateBoardMetadata: (id, metadata) => AISessionsRepository.updateMetadata(id, { metadata }),
+            readSubtreeIds: async (id, workspacePath) =>
+              (await readSessionSubtree(database, id, workspacePath)).map((row: { id: string }) => row.id),
+            destroyProvider: (id) => ProviderFactory.destroyProvider(id),
+            broadcast: (id, update) => {
+              BrowserWindow.getAllWindows().forEach((window) => {
+                if (!window.isDestroyed()) {
+                  window.webContents.send("sessions:session-updated", id, update);
+                }
+              });
+            },
+          }, { updates: args?.updates, callerSessionId: aiSessionId, workspaceId });
+          return {
+            content: [{ type: "text", text: formatSessionBoardBatchResults(results) }],
+            isError: results.every((r) => !r.ok),
+          };
+        } catch (error) {
+          return {
+            content: [{ type: "text", text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
+            isError: true,
+          };
+        }
+      }
+
       case "update_session_board": {
         const sessionId = args?.sessionId as string;
         const phase = args?.phase as string | null | undefined;
         const tags = args?.tags as string[] | undefined;
+        const archived = args?.archived as boolean | undefined;
+        const pinned = args?.pinned as boolean | undefined;
 
         if (!sessionId) {
           return {
@@ -1012,9 +1098,16 @@ export async function dispatchSessionContextTool(
           };
         }
 
-        if (phase === undefined && tags === undefined) {
+        if (phase === undefined && tags === undefined && archived === undefined && pinned === undefined) {
           return {
-            content: [{ type: "text", text: "Error: at least one of phase or tags must be provided" }],
+            content: [{ type: "text", text: "Error: at least one of phase, tags, archived or pinned must be provided" }],
+            isError: true,
+          };
+        }
+
+        if ((archived !== undefined && typeof archived !== "boolean") || (pinned !== undefined && typeof pinned !== "boolean")) {
+          return {
+            content: [{ type: "text", text: "Error: archived and pinned must be booleans" }],
             isError: true,
           };
         }
@@ -1034,26 +1127,58 @@ export async function dispatchSessionContextTool(
           };
         }
 
+        // Archive / pin first: it carries the workspace check (#1931, #1940).
+        const flagParts: string[] = [];
+        if (archived !== undefined || pinned !== undefined) {
+          const { BrowserWindow } = await import("electron");
+          const { ProviderFactory } = await import("@nimbalyst/runtime/ai/server");
+          try {
+            flagParts.push(...await applySessionArchivePin({
+              getSession: (id) => AISessionsRepository.get(id),
+              updateMetadata: (id, update) => AISessionsRepository.updateMetadata(id, update as any),
+              readSubtreeIds: async (id, workspacePath) =>
+                (await readSessionSubtree(database, id, workspacePath)).map((row: { id: string }) => row.id),
+              destroyProvider: (id) => ProviderFactory.destroyProvider(id),
+              broadcast: (id, update) => {
+                BrowserWindow.getAllWindows().forEach((window) => {
+                  if (!window.isDestroyed()) {
+                    window.webContents.send("sessions:session-updated", id, update);
+                  }
+                });
+              },
+            }, { sessionId, callerSessionId: aiSessionId, workspaceId, archived, pinned }));
+          } catch (error) {
+            return {
+              content: [{ type: "text", text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
+              isError: true,
+            };
+          }
+        }
+
         // Build metadata update with only provided fields
         const metadataUpdate: Record<string, unknown> = {};
         if (phase !== undefined) metadataUpdate.phase = phase ?? undefined;
         if (tags !== undefined) metadataUpdate.tags = tags;
 
-        await AISessionsRepository.updateMetadata(sessionId, {
-          metadata: metadataUpdate,
-        });
+        if (Object.keys(metadataUpdate).length > 0) {
+          await AISessionsRepository.updateMetadata(sessionId, {
+            metadata: metadataUpdate,
+          });
+        }
 
         // Notify renderer windows so kanban board updates in real time
         const rendererUpdate: Record<string, unknown> = {};
         if (phase !== undefined) rendererUpdate.phase = phase;
         if (tags !== undefined) rendererUpdate.tags = tags;
 
-        const { BrowserWindow } = await import("electron");
-        BrowserWindow.getAllWindows().forEach((window) => {
-          if (!window.isDestroyed()) {
-            window.webContents.send("sessions:session-updated", sessionId, rendererUpdate);
-          }
-        });
+        if (Object.keys(rendererUpdate).length > 0) {
+          const { BrowserWindow } = await import("electron");
+          BrowserWindow.getAllWindows().forEach((window) => {
+            if (!window.isDestroyed()) {
+              window.webContents.send("sessions:session-updated", sessionId, rendererUpdate);
+            }
+          });
+        }
 
         const session = await AISessionsRepository.get(sessionId);
         const title = session?.title || sessionId;
@@ -1064,6 +1189,7 @@ export async function dispatchSessionContextTool(
         if (tags !== undefined) {
           parts.push(tags.length > 0 ? `tags=[${tags.join(", ")}]` : "tags cleared");
         }
+        parts.push(...flagParts);
         return {
           content: [{ type: "text", text: `Updated "${title}": ${parts.join(", ")}` }],
           isError: false,

@@ -1,4 +1,5 @@
 import { BrowserWindow, shell } from 'electron';
+import { appendResourceToWorkstreamEntry } from '../../shared/workstreamResourceAppend';
 import { copyImageToClipboard, copyTextToClipboard, readTextFromClipboard } from '../utils/systemClipboard';
 import { systemShell } from '../utils/systemShell';
 import { readWindowsClipboardImage } from '../utils/windowsClipboard';
@@ -27,8 +28,10 @@ import {
 } from '../window/windowState';
 import { WORKSPACE_ACTIVATE_CHANNEL } from '../window/workspaceWindowMatch';
 import { startFileWatcher, stopFileWatcher } from '../file/FileWatcher';
-import { getFolderContents, listFolderFilesRecursive } from '../utils/FileTree';
+import { getFolderContents, getFolderListing, listFolderFilesRecursive } from '../utils/FileTree';
 import { decodeTextFileBuffer } from '../utils/textEncoding';
+import { isStreamedVideo } from '../utils/fileFilters';
+import { addNimAssetFile } from '../protocols/nimAssetProtocol';
 import {
     getWorkspaceRecentFiles,
     addWorkspaceRecentFile,
@@ -48,6 +51,7 @@ import { workspaceLocalKeyStore } from '../services/tracker/workspaceLocalKeySto
 import { database } from '../database/PGLiteDatabaseWorker';
 import { findWorkspaceFiles, listContentSearchRoots, searchFileContent } from '../file/QuickOpenFileScanner';
 import { quickOpenFileNameCache } from '../file/QuickOpenFileNameCache';
+import { notifyContentModeChanged } from '../menu/menuShortcuts';
 
 /**
  * Deep merge utility for workspace state updates.
@@ -122,6 +126,12 @@ export function registerWorkspaceHandlers() {
         return await getFolderContents(folderPath);
     });
 
+    // One level of a folder, or null when it is gone (watcher folder updates).
+    safeHandle('get-folder-listing', async (event, folderPath: string) => {
+        if (typeof folderPath !== 'string' || !folderPath) throw new Error('get-folder-listing requires a folderPath');
+        return await getFolderListing(folderPath);
+    });
+
     // Every file under a folder, uncapped per-directory, for "Share Folder to Team".
     safeHandle('get-folder-files-recursive', async (event, folderPath: string) => {
         return await listFolderFilesRecursive(folderPath);
@@ -160,7 +170,7 @@ export function registerWorkspaceHandlers() {
     // Options:
     //   - encoding: 'utf-8' (default), 'latin1', 'ascii', etc., or 'binary' for base64, or 'auto' to auto-detect
     //   - binary: true to force binary/base64 reading (auto-detected by extension if not specified)
-    safeHandle('read-file-content', async (event, filePath: string, options?: { encoding?: BufferEncoding | 'binary' | 'auto'; binary?: boolean }) => {
+    safeHandle('read-file-content', async (event, filePath: string, options?: { encoding?: BufferEncoding | 'binary' | 'auto'; binary?: boolean; skipVideoContent?: boolean }) => {
         // Skip virtual files - they don't exist on disk
         if (filePath.startsWith('virtual://')) {
             return null;
@@ -174,11 +184,18 @@ export function registerWorkspaceHandlers() {
         try {
             const forceBinary = options?.binary || options?.encoding === 'binary';
 
+            addNimAssetFile(filePath);
+
+            // Opening or reconciling a video tab only needs a live file. The player requests byte ranges separately.
+            if (options?.skipVideoContent && !forceBinary && isStreamedVideo(filePath)) {
+                return { success: true, content: '', isBinary: true };
+            }
+
             // Auto-detect binary files by extension if not explicitly specified
             let isBinary = forceBinary;
             if (!forceBinary) {
                 const ext = extname(filePath).toLowerCase();
-                const binaryExtensions = ['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.zip', '.tar', '.gz', '.woff', '.woff2', '.ttf', '.eot', '.mp4', '.mov', '.m4v', '.webm', '.mkv', '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.webp', '.avif', '.heic'];
+                const binaryExtensions = ['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.zip', '.tar', '.gz', '.woff', '.woff2', '.ttf', '.eot', '.mp4', '.mov', '.m4v', '.webm', '.ogv', '.mkv', '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.webp', '.avif', '.heic'];
                 isBinary = binaryExtensions.includes(ext);
             }
 
@@ -530,6 +547,52 @@ export function registerWorkspaceHandlers() {
         return { success: true };
     });
 
+    /**
+     * Append one tab to a workstream's saved state in a single step (#1728).
+     * Agent browser tabs for a project not loaded in the calling window land
+     * here; doing the read-modify-write in main keeps concurrent appends and
+     * a racing save of the entry from dropping each other. Windows that have
+     * the project loaded are told, so their next save of the entry keeps it.
+     */
+    safeHandle('workspace:append-workstream-resource', async (
+        _event,
+        payload: { workspacePath: string; workstreamId: string; resourceId: string; matchBaseUri?: string },
+    ) => {
+        if (!payload || typeof payload.workspacePath !== 'string' || payload.workspacePath.trim().length === 0) {
+            throw new Error('workspace:append-workstream-resource requires workspacePath');
+        }
+        if (typeof payload.workstreamId !== 'string' || payload.workstreamId.trim().length === 0) {
+            throw new Error('workspace:append-workstream-resource requires workstreamId');
+        }
+        if (typeof payload.resourceId !== 'string' || payload.resourceId.length === 0) {
+            throw new Error('workspace:append-workstream-resource requires resourceId');
+        }
+        let appended = false;
+        updateWorkspaceState(payload.workspacePath, (state) => {
+            const current = (state.workstreamStates ?? {}) as Record<string, Record<string, unknown> | undefined>;
+            const result = appendResourceToWorkstreamEntry(
+                current[payload.workstreamId],
+                payload.workstreamId,
+                payload.resourceId,
+                payload.matchBaseUri,
+            );
+            appended = result.appended;
+            state.workstreamStates = { ...current, [payload.workstreamId]: result.entry } as typeof state.workstreamStates;
+        });
+        if (appended) {
+            for (const win of BrowserWindow.getAllWindows()) {
+                if (win.isDestroyed()) continue;
+                win.webContents.send('workspace:workstream-resource-appended', {
+                    workspacePath: payload.workspacePath,
+                    workstreamId: payload.workstreamId,
+                    resourceId: payload.resourceId,
+                    matchBaseUri: payload.matchBaseUri,
+                });
+            }
+        }
+        return { success: true, appended };
+    });
+
     safeHandle('tracker-local-key:get-prefix-config', async (_event, workspacePath: string) => {
         if (typeof workspacePath !== 'string' || workspacePath.trim().length === 0) {
             throw new Error('tracker-local-key:get-prefix-config requires workspacePath');
@@ -583,6 +646,8 @@ export function registerWorkspaceHandlers() {
             }
             deepMerge(state, updates);
         });
+        // Cmd+N's accelerator follows the mode's own switch (New File or New Session).
+        if (updates && Object.prototype.hasOwnProperty.call(updates, 'activeMode')) notifyContentModeChanged();
         for (const config of Object.values(updated.aiProviderOverrides?.providers ?? {})) delete config.apiKey;
         return updated;
     });

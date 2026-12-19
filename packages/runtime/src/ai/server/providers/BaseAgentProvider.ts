@@ -17,6 +17,7 @@ import { AIProviderType, ProviderCapabilities, type DocumentContext } from '../t
 import { AgentCapabilities, BUILTIN_AGENT_CAPABILITIES } from '../agentCapabilities';
 import { AISessionsRepository } from '../../../storage/repositories/AISessionsRepository';
 import { FrozenSessionDirectives } from './sessionDirective';
+import type { ClaudeInstructionPreference } from '../../claudeInstructions';
 import type { MetaAgentWorkflowPreset } from '../../prompt';
 import {
   ProviderPermissionMixin,
@@ -39,6 +40,7 @@ export abstract class BaseAgentProvider extends BaseAIProvider {
     'mcp__nimbalyst-host__list_spawned_sessions',
     'mcp__nimbalyst-host__list_worktrees',
     'mcp__nimbalyst-host__list_runners',
+    'mcp__nimbalyst-host__ai_list_models',
     'mcp__nimbalyst-host__create_session',
     'mcp__nimbalyst-host__get_session_status',
     'mcp__nimbalyst-host__get_session_result',
@@ -57,6 +59,9 @@ export abstract class BaseAgentProvider extends BaseAIProvider {
     'mcp__nimbalyst-situational__voice_agent_speak',
     'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList',
     'TodoRead', 'TodoWrite',
+    // Without ToolSearch, Claude Code loads every MCP tool schema eagerly
+    // instead of deferring them.
+    'ToolSearch',
   ];
 
   // Abort management
@@ -316,11 +321,20 @@ export abstract class BaseAgentProvider extends BaseAIProvider {
     }
   }
 
-  private readonly sessionDirectives = new FrozenSessionDirectives();
+  protected readonly sessionDirectives = new FrozenSessionDirectives();
 
   /** `metadata.sessionDirective`, read on the session's first turn and frozen. */
   protected getSessionDirective(sessionId?: string): Promise<string | undefined> {
     return this.sessionDirectives.get(sessionId);
+  }
+
+  /**
+   * The edited or disabled Core instructions saved on the session, frozen
+   * with the directive. Pass to buildClaudeCodeSystemPrompt so the user's
+   * Core setting reaches every provider, not only Claude (#2098).
+   */
+  protected getSessionCoreInstructions(sessionId?: string): Promise<ClaudeInstructionPreference | undefined> {
+    return this.sessionDirectives.getCoreInstructions(sessionId);
   }
 
   private readonly outOfBandNamingBySession = new Map<string, boolean>();

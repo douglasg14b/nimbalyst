@@ -20,7 +20,13 @@ import { SessionKanbanBoard } from '../TrackerMode/SessionKanbanBoard';
 import { useSuperLoopInit } from '../../hooks/useSuperLoop';
 import { AgentWorkstreamPanel, type AgentWorkstreamPanelRef } from './AgentWorkstreamPanel';
 import { WorkstreamEmptyState } from '../AgenticCoding/WorkstreamEmptyState';
-import { sessionRegistryAtom, selectedActiveSessionIdAtom, workstreamSessionsAtom } from '../../store/atoms/sessions';
+import {
+  sessionRegistryAtom,
+  selectedActiveSessionIdAtom,
+  workstreamSessionsAtom,
+  sessionListLoadedWorkspaceAtom,
+  sessionRegistryEmptyAtom,
+} from '../../store/atoms/sessions';
 import {
   selectedWorkstreamAtom,
   setSelectedWorkstreamAtom,
@@ -59,6 +65,7 @@ import { initFileTreeListeners } from '../../store/listeners/fileTreeListeners';
 import { initSessionListListeners } from '../../store/listeners/sessionListListeners';
 import { initSessionTranscriptListeners } from '../../store/listeners/sessionTranscriptListeners';
 import { initTrayListeners, trayNewSessionRequestAtom } from '../../store/listeners/trayListeners';
+import { subscribeTabStepRequests } from '../../store/listeners/tabNavigationListeners';
 import { initDeepLinkListeners } from '../../store/listeners/deepLinkListeners';
 import {
   requestOpenSessionAtom,
@@ -74,6 +81,7 @@ import {
   selectSessionActionAtom,
   openSessionInTabActionAtom,
   createNewSessionActionAtom,
+  openFirstSessionInEmptyProjectActionAtom,
   createNewWorktreeSessionActionAtom,
   createWorktreeSessionCoreActionAtom,
   addSessionToWorktreeActionAtom,
@@ -502,6 +510,14 @@ export const AgentMode = forwardRef<AgentModeRef, AgentModeProps>(function Agent
     }
   }, [requestedSessionId, setRequestedSessionId, dispatchOpenSessionInTab]);
 
+  // View > Next Tab / Previous Tab. Editor and Collab mode register the same
+  // menu events through useTabNavigationShortcuts; Agent mode had none (#1671).
+  // The menu events arrive through one central listener (IPC_LISTENERS.md).
+  useEffect(() => {
+    if (!isActive) return;
+    return subscribeTabStepRequests((offset) => workstreamPanelRef.current?.stepTab(offset));
+  }, [isActive]);
+
   // Expose ref methods. All implementations dispatch to action atoms; the
   // setter identities returned by useSetAtom are stable, so the deps array
   // does not churn.
@@ -519,12 +535,8 @@ export const AgentMode = forwardRef<AgentModeRef, AgentModeProps>(function Agent
     reopenLastClosedSession: () => {
       // TODO: Implement closed session stack
     },
-    nextTab: () => {
-      // TODO: Implement tab navigation
-    },
-    previousTab: () => {
-      // TODO: Implement tab navigation
-    },
+    nextTab: () => workstreamPanelRef.current?.stepTab(1),
+    previousTab: () => workstreamPanelRef.current?.stepTab(-1),
     toggleRightPanel: () => {
       if (selectedWorkstreamId && !isSelectedMetaAgent) {
         toggleFilesSidebar(selectedWorkstreamId);
@@ -576,6 +588,17 @@ export const AgentMode = forwardRef<AgentModeRef, AgentModeProps>(function Agent
     onOpenQuickSearch?.();
   }, [sessionQuickOpenRequested, onOpenQuickSearch]);
 
+  // Agent mode in a project with no sessions opens a new session. The action
+  // checks that this project's list has loaded and is empty, and runs once.
+  const openFirstSession = useSetAtom(openFirstSessionInEmptyProjectActionAtom);
+  const sessionListLoadedFor = useAtomValue(sessionListLoadedWorkspaceAtom);
+  const hasNoSessions = useAtomValue(sessionRegistryEmptyAtom);
+  const hasSelection = !!selectedWorkstream;
+  useEffect(() => {
+    if (!isActive || hasSelection || !hasNoSessions || sessionListLoadedFor !== workspacePath) return;
+    void openFirstSession(workspacePath);
+  }, [isActive, hasSelection, hasNoSessions, sessionListLoadedFor, workspacePath, openFirstSession]);
+
   // A workstream container with no visible (unarchived) sessions has nothing to
   // show; it gets its own empty state instead of the session panel.
   const isEmptyWorkstreamSelected = useAtomValue(
@@ -619,6 +642,9 @@ export const AgentMode = forwardRef<AgentModeRef, AgentModeProps>(function Agent
       />
     )
   ) : (
+    // No session selected. A project with no sessions does not stay here: the
+    // effect above opens a new session, so a new user lands in the ordinary
+    // session view rather than a screen of its own.
     <div className="agent-mode-empty flex flex-col items-center justify-center h-full gap-4 text-nim-muted">
       <p className="m-0 text-sm">Select a session or create a new one to get started</p>
       <button

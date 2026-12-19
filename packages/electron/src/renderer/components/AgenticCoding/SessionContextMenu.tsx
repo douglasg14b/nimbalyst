@@ -9,7 +9,7 @@
  */
 import React, { useState, useRef, useMemo, useCallback } from 'react';
 import { atom, useAtomValue, useSetAtom } from 'jotai';
-import { sessionRegistryAtom } from '../../store/atoms/sessions';
+import { markSessionsReadAtom, markSessionsUnreadAtom, sessionRegistryAtom, sessionUnreadAtom } from '../../store/atoms/sessions';
 import { MaterialSymbol, copyToClipboard } from '@nimbalyst/runtime';
 import { sessionShareAtom, shareKeysAtom, removeSessionShareAtom, buildShareUrl } from '../../store';
 import { setSessionPhaseAtom, SESSION_PHASE_COLUMNS } from '../../store/atoms/sessionKanban';
@@ -17,6 +17,8 @@ import { errorNotificationService } from '../../services/ErrorNotificationServic
 import { dialogRef, DIALOG_IDS } from '../../dialogs';
 import type { ShareDialogData } from '../../dialogs';
 import { useFloatingMenu, FloatingPortal, virtualElement } from '../../hooks/useFloatingMenu';
+import { sessionTreeRootId } from './sessionTreeModel';
+import { useSessionTreeMove } from './useSessionTreeMove';
 
 export interface SessionContextMenuProps {
   sessionId: string;
@@ -33,7 +35,7 @@ export interface SessionContextMenuProps {
    */
   isWorkstream?: boolean;
   isWorktreeSession?: boolean;
-  parentSessionId?: string | null;
+  detachWorkspacePath?: string;
   phase?: string | null;
 
   // Optional callbacks - menu items only shown when callback is provided
@@ -42,7 +44,6 @@ export interface SessionContextMenuProps {
   onBranch?: () => void;
   onMoveUnder?: () => void;
   onMoveToWorkstream?: () => void;
-  onRemoveFromWorkstream?: () => void;
   onArchive?: () => void;
   onUnarchive?: () => void;
   onDelete?: () => void;
@@ -50,6 +51,11 @@ export interface SessionContextMenuProps {
   selectedCount?: number;
   /** How many sessions "Move to workstream..." moves (the multi-selection, or this row). */
   moveCount?: number;
+  /**
+   * Sessions "Mark as unread" / "Mark as read" applies to (the multi-selection,
+   * or this row). The item is shown only when provided (#1201).
+   */
+  unreadToggleIds?: readonly string[];
 }
 
 export const SessionContextMenu: React.FC<SessionContextMenuProps> = ({
@@ -60,12 +66,11 @@ export const SessionContextMenu: React.FC<SessionContextMenuProps> = ({
   isArchived = false,
   isPinned = false,
   isWorktreeSession = false,
-  parentSessionId = null,
+  detachWorkspacePath,
   phase,
   onRename,
   onPinToggle,
   onBranch,
-  onRemoveFromWorkstream,
   onMoveUnder,
   onMoveToWorkstream,
   onArchive,
@@ -73,15 +78,33 @@ export const SessionContextMenu: React.FC<SessionContextMenuProps> = ({
   onDelete,
   selectedCount = 1,
   moveCount = 1,
+  unreadToggleIds,
 }) => {
   const [showPhaseSubmenu, setShowPhaseSubmenu] = useState(false);
   const [submenuFlipped, setSubmenuFlipped] = useState(false);
   const submenuParentRef = useRef<HTMLDivElement>(null);
   const setSessionPhase = useSetAtom(setSessionPhaseAtom);
+  // Derived primitives so the menu re-renders only when these answers change,
+  // not on every registry update.
   const isContainer = useAtomValue(
     useMemo(() => atom((get) => get(sessionRegistryAtom).get(sessionId)?.sessionType === 'workstream'), [sessionId])
   );
+  const hasParent = useAtomValue(
+    useMemo(() => atom((get) => !!get(sessionRegistryAtom).get(sessionId)?.parentSessionId), [sessionId])
+  );
+  const rootIsWorkstream = useAtomValue(
+    useMemo(() => atom((get) => {
+      const registry = get(sessionRegistryAtom);
+      return registry.get(sessionTreeRootId(sessionId, registry))?.sessionType === 'workstream';
+    }), [sessionId])
+  );
+  const { isDraggable, move } = useSessionTreeMove(sessionId, detachWorkspacePath);
+  const canDetach = isDraggable && hasParent;
+  const isInWorkstream = canDetach && rootIsWorkstream;
   const rowNoun = isContainer ? 'Workstream' : isWorktreeSession ? 'Worktree' : 'Session';
+  const isUnread = useAtomValue(sessionUnreadAtom(sessionId));
+  const markUnread = useSetAtom(markSessionsUnreadAtom);
+  const markRead = useSetAtom(markSessionsReadAtom);
 
   // Share state
   const shareInfo = useAtomValue(sessionShareAtom(sessionId));
@@ -211,6 +234,22 @@ export const SessionContextMenu: React.FC<SessionContextMenuProps> = ({
             {isPinned ? 'Unpin' : 'Pin'}
           </button>
         )}
+        {unreadToggleIds && unreadToggleIds.length > 0 && !isContainer && (
+          <button
+            className={menuItemClass}
+            data-testid="session-context-menu-toggle-unread"
+            onClick={(e) => handleAction(e, () => (isUnread ? markRead : markUnread)([...unreadToggleIds]))}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" style={{ color: isUnread ? 'var(--nim-text-muted)' : 'var(--nim-primary)' }}>
+              {isUnread
+                ? <circle cx="8" cy="8" r="4" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                : <circle cx="8" cy="8" r="4" fill="currentColor" />}
+            </svg>
+            {unreadToggleIds.length > 1
+              ? `Mark ${unreadToggleIds.length} Sessions as ${isUnread ? 'read' : 'unread'}`
+              : `Mark as ${isUnread ? 'read' : 'unread'}`}
+          </button>
+        )}
         {/* Set Phase submenu */}
         <div
           ref={submenuParentRef}
@@ -275,7 +314,7 @@ export const SessionContextMenu: React.FC<SessionContextMenuProps> = ({
         </div>
 
         {/* Group 2: Branch / workstream actions */}
-        {(onBranch || (onRemoveFromWorkstream && parentSessionId)) && (
+        {(onBranch || canDetach) && (
           <div className="h-px bg-[var(--nim-border)] my-1" />
         )}
         {onBranch && (
@@ -284,10 +323,10 @@ export const SessionContextMenu: React.FC<SessionContextMenuProps> = ({
             Branch conversation
           </button>
         )}
-        {onRemoveFromWorkstream && parentSessionId && (
-          <button className={menuItemClass} onClick={(e) => handleAction(e, onRemoveFromWorkstream)}>
+        {canDetach && (
+          <button className={menuItemClass} onClick={(e) => handleAction(e, () => { void move(sessionId, null); })}>
             <MaterialSymbol icon="drive_file_move_rtl" size={14} />
-            Move to top level
+            {isInWorkstream ? 'Remove from workstream' : 'Move to top level'}
           </button>
         )}
 

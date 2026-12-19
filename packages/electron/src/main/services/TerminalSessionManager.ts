@@ -53,6 +53,7 @@ import {
 import { detectCliPickerInChunk } from './ai/claudeCliInteractiveCommands';
 import { broadcastClaudeCliRevealTerminal } from './ai/claudeCliRevealTerminal';
 import type { TerminalOutputState } from './terminalText';
+import { seedScrollbackForNewProcess } from './terminalText';
 import {
   getTerminalInstance,
   updateTerminalInstance,
@@ -823,10 +824,8 @@ export class TerminalSessionManager {
     const cols = options.cols || 80;
     const rows = options.rows || 30;
     const historyFile = await this.ensureHistoryFile(terminalId, storedMetadata?.historyFile);
-    let scrollbackBuffer = storedMetadata?.scrollback || '';
-    if (scrollbackBuffer.length > MAX_SCROLLBACK_SIZE) {
-      scrollbackBuffer = scrollbackBuffer.slice(-MAX_SCROLLBACK_SIZE);
-    }
+    // Ends any input modes (mouse tracking) the dead process left on.
+    const scrollbackBuffer = seedScrollbackForNewProcess(storedMetadata?.scrollback || '', MAX_SCROLLBACK_SIZE);
 
     const bootstrapConfig = await this.prepareShellBootstrap(terminalId, shell, historyFile);
     const spawnArgs = bootstrapConfig?.args || shell.args;
@@ -1195,7 +1194,9 @@ export class TerminalSessionManager {
    * (harmless) instead of stacking timers.
    */
   async interruptClaudeCliTurn(
-    sessionId: string
+    sessionId: string,
+    /** From a Stop that waited for our own just-written Enter (#1744). */
+    options?: { justSubmitted?: boolean; abandoned?: () => boolean },
   ): Promise<{ success: boolean; resolvedAfter?: ClaudeCliInterruptResult['resolvedAfter'] }> {
     const terminal = this.terminals.get(sessionId);
     if (!terminal) {
@@ -1212,6 +1213,8 @@ export class TerminalSessionManager {
         write: (data) => terminal.pty.write(data),
         kill: (signal) => terminal.pty.kill(signal),
         readTurnState: () => readClaudePidTurnState({ pid: terminal.pty.pid }),
+        justSubmitted: options?.justSubmitted,
+        abandoned: options?.abandoned,
         log: (message) => console.log(`[TerminalSessionManager] interrupt ${sessionId}: ${message}`),
       });
       return { success: true, resolvedAfter: result.resolvedAfter };

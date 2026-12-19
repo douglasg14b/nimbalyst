@@ -41,10 +41,14 @@ struct FleetRowView: View {
         HStack(spacing: 10) {
             FleetStateDot(state: row.state)
             VStack(alignment: .leading, spacing: 2) {
+                // Middle truncation: sibling sessions share a prefix
+                // ("Effort 3: mobile onboarding - ...") and differ at the end,
+                // so the end is the part worth keeping.
                 Text(row.title)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 HStack(spacing: 5) {
                     Text(row.reason)
                         .font(.system(size: 11.5, weight: .semibold))
@@ -58,19 +62,26 @@ struct FleetRowView: View {
                     }
                 }
             }
-            Spacer(minLength: 6)
+            // The title takes every point the timer and chevron do not need.
+            // A `Spacer` here split the leftover width with the title and cut
+            // it off with empty space still showing beside it.
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
             timer
             Image(systemName: "chevron.right")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.32))
         }
-        .padding(.vertical, 7)
+        .padding(.vertical, 5)
         .padding(.horizontal, isTop ? 8 : 2)
         .background(
-            isTop
-                ? RoundedRectangle(cornerRadius: 10).fill(row.state.color.opacity(0.09))
-                : RoundedRectangle(cornerRadius: 10).fill(.clear)
+            RoundedRectangle(cornerRadius: 10).fill(rowBackground)
         )
+    }
+
+    private var rowBackground: Color {
+        guard isTop else { return .clear }
+        return row.state.isUrgent ? row.state.color.opacity(0.09) : Color.white.opacity(0.05)
     }
 
     @ViewBuilder
@@ -80,14 +91,19 @@ struct FleetRowView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.5))
-        } else if row.state == .failed {
-            // A failure is not a duration anyone is waiting out, so it reads as
-            // "when", not "how long".
-            Text(row.sinceDate, style: .relative)
+                .fixedSize()
+        } else if row.state.usesRelativeTime {
+            // Failures and completions read as "when", not a duration anyone is
+            // waiting out. The clock time, not a relative label: `.relative`
+            // renders "9 min, 20 sec" and the one-field form "42 seconds ago",
+            // both wide enough to cut the title to a dozen characters. A clock
+            // time stays short and stays true without another push.
+            Text(row.sinceDate, style: .time)
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.55))
                 .lineLimit(1)
+                .fixedSize()
         } else {
             // On-device and free: this is the only element allowed to change
             // without a push, which is exactly why the card can afford it.
@@ -96,7 +112,7 @@ struct FleetRowView: View {
                 .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.85))
                 .lineLimit(1)
-                .frame(maxWidth: 62, alignment: .trailing)
+                .frame(width: 58, alignment: .trailing)
         }
     }
 }
@@ -133,9 +149,9 @@ struct FleetAllClearRow: View {
 
 /// The lock screen / banner presentation.
 ///
-/// Three rows and no rotation: the lock screen has the vertical room, so
-/// rotation would solve a problem that only exists in the island. Everything
-/// ambient — running counts, overflow — collapses into the footer.
+/// At most `lockScreenRowLimit` rows and no rotation. The system clips this
+/// presentation at 160pt, so everything else (running counts, overflow)
+/// collapses into the footer.
 struct FleetLockScreenView: View {
     let state: FleetActivityAttributes.ContentState
     let isStale: Bool
@@ -152,7 +168,7 @@ struct FleetLockScreenView: View {
                 FleetAllClearRow(state: state)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(state.rows.enumerated()), id: \.element.sessionId) { index, row in
+                    ForEach(Array(state.lockScreenRows.enumerated()), id: \.element.sessionId) { index, row in
                         if index > 0 {
                             Divider().overlay(Color.white.opacity(0.07))
                         }
@@ -167,8 +183,8 @@ struct FleetLockScreenView: View {
             footer
         }
         .padding(.horizontal, 14)
-        .padding(.top, 13)
-        .padding(.bottom, 11)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
         .opacity(isStale ? 0.62 : 1)
     }
 
@@ -188,36 +204,49 @@ struct FleetLockScreenView: View {
                     .padding(.vertical, 2.5)
                     .background(RoundedRectangle(cornerRadius: 6).fill(.white.opacity(0.08)))
             } else {
-                HStack(spacing: 4.5) {
-                    Circle().fill(headlineColor).frame(width: 6, height: 6)
-                    Text(FleetActivityFormatting.headline(
-                        needsYou: state.needsYou,
-                        failed: state.failed,
-                        stalled: state.stalled,
-                        running: state.running,
-                        unread: state.unread
-                    ))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(headlineColor)
+                let stats = FleetActivityFormatting.headerStats(
+                    needsYou: state.needsYou,
+                    failed: state.failed,
+                    stalled: state.stalled,
+                    running: state.running,
+                    unread: state.unread
+                )
+                HStack(spacing: 5) {
+                    ForEach(Array(stats.enumerated()), id: \.offset) { index, stat in
+                        if index > 0 {
+                            Text("·")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.24))
+                        }
+                        HStack(spacing: 4.5) {
+                            if index == 0 {
+                                Circle().fill(toneColor(stat.tone)).frame(width: 6, height: 6)
+                            }
+                            Text(stat.text)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(toneColor(stat.tone))
+                                .lineLimit(1)
+                        }
+                    }
                 }
             }
         }
-        .padding(.bottom, 9)
+        .padding(.bottom, 7)
     }
 
     @ViewBuilder
     private var footer: some View {
-        let summary = state.footerSummary
+        let summary = state.footerSummary(shown: state.lockScreenRows)
         if !summary.isEmpty {
             HStack(spacing: 6) {
-                Circle().fill(Color(hex: 0x60A5FA)).frame(width: 6, height: 6)
+                Circle().fill(footerDotColor).frame(width: 6, height: 6)
                 Text(summary)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.white.opacity(0.42))
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(.top, 8)
+            .padding(.top, 7)
             .overlay(alignment: .top) {
                 Rectangle().fill(.white.opacity(0.07)).frame(height: 0.5)
             }
@@ -241,12 +270,27 @@ struct FleetLockScreenView: View {
         max(0, Int(Date().timeIntervalSince(state.updatedAtDate)))
     }
 
-    private var headlineColor: Color {
-        if state.needsYou > 0 { return Color(hex: 0xFBBF24) }
-        if state.failed > 0 { return Color(hex: 0xEF4444) }
-        if state.stalled > 0 { return Color(hex: 0x94A3B8) }
-        if state.running > 0 { return Color(hex: 0x60A5FA) }
-        return Color(hex: 0x4ADE80)
+    private var footerDotColor: Color {
+        let shown = state.lockScreenRows
+        let shownWaiting = shown.filter { $0.state == .approval || $0.state == .decision }.count
+        let shownFailed = shown.filter { $0.state == .failed }.count
+        let shownStalled = shown.filter { $0.state == .stalled }.count
+        let shownRunning = shown.filter { $0.state == .running }.count
+        if state.needsYou > shownWaiting { return FleetActivityPalette.approval }
+        if state.failed > shownFailed { return FleetActivityPalette.failed }
+        if state.stalled > shownStalled { return FleetActivityPalette.stalled }
+        if state.running > shownRunning { return FleetActivityPalette.running }
+        return FleetActivityPalette.completed
+    }
+
+    private func toneColor(_ tone: FleetActivityFormatting.HeaderTone) -> Color {
+        switch tone {
+        case .urgent: return FleetActivityPalette.approval
+        case .failed: return FleetActivityPalette.failed
+        case .stalled: return FleetActivityPalette.stalled
+        case .running: return FleetActivityPalette.running
+        case .finished: return FleetActivityPalette.completed
+        }
     }
 }
 

@@ -23,8 +23,12 @@ export async function fetchSlashCommandEntries(options: {
   workspacePath?: string;
   sessionId?: string;
   provider?: string | null;
+  /** Selected model; Gemini's native commands exist only on `agy/*` models. */
+  model?: string | null;
+  /** Where the session's agent runs, when that differs from `workspacePath` (a worktree). */
+  catalogWorkspacePath?: string | null;
 }): Promise<SlashCommandEntry[]> {
-  const { workspacePath, sessionId, provider } = options;
+  const { workspacePath, sessionId, provider, model, catalogWorkspacePath } = options;
   const resolvedProvider = provider ?? 'claude-code';
 
   if (!workspacePath || !supportsWorkspaceSlashCommands(resolvedProvider)) {
@@ -36,6 +40,8 @@ export async function fetchSlashCommandEntries(options: {
       workspacePath,
       sessionId,
       provider: resolvedProvider,
+      ...(model ? { model } : {}),
+      ...(catalogWorkspacePath ? { catalogWorkspacePath } : {}),
     });
     if (workflowResult?.success && Array.isArray(workflowResult.workflows)) {
       return withHostSlashCommands(resolvedProvider, workflowResult.workflows);

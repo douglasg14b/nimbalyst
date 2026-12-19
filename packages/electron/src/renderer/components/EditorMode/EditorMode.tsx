@@ -7,6 +7,11 @@ import { useActiveTabFileInfo, useTabsActions, useTabNavigationShortcuts, type T
 import { useRepresentedFileSync } from '../../hooks/useRepresentedFileSync';
 import { store, editorDirtyAtom, makeEditorKey } from '@nimbalyst/runtime/store';
 import { fileDeletedAtomFamily } from '../../store/atoms/fileWatch';
+import {
+  AGENT_BROWSER_CLOSE_EVENT,
+  virtualBrowserTabBaseUri,
+  type AgentBrowserCloseEventDetail,
+} from '../../utils/agentBrowserTab';
 import { pushNavigationEntryAtom, isRestoringNavigationAtom, historyDialogFileAtom } from '../../store';
 import { newBrowserTabRequestAtom, newMockupRequestAtom } from '../../store/atoms/appCommands';
 import { useTabNavigation } from '../../hooks/useTabNavigation';
@@ -53,7 +58,7 @@ export interface EditorModeRef {
   reopenLastClosedTab: () => Promise<void>;
   handleOpen: () => Promise<void>;
   handleSaveAs: () => Promise<void>;
-  selectFile: (filePath: string) => Promise<void>;
+  selectFile: (filePath: string, options?: { switchToTab?: boolean }) => Promise<void>;
   openHistoryDialog: () => void;
   toggleSidebarCollapsed: () => void;
   toggleAIChatCollapsed: () => void;
@@ -266,6 +271,23 @@ const EditorMode = forwardRef<EditorModeRef, EditorModeProps>(function EditorMod
     // Subscribe to future changes
     const unsubscribe = tabsActions.subscribe(updateActiveTabForContext);
     return unsubscribe;
+  }, [tabsActions]);
+
+  // Close the tab of a browser session that ended in main (agent
+  // close_session, idle reaper) so it does not recreate the page later.
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<AgentBrowserCloseEventDetail>).detail;
+      if (!detail?.baseUri) return;
+      for (const tab of tabsActions.getSnapshot().tabs.values()) {
+        if (tab.filePath && virtualBrowserTabBaseUri(tab.filePath) === detail.baseUri) {
+          e.preventDefault();
+          tabsActions.removeTab(tab.id);
+        }
+      }
+    };
+    window.addEventListener(AGENT_BROWSER_CLOSE_EVENT, handler);
+    return () => window.removeEventListener(AGENT_BROWSER_CLOSE_EVENT, handler);
   }, [tabsActions]);
 
   // Subscribe to file-deleted atoms for every currently-open tab path so the
@@ -888,7 +910,7 @@ const EditorMode = forwardRef<EditorModeRef, EditorModeProps>(function EditorMod
   // CRITICAL: Use tabsRef.current to avoid stale closure bug
   // The tabs object changes on every render, so capturing it in a useCallback
   // leads to stale data when the callback is invoked from refs or async contexts
-  const handleWorkspaceFileSelect = useCallback(async (filePath: string) => {
+  const handleWorkspaceFileSelect = useCallback(async (filePath: string, options?: { switchToTab?: boolean }) => {
     const currentTabs = tabsRef.current;
     if (!currentTabs) {
       console.error('[EditorMode.handleWorkspaceFileSelect] tabsRef.current is null!');
@@ -900,7 +922,8 @@ const EditorMode = forwardRef<EditorModeRef, EditorModeProps>(function EditorMod
       filePath,
       currentFilePath: activeFilePath,
       tabs: currentTabs,
-      isInitializedRef
+      isInitializedRef,
+      switchToTab: options?.switchToTab,
     });
   }, []); // No dependencies - uses refs for all mutable state
 

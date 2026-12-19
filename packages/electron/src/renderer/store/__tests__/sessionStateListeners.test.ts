@@ -37,6 +37,7 @@ import {
   markSessionUnreadAtom,
 } from '../atoms/sessionActivity';
 import { windowFocusedAtom } from '../atoms/windowFocus';
+import { sessionApiRetryAtom } from '../atoms/apiRetry';
 import { activeWorkspacePathAtom, multiProjectModeAtom, openProjectsAtom } from '../atoms/openProjects';
 import { activeExtensionPanelAtom, activeExtensionBottomPanelAtom } from '../atoms/extensionPanels';
 import { resetWindowMode, windowModeAtom } from '../atoms/windowMode';
@@ -733,6 +734,26 @@ describe('lifecycle: session:streaming', () => {
   });
 });
 
+// #1911 review: a turn that ends without main's own clear (a parked generator,
+// an independent terminal event) must not carry retry text into the next turn.
+describe('lifecycle: API retry state', () => {
+  const retry = { attempt: 2, maxRetries: 10, retryDelayMs: 8000, errorStatus: 529, receivedAt: 1 };
+
+  it.each(['session:completed', 'session:error', 'session:interrupted'])('is cleared by %s', (type) => {
+    const sid = uniqueSessionId(`retry-${type}`);
+    store.set(sessionApiRetryAtom(sid), retry);
+    handlers.get('ai-session-state:event')!({ type, sessionId: sid, workspacePath: WS });
+    expect(store.get(sessionApiRetryAtom(sid))).toBeNull();
+  });
+
+  it('is cleared when a new turn starts', () => {
+    const sid = uniqueSessionId('retry-started');
+    store.set(sessionApiRetryAtom(sid), retry);
+    handlers.get('ai-session-state:event')!({ type: 'session:started', sessionId: sid, workspacePath: WS });
+    expect(store.get(sessionApiRetryAtom(sid))).toBeNull();
+  });
+});
+
 describe('lifecycle: session:waiting', () => {
   it('sets sessionHasPendingInteractivePromptAtom and sessionProcessingAtom true', () => {
     const sid = uniqueSessionId('waiting-set');
@@ -1279,6 +1300,49 @@ describe('transcript rebuild held behind the screen (#919)', () => {
     } finally {
       vi.useRealTimers();
       store.set(sessionStoreAtom(sessionId), null);
+    }
+  });
+});
+
+// GitHub #2063: main no longer streams a bulk rebuild's events; it announces
+// the rebuild and each window reloads the sessions it holds.
+describe('bulk transcript rebuild announced by main (#2063)', () => {
+  it('reloads a held session that is not in the session list, and no other', async () => {
+    const held = uniqueSessionId('rebuilt');
+    const notHeld = uniqueSessionId('elsewhere');
+    const workspacePath = '/ws/rebuilt';
+    const old = [0, 1, 2].map((i) => ({
+      id: 100 + i, sequence: i, createdAt: new Date(0), type: i % 2 ? 'assistant_message' : 'user_message',
+      text: `m${i}`, subagentId: null, transcriptGeneration: 1,
+    }));
+    const rebuilt = [
+      ...old.map((m) => ({ ...m, id: m.id + 100, transcriptGeneration: 2 })),
+      { id: 203, sequence: 3, createdAt: new Date(1), type: 'assistant_message', text: 'm3', subagentId: null, transcriptGeneration: 2 },
+    ];
+    let land!: (data: unknown) => void;
+    const aiLoadSession = vi.fn(() => new Promise((resolve) => { land = resolve; }));
+    (window.electronAPI as any).aiLoadSession = aiLoadSession;
+    store.set(sessionStoreAtom(held), { id: held, workspacePath, messages: old } as any);
+    vi.useFakeTimers();
+    try {
+      handlers.get('transcript:session-reparsed')!({ sessionId: notHeld, transcriptGeneration: 2 });
+      handlers.get('transcript:session-reparsed')!({ sessionId: held, transcriptGeneration: 2 });
+      // The turn streams on before the reload lands; that event is held behind
+      // the old snapshot and must not start a second reload.
+      handlers.get('transcript:event')!({
+        id: 203, sessionId: held, sequence: 3, transcriptGeneration: 2, createdAt: new Date(1), eventType: 'assistant_message',
+        searchableText: 'm3', payload: { mode: 'agent' }, parentEventId: null, searchable: true,
+        subagentId: null, provider: 'claude-code', providerToolCallId: null,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(store.get(sessionStoreAtom(held))?.messages).toBe(old);
+      land({ id: held, workspacePath, messages: rebuilt });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(store.get(sessionStoreAtom(held))?.messages.map((m) => m.id)).toEqual([200, 201, 202, 203]);
+      expect(aiLoadSession.mock.calls).toEqual([[held, workspacePath]]);
+    } finally {
+      vi.useRealTimers();
+      store.set(sessionStoreAtom(held), null);
     }
   });
 });

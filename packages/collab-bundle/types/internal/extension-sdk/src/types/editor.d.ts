@@ -530,6 +530,14 @@ export interface EditorHost {
     /** Workspace identifier (if in a workspace) */
     readonly workspaceId?: string;
     /**
+     * Absolute path of the local project this editor's tab is open in. Pass it
+     * to `callBackendTool` and `sendPrompt`, which require a project. For a
+     * shared document this is the project the tab is open in; `workspaceId` is
+     * then an opaque collaboration scope key, not a path. Undefined for hosts
+     * with no local project, such as a history preview.
+     */
+    readonly workspacePath?: string;
+    /**
      * Load file content from disk as a string.
      * Editor should call this on mount instead of receiving initialContent.
      * For text files (code, markdown, HTML, etc.)
@@ -548,7 +556,10 @@ export interface EditorHost {
      * Editor decides whether to reload based on comparing against its
      * last known disk state. Returns unsubscribe function.
      *
-     * @param callback Called with new content when file changes
+     * @param callback Called with new content when file changes. An editor may
+     *   return `false` when it could not apply the content (for example,
+     *   malformed JSON); `useEditorLifecycle` does. Hosts that track a disk
+     *   baseline for conflict checks must not advance it in that case.
      * @returns Unsubscribe function
      */
     onFileChanged(callback: (newContent: string) => void): () => void;

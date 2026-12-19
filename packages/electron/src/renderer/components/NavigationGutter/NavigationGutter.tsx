@@ -1,6 +1,6 @@
+import { track } from '../../analytics/track';
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { usePostHog } from 'posthog-js/react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
 import type { ContentMode } from '../../types/WindowModeTypes';
@@ -34,13 +34,16 @@ import {
 import { pagesAvailableAtom } from '../../store/atoms/collabDocuments';
 import { projectRailGlobalSlotAtom } from '../../store/atoms/openProjects';
 import { stytchIsSignedInAtom } from '../../store/atoms/stytchAuth';
-import { personalAccountsAtom } from '../../store/atoms/settingsDomains';
+import { organizationDirectoryAtom, personalAccountsAtom } from '../../store/atoms/settingsDomains';
 import { orgInboxUnreadCountAtomFamily } from '../../store/atoms/teamInbox';
 import { formatUnreadCount } from '../../store/projectWindowUnreadViewModel';
 import { useProjectOrg } from '../../hooks/useProjectOrg';
 import { AlphaBadge } from '../common/AlphaBadge';
 import { AccountInspectorPopover } from '../Accounts/AccountInspectorPopover';
 import { summarizeSyncStatus } from '../Accounts/syncStatusSummary';
+import { resolveMobileAppMenuEntry } from '../MobileApp/mobilePairingState';
+import { dialogRef } from '../../contexts/DialogContext';
+import { DIALOG_IDS } from '../../dialogs/registry';
 import { useSyncStatus } from '../../hooks/useSyncStatus';
 import { GutterContextMenu } from './GutterContextMenu';
 import { CustomizeGutterPopover } from './CustomizeGutterPopover';
@@ -132,7 +135,6 @@ export const NavigationGutter: React.FC<NavigationGutterProps> = ({
   activeExtensionBottomPanel,
   onExtensionBottomPanelChange,
 }) => {
-  const posthog = usePostHog();
   const developerMode = useAtomValue(developerModeAtom);
   // While the multi-project rail is visible, app-wide items and the account
   // button render there instead of in this per-project gutter.
@@ -146,6 +148,7 @@ export const NavigationGutter: React.FC<NavigationGutterProps> = ({
   // we don't flash the logged-out look during startup.
   const isSignedIn = useAtomValue(stytchIsSignedInAtom);
   const accounts = useAtomValue(personalAccountsAtom);
+  const belongsToAnOrganization = useAtomValue(organizationDirectoryAtom).length > 0;
 
   // Organization for the active project — feeds the popover's Organization and
   // Messages rows.
@@ -217,6 +220,11 @@ export const NavigationGutter: React.FC<NavigationGutterProps> = ({
   const syncStatus = useSyncStatus(workspacePath || undefined);
   const syncSummary = summarizeSyncStatus(syncStatus);
   const accountNeedsAttention = needsSignIn || (syncSummary?.needsAttention ?? false);
+  const mobileAppEntry = resolveMobileAppMenuEntry({
+    signedIn: isSignedIn === true,
+    syncEnabled,
+    hasSyncSummary: syncSummary !== null,
+  });
 
   // Get extension panel buttons from the panel registry
   const extensionPanelButtons = useExtensionGutterButtons();
@@ -250,7 +258,7 @@ export const NavigationGutter: React.FC<NavigationGutterProps> = ({
                 opts.onReclick?.();
               } else {
                 if (opts.contentMode !== contentMode) {
-                  posthog?.capture('content_mode_switched', {
+                  track('content_mode_switched', {
                     fromMode: contentMode,
                     toMode: opts.contentMode,
                   });
@@ -305,7 +313,7 @@ export const NavigationGutter: React.FC<NavigationGutterProps> = ({
           }
           // Mode navigation dismisses panels; open the requested panel after it.
           onExtensionPanelChange?.(newPanelId);
-          posthog?.capture('extension_panel_toggled', {
+          track('extension_panel_toggled', {
             panelId: panel.id,
             placement: panel.placement,
             action: newPanelId ? 'activated' : 'deactivated',
@@ -337,7 +345,7 @@ export const NavigationGutter: React.FC<NavigationGutterProps> = ({
           onClick={() => {
             const newPanelId = isActive ? null : panel.id;
             onExtensionBottomPanelChange?.(newPanelId);
-            posthog?.capture('extension_panel_toggled', {
+            track('extension_panel_toggled', {
               panelId: panel.id,
               placement: 'bottom',
               action: newPanelId ? 'activated' : 'deactivated',
@@ -584,10 +592,10 @@ export const NavigationGutter: React.FC<NavigationGutterProps> = ({
           accounts={accounts}
           projectOrg={projectOrg}
           projectOrgLoading={projectOrgLoading}
-          onAddProjectToOrganization={() => {
+          onAddProjectToOrganization={belongsToAnOrganization ? () => {
             setUserMenuOpen(false);
             handleNavigateSettings('project', 'project-sharing');
-          }}
+          } : undefined}
           anchorEl={userMenuButtonRef.current}
           onClose={() => setUserMenuOpen(false)}
           onOpenAccount={() => {
@@ -617,7 +625,12 @@ export const NavigationGutter: React.FC<NavigationGutterProps> = ({
           onOpenSyncSettings={() => {
             setUserMenuOpen(false);
             // Per-project sync selection lives in the Mobile App panel.
-            handleNavigateSettings('account', 'account-mobile');
+            handleNavigateSettings('application', 'mobile-app');
+          }}
+          mobileAppTarget={mobileAppEntry.target}
+          onOpenMobilePairing={() => {
+            setUserMenuOpen(false);
+            dialogRef.current?.open(DIALOG_IDS.MOBILE_PAIRING, { workspacePath: workspacePath ?? null });
           }}
         />
       )}

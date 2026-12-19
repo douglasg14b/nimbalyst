@@ -1,3 +1,4 @@
+import { track } from '../analytics/track';
 /**
  * InlineTipDisplay
  *
@@ -22,14 +23,13 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useAtom, useSetAtom } from 'jotai';
-import { usePostHog } from 'posthog-js/react';
+import { useAtom, useSetAtom, useStore } from 'jotai';
 import { TipCard } from './TipCard';
 import { tips } from './definitions';
 import { markTipCompleted, recordTipShown } from './TipService';
-import { activeTipIdAtom, emptyTranscriptVisibleCountAtom } from './atoms';
+import { activeTipIdAtom, activeTipSurfaceKeyAtom, emptyTranscriptVisibleCountAtom } from './atoms';
 import { AllTipsDialog } from './AllTipsDialog';
-
+import { canInsertTipPrompt } from './filesEmptyTipSelection';
 const transcriptTips = tips.filter((tip) => {
   const screen = tip.trigger.screen;
   if (screen === 'files-empty') return false;
@@ -51,17 +51,37 @@ function nextTipAfter(tipId: string | null) {
 
 interface InlineTipDisplayProps {
   /**
-   * Inserts text into the session composer (e.g. a slash command). Provided
-   * only when there is somewhere to insert -- i.e. a claude-code session.
-   * When absent, tips whose action is an `insertPrompt` hide that button.
+   * Inserts text into the session composer. When absent, tips whose action is
+   * an `insertPrompt` hide that button.
    */
   onInsertPrompt?: (text: string) => void;
+  /**
+   * Whether this session's provider resolves slash commands. When false, tips
+   * that insert a slash command hide their button; plain prompts still insert.
+   */
+  slashCommands?: boolean;
+  /**
+   * Identifies the empty session this surface belongs to. A surface mounting
+   * for a different session than the active tip was chosen for gets a newly
+   * chosen tip. Omit it to keep whatever tip is active.
+   */
+  surfaceKey?: string;
 }
-
-export function InlineTipDisplay({ onInsertPrompt }: InlineTipDisplayProps = {}) {
-  const posthog = usePostHog();
+export function InlineTipDisplay({ onInsertPrompt, slashCommands = false, surfaceKey }: InlineTipDisplayProps = {}) {
   const [activeTipId, setActiveTipId] = useAtom(activeTipIdAtom);
   const setVisibleCount = useSetAtom(emptyTranscriptVisibleCountAtom);
+  const jotaiStore = useStore();
+
+  // A new empty session gets a newly chosen tip; see activeTipSurfaceKeyAtom.
+  // The key is read here rather than subscribed to: two empty sessions mounted
+  // at once would otherwise each react to the other's write and loop.
+  useEffect(() => {
+    if (!surfaceKey) return;
+    const previous = jotaiStore.get(activeTipSurfaceKeyAtom);
+    if (previous === surfaceKey) return;
+    jotaiStore.set(activeTipSurfaceKeyAtom, surfaceKey);
+    if (previous !== null) jotaiStore.set(activeTipIdAtom, null);
+  }, [surfaceKey, jotaiStore]);
   const [showAllTipsDialog, setShowAllTipsDialog] = useState(false);
 
   // Register this surface so TipProvider knows it exists (the eval loop is
@@ -76,23 +96,24 @@ export function InlineTipDisplay({ onInsertPrompt }: InlineTipDisplayProps = {})
     return orderedTips.find((t) => t.id === activeTipId) ?? null;
   }, [activeTipId]);
 
-  // An insert-prompt action needs somewhere to insert. When that's
-  // unavailable (non-claude-code session), strip the action so TipCard
+  // An insert-prompt action needs somewhere to insert, and a slash command
+  // needs a provider that resolves it. Otherwise strip the action so TipCard
   // doesn't render a dead button.
   const displayTip = useMemo(() => {
     if (!activeTip) return null;
-    if (activeTip.content.action?.insertPrompt && !onInsertPrompt) {
+    const prompt = activeTip.content.action?.insertPrompt;
+    if (prompt && !canInsertTipPrompt(prompt, { hasComposer: !!onInsertPrompt, slashCommands })) {
       return { ...activeTip, content: { ...activeTip.content, action: undefined } };
     }
     return activeTip;
-  }, [activeTip, onInsertPrompt]);
+  }, [activeTip, onInsertPrompt, slashCommands]);
 
   const advance = useCallback(
     (eventName: string, extra?: Record<string, unknown>) => {
       const next = nextTipAfter(activeTip?.id ?? null);
       if (!next) return;
       if (activeTip && extra) {
-        posthog?.capture(eventName, {
+        track(eventName, {
           from_tip_id: activeTip.id,
           to_tip_id: next.id,
           surface: 'inline_empty_transcript',
@@ -102,13 +123,13 @@ export function InlineTipDisplay({ onInsertPrompt }: InlineTipDisplayProps = {})
       setActiveTipId(next.id);
       recordTipShown(next.id, next.version);
     },
-    [activeTip, posthog, setActiveTipId]
+    [activeTip, setActiveTipId]
   );
 
   const handleAction = useCallback(() => {
     const action = activeTip?.content.action;
     if (!activeTip || !action) return;
-    posthog?.capture('tip_action_clicked', {
+    track('tip_action_clicked', {
       tip_id: activeTip.id,
       tip_name: activeTip.name,
       action_label: action.label,
@@ -120,11 +141,11 @@ export function InlineTipDisplay({ onInsertPrompt }: InlineTipDisplayProps = {})
     action.onClick?.();
     markTipCompleted(activeTip.id, activeTip.version);
     setActiveTipId(null);
-  }, [activeTip, onInsertPrompt, posthog, setActiveTipId]);
+  }, [activeTip, onInsertPrompt, setActiveTipId]);
 
   const handleSecondaryAction = useCallback(() => {
     if (!activeTip?.content.secondaryAction) return;
-    posthog?.capture('tip_action_clicked', {
+    track('tip_action_clicked', {
       tip_id: activeTip.id,
       tip_name: activeTip.name,
       action_label: activeTip.content.secondaryAction.label,
@@ -132,7 +153,7 @@ export function InlineTipDisplay({ onInsertPrompt }: InlineTipDisplayProps = {})
       surface: 'inline_empty_transcript',
     });
     activeTip.content.secondaryAction.onClick?.();
-  }, [activeTip, posthog]);
+  }, [activeTip]);
 
   const handleNext = useCallback(() => {
     if (orderedTips.length <= 1) return;
@@ -140,12 +161,12 @@ export function InlineTipDisplay({ onInsertPrompt }: InlineTipDisplayProps = {})
   }, [advance]);
 
   const handleOpenAllTips = useCallback(() => {
-    posthog?.capture('tip_all_tips_opened', {
+    track('tip_all_tips_opened', {
       from_tip_id: activeTip?.id ?? null,
       surface: 'inline_empty_transcript',
     });
     setShowAllTipsDialog(true);
-  }, [activeTip, posthog]);
+  }, [activeTip]);
 
   if (!activeTip) return null;
 

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   RecoveringFileWatcher,
+  type WatchFailure,
   type WatchHandle,
 } from "../RecoveringFileWatcher";
 
@@ -67,7 +68,7 @@ it("closes a handle returned after stop without publishing it as healthy", async
 
 type Attempt = {
   current: () => boolean;
-  fail: (reason: string) => void;
+  fail: WatchFailure;
   ready: () => void;
   close: ReturnType<typeof vi.fn>;
 };
@@ -185,4 +186,107 @@ it("publishes watching when ready is signalled before the handle is returned", a
     "watching",
   ]);
   await watcher.stop();
+});
+
+it("C4: a native failure during an overflow episode uses the schedule it would use from watching", async () => {
+  const { attempts, watcher, failAndRetry } = recordingWatcher();
+  await watcher.start();
+  expect(await failAndRetry("EMFILE")).toBe(1000);
+  expect(await failAndRetry("EMFILE")).toBe(5000);
+  attempts[2].ready();
+  await vi.advanceTimersByTimeAsync(60_000);
+  const { generation } = watcher.health;
+  attempts[2].fail.overflowed(16_384);
+  expect(watcher.health).toEqual({ state: "recovering", generation, reason: "event_queue_overflow" });
+  expect(attempts[2].current()).toBe(true);
+  // A minute up after ready still resets the schedule; the episode does not swallow the failure.
+  expect(await failAndRetry("EMFILE")).toBe(1000);
+  expect(attempts[2].close).toHaveBeenCalledTimes(1);
+  await watcher.stop();
+});
+
+it("an overflow schedules no restart and counts toward neither retry schedule", async () => {
+  const { attempts, changed, watcher, failAndRetry } = recordingWatcher(true);
+  await watcher.start();
+  for (let i = 0; i < 3; i++) {
+    attempts[0].fail.overflowed(16_384);
+    attempts[0].fail.resynced();
+  }
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0].close).not.toHaveBeenCalled();
+  expect(changed.mock.calls.map(([health]) => [health.state, health.generation])).toEqual([
+    ["starting", 1],
+    ["watching", 1],
+    ...Array(3).fill([["recovering", 1], ["watching", 1]]).flat(),
+  ]);
+  expect(await failAndRetry("EMFILE")).toBe(1000);
+  expect(await failAndRetry("ENOSPC")).toBe(60_000);
+  await watcher.stop();
+});
+
+it("initialGeneration sets the first health, and the first start publishes the next generation", async () => {
+  const changed = vi.fn();
+  const watcher = new RecoveringFileWatcher(() => ({ close: vi.fn() }), changed, vi.fn(), { initialGeneration: 5 });
+  expect(watcher.health).toEqual({ state: "starting", generation: 5 });
+  await watcher.start();
+  expect(changed.mock.calls[0][0]).toEqual({ state: "starting", generation: 6 });
+  await watcher.stop();
+});
+
+function settlingWatcher() {
+  const creates: Array<{ resolve: (handle: WatchHandle) => void; reject: (error: unknown) => void }> = [];
+  const order: string[] = [];
+  const settled = vi.fn((generation: number) => order.push(`settled ${generation}`));
+  const watcher = new RecoveringFileWatcher(
+    () => new Promise<WatchHandle>((resolve, reject) => creates.push({ resolve, reject })),
+    vi.fn(),
+    vi.fn(),
+    { onStartSettled: settled }
+  );
+  return { creates, order, settled, watcher };
+}
+
+it("PM2-5: onStartSettled fires once per start, before its awaiters resume, and never from a start that joins a pending one", async () => {
+  const { creates, order, settled, watcher } = settlingWatcher();
+  const first = watcher.start().then(() => order.push("first resumed"));
+  const joined = [watcher.start(), watcher.start()].map((start) => start.then(() => order.push("joined resumed")));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(settled).not.toHaveBeenCalled();
+  creates[0].resolve({ close: vi.fn() });
+  await Promise.all([first, ...joined]);
+  expect(creates).toHaveLength(1);
+  expect(order).toEqual(["settled 1", "first resumed", "joined resumed", "joined resumed"]);
+  // A start with a handle installed returns at once and settles nothing.
+  await watcher.start();
+  expect(settled).toHaveBeenCalledTimes(1);
+  await watcher.stop();
+});
+
+it("onStartSettled fires after a failed create and on the timer-driven retry, with each attempt's generation", async () => {
+  const { creates, settled, watcher } = settlingWatcher();
+  const first = watcher.start();
+  await vi.advanceTimersByTimeAsync(0);
+  creates[0].reject(Object.assign(new Error("too many files"), { code: "EMFILE" }));
+  await first;
+  expect(watcher.health).toMatchObject({ state: "recovering", generation: 2 });
+  expect(settled.mock.calls).toEqual([[1]]);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(watcher.health).toEqual({ state: "starting", generation: 3 });
+  creates[1].resolve({ close: vi.fn() });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(settled.mock.calls).toEqual([[1], [3]]);
+  await watcher.stop();
+});
+
+it("onStartSettled fires once for a create that a stop overtakes", async () => {
+  const { creates, settled, watcher } = settlingWatcher();
+  const first = watcher.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const stopping = watcher.stop();
+  const handle = { close: vi.fn() };
+  creates[0].resolve(handle);
+  await Promise.all([first, stopping]);
+  expect(handle.close).toHaveBeenCalledTimes(1);
+  expect(settled.mock.calls).toEqual([[1]]);
 });

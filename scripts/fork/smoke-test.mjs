@@ -63,7 +63,7 @@ runMain(async () => {
     }
     env.NIMBALYST_USER_DATA_DIR = scratch;
     env.NIMBALYST_DISABLE_ANALYTICS = '1';
-    child = spawn(exe, [], { env, stdio: 'ignore', detached: false });
+    child = spawn(exe, platform.testLaunchArgs ?? [], { env, stdio: 'ignore', detached: false });
     try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {}
     let exited = null;
     child.on('exit', (code) => { exited = code ?? -1; });

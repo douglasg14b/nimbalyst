@@ -39,8 +39,11 @@ if (!output) {
 }
 
 const base = pkg.build;
+// On Linux only the AppImage is built: it is what scripts/fork/lib/linux.mjs installs, and skipping the .deb saves build time.
+const linux = process.platform === 'linux' ? { linux: { ...base.linux, target: ['AppImage'] } } : {};
 module.exports = {
   ...base,
+  ...linux,
   directories: { ...base.directories, output },
   publish: [{ provider: 'github', owner, repo, releaseType: 'release' }],
   extraResources: [...base.extraResources, { from: marker, to: 'fork-build.json' }],

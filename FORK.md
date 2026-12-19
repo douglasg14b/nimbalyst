@@ -1,6 +1,6 @@
 # Nimbalyst fork
 
-This is a personal fork of [nimbalyst/nimbalyst](https://github.com/nimbalyst/nimbalyst) (MIT). The fork build replaces the official install and is updated only from this fork, never by the official updater. The scripts are Node, so nothing ties them to one OS; only Windows is implemented so far (see [Other operating systems](#other-operating-systems)).
+This is a personal fork of [nimbalyst/nimbalyst](https://github.com/nimbalyst/nimbalyst) (MIT). The fork build replaces the official install and is updated only from this fork, never by the official updater. The scripts are Node, so nothing ties them to one OS; Windows and Linux (AppImage) are implemented (see [Other operating systems](#other-operating-systems)).
 
 ## Day-to-day commands
 
@@ -168,7 +168,17 @@ The Windows updater verifies the installer's Authenticode signature against `NIM
 
 ## Other operating systems
 
-The scripts are platform-neutral; everything OS-specific (install and data paths, process listing, installer invocation, the `nimbalyst://` registration, signature checks) is in `scripts/fork/lib/win32.mjs`, behind the contract documented in `scripts/fork/lib/platform.mjs`. To add Linux (AppImage) or macOS, write a sibling `linux.mjs` / `darwin.mjs` with the same members and register it in `platform.mjs`; on an unsupported OS every script stops with "not supported yet". The app-side code (flag, inert updater, notice) is already OS-neutral, though the notice's wording and the electron-builder targets (`build:linux`, `build:mac:local`) need checking per platform.
+The scripts are platform-neutral; everything OS-specific (install and data paths, process listing, installer invocation, the `nimbalyst://` registration, signature checks) is in `scripts/fork/lib/win32.mjs` or `scripts/fork/lib/linux.mjs`, behind the contract documented in `scripts/fork/lib/platform.mjs`. macOS would be a sibling `darwin.mjs` registered in `platform.mjs`; on an unsupported OS every script stops with "not supported yet".
+
+### Linux
+
+- **Build:** `node scripts/fork/build.mjs` builds only the AppImage (`electron-builder.fork.cjs` drops the `.deb` target on Linux) into `~/.cache/NimbalystForkBuild/release`. It needs Node 24 and pnpm 12 or newer on `PATH`.
+- **Install:** `install.mjs` replaces the AppImage in place; nothing needs root. The target is `~/Applications/Nimbalyst.AppImage`, or the path in `NIMBALYST_APPIMAGE`. Desktop entries that launch that path keep working. The previous AppImage is kept beside it as `Nimbalyst.AppImage.pre-fork`.
+- **Verification:** the installed AppImage's `app.asar`, `fork-build.json` and `app-update.yml` are read by extracting them with `--appimage-extract`, which never starts the app.
+- **Data:** `~/.config/@nimbalyst/electron` (or `$XDG_CONFIG_HOME`).
+- **Smoke test:** the unpacked test build is launched with `--no-sandbox`, because Chromium's setuid sandbox helper cannot work from a user-writable folder.
+- **Rollback:** quit Nimbalyst and `mv -f ~/Applications/Nimbalyst.AppImage.pre-fork ~/Applications/Nimbalyst.AppImage`.
+- **Not done:** the `.deb` is neither built nor installed, and the AppImage is not signed.
 
 ## Known risks
 

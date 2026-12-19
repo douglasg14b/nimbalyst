@@ -208,7 +208,7 @@ describe('SessionLaunchPopup', () => {
       const testStore = createStore();
       testStore.set(activeWorkspacePathAtom, '/workspace');
       initWorkstreamState('/workspace');
-      testStore.set(agentModeSettingsAtom, { defaultModel, defaultEffortLevel: 'high', defaultThinkingMode: 'enabled' });
+      testStore.set(agentModeSettingsAtom, { defaultModel, defaultEffortLevel: 'high', lastEffortByModel: {}, defaultThinkingMode: 'enabled' });
       render(
         <Provider store={testStore}>
           <SessionLaunchPopup workspacePath="/workspace" />

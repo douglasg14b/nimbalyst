@@ -5,6 +5,7 @@ vi.mock('../../services/runner/runnerRegistration', () => ({
   getRunnerService: () => ({ purgeSessions: h.purge, purgeSessionIds: h.purge, onState: vi.fn(), refreshState: vi.fn(), retryPendingPurges: vi.fn() }),
   getRunnerSettingsStore: () => ({ isConfigured: () => false, view: vi.fn(), update: vi.fn() }),
   getRunnerPorts: () => ({ onChange: vi.fn() }),
+  getLocalRunner: () => ({ onChange: vi.fn(), status: vi.fn(async () => ({})) }),
 }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', on: vi.fn(), getName: () => 'x', getVersion: () => '1' }, ipcMain: { handle: vi.fn(), on: vi.fn() }, BrowserWindow: { getAllWindows: () => [] } }));
 vi.mock('../../utils/ipcRegistry', () => ({ safeHandle: (k: string, f: Function) => h.handlers.set(k, f), safeOn: vi.fn(), removeHandler: vi.fn() }));
@@ -23,7 +24,7 @@ vi.mock('../../services/FeatureUsageService', () => ({ FEATURES: { SESSION_CREAT
 vi.mock('../../database/PGLiteDatabaseWorker', () => ({ database: { query: vi.fn(async () => ({ rows: [] })) } }));
 vi.mock('../../utils/gitUncommittedFiles', () => ({ getCachedUncommittedFiles: vi.fn() }));
 // The provider barrel loads every provider; the real SessionManager is light and stays.
-vi.mock('@nimbalyst/runtime/ai/server', async () => ({ SessionManager: (await import('@nimbalyst/runtime/ai/server/SessionManager')).SessionManager, ProviderFactory: {} }));
+vi.mock('@nimbalyst/runtime/ai/server', async () => ({ SessionManager: (await import('@nimbalyst/runtime/ai/server/SessionManager')).SessionManager, ProviderFactory: { getProvider: () => null, destroyProvider: vi.fn() } }));
 vi.mock('@nimbalyst/runtime/ai/server/transcript', () => ({ TranscriptProjector: {} }));
 // SessionHandlers takes its repositories from the `@nimbalyst/runtime` barrel, which
 // also re-exports the editor and transcript UI. The barrel itself may not be mocked,

@@ -44,6 +44,7 @@ vi.mock('electron', () => ({
     getVersion: () => '0.83.0',
     getName: () => '@nimbalyst/electron',
     getPath: () => 'C:\\scratch',
+    on: vi.fn(),
     removeAllListeners: vi.fn(),
     relaunch: vi.fn(),
     exit: vi.fn(),

@@ -3542,7 +3542,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
       // Results the turn did not take in are owed a wake (live or on a fresh query);
       // the CLI must not be parked under it. Results taken in were answered in the turn.
       settledBackgroundTasksThisTurn: this.drainTerminalNotifications.length > 0 || this.liveWake !== null,
-      hasRunningTasks: this.hasRunningTasks(),
+      hasRunningTasks: this.hasWorkRunningInCli(),
       sawStreamClosed: this.sawStreamClosedThisTurn,
       hasTeammateWork: this.teammateIdleMessagePending
         || this.teammateManager.hasPendingTeammateMessages()

@@ -120,9 +120,9 @@ runMain(async () => {
   step('Recording the current install');
   const exe = platform.installedExe();
   if (!existsSync(exe)) stop(`no Nimbalyst install at ${exe}`);
-  const resources = platform.installedResources();
-  const installedVersion = plainVersion(asarAppVersion(path.join(resources, 'app.asar')));
-  const installedMarker = readJsonIfExists(path.join(resources, 'fork-build.json'));
+  const oldResources = platform.installedResources();
+  const installedVersion = plainVersion(asarAppVersion(path.join(oldResources, 'app.asar')));
+  const installedMarker = readJsonIfExists(path.join(oldResources, 'fork-build.json'));
   const installedSigner = platform.signerSubject(exe) ?? '(unsigned)';
   const registration = platform.installedRegistration();
   info(`Exe:        ${exe}`);
@@ -234,6 +234,8 @@ runMain(async () => {
 
   step('Verifying the installed build');
   const problems = [];
+  // Read the resources again: on Linux they are extracted from the AppImage that was just replaced.
+  const resources = platform.installedResources();
   const newVersion = plainVersion(asarAppVersion(path.join(resources, 'app.asar')));
   if (!newVersion || compareVersions(newVersion, forkVersion) !== 0) problems.push(`installed version ${formatVersion(newVersion)}, expected ${formatVersion(forkVersion)}`);
   const newMarker = readJsonIfExists(path.join(resources, 'fork-build.json'));
@@ -267,10 +269,10 @@ Next: start Nimbalyst and check
   - Settings > Advanced shows "Fork build" with commit ${forkCommit}
   - Help > Check for Updates... reports the fork's update status
 
-Rollback (back to the official release):
-  1. Quit Nimbalyst.
+Rollback (back to the previous build):
+  1. ${platform.rollbackHint ? platform.rollbackHint() : `Quit Nimbalyst.
   2. Run the official ${formatVersion(installedVersion)} installer${officialInstaller ? `:\n       ${officialInstaller}` : ' from https://github.com/nimbalyst/nimbalyst/releases'}
-     It upgrades in place over the fork and keeps your data.
+     It upgrades in place over the fork and keeps your data.`}
   3. Your data does not need restoring. Restore ${backupData} only if something is missing,
      by copying it back over ${dataDir} with Nimbalyst closed.`);
   return 0;

@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
     isSessionActive: vi.fn(() => false),
     // No follow-up adopted the turn's query: the not-executing publish proceeds.
     getSessionState: vi.fn(() => undefined),
+    subscribe: vi.fn(() => () => {}),
   },
 }));
 
@@ -53,7 +54,7 @@ vi.mock("@nimbalyst/runtime/ai/server/utils/errorDetection", () => ({
 }));
 
 vi.mock("@nimbalyst/runtime/ai/server/effortLevels", () => ({
-  resolveEffortLevel: vi.fn(() => undefined),
+  resolveSessionEffortLevel: vi.fn(() => undefined),
   resolveThinkingMode: vi.fn(() => undefined),
 }));
 
@@ -187,6 +188,7 @@ vi.mock("../wikiSkillAvailability", () => ({ isWikiSkillAvailable: () => false }
 
 vi.mock("../../../utils/store", () => ({
   getDefaultEffortLevel: vi.fn(() => undefined),
+  getDefaultEffortLevelForModel: vi.fn(() => undefined),
   getDefaultThinkingMode: vi.fn(() => undefined),
   getAppSetting: vi.fn(() => undefined),
   shouldShowCommunityPopup: vi.fn(() => false),
@@ -208,6 +210,8 @@ vi.mock("../../tutorial/tutorialAnalytics", () => ({
 }));
 
 import { MessageStreamingHandler } from "../MessageStreamingHandler";
+import { parseActionPromptsFile } from "../../ActionPromptParser";
+import { ModelRegistry } from "@nimbalyst/runtime/ai/server/ModelRegistry";
 import { logger } from '../../../utils/logger';
 import { resolveClaudeCodeParentContextWindow } from '@nimbalyst/runtime/ai/modelConstants';
 import { resetPushOutcomeWarnings } from '@nimbalyst/runtime/sync/pushOutcome';
@@ -282,6 +286,7 @@ async function runTurn(options: {
       scheduleStop: vi.fn(),
     },
     getSettingsStore: vi.fn(),
+    getNormalizedProviderSettings: () => ({ opencode: { hiddenModels: ['opencode:vendor/alpha-5'] } }),
     getApiKeyForProvider: vi.fn(() => undefined),
     buildClaudeCodeRuntimeConfig: vi.fn(),
     tryDispatchNextQueuedPrompt: vi.fn(async () => false),
@@ -322,6 +327,23 @@ describe("MessageStreamingHandler OpenCode turn config", () => {
     expect(provider.config).toBe(provider.initializeConfigs[1]);
     expect(provider.requestConfigs).toEqual([expectedConfig]);
     expect(mocks.providerFactory.createProvider).toHaveBeenCalledWith("opencode", session.id);
+  });
+
+  it("resolves an action's versionless selection at send time and keeps the saved choice", async () => {
+    const catalog = vi.spyOn(ModelRegistry, 'getModelsForProvider').mockResolvedValue(
+      ['vendor/alpha-4.9', 'other/alpha-8', 'vendor/alpha-4.10', 'vendor/alpha-5'].map(name =>
+        ({ provider: 'opencode', name, id: 'opencode:' + name })),
+    );
+    try {
+      const { actions } = parseActionPromptsFile('## Review\nmodel: opencode:vendor/alpha\n\nReview this.');
+      const session = openCodeSession({ model: actions[0].config?.model });
+      const provider = new RecordingProvider();
+      await runTurn({ session, provider });
+      expect(provider.requestConfigs[0].model).toBe('vendor/alpha-4.10');
+      expect(session.model).toBe('opencode:vendor/alpha');
+    } finally {
+      catalog.mockRestore();
+    }
   });
 
   it("carries the session role into the config the turn actually runs with", async () => {

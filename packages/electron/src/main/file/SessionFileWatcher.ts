@@ -3,7 +3,9 @@ import * as path from 'path';
 import { BrowserWindow } from 'electron';
 import { logger } from '../utils/logger';
 import type { FileSnapshotCache } from './FileSnapshotCache';
+import type { FileWatchHealth } from '../../shared/fileWatchHealth';
 import * as workspaceEventBus from './WorkspaceEventBus';
+import type { WorkspaceEventMeta } from './WorkspaceEventBus';
 import { markKnownFileWrite } from './knownFileWrites';
 
 const BINARY_EXTENSIONS = new Set([
@@ -24,6 +26,8 @@ const MAX_SNAPSHOT_FILE_BYTES = 1_000_000;
 
 /** TTL for editor save markers (ms). Must exceed chokidar's awaitWriteFinish delay. */
 const EDITOR_SAVE_TTL_MS = 2000;
+/** The most a watcher process's own stall may widen that window (#2049). */
+const EDITOR_SAVE_LAG_CAP_MS = 10_000;
 const FILE_CHANGED_NOTIFY_DEDUPE_MS = 250;
 
 // ---------------------------------------------------------------------------
@@ -66,6 +70,10 @@ export class SessionFileWatcher {
   private sessionId: string | null = null;
   private workspacePath: string | null = null;
   private active = false;
+  /** Identifies the current start, so a stopped one's listener stays inert. */
+  private run: object | null = null;
+  /** Asks the current start's `onWatcherLoss` again about an open outage it declined. */
+  private askAboutOpenOutage: (() => void) | null = null;
   private onFileChanged: ((event: SessionFileWatcherEditEvent) => Promise<void> | void) | null = null;
 
   /**
@@ -85,22 +93,39 @@ export class SessionFileWatcher {
     SessionFileWatcher.recentEditorSaves.set(path.normalize(filePath), Date.now());
   }
 
-  private isRecentEditorSave(filePath: string): boolean {
+  /**
+   * Judged by when the watcher saw the event, when the bus says so: queue and
+   * rename-probe delay must not age a save out of its window (#2049).
+   */
+  private isRecentEditorSave(filePath: string, meta?: WorkspaceEventMeta): boolean {
     const normalized = path.normalize(filePath);
     const savedAt = SessionFileWatcher.recentEditorSaves.get(normalized);
     if (savedAt === undefined) return false;
-    if (Date.now() - savedAt > EDITOR_SAVE_TTL_MS) {
+    const at = meta ? meta.observedAt : Date.now();
+    // A delayed event may predate the latest save. Keep its marker for later events.
+    if (at < savedAt) return false;
+    const slack = meta ? Math.min(meta.hostLagMs, EDITOR_SAVE_LAG_CAP_MS) : 0;
+    if (at - savedAt > EDITOR_SAVE_TTL_MS + slack) {
       SessionFileWatcher.recentEditorSaves.delete(normalized);
       return false;
     }
     return true;
   }
 
+  /**
+   * `onWatcherLoss` hears each outage once: the first `recovering` after this
+   * start or after a `watching`. Events from the outage are lost, so the
+   * session's edit list may be incomplete. It can be called during `start`,
+   * when the root is already in an outage. A callback that returns `false`
+   * declines the mark: it hears the outage's next `recovering`, and
+   * `reportOpenOutage`, again until the outage ends.
+   */
   async start(
     workspacePath: string,
     sessionId: string,
     cache: FileSnapshotCache,
-    onFileChanged?: (event: SessionFileWatcherEditEvent) => Promise<void> | void
+    onFileChanged?: (event: SessionFileWatcherEditEvent) => Promise<void> | void,
+    onWatcherLoss?: (health: FileWatchHealth) => boolean | void
   ): Promise<void> {
     await this.stop();
 
@@ -109,17 +134,49 @@ export class SessionFileWatcher {
     this.workspacePath = workspacePath;
     this.active = true;
     this.onFileChanged = onFileChanged ?? null;
+    const run = {};
+    this.run = run;
+    /** The open outage's latest `recovering`; undefined while the root is `watching`. */
+    let outage: FileWatchHealth | undefined;
+    let lossReported = false;
+    const ask = () => {
+      if (!outage || lossReported) return;
+      lossReported = onWatcherLoss?.(outage) !== false;
+    };
+    this.askAboutOpenOutage = ask;
 
     await workspaceEventBus.subscribe(workspacePath, sessionId, {
-      onChange: (filePath: string) => this.handleChange(filePath),
-      onAdd: (filePath: string) => this.handleAdd(filePath),
+      onHealthChanged: (health) => {
+        if (this.run !== run) return;
+        if (health.state === 'watching') {
+          outage = undefined;
+          lossReported = false;
+        } else if (health.state === 'recovering') {
+          outage = health;
+          ask();
+        }
+      },
+      onChange: (filePath, _bypassed, meta) => this.handleChange(filePath, meta),
+      onAdd: (filePath, _bypassed, meta) => this.handleAdd(filePath, meta),
       onUnlink: (filePath: string) => this.handleUnlink(filePath),
+      receiveEventMeta: true,
     });
 
     // logger.main.info('[SessionFileWatcher] Started watching:', { workspacePath, sessionId });
   }
 
+  /**
+   * Asks `onWatcherLoss` about the outage the root is in now, if this start
+   * has not marked it yet: the caller's answer may have changed since the
+   * outage began (a session switched to fuzzy mode in place).
+   */
+  reportOpenOutage(): void {
+    this.askAboutOpenOutage?.();
+  }
+
   async stop(): Promise<void> {
+    this.run = null;
+    this.askAboutOpenOutage = null;
     if (this.workspacePath && this.sessionId) {
       workspaceEventBus.unsubscribe(this.workspacePath, this.sessionId);
     }
@@ -155,10 +212,10 @@ export class SessionFileWatcher {
     }
   }
 
-  private async handleChange(filePath: string): Promise<void> {
+  private async handleChange(filePath: string, meta?: WorkspaceEventMeta): Promise<void> {
     if (!this.active || !this.cache || !this.sessionId || !this.workspacePath) return;
     if (this.isBinaryPath(filePath)) return;
-    if (this.isRecentEditorSave(filePath)) return;
+    if (this.isRecentEditorSave(filePath, meta)) return;
     if (!this.isPathInWorkspace(filePath, this.workspacePath)) return;
 
     try {
@@ -209,10 +266,10 @@ export class SessionFileWatcher {
     }
   }
 
-  private async handleAdd(filePath: string): Promise<void> {
+  private async handleAdd(filePath: string, meta?: WorkspaceEventMeta): Promise<void> {
     if (!this.active || !this.cache || !this.sessionId || !this.workspacePath) return;
     if (this.isBinaryPath(filePath)) return;
-    if (this.isRecentEditorSave(filePath)) return;
+    if (this.isRecentEditorSave(filePath, meta)) return;
     if (!this.isPathInWorkspace(filePath, this.workspacePath)) return;
 
     try {

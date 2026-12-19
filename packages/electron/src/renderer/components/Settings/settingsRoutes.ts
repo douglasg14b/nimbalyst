@@ -1,6 +1,7 @@
 export type SettingsScope = 'application' | 'account' | 'project';
 
 export type ApplicationSettingsCategory =
+  | 'mobile-app'
   | 'provider-credentials'
   | 'notifications'
   | 'themes'
@@ -8,6 +9,7 @@ export type ApplicationSettingsCategory =
   | 'dictation'
   | 'advanced'
   | 'database'
+  | 'storage'
   | 'agent-features'
   | 'cloudflare-sandboxes'
   | 'runners'
@@ -22,6 +24,7 @@ export type ApplicationSettingsCategory =
   | 'cursor-agent'
   | 'antigravity-gemini-agent'
   | 'lmstudio'
+  | 'openai-compatible'
   | 'marketplace'
   | 'installed-extensions'
   | 'privileged-extensions'
@@ -36,8 +39,6 @@ export type ApplicationSettingsCategory =
  */
 export type AccountSettingsCategory =
   | 'account'
-  | 'account-mobile'
-  | 'account-devices'
   | 'account-shared-links';
 
 /** Old personal routes remain accepted only so persisted links can migrate. */
@@ -76,6 +77,10 @@ export type ExtensionSettingsRouteId = `ext:${string}`;
 
 export type LegacySettingsCategory =
   | PersonalSettingsCategory
+  // Mobile App moved to the Application scope; old links land there.
+  | 'account-mobile'
+  // Devices merged into Mobile App; old links land there.
+  | 'account-devices'
   | OrganizationSettingsCategory
   | 'sync'
   | 'shared-links'
@@ -148,6 +153,7 @@ const developerOrPglite = ({ developerMode, pgliteActive }: SettingsAvailability
 const teamsVisible = ({ teamsConfigured }: SettingsAvailabilityContext) => teamsConfigured;
 
 const builtinSettingsRouteDefinitions: readonly Omit<BuiltinSettingsRoute, 'source'>[] = [
+  { id: 'mobile-app', scope: 'application', group: 'Application', label: 'Mobile App', icon: 'smartphone' },
   { id: 'notifications', scope: 'application', group: 'Application', label: 'Notifications', icon: 'notifications' },
   { id: 'themes', scope: 'application', group: 'Application', label: 'Themes', icon: 'palette' },
   { id: 'dictation', scope: 'application', group: 'Application', label: 'Dictation', icon: 'keyboard_voice' },
@@ -156,6 +162,7 @@ const builtinSettingsRouteDefinitions: readonly Omit<BuiltinSettingsRoute, 'sour
   { id: 'cloudflare-sandboxes', scope: 'application', group: 'Application', label: 'Cloudflare Sandboxes', icon: 'cloud', isAlpha: true, isAvailable: developerOnly },
   { id: 'runners', scope: 'application', group: 'Application', label: 'Runners', icon: 'developer_board', isAlpha: true },
   { id: 'advanced', scope: 'application', group: 'Application', label: 'Advanced', icon: 'settings' },
+  { id: 'storage', scope: 'application', group: 'Application', label: 'Storage', icon: 'hard_drive' },
   { id: 'database', scope: 'application', group: 'Application', label: 'Database', icon: 'database', isAvailable: developerOrPglite },
   { id: 'beta-features', scope: 'application', group: 'Application', label: 'Beta Features', icon: 'biotech', isAvailable: () => false },
   { id: 'provider-credentials', scope: 'application', group: 'Agent Providers', label: 'Saved API keys', icon: 'key' },
@@ -169,6 +176,7 @@ const builtinSettingsRouteDefinitions: readonly Omit<BuiltinSettingsRoute, 'sour
   { id: 'claude', scope: 'application', group: 'Chat Providers', label: 'Claude Chat', icon: 'chat', isAvailable: directChatProvidersVisible },
   { id: 'openai', scope: 'application', group: 'Chat Providers', label: 'OpenAI', icon: 'chat', isAvailable: directChatProvidersVisible },
   { id: 'lmstudio', scope: 'application', group: 'Chat Providers', label: 'LM Studio', icon: 'memory', isAvailable: directChatProvidersVisible },
+  { id: 'openai-compatible', scope: 'application', group: 'Chat Providers', label: 'OpenAI-compatible', icon: 'dns', isAvailable: directChatProvidersVisible },
   { id: 'marketplace', scope: 'application', group: 'Extensions', label: 'Marketplace', icon: 'storefront' },
   { id: 'installed-extensions', scope: 'application', group: 'Extensions', label: 'Installed', icon: 'extension' },
   { id: 'privileged-extensions', scope: 'application', group: 'Extensions', label: 'Privileged Capabilities', icon: 'shield_lock' },
@@ -177,8 +185,6 @@ const builtinSettingsRouteDefinitions: readonly Omit<BuiltinSettingsRoute, 'sour
   { id: 'tools-mcp', scope: 'application', group: 'Extensions', label: 'Tools & Token Cost', icon: 'data_usage' },
 
   { id: 'account', scope: 'account', group: 'Account', label: 'Accounts', icon: 'account_circle' },
-  { id: 'account-mobile', scope: 'account', group: 'Account', label: 'Mobile App', icon: 'smartphone' },
-  { id: 'account-devices', scope: 'account', group: 'Account', label: 'Devices', icon: 'devices' },
   { id: 'account-shared-links', scope: 'account', group: 'Account', label: 'Shared Links', icon: 'link' },
 
   { id: 'project-appearance', scope: 'project', group: 'Project', label: 'Appearance', icon: 'palette' },
@@ -199,7 +205,9 @@ export const settingsRoutes: readonly BuiltinSettingsRoute[] = builtinSettingsRo
 const defaults: Record<SettingsScope, RegisteredSettingsCategory> = {
   application: 'notifications',
   account: 'account',
-  project: 'project-sharing',
+  // Not Sharing: opening Project Settings should not land on an organization
+  // sign-up for the many projects that are not shared.
+  project: 'project-appearance',
 };
 
 export function getDefaultSettingsCategory(scope: SettingsScope): RegisteredSettingsCategory {
@@ -267,6 +275,24 @@ export interface LegacySettingsLink {
   workspacePath?: string;
 }
 
+/**
+ * Every id that has ever opened the mobile page. It lived in the Account
+ * scope until it moved to Application; tips, the profile menu and persisted
+ * links still carry the old ids, with or without a scope.
+ */
+const MOBILE_APP_ALIASES: ReadonlySet<string> = new Set([
+  'mobile-app',
+  'account-mobile',
+  'sync',
+  'personal-mobile',
+  'personal-devices',
+  'account-devices',
+]);
+
+export function isMobileAppSettingsAlias(category: string | undefined): boolean {
+  return !!category && MOBILE_APP_ALIASES.has(category);
+}
+
 export function normalizeSettingsDestination(link: LegacySettingsLink): SettingsDestination | null {
   const legacyCategory = link.category;
   // A scope-less link that names a real route must resolve to THAT route's
@@ -280,6 +306,9 @@ export function normalizeSettingsDestination(link: LegacySettingsLink): Settings
   const rawScope = link.scope ?? routeScope ?? 'application';
 
   if (rawScope === 'organization') return null;
+  if (rawScope !== 'project' && isMobileAppSettingsAlias(legacyCategory)) {
+    return { scope: 'application', category: 'mobile-app' };
+  }
   if (
     rawScope === 'personal'
     || rawScope === 'account'
@@ -288,21 +317,14 @@ export function normalizeSettingsDestination(link: LegacySettingsLink): Settings
     || legacyCategory?.startsWith('personal-')
     || legacyCategory?.startsWith('account-')
   ) {
-    // Old personal-* links land on the account route that now owns that section.
+    // Old personal-* links land on the account route that now owns that
+    // section. Mobile ids were handled above: that page is in Application.
     const category: AccountSettingsCategory =
-      // 'sync' is the tips' deep link to pairing / prevent-sleep, both of which
-      // live in the Mobile App panel.
-      legacyCategory === 'personal-mobile'
-      || legacyCategory === 'account-mobile'
-      || legacyCategory === 'sync'
-        ? 'account-mobile'
-        : legacyCategory === 'personal-devices' || legacyCategory === 'account-devices'
-          ? 'account-devices'
-          : legacyCategory === 'personal-shared-links'
-            || legacyCategory === 'shared-links'
-            || legacyCategory === 'account-shared-links'
-            ? 'account-shared-links'
-            : 'account';
+      legacyCategory === 'personal-shared-links'
+      || legacyCategory === 'shared-links'
+      || legacyCategory === 'account-shared-links'
+        ? 'account-shared-links'
+        : 'account';
     return { scope: 'account', category };
   }
 
@@ -327,7 +349,11 @@ export function normalizeSettingsDestination(link: LegacySettingsLink): Settings
           ? 'project-mcp-servers'
           : legacyCategory === 'github'
             ? 'project-github'
-            : 'project-sharing';
+            // An unrecognised legacy id was a team or sharing page. No id at
+            // all is "open Project Settings", which gets the default.
+            : legacyCategory
+              ? 'project-sharing'
+              : getDefaultSettingsCategory('project') as ProjectSettingsCategory;
     return { scope: 'project', category, target };
   }
 
@@ -340,4 +366,31 @@ export function normalizeSettingsDestination(link: LegacySettingsLink): Settings
     ? legacyCategory as ApplicationSettingsCategory
     : getDefaultSettingsCategory('application') as ApplicationSettingsCategory;
   return { scope: 'application', category };
+}
+
+/**
+ * The destination Settings opens on. An explicit `destination` (from
+ * `openSettingsCommandAtom` or history) is used as is when it is still a
+ * valid route; one saved before a route moved (for example
+ * `{ scope: 'account', category: 'account-mobile' }`) is migrated through
+ * `normalizeSettingsDestination` like any legacy link, instead of being
+ * bounced to the scope default by route validation. Without a destination
+ * the category/scope form is normalized.
+ */
+export function resolveRequestedSettingsDestination(input: {
+  destination?: SettingsDestination | null;
+  category?: string;
+  scope?: LegacySettingsScope;
+  workspacePath?: string;
+}): SettingsDestination | null {
+  const { destination } = input;
+  if (destination) {
+    if (destination.scope === 'project' || validateSettingsDestination(destination)) return destination;
+    return normalizeSettingsDestination({ category: destination.category, scope: destination.scope }) ?? destination;
+  }
+  return normalizeSettingsDestination({
+    category: input.category,
+    scope: input.scope,
+    workspacePath: input.workspacePath,
+  });
 }

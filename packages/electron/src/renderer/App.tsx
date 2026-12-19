@@ -9,7 +9,6 @@ import { revealWorkstreamEditorAtom } from './store/atoms/agentFileViewer';
 
 import React, { Activity, useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { usePostHog } from 'posthog-js/react';
 import { logger } from './utils/logger';
 import type { LexicalCommand } from '@nimbalyst/runtime';
 // aiChatBridge has been replaced by editorRegistry
@@ -48,15 +47,18 @@ import {
 import { ConfirmDialog } from './components/ConfirmDialog/ConfirmDialog';
 import { GlobalHistoryDialog } from './components/HistoryDialog';
 // NOTE: DiscordInvitation, KeyboardShortcutsDialog, ApiKeyDialog now managed by DialogProvider
-// NOTE: WindowsClaudeCodeWarning now managed by DialogProvider
 // NOTE: ErrorDialog now managed by DialogProvider
 import { ErrorToastContainer } from './components/ErrorToast/ErrorToast';
 import { ExtensionPermissionPrompt } from './components/ExtensionPermissions/ExtensionPermissionPrompt';
 import { errorNotificationService } from './services/ErrorNotificationService';
 // NOTE: ProjectSelectionDialog now managed by DialogProvider
-// NOTE: Project-window UnifiedOnboarding is managed by DialogProvider.
-import { WorkspaceManagerOnboarding } from './components/WorkspaceManager/WorkspaceManagerOnboarding';
+import { EmptyWindowApp } from './components/WorkspaceManager/EmptyWindowApp';
+
+// The empty window (no project yet) loads with `?mode=empty` and shows the
+// start page. Main reloads it into the project when one is chosen.
+const isEmptyWindow = new URLSearchParams(window.location.search).get('mode') === 'empty';
 import { AIUsageReport } from './components/AIUsageReport';
+import { YearInReview } from './components/YearInReview';
 import { DatabaseBrowser } from './components/DatabaseBrowser/DatabaseBrowser';
 import { DeveloperDashboard } from './components/DeveloperDashboard/DeveloperDashboard';
 import {
@@ -78,6 +80,12 @@ import {
   setSelectedWorkstreamAtom,
   initSessionList,
 } from './store/atoms/sessions';
+import { sessionTreeRootId } from './components/AgenticCoding/sessionTreeModel';
+import {
+  initAgentBrowserTabListeners,
+  parseAgentBrowserTabPath,
+  routeAgentBrowserTab,
+} from './utils/agentBrowserTab';
 import { dispatchCreateNewSession, openWorktreeSessionActionAtom } from './store/actions/sessionHistoryActions';
 import { openSessionInOwningProject } from './store/actions/sessionNotificationNavigation';
 import { NavigationGutter } from './components/NavigationGutter';
@@ -122,6 +130,7 @@ import { initAiCommandListeners } from './store/listeners/aiCommandListeners';
 import { initAppCommandListeners } from './store/listeners/appCommandListeners';
 import { initClaudeUsageListeners } from './store/listeners/claudeUsageListeners';
 import { initPromptSuggestionListeners } from './store/listeners/promptSuggestionListeners';
+import { initApiRetryListeners } from './store/listeners/apiRetryListeners';
 import { initClaudeCliTerminalListeners } from './store/listeners/claudeCliTerminalListeners';
 import { initWindowFocusListeners } from './store/listeners/windowFocusListeners';
 import { initRailProjectListeners } from './store/listeners/railProjectListeners';
@@ -129,6 +138,7 @@ import { initProjectMoveListeners } from './store/listeners/projectMoveListeners
 import { initCodexUsageListeners } from './store/listeners/codexUsageListeners';
 import { initRunnerListeners } from './store/listeners/runnerListeners';
 import { initGeminiUsageListeners } from './store/listeners/geminiUsageListeners';
+import { initModelCatalogListeners } from './store/listeners/modelCatalogListeners';
 import { initFileOpenListeners } from './store/listeners/fileOpenListeners';
 import { initFileChangeListeners } from './store/listeners/fileChangeListeners';
 import { initMcpListeners } from './store/listeners/mcpListeners';
@@ -372,7 +382,7 @@ export default function App() {
   // if (import.meta.env.DEV) console.log('[App] render');
 
    // IMPORTANT: This state must be declared before the useEffect that uses it
-  // and before any conditional early returns (workspace-manager, usage-report, etc.)
+  // and before any conditional early returns (empty, usage-report, etc.)
   const [extensionsReady, setExtensionsReady] = useState(false);
 
   // Initialize dialog system (must run early, before any dialogs are opened)
@@ -423,8 +433,9 @@ export default function App() {
   useEffect(() => {
     // Multi-project rail state — fire-and-forget so legacy single-project
     // startup is not blocked by IPC. The rail consumers re-render when the
-    // atoms hydrate.
-    initOpenProjects();
+    // atoms hydrate. The start page has no rail: running this there would
+    // restore and re-save the rail with no project to own it.
+    if (!isEmptyWindow) initOpenProjects();
     initWorkspaceStatePruner();
 
     // Extension-contributed agent provider ids are registered with
@@ -437,6 +448,7 @@ export default function App() {
     const cleanupAppCommands = initAppCommandListeners();
     const cleanupClaude = initClaudeUsageListeners();
     const cleanupPromptSuggestion = initPromptSuggestionListeners();
+    const cleanupApiRetry = initApiRetryListeners();
     const cleanupClaudeCliTerminal = initClaudeCliTerminalListeners();
     const cleanupWindowFocus = initWindowFocusListeners();
     const cleanupRailProjects = initRailProjectListeners();
@@ -444,8 +456,10 @@ export default function App() {
     const cleanupCodex = initCodexUsageListeners();
     const cleanupRunners = initRunnerListeners();
     const cleanupGemini = initGeminiUsageListeners();
+    const cleanupModelCatalog = initModelCatalogListeners();
     const cleanupFileOpen = initFileOpenListeners();
     const cleanupFileChange = initFileChangeListeners();
+    const cleanupAgentBrowserTabs = initAgentBrowserTabListeners();
     const cleanupMcp = initMcpListeners();
     const cleanupRemoteControl = initRemoteControlListeners();
     const cleanupMenuCommand = initMenuCommandListeners();
@@ -498,6 +512,7 @@ export default function App() {
       cleanupAppCommands?.();
       cleanupClaude?.();
       cleanupPromptSuggestion?.();
+      cleanupApiRetry?.();
       cleanupClaudeCliTerminal?.();
       cleanupWindowFocus?.();
       cleanupRailProjects?.();
@@ -505,8 +520,10 @@ export default function App() {
       cleanupCodex?.();
       cleanupRunners?.();
       cleanupGemini?.();
+      cleanupModelCatalog?.();
       cleanupFileOpen();
       cleanupFileChange?.();
+      cleanupAgentBrowserTabs();
       cleanupMcp?.();
       cleanupRemoteControl?.();
       cleanupMenuCommand?.();
@@ -549,7 +566,6 @@ export default function App() {
   }, []);
 
   // PostHog for analytics
-  const posthog = usePostHog();
 
   // Track user activity for sync presence awareness
   useEffect(() => {
@@ -592,19 +608,8 @@ export default function App() {
   // Document context hook needs to be after tabs - will declare after special window modes
 
   // Handle special window modes
-  if (windowMode === 'workspace-manager') {
-    // Set window title for Workspace Manager
-    React.useEffect(() => {
-      if (window.electronAPI) {
-        window.electronAPI.setTitle('Project Manager - Nimbalyst');
-      }
-    }, []);
-    return (
-      <WorkspaceManagerOnboarding
-        showOnboarding={urlParams.get('onboarding') === '1'}
-        safeMode={urlParams.get('safeMode') === '1'}
-      />
-    );
+  if (windowMode === 'empty') {
+    return <EmptyWindowApp />;
   }
 
   if (windowMode === 'usage-report') {
@@ -615,6 +620,15 @@ export default function App() {
       }
     }, []);
     return <AIUsageReport onClose={() => window.close()} />;
+  }
+
+  if (windowMode === 'year-in-review') {
+    React.useEffect(() => {
+      if (window.electronAPI) {
+        window.electronAPI.setTitle('Year in Review - Nimbalyst');
+      }
+    }, []);
+    return <YearInReview onClose={() => window.close()} />;
   }
 
   if (windowMode === 'database-browser') {
@@ -671,13 +685,11 @@ export default function App() {
   // NOTE: fileTree, sidebarWidth, isNewFileDialogOpen, newFileDirectory, isHistoryDialogOpen moved to EditorMode
   // NOTE: Navigation dialogs (QuickOpen, SessionQuickOpen, PromptQuickOpen, ProjectQuickOpen) are now managed by DialogProvider
   // NOTE: KeyboardShortcutsDialog, DiscordInvitation, FeedbackIntakeDialog, ApiKeyDialog are now managed by DialogProvider
-  // NOTE: WindowsClaudeCodeWarning now managed by DialogProvider via useOnboarding hook
   // Force show trust toast (when user wants to change permission mode)
   const [forceShowTrustToast, setForceShowTrustToast] = useState(false);
   const [sessionToLoad, setSessionToLoad] = useState<{ sessionId: string; workspacePath?: string } | null>(null);
   // NOTE: diffError and projectSelection are now managed by DialogProvider
 
-  // NOTE: UnifiedOnboarding state now managed by DialogProvider via useOnboarding hook
 
   // Claude commands install toast state
   // Commands toast removed - commands now provided via extension-based claude plugins
@@ -932,7 +944,7 @@ export default function App() {
   const goBack = useCallback(() => { if (!navigatePagesHistory(-1)) goBackInWindow(); }, [goBackInWindow]);
   const goForward = useCallback(() => { if (!navigatePagesHistory(1)) goForwardInWindow(); }, [goForwardInWindow]);
 
-  // Onboarding dialogs (UnifiedOnboarding, WindowsClaudeCodeWarning) - managed via DialogProvider
+  // First-run completion and platform prompts (Rosetta, migration consent)
   useOnboarding({
     workspacePath,
     workspaceMode,
@@ -1732,6 +1744,31 @@ export default function App() {
     // CRITICAL: If workspacePath is null, something is very wrong
     if (!workspacePath) {
       console.error('[App.handleWorkspaceFileSelect] ERROR: workspacePath is null/undefined! Cannot open file.');
+      return;
+    }
+
+    // Agent-opened browser tabs (issue #1728) route to the calling agent's own
+    // workstream tab strip (when a session id is attached) or open in the
+    // background in Files without stealing the user's mode or active tab.
+    const agentBrowserTab = parseAgentBrowserTabPath(filePath);
+    if (agentBrowserTab) {
+      if (agentBrowserTab.agentSessionId) {
+        const registry = store.get(sessionRegistryAtom);
+        const workstreamId = registry.has(agentBrowserTab.agentSessionId)
+          ? sessionTreeRootId(agentBrowserTab.agentSessionId, registry)
+          : agentBrowserTab.agentSessionId;
+        // Main names the owning workstream and project; this is the fallback.
+        await routeAgentBrowserTab(filePath, workstreamId);
+        return;
+      }
+      if (agentBrowserTab.foreground) {
+        setActiveMode('files');
+      }
+      if (editorModeRef.current) {
+        await editorModeRef.current.selectFile(filePath, {
+          switchToTab: agentBrowserTab.foreground,
+        });
+      }
       return;
     }
 
@@ -3351,8 +3388,6 @@ export default function App() {
         onCancel={confirmDialog.handleCancel}
       />
       {/* DiscordInvitation is now managed by DialogProvider */}
-      {/* WindowsClaudeCodeWarning is now managed by DialogProvider via useOnboarding hook */}
-      {/* UnifiedOnboarding is now managed by DialogProvider via useOnboarding hook */}
       {/* ClaudeCommandsToast removed - commands now via extension-based plugins */}
       <ErrorToastContainer />
       <DictationPendingOverlay />

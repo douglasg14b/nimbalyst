@@ -1,20 +1,66 @@
 // @vitest-environment node
 import { beforeAll, expect, it, vi } from 'vitest';
-const h = vi.hoisted(() => ({ handlers: new Map<string, Function>(), create: vi.fn(), get: vi.fn(), updateMetadata: vi.fn(), purge: vi.fn(async () => {}) }));
+const h = vi.hoisted(() => ({ handlers: new Map<string, Function>(), create: vi.fn(), get: vi.fn(), updateMetadata: vi.fn(), recordUsage: vi.fn(), purge: vi.fn(async () => {}) }));
 vi.mock('../../services/runner/runnerRegistration', () => ({
   getRunnerService: () => ({ purgeSessions: h.purge, purgeSessionIds: h.purge, onState: vi.fn(), refreshState: vi.fn(), retryPendingPurges: vi.fn() }),
   getRunnerSettingsStore: () => ({ isConfigured: () => false, view: vi.fn(), update: vi.fn() }),
   getRunnerPorts: () => ({ onChange: vi.fn() }),
+  getLocalRunner: () => ({ onChange: vi.fn(), status: vi.fn(async () => ({})) }),
 }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', on: vi.fn(), getName: () => 'x', getVersion: () => '1' }, ipcMain: { handle: vi.fn(), on: vi.fn() }, BrowserWindow: { getAllWindows: () => [] } }));
 vi.mock('../../utils/ipcRegistry', () => ({ safeHandle: (k: string, f: Function) => h.handlers.set(k, f), safeOn: vi.fn(), removeHandler: vi.fn() }));
-vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({ AISessionsRepository: { create: h.create, get: h.get, updateMetadata: h.updateMetadata } }));
+vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({ AISessionsRepository: { list: vi.fn(async () => [{ id: 'root' }]), create: h.create, get: h.get, updateMetadata: h.updateMetadata } }));
 
-// SessionHandlers pulls in most of main; import and register once for the file.
-beforeAll(async () => {
-  const { registerSessionHandlers } = await import('../SessionHandlers');
-  await registerSessionHandlers();
-}, 60_000);
+// Nothing asserted below depends on these modules; only analytics is called (after
+// the row is written). Loaded for real, they put about 1,600 modules behind the
+// import (26 s on a quiet machine), and under the full suite's load the import
+// outran its hook timeout.
+// Main-process services; the first two reach WindowManager and most of main.
+vi.mock('../sessionPromptResponseHandler', () => ({ registerSessionPromptResponseHandler: vi.fn() }));
+vi.mock('../../services/ai/remoteSessions', () => ({ remoteSessions: { get: vi.fn(), list: (_workspace: string, rows: unknown[]) => rows } }));
+vi.mock('../../services/PGLiteSessionStore', () => ({ providerSessionAliases: vi.fn(), resolveProviderSessionId: vi.fn(), getSessionMessagesForSyncBatch: vi.fn() }));
+vi.mock('../../services/analytics/AnalyticsService', () => ({ AnalyticsService: { getInstance: () => ({ nextSessionOrdinal: () => 1, sendEvent: vi.fn() }) } }));
+vi.mock('../../services/FeatureUsageService', () => ({ FEATURES: { SESSION_CREATED: 'session_created' }, FeatureUsageService: { getInstance: () => ({ recordUsage: h.recordUsage }) } }));
+vi.mock('../../database/PGLiteDatabaseWorker', () => ({ database: { query: vi.fn(async () => ({ rows: [] })) } }));
+vi.mock('../../utils/gitUncommittedFiles', () => ({ getCachedUncommittedFiles: vi.fn() }));
+// The provider barrel loads every provider; the real SessionManager is light and stays.
+vi.mock('@nimbalyst/runtime/ai/server', async () => ({ SessionManager: (await import('@nimbalyst/runtime/ai/server/SessionManager')).SessionManager, ProviderFactory: { getProvider: () => null, destroyProvider: vi.fn() } }));
+vi.mock('@nimbalyst/runtime/ai/server/transcript', () => ({ TranscriptProjector: {} }));
+// SessionHandlers takes its repositories from the `@nimbalyst/runtime` barrel, which
+// also re-exports the editor and transcript UI. The barrel itself may not be mocked,
+// so its heaviest UI sub-modules are; no main-process file imports them directly.
+vi.mock('@nimbalyst/runtime/editor', () => ({}));
+vi.mock('@nimbalyst/runtime/editors', () => ({}));
+vi.mock('@nimbalyst/runtime/ui/AgentTranscript', () => ({}));
+vi.mock('@nimbalyst/runtime/extensions', () => ({}));
+vi.mock('@nimbalyst/runtime/plugins/TrackerPlugin', () => ({}));
+vi.mock('@nimbalyst/runtime/plugins/TrackerLinkPlugin', () => ({}));
+vi.mock('@nimbalyst/runtime/plugins/FrontmatterPlugin', () => ({}));
+vi.mock('@nimbalyst/runtime/plugins/DocumentLinkPlugin', () => ({}));
+
+import { getCachedUncommittedFiles } from '../../utils/gitUncommittedFiles';
+import { registerSessionHandlers } from '../SessionHandlers';
+
+// The import runs at collection, outside any timeout; registration takes milliseconds.
+beforeAll(() => registerSessionHandlers());
+
+it('serves navigation lists while a count-bearing request for the same workspace waits on Git', async () => {
+  let release!: (files: Set<string>) => void;
+  vi.mocked(getCachedUncommittedFiles).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  const list = h.handlers.get('sessions:list')!;
+  const counted = list({}, '/project');
+  await vi.waitFor(() => expect(getCachedUncommittedFiles).toHaveBeenCalledTimes(1));
+  try {
+    const options = { includeUncommittedCounts: false };
+    expect(await list({}, '/project', options)).toMatchObject({ success: true, sessions: [{ id: 'root' }] });
+    expect(await h.handlers.get('sessions:list-children')!({}, 'root', '/project', options))
+      .toMatchObject({ success: true, children: [] });
+    expect(getCachedUncommittedFiles).toHaveBeenCalledTimes(1);
+  } finally {
+    release(new Set());
+  }
+  expect(await counted).toMatchObject({ success: true });
+});
 
 it('creates a workstream container row and never lets the renderer type any other session', async () => {
   const create = (session: Record<string, unknown>) =>
@@ -63,6 +109,23 @@ it('asks the runner service to purge an archived session without waiting on it',
   expect(await h.handlers.get('sessions:update-metadata')!({}, 'arch', { isArchived: true })).toEqual({ success: true });
   await vi.waitFor(() => expect(h.purge).toHaveBeenCalledWith(['arch'], 'archived'));
   h.updateMetadata.mockClear();
+});
+
+it('counts a created session toward the usage total that tips read, but not a workstream container', async () => {
+  // Tips gate on this count. It used to be recorded only by the retired
+  // `ai:createSession` path, so it stayed near zero and those tips never showed.
+  h.recordUsage.mockClear();
+  const create = (session: Record<string, unknown>) =>
+    h.handlers.get('sessions:create')!({}, { session: { provider: 'claude-code', ...session }, workspaceId: '/p' });
+  await create({ id: 'counted' });
+  await create({ id: 'container', sessionType: 'workstream', metadata: { userWorkstream: true } });
+  expect(h.recordUsage.mock.calls).toEqual([['session_created']]);
+
+  // A session added under another one is a session too.
+  h.get.mockImplementation(async (id: string) => (id === 'counted' ? { id, workspacePath: '/p', provider: 'claude-code' } : null));
+  expect(await h.handlers.get('sessions:create-child')!({}, { parentSessionId: 'counted', workspacePath: '/p' }))
+    .toMatchObject({ success: true });
+  expect(h.recordUsage).toHaveBeenCalledTimes(2);
 });
 
 it('moves a session without naming its new parent as manager; only an undo restores a manager', async () => {

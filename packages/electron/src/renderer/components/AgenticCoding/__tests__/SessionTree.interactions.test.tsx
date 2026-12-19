@@ -12,11 +12,14 @@ vi.mock('../../../services/ErrorNotificationService', () => ({
 import { store } from '@nimbalyst/runtime/store';
 import { SessionTree, sessionTreeSearchExpandAtom, useVisibleSessionTreeRows } from '../SessionTree.tsx';
 import { SessionMovePicker } from '../SessionMovePicker';
+import { WorkstreamSessionTabs } from '../../AgentMode/WorkstreamSessionTabs';
+vi.mock('../../AgentMode/AgentSessionPanel', () => ({ AgentSessionPanel: () => null }));
 import { WorkstreamEmptyState } from '../WorkstreamEmptyState';
 import { activeWorkspacePathAtom } from '../../../store/atoms/openProjects';
 import { useSessionTreeMove } from '../useSessionTreeMove';
 import {
   sessionRegistryAtom,
+  sessionStoreAtom,
   sessionUnreadAtom,
   sessionProcessingAtom,
   pendingSessionRenameAtom,
@@ -31,6 +34,7 @@ import {
   loadWorkstreamStates,
 } from '../../../store/atoms/workstreamState';
 import { errorNotificationService } from '../../../services/ErrorNotificationService';
+import { agentModeLayoutAtomFamily, manualSessionOrderAtom, mergeWithDefaults } from '../../../store/atoms/agentMode';
 const row = (
   id: string,
   parentSessionId: string | null = null,
@@ -110,6 +114,40 @@ function tree() {
   );
 }
 describe('tree interactions', () => {
+  it.each(['sidebar', 'tab'] as const)('removes a workstream member from the %s menu', async surface => {
+    const workstream = row('workstream', null, { sessionType: 'workstream', userWorkstream: true });
+    const child = row('child', workstream.id);
+    const descendant = row('descendant', child.id);
+    rows = [workstream, child, descendant];
+    store.set(sessionRegistryAtom, new Map(rows.map(session => [session.id, session])));
+    store.set(sessionStoreAtom(child.id), {
+      id: child.id, title: child.title, provider: child.provider ?? 'claude-code',
+      createdAt: child.createdAt, updatedAt: child.updatedAt, messages: [],
+    });
+    render(<Provider store={store}>{surface === 'tab'
+      ? <WorkstreamSessionTabs workspacePath="/project" workstreamId={workstream.id} sessions={[child.id]}
+          activeSessionId={child.id} onSessionSelect={vi.fn()} />
+      : <SessionTree root={workstream} sessions={[child, descendant]} activeSessionId={child.id}
+          onSessionSelect={vi.fn()} />}</Provider>);
+    fireEvent.contextMenu(screen.getByText('child'));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove from workstream' }));
+    await waitFor(() => expect(store.get(sessionRegistryAtom).get(child.id)?.parentSessionId).toBeNull());
+    expect(invoke).toHaveBeenCalledWith('sessions:set-parent', {
+      sessionId: child.id, newParentId: null, workspacePath: '/project',
+    });
+    expect(store.get(sessionRegistryAtom).get(descendant.id)?.parentSessionId).toBe(child.id);
+  });
+
+  it('offers the generic move action only on a nested ordinary session', () => {
+    tree();
+    fireEvent.contextMenu(screen.getByText('root'));
+    expect(screen.queryByText('Move to top level')).toBeNull();
+    expect(screen.queryByText('Remove from workstream')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Expand root' }));
+    fireEvent.contextMenu(screen.getByText('middle'));
+    expect(screen.getByText('Move to top level')).toBeDefined();
+    expect(screen.queryByText('Remove from workstream')).toBeNull();
+  });
   it('opens the ancestors of a title match during search without saving it, and its chevron still collapses', () => {
     store.set(workstreamStateAtom('root'), { treeExpanded: false });
     tree();
@@ -487,5 +525,44 @@ describe('tree interactions', () => {
         expect.objectContaining({ sessionId: 'target', newParentId: 'middle' })
       )
     );
+  });
+
+  it('sorted by Manual, an edge drop places the session there without moving it; sorted by date it does nothing (#2028)', async () => {
+    store.set(activeWorkspacePathAtom, '/project');
+    function DragRow({ id }: { id: string }) {
+      const drag = useSessionTreeMove(id, '/project');
+      return <div data-testid={`drag-${id}`} draggable onDragStart={drag.onDragStart} onDragOver={drag.onDragOver} onDrop={drag.onDrop}>{id}{drag.hint?.label}</div>;
+    }
+    render(
+      <Provider store={store}>
+        <DragRow id="root" />
+        <DragRow id="target" />
+      </Provider>
+    );
+    const payload = new Map<string, string>();
+    const dataTransfer = { types: ['application/x-nimbalyst-session'], setData: (k: string, v: string) => payload.set(k, v), getData: (k: string) => payload.get(k), dropEffect: 'move', effectAllowed: 'move' };
+    const dragEvent = (id: string, name: string, y: number) => {
+      const element = screen.getByTestId(`drag-${id}`);
+      vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 40 } as DOMRect);
+      const event = new MouseEvent(name, { bubbles: true, cancelable: true, clientY: y });
+      Object.defineProperty(event, 'dataTransfer', { value: dataTransfer });
+      fireEvent(element, event);
+    };
+    const layout = (sortOrder: string) => store.set(agentModeLayoutAtomFamily('/project'), mergeWithDefaults({ sessionHistoryLayout: { sortOrder, manualOrder: ['target', 'root'] } as never }));
+
+    layout('updated');
+    dragEvent('target', 'dragstart', 20);
+    dragEvent('root', 'drop', 39);
+    await act(async () => {});
+    expect(store.get(manualSessionOrderAtom)).toEqual(['target', 'root']);
+
+    layout('manual');
+    dragEvent('target', 'dragstart', 20);
+    dragEvent('root', 'dragover', 39);
+    expect(screen.getByTestId('drag-root').textContent).toContain('move here');
+    dragEvent('root', 'drop', 39);
+    // 'foreign' was never placed, so it is fixed at the top where it was shown.
+    await waitFor(() => expect(store.get(manualSessionOrderAtom)).toEqual(['foreign', 'root', 'target']));
+    expect(invoke.mock.calls.some(([channel]) => channel === 'sessions:set-parent')).toBe(false);
   });
 });

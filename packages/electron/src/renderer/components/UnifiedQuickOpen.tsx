@@ -1,3 +1,4 @@
+import { track } from '../analytics/track';
 /**
  * UnifiedQuickOpen
  *
@@ -19,7 +20,6 @@ import React, {
   memo,
 } from 'react';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
-import { usePostHog } from 'posthog-js/react';
 import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
 import { ProviderIcon } from '@nimbalyst/runtime/ui/icons/ProviderIcons';
 import { getFileName, getRelativeDir } from '../utils/pathUtils';
@@ -51,6 +51,8 @@ import { searchSharedDocuments } from '../utils/sharedDocumentSearch';
 import type { TypeaheadOption } from './Typeahead/GenericTypeahead';
 import type { SessionMeta as SessionItem } from '../store';
 import { KeyboardShortcuts, getShortcutDisplay } from '../../shared/KeyboardShortcuts';
+import { quickOpenTabForKey } from './quickOpenTabKeys';
+import { getDisabledShortcuts } from '../keyboard/isShortcut';
 import {
   FilterChip,
   type FilterChipHandle,
@@ -570,61 +572,21 @@ export const UnifiedQuickOpen: React.FC<UnifiedQuickOpenProps> = ({
       }
 
       // Global shortcuts also jump tabs while the dialog is open.
-      const isAppModifier = isMac ? e.metaKey : e.ctrlKey;
-      if (!isAppModifier) return;
-
-      // Cmd+Shift+P → Projects
-      if (e.shiftKey && (e.key === 'P' || e.key === 'p')) {
-        e.preventDefault();
-        e.stopPropagation();
-        switchTab('projects');
-        return;
-      }
-      // Cmd+Shift+F → In Files
-      if (e.shiftKey && (e.key === 'F' || e.key === 'f')) {
-        e.preventDefault();
-        e.stopPropagation();
-        switchTab('in-files');
-        return;
-      }
-      // Cmd+Shift+L → Prompts
-      if (e.shiftKey && (e.key === 'L' || e.key === 'l')) {
-        e.preventDefault();
-        e.stopPropagation();
-        switchTab('prompts');
-        return;
-      }
-      // Cmd+Shift+O → Memory (only when memory is available)
-      if (e.shiftKey && (e.key === 'O' || e.key === 'o')) {
-        e.preventDefault();
-        e.stopPropagation();
+      const tab = quickOpenTabForKey(e, isMac, getDisabledShortcuts());
+      if (!tab) return;
+      // Team without a team in this workspace was never claimed.
+      if (tab === 'team' && !hasTeam) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (tab === 'search') {
+        // Memory, only when memory search is available.
         if (searchAvailable === true) {
           setMemoryScope('all');
           switchTab('search');
         }
         return;
       }
-      // Cmd+Shift+D → Team (only when this workspace has a team)
-      if (e.shiftKey && (e.key === 'D' || e.key === 'd') && hasTeam) {
-        e.preventDefault();
-        e.stopPropagation();
-        switchTab('team');
-        return;
-      }
-      // Cmd+O → Files
-      if (!e.shiftKey && e.key === 'o') {
-        e.preventDefault();
-        e.stopPropagation();
-        switchTab('files');
-        return;
-      }
-      // Cmd+L → Sessions
-      if (!e.shiftKey && e.key === 'l') {
-        e.preventDefault();
-        e.stopPropagation();
-        switchTab('sessions');
-        return;
-      }
+      switchTab(tab);
     };
 
     window.addEventListener('keydown', handleKeyDown, true);
@@ -1240,7 +1202,6 @@ const FilesPane: React.FC<FilesPaneProps> = memo(({
   onShowFileSessions,
   onClose,
 }) => {
-  const posthog = usePostHog();
   const revealFolder = useSetAtom(revealFolderAtom);
   const sharedDocuments = useAtomValue(sharedDocumentsAtom);
   const sharedFolders = useAtomValue(sharedFoldersAtom);
@@ -1324,7 +1285,7 @@ const FilesPane: React.FC<FilesPaneProps> = memo(({
                     : c <= 100
                       ? '51-100'
                       : '100+';
-            posthog?.capture('workspace_search_used', {
+            track('workspace_search_used', {
               resultCount: resultCountBucket,
               queryLength: queryLengthCategory,
               searchType: 'file_name',
@@ -1342,7 +1303,7 @@ const FilesPane: React.FC<FilesPaneProps> = memo(({
     return () => {
       if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
     };
-  }, [query, extFilter, sourceScope, workspacePath, recentFiles, posthog]);
+  }, [query, extFilter, sourceScope, workspacePath, recentFiles]);
 
   const recentItems: FileItem[] = useMemo(
     () =>
@@ -1559,7 +1520,6 @@ const InFilesPane: React.FC<InFilesPaneProps> = memo(({
   onFileSelect,
   onClose,
 }) => {
-  const posthog = usePostHog();
   const [results, setResults] = useState<FileItem[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -1622,7 +1582,7 @@ const InFilesPane: React.FC<InFilesPaneProps> = memo(({
                     : c <= 100
                       ? '51-100'
                       : '100+';
-            posthog?.capture('workspace_search_used', {
+            track('workspace_search_used', {
               resultCount: resultCountBucket,
               queryLength: queryLengthCategory,
               searchType: 'content',
@@ -1638,7 +1598,7 @@ const InFilesPane: React.FC<InFilesPaneProps> = memo(({
     return () => {
       if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
     };
-  }, [isOpen, isActive, query, workspacePath, posthog]);
+  }, [isOpen, isActive, query, workspacePath]);
 
   // Reset cached lastQuery when modal closes
   useEffect(() => {

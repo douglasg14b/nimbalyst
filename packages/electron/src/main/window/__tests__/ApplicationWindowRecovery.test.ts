@@ -1,13 +1,13 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const allWindows = vi.hoisted(() => ({ list: [] as unknown[] }));
+const allWindows = vi.hoisted(() => ({ list: [] as unknown[], focused: null as unknown }));
 vi.mock('electron', async () => {
     const { EventEmitter } = await import('node:events');
     return {
         app: Object.assign(new EventEmitter(), { isReady: vi.fn(() => true), quit: vi.fn(), isPackaged: false, focus: vi.fn() }),
         // Every live window, helpers included, as Electron reports them.
-        BrowserWindow: { getAllWindows: () => allWindows.list },
+        BrowserWindow: { getAllWindows: () => allWindows.list, getFocusedWindow: () => allWindows.focused },
     };
 });
 vi.mock('../../utils/store', () => ({ getAttachedFolders: () => [] }));
@@ -20,7 +20,7 @@ import { windows } from '../windowState';
 import { beginStartupActivation, finishStartupWindowCreation, resetStartupActivationForTests } from '../StartupActivation';
 import {
     initializeApplicationWindowRecovery,
-    recoverAfterProjectWindowClosed,
+    recoverAfterWindowClosed,
 } from '../ApplicationWindowRecovery';
 import { handleSecondInstance } from '../secondInstanceActivation';
 
@@ -42,24 +42,22 @@ describe('application window recovery (#1609)', () => {
         manager = windowStub() as unknown as BrowserWindow;
         return manager;
     });
-    const wasManuallyClosed = vi.fn(() => false);
-
+    
     beforeEach(() => {
         vi.useFakeTimers();
         vi.clearAllMocks();
         windows.clear();
         allWindows.list = [];
+        allWindows.focused = null;
         resetStartupActivationForTests();
         quitting = false;
         preferred = manager = null;
         vi.mocked(app.isReady).mockReturnValue(true);
-        wasManuallyClosed.mockReturnValue(false);
         dispose = initializeApplicationWindowRecovery({
             isQuitting: () => quitting,
             getPreferredProjectWindow: () => preferred,
-            getWorkspaceManagerWindow: () => manager,
-            createWorkspaceManagerWindow: createManager,
-            wasWorkspaceManagerManuallyClosed: wasManuallyClosed,
+            getEmptyWindow: () => manager,
+            createEmptyWindow: createManager,
         });
     });
     afterEach(() => {
@@ -111,20 +109,20 @@ describe('application window recovery (#1609)', () => {
     });
 
     it('recovers on the last project close without needing window-all-closed', async () => {
-        recoverAfterProjectWindowClosed();
+        recoverAfterWindowClosed('project');
         await vi.runAllTimersAsync();
         expect(createManager).toHaveBeenCalledOnce();
     });
 
     it('coalesces project-closed and window-all-closed into one recovery', async () => {
-        recoverAfterProjectWindowClosed();
+        recoverAfterWindowClosed('project');
         app.emit('window-all-closed');
         await vi.runAllTimersAsync();
         expect(createManager).toHaveBeenCalledOnce();
     });
 
     it('does not recover if a replacement project registers before the close settles', async () => {
-        recoverAfterProjectWindowClosed();
+        recoverAfterWindowClosed('project');
         windows.set(2, windowStub() as unknown as BrowserWindow);
         await vi.runAllTimersAsync();
         expect(createManager).not.toHaveBeenCalled();
@@ -132,14 +130,14 @@ describe('application window recovery (#1609)', () => {
 
     it('does not refocus an existing manager as a side effect of project closure', async () => {
         manager = windowStub() as unknown as BrowserWindow;
-        recoverAfterProjectWindowClosed();
+        recoverAfterWindowClosed('project');
         await vi.runAllTimersAsync();
         expect(manager.show).not.toHaveBeenCalled();
         expect(createManager).not.toHaveBeenCalled();
     });
 
     it('does not resurrect windows when quit begins with recovery queued', async () => {
-        recoverAfterProjectWindowClosed();
+        recoverAfterWindowClosed('project');
         quitting = true;
         app.emit('activate');
         await vi.runAllTimersAsync();
@@ -163,13 +161,13 @@ describe('application window recovery (#1609)', () => {
 
     it('reveals the manager without activating when the last project closes in the background', async () => {
         app.emit('did-resign-active');
-        recoverAfterProjectWindowClosed();
+        recoverAfterWindowClosed('project');
         await vi.runAllTimersAsync();
         expect(createManager).toHaveBeenCalledWith({ revealInactive: true });
 
         manager = null;
         app.emit('did-become-active');
-        recoverAfterProjectWindowClosed();
+        recoverAfterWindowClosed('project');
         await vi.runAllTimersAsync();
         expect(createManager).toHaveBeenLastCalledWith({ revealInactive: false });
     });
@@ -177,24 +175,54 @@ describe('application window recovery (#1609)', () => {
     it.each([
         ['darwin', false],
         ['win32', true],
-    ] as const)('honors a manually closed manager on %s in real close order', async (platform, quits) => {
+        ['linux', true],
+    ] as const)('closing the start page with nothing else open on %s never reopens it; quits: %s', async (platform, quits) => {
         const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
         Object.defineProperty(process, 'platform', { value: platform });
         try {
-            wasManuallyClosed.mockReturnValue(true);
-            // The project's closed event precedes window-all-closed.
-            recoverAfterProjectWindowClosed();
+            // The start page's closed event precedes window-all-closed.
+            recoverAfterWindowClosed('empty');
             app.emit('window-all-closed');
             await vi.runAllTimersAsync();
             expect(createManager).not.toHaveBeenCalled();
             expect(vi.mocked(app.quit).mock.calls.length > 0).toBe(quits);
             if (!quits) {
+                // macOS stays alive with no window; the Dock brings the start page back.
                 app.emit('activate');
                 expect(createManager).toHaveBeenCalledOnce();
             }
         } finally {
             Object.defineProperty(process, 'platform', original);
         }
+    });
+
+    it.each(['win32', 'linux'] as const)('on %s a start page closed while another window is visible quits when that window closes', async (platform) => {
+        const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: platform });
+        const about = { ...windowStub(), isVisible: () => true };
+        allWindows.list = [about];
+        try {
+            recoverAfterWindowClosed('empty');
+            await vi.runAllTimersAsync();
+            expect(app.quit).not.toHaveBeenCalled();
+            // About closes: nothing reopens the dismissed start page.
+            allWindows.list = [];
+            app.emit('window-all-closed');
+            await vi.runAllTimersAsync();
+            expect(app.quit).toHaveBeenCalledOnce();
+            expect(createManager).not.toHaveBeenCalled();
+        } finally {
+            allWindows.list = [];
+            Object.defineProperty(process, 'platform', original);
+        }
+    });
+
+    it('a project closed after the start page was dismissed brings the start page back', async () => {
+        recoverAfterWindowClosed('empty');
+        await vi.runAllTimersAsync();
+        recoverAfterWindowClosed('project');
+        await vi.runAllTimersAsync();
+        expect(createManager).toHaveBeenCalledOnce();
     });
 
     describe('relaunch while running (second-instance, #1189)', () => {
@@ -256,6 +284,217 @@ describe('application window recovery (#1609)', () => {
             expect(() => relaunch()).not.toThrow();
             expect(logger.main.error).toHaveBeenCalledOnce();
             expect(createManager).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('macOS Menu Bar Island Space-switch coordination', () => {
+        let originalPlatform: PropertyDescriptor;
+
+        beforeEach(() => {
+            originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+            Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        });
+
+        afterEach(() => {
+            Object.defineProperty(process, 'platform', originalPlatform);
+        });
+
+        it('temporarily hides the Menu Bar Island on Dock activation and Cmd+Tab when unfocused', async () => {
+            const hideIsland = vi.fn(() => true);
+            const islandInteracting = vi.fn(() => false);
+            dispose();
+            dispose = initializeApplicationWindowRecovery({
+                isQuitting: () => quitting,
+                getPreferredProjectWindow: () => preferred,
+                getEmptyWindow: () => manager,
+                createEmptyWindow: createManager,
+                isMenuBarIslandVisible: () => true,
+                isMenuBarIslandInteracting: islandInteracting,
+                temporarilyHideMenuBarIsland: hideIsland,
+            });
+
+            const project = windowStub();
+            windows.set(1, project as unknown as BrowserWindow);
+            preferred = project as unknown as BrowserWindow;
+
+            // Cmd+Tab activation with island visible and no focused app window
+            app.emit('did-become-active');
+            await vi.advanceTimersByTimeAsync(160);
+            expect(hideIsland).toHaveBeenCalledWith(950);
+            expect(project.focus).toHaveBeenCalled();
+
+            // Skipping when user is actively interacting with the island
+            hideIsland.mockClear();
+            project.focus.mockClear();
+            islandInteracting.mockReturnValue(true);
+            app.emit('did-become-active');
+            await vi.advanceTimersByTimeAsync(160);
+            expect(hideIsland).not.toHaveBeenCalled();
+            expect(project.focus).not.toHaveBeenCalled();
+
+            // Dock click (activate) on a minimized target hides island before restoring
+            islandInteracting.mockReturnValue(false);
+            project.isMinimized.mockReturnValue(true);
+            app.emit('activate');
+            expect(hideIsland).toHaveBeenCalledWith(950);
+            expect(project.show).toHaveBeenCalled();
+        });
+
+        function recoveryWith(hideIsland: () => boolean) {
+            dispose();
+            dispose = initializeApplicationWindowRecovery({
+                isQuitting: () => quitting,
+                getPreferredProjectWindow: () => preferred,
+                getEmptyWindow: () => manager,
+                createEmptyWindow: createManager,
+                isMenuBarIslandVisible: () => true,
+                isMenuBarIslandInteracting: () => false,
+                temporarilyHideMenuBarIsland: hideIsland,
+            });
+        }
+
+        function visibleProject(executeJavaScript: () => Promise<unknown> = () => Promise.resolve('visible')) {
+            const project = {
+                ...windowStub(),
+                isVisible: vi.fn(() => true),
+                isFullScreen: vi.fn(() => false),
+                webContents: { executeJavaScript: vi.fn(executeJavaScript) },
+            };
+            windows.set(1, project as unknown as BrowserWindow);
+            preferred = project as unknown as BrowserWindow;
+            return project;
+        }
+
+        it('Dock activation of a visible, non-fullscreen window does not hide the island or schedule a refocus', async () => {
+            const hideIsland = vi.fn(() => true);
+            recoveryWith(hideIsland);
+            const project = visibleProject();
+            app.emit('activate');
+            await vi.advanceTimersByTimeAsync(200);
+            expect(hideIsland).not.toHaveBeenCalled();
+            expect(project.show).toHaveBeenCalledOnce();
+            expect(project.focus).toHaveBeenCalledOnce();
+            expect(vi.mocked(app.focus)).not.toHaveBeenCalled();
+        });
+
+        it('Dock activation of a fullscreen window hides the island and refocuses across Spaces', async () => {
+            const hideIsland = vi.fn(() => true);
+            recoveryWith(hideIsland);
+            const project = visibleProject();
+            project.isFullScreen.mockReturnValue(true);
+            app.emit('activate');
+            expect(hideIsland).toHaveBeenCalledWith(950);
+            await vi.advanceTimersByTimeAsync(60);
+            expect(project.focus).toHaveBeenCalledTimes(2);
+            expect(vi.mocked(app.focus)).toHaveBeenCalledOnce();
+        });
+
+        it('Dock activation foregrounds a window the renderer reports hidden', async () => {
+            const hideIsland = vi.fn(() => true);
+            recoveryWith(hideIsland);
+            const project = visibleProject(() => Promise.resolve('hidden'));
+            app.emit('activate');
+            await vi.advanceTimersByTimeAsync(200);
+            expect(hideIsland).toHaveBeenCalledWith(950);
+            expect(vi.mocked(app.focus)).toHaveBeenCalledOnce();
+        });
+
+        describe('async hidden probe goes stale', () => {
+            function stalledCmdTab() {
+                const hideIsland = vi.fn(() => true);
+                recoveryWith(hideIsland);
+                let resolveProbe!: (state: string) => void;
+                const project = visibleProject(() => new Promise((resolve) => { resolveProbe = resolve as (s: string) => void; }));
+                allWindows.focused = project;
+                app.emit('did-become-active');
+                return { hideIsland, project, resolveProbe: () => resolveProbe };
+            }
+
+            it('does not steal focus when the user focuses another window while the probe is pending', async () => {
+                const { hideIsland, project, resolveProbe } = stalledCmdTab();
+                await vi.advanceTimersByTimeAsync(130);
+                expect(project.webContents.executeJavaScript).toHaveBeenCalledOnce();
+                const other = windowStub();
+                allWindows.focused = other;
+                app.emit('browser-window-focus', {}, other);
+                resolveProbe()('hidden');
+                await vi.advanceTimersByTimeAsync(100);
+                expect(hideIsland).not.toHaveBeenCalled();
+                expect(project.show).not.toHaveBeenCalled();
+                expect(project.focus).not.toHaveBeenCalled();
+            });
+
+            it('does not foreground after the app resigned active and became active again', async () => {
+                const { hideIsland, project, resolveProbe } = stalledCmdTab();
+                await vi.advanceTimersByTimeAsync(130);
+                app.emit('did-resign-active');
+                app.emit('did-become-active');
+                resolveProbe()('hidden');
+                await vi.advanceTimersByTimeAsync(10);
+                expect(hideIsland).not.toHaveBeenCalled();
+                expect(project.focus).not.toHaveBeenCalled();
+            });
+
+            it('does not foreground when focus moved without a focus event reaching us', async () => {
+                const { hideIsland, project, resolveProbe } = stalledCmdTab();
+                await vi.advanceTimersByTimeAsync(130);
+                allWindows.focused = windowStub();
+                resolveProbe()('hidden');
+                await vi.advanceTimersByTimeAsync(10);
+                expect(hideIsland).not.toHaveBeenCalled();
+                expect(project.focus).not.toHaveBeenCalled();
+            });
+
+            it('cancels the 30 ms refocus from a cross-Space foreground when another window gains focus', async () => {
+                const { hideIsland, project, resolveProbe } = stalledCmdTab();
+                await vi.advanceTimersByTimeAsync(130);
+                resolveProbe()('hidden');
+                await vi.advanceTimersByTimeAsync(5);
+                expect(hideIsland).toHaveBeenCalledWith(950);
+                project.focus.mockClear();
+                const other = windowStub();
+                allWindows.focused = other;
+                app.emit('browser-window-focus', {}, other);
+                await vi.advanceTimersByTimeAsync(60);
+                expect(project.focus).not.toHaveBeenCalled();
+                expect(vi.mocked(app.focus)).not.toHaveBeenCalled();
+            });
+
+            it('cancels the 30 ms Dock refocus when another window gains focus', async () => {
+                const hideIsland = vi.fn(() => true);
+                recoveryWith(hideIsland);
+                const project = visibleProject();
+                project.isMinimized.mockReturnValue(true);
+                app.emit('activate');
+                expect(hideIsland).toHaveBeenCalledWith(950);
+                project.focus.mockClear();
+                const other = windowStub();
+                allWindows.focused = other;
+                app.emit('browser-window-focus', {}, other);
+                await vi.advanceTimersByTimeAsync(60);
+                expect(project.focus).not.toHaveBeenCalled();
+                expect(vi.mocked(app.focus)).not.toHaveBeenCalled();
+            });
+
+            it('still runs the Dock refocus when only the target itself gains focus', async () => {
+                recoveryWith(vi.fn(() => true));
+                const project = visibleProject();
+                project.isMinimized.mockReturnValue(true);
+                app.emit('activate');
+                allWindows.focused = project;
+                app.emit('browser-window-focus', {}, project);
+                await vi.advanceTimersByTimeAsync(60);
+                expect(vi.mocked(app.focus)).toHaveBeenCalledOnce();
+            });
+
+            it('still foregrounds when nothing changed during the probe', async () => {
+                const { hideIsland, project, resolveProbe } = stalledCmdTab();
+                await vi.advanceTimersByTimeAsync(130);
+                resolveProbe()('hidden');
+                await vi.advanceTimersByTimeAsync(100);
+                expect(hideIsland).toHaveBeenCalledWith(950);
+                expect(project.focus).toHaveBeenCalled();
+            });
         });
     });
 });

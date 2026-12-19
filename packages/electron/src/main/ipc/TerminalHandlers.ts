@@ -17,6 +17,7 @@ import {
 import { ensureClaudeCliSession, isClaudeCliInstalled } from '../services/ai/claudeCliLauncherSingleton';
 import { submitClaudeCliPromptProduction } from '../services/ai/claudeCliSubmitSingleton';
 import { switchClaudeCliModel } from '../services/ai/claudeCliModelSwitch';
+import { noteClaudeCliUserTerminalInput } from '../services/ai/claudeCliTurnTracker';
 import type { ClaudeCliDocumentContext } from '../services/ai/claudeCliPromptComposer';
 import type { ChatAttachment } from '@nimbalyst/runtime/ai/server/types';
 import { ShellDetector } from '../services/ShellDetector';
@@ -448,13 +449,17 @@ export function registerTerminalHandlers(): void {
     if (!sessionId || typeof sessionId !== 'string') {
       throw new Error('sessionId is required and must be a string');
     }
-    return manager.interruptClaudeCliTurn(sessionId);
+    // Only the Stop button sends this, so it also stops the session's queue
+    // and scheduled wakeups, like Stop on every other session (#1744).
+    const { stopClaudeCliTurn } = await import('../services/ai/stopSessionQueuedWork');
+    return stopClaudeCliTurn(sessionId, (id, options) => manager.interruptClaudeCliTurn(id, options));
   });
 
   /**
    * Write data to a terminal (user input)
    */
   safeHandle('terminal:write', async (_event, sessionId: string, data: string) => {
+    noteClaudeCliUserTerminalInput(sessionId, data);
     manager.writeToTerminal(sessionId, data);
     return { success: true };
   });

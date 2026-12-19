@@ -3,6 +3,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // Mirrors the mock surface of MetaAgentService.providerInheritance.test.ts so we
 // can drive createChildSessionInternal hermetically and assert on the parent
 // agent_role promotion behavior (NIM-858).
+vi.mock('../SettingsService', () => ({
+  // Spawn limits at their defaults (#1931, #2102).
+  getSettingsService: () => ({
+    get(key: string) {
+      if (key === 'ai.childReportingMode') return 'automatic';
+      if (key === 'agent.maxConcurrentChildSessions') return 4;
+      if (key === 'agent.maxLifetimeChildSessions') return 50;
+      return undefined;
+    },
+  }),
+}));
 vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({
   AISessionsRepository: {
     create: vi.fn(),
@@ -63,6 +74,9 @@ vi.mock('../SyncManager', () => ({ getSyncProvider: () => ({ pushChange: vi.fn()
 vi.mock('../../utils/ipcRegistry', () => ({ safeHandle: vi.fn() }));
 vi.mock('../../utils/store', () => ({ getDefaultAIModel: () => null }));
 vi.mock('../../utils/timestampUtils', () => ({ toMillis: (v: unknown) => v }));
+// MetaAgentService reads the model catalog only for list_models and spawn-by-name;
+// loaded for real it pulls in every provider behind the mocked `ai/server/types`.
+vi.mock('../ai/agentModelCatalog', () => ({ listModelsForAgent: vi.fn(), loadAgentModelCatalog: vi.fn() }));
 vi.mock('../WorktreeStore', () => ({ createWorktreeStore: vi.fn() }));
 vi.mock('../GitWorktreeService', () => ({ GitWorktreeService: class {} }));
 vi.mock('../../database/PGLiteDatabaseWorker', () => ({
@@ -170,6 +184,18 @@ describe('MetaAgentService parent agent_role promotion (NIM-858)', () => {
     expect(calls.map(child => child.parentSessionId)).toEqual(['grandparent', 'standard-parent', 'grandparent']);
     for (const child of calls) expect(child.createdBySessionId).toBe('standard-parent');
     expect(fallback.parentSessionId).toBe('grandparent');
+  });
+
+  it('gives a besideCaller successor the caller\'s pin, and only a besideCaller spawn (#1898)', async () => {
+    const service = MetaAgentService.getInstance();
+    (service as any).aiService = { queuePromptForSession: vi.fn(), triggerQueuedPromptProcessingForSession: vi.fn() };
+    vi.mocked(AISessionsRepository.get).mockResolvedValue({ ...STANDARD_PARENT, parentSessionId: 'grandparent', isPinned: true } as any);
+    vi.mocked(AISessionsRepository.updateMetadata).mockClear();
+    const successor = JSON.parse(await (service as any).spawnSession('standard-parent', '/workspace/path', { prompt: 'take over', besideCaller: true }));
+    expect(AISessionsRepository.updateMetadata).toHaveBeenCalledWith(successor.sessionId, { isPinned: true });
+    vi.mocked(AISessionsRepository.updateMetadata).mockClear();
+    await (service as any).spawnSession('standard-parent', '/workspace/path', { prompt: 'helper' });
+    expect(AISessionsRepository.updateMetadata).not.toHaveBeenCalledWith(expect.anything(), { isPinned: true });
   });
 
   it('reports nested orchestrator completion to its current manager', async () => {

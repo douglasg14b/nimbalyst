@@ -1,7 +1,6 @@
 import type { OrganizationDirectoryResult } from '../shared/organizationDirectory';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createIpcSubscriber } from './ipcSubscriptions.ts';
-import {ClaudeForWindowsInstallation} from "../main/services/CLIManager.ts";
 import type { GhCliStatus } from '../main/services/GhCliDetector.ts';
 import type { ProjectMoveJob } from '../main/ipc/ProjectMigrationHandlers.ts';
 import type { GitStatusChangedPayload } from '../main/services/GitStatusRefreshCoordinator.ts';
@@ -329,11 +328,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     filePath: string,
     lastKnownContent?: string,
     saveSource: 'auto' | 'manual' = 'manual',
+    options?: { preserveOnConflict?: boolean },
   ) => {
     if (!filePath) {
       throw new Error('saveFile requires a filePath parameter. Use saveFileAs for save dialogs.');
     }
-    return ipcRenderer.invoke('save-file', content, filePath, lastKnownContent, saveSource);
+    return ipcRenderer.invoke('save-file', content, filePath, lastKnownContent, saveSource, options);
   },
   saveFileAs: (content: string) => ipcRenderer.invoke('save-file-as', content),
   showErrorDialog: (title: string, message: string) => ipcRenderer.invoke('show-error-dialog', title, message),
@@ -396,7 +396,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   createFile: (filePath: string, content: string) => ipcRenderer.invoke('create-file', filePath, content),
   createFolder: (folderPath: string) => ipcRenderer.invoke('create-folder', folderPath),
   switchWorkspaceFile: (filePath: string) => ipcRenderer.invoke('switch-workspace-file', filePath),
-  readFileContent: (filePath: string, options?: { binary?: boolean }) => ipcRenderer.invoke('read-file-content', filePath, options),
+  readFileContent: (filePath: string, options?: { binary?: boolean; skipVideoContent?: boolean }) => ipcRenderer.invoke('read-file-content', filePath, options),
 
   // File context menu operations
   renameFile: (oldPath: string, newName: string) => ipcRenderer.invoke('rename-file', oldPath, newName),
@@ -615,8 +615,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   aiSaveSettings: (settings: any) => ipcRenderer.invoke('ai:saveSettings', settings),
   aiTestConnection: (provider: string, workspacePath?: string) =>
     ipcRenderer.invoke('ai:testConnection', provider, workspacePath),
-  aiGetModels: () => ipcRenderer.invoke('ai:getModels'),
-  aiGetAllModels: () => ipcRenderer.invoke('ai:getAllModels'),
+  aiGetModels: (options?: { startGeminiServer?: boolean }) => ipcRenderer.invoke('ai:getModels', options),
+  aiGetAllModels: (options?: { startGeminiServer?: boolean }) => ipcRenderer.invoke('ai:getAllModels', options),
   aiClearModelCache: () => ipcRenderer.invoke('ai:clearModelCache'),
   aiRefreshSessionProvider: (sessionId: string) => ipcRenderer.invoke('ai:refreshSessionProvider', sessionId),
   openCodeModelCatalogGet: (
@@ -650,7 +650,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cliUpgrade: (tool: string) => ipcRenderer.invoke('cli:upgrade', tool),
   cliCheckNpmAvailable: () => ipcRenderer.invoke('cli:checkNpmAvailable'),
   cliInstallNodeJs: () => ipcRenderer.invoke('cli:installNodeJs'),
-  cliCheckClaudeCodeWindowsInstallation: (): Promise<ClaudeForWindowsInstallation> => ipcRenderer.invoke('cli:checkClaudeCodeWindowsInstallation'),
 
   // AI event listeners (new)
   onAIStreamResponse: (callback: (data: any) => void) => {
@@ -908,13 +907,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('transcript:get-tail-messages', sessionId, count) as Promise<any[]>,
   },
 
-  // Workspace Manager
+  // Start page (the empty window) and project opening
   workspaceManager: {
     getRecentWorkspaces: () => ipcRenderer.invoke('workspace-manager:get-recent-workspaces'),
     getWorkspaceStats: (workspacePath: string) => ipcRenderer.invoke('workspace-manager:get-workspace-stats', workspacePath),
     openFolderDialog: () => ipcRenderer.invoke('workspace-manager:open-folder-dialog'),
     createWorkspaceDialog: () => ipcRenderer.invoke('workspace-manager:create-workspace-dialog'),
-    openWorkspace: (workspacePath: string) => ipcRenderer.invoke('workspace-manager:open-workspace', workspacePath),
+    openWorkspace: (workspacePath: string, options?: { forceNewWindow?: boolean; method?: 'open_folder' | 'new_project' | 'recent' | 'drag_drop' }) =>
+      ipcRenderer.invoke('workspace-manager:open-workspace', workspacePath, options),
     removeRecent: (workspacePath: string) => ipcRenderer.invoke('workspace-manager:remove-recent', workspacePath),
     getOpenWorkspaces: () => ipcRenderer.invoke('workspace-manager:get-open-workspaces') as Promise<string[]>,
   },
@@ -1716,12 +1716,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // analytics
   analytics: {
+    rendererLoaded: () => ipcRenderer.send('analytics:renderer-loaded'),
+    track: (name: string, props?: Record<string, unknown>) => ipcRenderer.send('analytics:track', name, props),
+    setTraits: (set: Record<string, unknown>, setOnce?: Record<string, unknown>) => ipcRenderer.send('analytics:set-traits', set, setOnce),
+
     allowedToSendAnalytics: () => ipcRenderer.invoke('analytics:allowed'),
     getDistinctId: () => ipcRenderer.invoke('analytics:get-distinct-id'),
     getReleaseAttribution: () => ipcRenderer.invoke('analytics:get-release-attribution'),
     optIn: () => ipcRenderer.invoke('analytics:opt-in'),
     optOut: () => ipcRenderer.invoke('analytics:opt-out'),
-    setSessionId: (sessionId: string) => ipcRenderer.invoke('analytics:set-session-id', sessionId),
   },
 
   // Feature usage tracking (local UX decisions -- tips, walkthroughs, onboarding)

@@ -15,7 +15,10 @@ import {
 } from '../databaseRetentionMaintenance';
 
 const maintenanceStore = vi.hoisted(() => ({ days: 30, cursor: 0 }));
+const appSettings = vi.hoisted(() => new Map<string, unknown>());
 vi.mock('../../utils/store', () => ({
+  getAppSetting: (key: string) => appSettings.get(key),
+  setAppSetting: (key: string, value: unknown) => { appSettings.set(key, value); },
   getDatabaseMaintenanceSettings: () => ({
     backupCopiesKept: 2,
     backupIntervalHours: 12,
@@ -30,6 +33,7 @@ vi.mock('../../utils/store', () => ({
 describe('startupMaintenanceGate', () => {
   afterEach(() => {
     __resetStartupMaintenanceGateForTests();
+    appSettings.clear();
     vi.useRealTimers();
   });
 
@@ -150,6 +154,34 @@ describe('database retention scheduling', () => {
       [30, TOOL_RETENTION_ROWS_PER_RUN, 100],
     ]);
     expect(maintenanceStore.cursor).toBe(180);
+  });
+
+  it('stops between requests once the user turns tool output retention off or lengthens it', async () => {
+    for (const changeTo of [0, 90]) {
+      maintenanceStore.days = 30;
+      maintenanceStore.cursor = 0;
+      const toolRetentionRun = vi.fn(async (_days: number, _max?: number, after?: number) => {
+        // The user changes the setting while the first request is running.
+        maintenanceStore.days = changeTo;
+        return { ...doneRun((after ?? 0) + 100), stoppedEarly: true };
+      });
+      await runToolOutputRetention(() => ({ toolRetentionRun }), async () => {});
+      expect(toolRetentionRun).toHaveBeenCalledTimes(1);
+      // Progress so far is kept for when retention resumes.
+      expect(maintenanceStore.cursor).toBe(100);
+    }
+  });
+
+  it('keeps going at its own cutoff when the window is shortened mid-run', async () => {
+    const toolRetentionRun = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        maintenanceStore.days = 7;
+        return { ...doneRun(100), stoppedEarly: true };
+      })
+      .mockResolvedValueOnce(doneRun(180));
+    await runToolOutputRetention(() => ({ toolRetentionRun }), async () => {});
+    expect(toolRetentionRun.mock.calls.map((c) => c[0])).toEqual([30, 30]);
   });
 
   it('does nothing when retention is set to 0 or the backend is PGLite', async () => {

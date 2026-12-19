@@ -49,6 +49,7 @@ import {
   type PendingPrompt,
 } from './atoms/sessions';
 import { windowFocusedAtom } from './atoms/windowFocus';
+import { sessionApiRetryAtom } from './atoms/apiRetry';
 import { workstreamActiveChildAtom, workstreamStateAtom } from './atoms/workstreamState';
 import { triggerWorktreeRefreshAtom } from './atoms/gitOperations';
 import { activeWorkspacePathAtom, multiProjectModeAtom, openProjectsAtom } from './atoms/openProjects';
@@ -363,6 +364,14 @@ export function initSessionStateListeners(): () => void {
       scheduleProcessingReconcile?.();
       store.set(pruneClosedSessionDataAtom);
       sessionViewRetention.sweep();
+    }
+
+    // #1911: main clears an API retry on the next chunk and when its stream
+    // loop ends. A turn can also end without that (a parked generator, an
+    // independent terminal event), so a turn boundary clears it here too and
+    // retry text never carries into the next turn.
+    if (isTerminalEvent || type === 'session:started') {
+      store.set(sessionApiRetryAtom(sessionId), null);
     }
 
     if (!ownedWorkspacePath) {
@@ -702,15 +711,23 @@ export function initSessionStateListeners(): () => void {
    * Handle transcript reparse completion without mutating unread/activity
    * state. A canonical reparse changes transcript structure, not session
    * activity.
+   *
+   * Main also sends this, with no workspace path, when it rebuilt a session
+   * in bulk and so streamed none of its events (#2063). The session can be
+   * held here without being in the session list (a meta-agent child), so fall
+   * back to the workspace it was loaded with.
    */
-  const handleTranscriptSessionReparsed = (data: { sessionId: string; workspacePath?: string }) => {
-    const { sessionId, workspacePath: eventWorkspacePath } = data;
+  const handleTranscriptSessionReparsed = (data: { sessionId: string; workspacePath?: string; transcriptGeneration?: number }) => {
+    const { sessionId, workspacePath: eventWorkspacePath, transcriptGeneration } = data;
     if (!sessionId) return;
 
     const registry = store.get(sessionRegistryAtom);
     const sessionMeta = registry.get(sessionId);
-    const workspacePath = eventWorkspacePath || sessionMeta?.workspaceId || null;
+    const workspacePath = eventWorkspacePath || sessionMeta?.workspaceId ||
+      store.get(sessionStoreAtom(sessionId))?.workspacePath || null;
     if (!workspacePath) return;
+
+    if (typeof transcriptGeneration === 'number') transcriptAccumulator.expectSnapshot(sessionId, transcriptGeneration);
 
     store.set(reloadSessionDataAtom, { sessionId, workspacePath });
   };

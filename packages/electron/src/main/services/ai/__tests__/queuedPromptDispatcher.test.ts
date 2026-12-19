@@ -8,6 +8,8 @@ import {
   type QueuedPromptStoreLike,
 } from '../queuedPromptDispatcher';
 import { MAX_COALESCED_PROMPTS, mergeClaimedRun } from '../coalesceQueuedPrompts';
+import { beginSessionStop } from '../sessionStopGeneration';
+import { QUEUED_PROMPT_STOPPED_MESSAGE } from '../../PGLiteQueuedPromptsStore';
 
 describe('queuedPromptDispatcher', () => {
   afterEach(() => {
@@ -73,6 +75,91 @@ describe('queuedPromptDispatcher', () => {
     expect(processingSet.has('session')).toBe(false);
     expect(await tryClaimAndDispatchNextQueuedPrompt(options)).toBe(false);
     expect(processingSet.has('session')).toBe(false);
+  });
+
+  it.each(['claim', 'handoff'])('does not deliver a report archived during %s', async phase => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const row = { id: 'report', prompt: 'child finished' };
+    const startSession = vi.fn(async () => {});
+    const send = vi.fn(async () => ({ content: 'unexpected' }));
+    const queueStore = {
+      listPending: async () => [row],
+      claim: async () => {
+        if (phase === 'claim') controller.abort();
+        return row;
+      },
+      releaseClaim: vi.fn(async () => {}),
+      fail: vi.fn(async () => {}), complete: vi.fn(async () => {}),
+    };
+    const continueChain = vi.fn(async () => {});
+    await tryClaimAndDispatchNextQueuedPrompt({
+      signal: controller.signal, queueStore, startSession, sendMessageHandler: send,
+      continueQueuedPromptChain: continueChain, logError: vi.fn(), logInfo: vi.fn(), onPromptClaimed: vi.fn(),
+      processingSet: new SessionProcessingGuard(), sessionId: 'parent', workspacePath: '/ws', source: 'held-report',
+      targetWindow: { isDestroyed: () => false, webContents: { mainFrame: {} } } as unknown as Electron.BrowserWindow,
+    });
+    controller.abort();
+    await vi.runAllTimersAsync();
+    expect(startSession).toHaveBeenCalledTimes(phase === 'claim' ? 0 : 1);
+    expect(send).not.toHaveBeenCalled();
+    expect(continueChain).not.toHaveBeenCalled();
+    expect(queueStore.releaseClaim).toHaveBeenCalledExactlyOnceWith('report');
+    expect(queueStore.fail).not.toHaveBeenCalled();
+    expect(queueStore.complete).not.toHaveBeenCalled();
+  });
+
+  // #1744 (review V2-02): Stop marks the claimed prompt stopped while the
+  // dispatcher is awaiting. Nothing rechecked after the await, so the copied
+  // prompt was sent anyway.
+  it.each(['session start', 'sender title lookup'])('never sends a prompt Stop took during %s', async (phase) => {
+    vi.useFakeTimers();
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { resume = resolve; });
+    let reached!: () => void;
+    const atPause = new Promise<void>((resolve) => { reached = resolve; });
+    const pause = async () => { reached(); await paused; };
+    const rows = new Map<string, { status: string }>([['p1', { status: 'pending' }]]);
+    const queueStore: QueuedPromptStoreLike = {
+      listPending: vi.fn(async () => [{
+        id: 'p1', prompt: 'queued',
+        documentContext: { promptProvenance: { actor: 'agent', origin: 'session-orchestration', originSessionId: 'parent' } },
+      } as ClaimedQueuedPrompt]),
+      claim: vi.fn(async (id) => {
+        rows.get(id)!.status = 'executing';
+        return { id, prompt: 'queued', documentContext: { promptProvenance: { actor: 'agent', origin: 'session-orchestration', originSessionId: 'parent' } } } as ClaimedQueuedPrompt;
+      }),
+      complete: vi.fn(async () => {}),
+      fail: vi.fn(async () => {}),
+    };
+    const processingSet = new SessionProcessingGuard();
+    const sendMessageHandler = vi.fn(async () => ({ content: 'ok' }));
+    const dispatch = tryClaimAndDispatchNextQueuedPrompt({
+      queueStore, processingSet, sendMessageHandler,
+      continueQueuedPromptChain: vi.fn(async () => {}),
+      logError: vi.fn(), logInfo: vi.fn(), onPromptClaimed: vi.fn(),
+      startSession: vi.fn(phase === 'session start' ? pause : async () => {}),
+      resolveSessionTitle: vi.fn(phase === 'sender title lookup' ? async () => { await pause(); return 'Parent'; } : async () => 'Parent'),
+      targetWindow: { isDestroyed: () => false, webContents: { mainFrame: {} } } as unknown as Electron.BrowserWindow,
+      sessionId: 'stop-session', workspacePath: '/workspace', source: 'drive',
+    });
+    await atPause;
+
+    // What Stop does to the session: note the stop, drop the lease, and mark
+    // the undelivered claim stopped.
+    beginSessionStop('stop-session')();
+    processingSet.delete('stop-session');
+    rows.get('p1')!.status = 'stopped';
+
+    resume();
+    await dispatch;
+    await vi.runAllTimersAsync();
+    expect(sendMessageHandler).not.toHaveBeenCalled();
+    // The row ends stopped, never completed or failed with an error. The
+    // dispatch marks its own claim stopped too, in case the claim landed after
+    // Stop's sweep (#1744).
+    expect(queueStore.complete).not.toHaveBeenCalled();
+    expect(vi.mocked(queueStore.fail).mock.calls).toEqual([['p1', QUEUED_PROMPT_STOPPED_MESSAGE]]);
   });
 
   it('starts the session before dispatching a claimed queued prompt', async () => {
@@ -430,6 +517,20 @@ describe('queuedPromptDispatcher', () => {
         agentPrompt('s', 'automation', { promptProvenance: { actor: 'system', origin: 'automation' } }),
       ]);
       expect(system.sent).toEqual(['first']);
+    });
+
+    // NIM-7822: a wakeup that fired while the session was busy used to cost a
+    // turn of its own, splitting the reports queued behind it.
+    it('delivers a scheduled wakeup together with the reports queued behind it', async () => {
+      const wakeup = { id: 'w', prompt: 'Continue the effort', attachments: null, documentContext: { promptOrigin: 'wakeup_resume', promptProvenance: { actor: 'system', origin: 'automation' } } as any };
+      const { sent, contexts, remaining } = await drain([wakeup, agentPrompt('r1', 'R1 fixed'), agentPrompt('r2', 'R2 fixed')]);
+      expect(sent).toHaveLength(1);
+      expect(labelLines(sent[0])).toEqual(['[14:06 · your scheduled wakeup]', '[14:06 · session: Child session (child-1)]', '[14:06 · session: Child session (child-1)]']);
+      expect(contexts[0]).toMatchObject({ promptOrigin: 'wakeup_resume' });
+      expect(remaining).toEqual([]);
+
+      const alone = await drain([wakeup]);
+      expect(alone.sent).toEqual(['Continue the effort']);
     });
 
     it('delivers every merged row\'s attachments in order', async () => {

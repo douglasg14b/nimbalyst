@@ -57,6 +57,19 @@ const STORE_FALLBACK = path.join(
 );
 
 describe('SettingsService', () => {
+  it('persists child reporting mode and resets to Automatic', async () => {
+    const key = 'ai.childReportingMode';
+    const { getSettingsService } = await import('../SettingsService');
+    const settings = getSettingsService();
+    expect(settings.get(key)).toBe('automatic');
+    expect(() => settings.set(key, 'invalid' as any)).toThrow(/schema validation failed/);
+    settings.set(key, 'manual');
+    vi.resetModules();
+    const reloaded = (await import('../SettingsService')).getSettingsService();
+    expect(reloaded.getAll()[key]).toBe('manual');
+    reloaded.delete(key);
+    expect(reloaded.get(key)).toBe('automatic');
+  });
   it('keeps provider credentials out of JSON and generic snapshots', async () => {
     const { getSettingsService } = await import('../SettingsService');
     const svc = getSettingsService();
@@ -249,6 +262,18 @@ describe('SettingsService', () => {
     expect(() => svc.set('ai.showToolCalls', 'yes' as any)).toThrow(
       /schema validation failed/,
     );
+  });
+
+  it('ignores a value saved by the retired developer prompt-additions toggle', async () => {
+    // The old toggle stopped rendering anything in February; a stale `true`
+    // must not turn the revived chat inspector on for those users.
+    const { default: Store } = await import('../../utils/privateSettingsStore');
+    new Store<Record<string, unknown>>({ name: 'ai-settings' }).set('showPromptAdditions', true);
+    const { getSettingsService } = await import('../SettingsService');
+    const svc = getSettingsService();
+    expect(svc.get('ai.showPromptAdditions')).toBe(false);
+    svc.set('ai.showPromptAdditions', true);
+    expect(svc.get('ai.showPromptAdditions')).toBe(true);
   });
 
   it('notifies in-process subscribers on set', async () => {

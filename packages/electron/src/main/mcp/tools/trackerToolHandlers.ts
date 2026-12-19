@@ -67,7 +67,7 @@ import {
   resolveTrackerRowByReference,
 } from './trackerToolItemAccess';
 import { handleTrackerPublicationUpdate } from './trackerPublicationTool';
-import { prepareTrackerUpdateInput } from './trackerToolUpdateInput';
+import { prepareTrackerUpdateInput, unpackFieldsCustomFields } from './trackerToolUpdateInput';
 import { handleGithubIssueOverlayCreate } from './githubIssueOverlayTool';
 import { handleGithubPrOverlayCreate } from './githubPrOverlayTool';
 import {
@@ -700,7 +700,7 @@ export const trackerToolSchemas = [
         },
         status: {
           type: "string",
-          description: "Status (default: 'to-do')",
+          description: "Status. Valid values depend on the type (see tracker_list_types); an invalid one is rejected with the valid list. Defaults to the type's default status.",
         },
         priority: {
           type: "string",
@@ -756,7 +756,7 @@ export const trackerToolSchemas = [
         },
         fields: {
           type: "object",
-          description: "Generic field bag for setting any schema-defined field. Values here override fixed arguments above. Use this for custom fields or when you want to set fields by their schema name.",
+          description: "Generic field bag for setting any schema-defined field. Values here override fixed arguments above. Use this for custom fields or when you want to set fields by their schema name. An object under `customFields` is applied one inner field at a time.",
         },
         linkSession: {
           type: "boolean",
@@ -788,7 +788,7 @@ export const trackerToolSchemas = [
         },
         status: {
           type: "string",
-          description: "New status",
+          description: "New status. Must be one of the item type's statuses (see tracker_list_types); an invalid one is rejected with the valid list.",
         },
         priority: {
           type: "string",
@@ -860,7 +860,7 @@ export const trackerToolSchemas = [
         },
         fields: {
           type: "object",
-          description: "Generic field bag for updating any schema-defined field. Values here override fixed arguments above.",
+          description: "Generic field bag for updating any schema-defined field. Values here override fixed arguments above. Pass custom fields by name; an object under `customFields` is applied one inner field at a time.",
         },
         unsetFields: {
           type: "array",
@@ -1888,6 +1888,45 @@ function rejectHumanOnlyStatus(args: any, trackerType?: string): McpToolResult |
   };
 }
 
+/**
+ * The status a tracker_create/tracker_update call writes, if any. The fields
+ * bag overrides the fixed `status` argument, as it does when the data is built.
+ */
+function writtenWorkflowStatus(args: any, statusField: string): unknown {
+  if (args?.fields && typeof args.fields === 'object' && args.fields[statusField] !== undefined) {
+    return args.fields[statusField];
+  }
+  return args?.status;
+}
+
+/**
+ * Refuse a status the item's type does not define, naming the ones it does
+ * (#2099). The schema validator only warns on an unknown select option so a
+ * stored value survives a schema change; that let an invented status from an
+ * agent save silently. Only a status this call writes is checked, and a type
+ * whose status field lists no options accepts any value, as before.
+ */
+function rejectUnknownWorkflowStatus(
+  toolName: 'tracker_create' | 'tracker_update',
+  type: string,
+  args: any,
+): McpToolResult | null {
+  const statusField = getTrackerRoleField(type, 'workflowStatus') ?? 'status';
+  const value = writtenWorkflowStatus(args, statusField);
+  if (value === undefined || value === null || value === '') return null;
+  const options = globalRegistry.get(type)?.fields?.find((field) => field.name === statusField)?.options;
+  if (!options || options.length === 0) return null;
+  if (options.some((option) => option.value === value)) return null;
+  const valid = options.map((option) => option.value).join(', ');
+  return {
+    content: [{
+      type: 'text',
+      text: `${toolName} rejected: '${String(value)}' is not a status of type '${type}'. Valid statuses for '${type}': ${valid}.`,
+    }],
+    isError: true,
+  };
+}
+
 export async function handleTrackerCreate(
   args: any,
   workspacePath: string | undefined,
@@ -1910,6 +1949,7 @@ export async function handleTrackerCreate(
     // type validation below accepts them (NIM-760).
     ensureWorkspaceTrackerSchemasLoaded(workspacePath);
 
+    unpackFieldsCustomFields(args);
     const humanOnly = rejectHumanOnlyStatus(args, args.type);
     if (humanOnly) return humanOnly;
 
@@ -2035,6 +2075,9 @@ export async function handleTrackerCreate(
         data[f.name] = id;
       }
     }
+
+    const unknownStatus = rejectUnknownWorkflowStatus('tracker_create', args.type, args);
+    if (unknownStatus) return unknownStatus;
 
     // Canonicalize + validate relationship fields (Epic C) before persistence.
     const relWrite = applyRelationshipFieldWrites(data, globalRegistry.get(args.type)?.fields ?? [], id);
@@ -2445,6 +2488,9 @@ export async function handleTrackerUpdate(
           }
         }
 
+        const unknownStatus = rejectUnknownWorkflowStatus('tracker_update', item.type, args);
+        if (unknownStatus) return unknownStatus;
+
         const validationResult = scopeValidationToChanges(
           globalRegistry.validate(item.type, data),
           [...Object.keys(changes), ...Object.keys(fileUpdates)],
@@ -2689,6 +2735,10 @@ export async function handleTrackerUpdate(
         row.type = newType;
         primaryTypeChanged = true;
       }
+
+      // Checked against the type the item will have after this update.
+      const unknownStatus = rejectUnknownWorkflowStatus('tracker_update', row.type, args);
+      if (unknownStatus) return unknownStatus;
 
       // Canonicalize + validate relationship fields (Epic C) before persistence.
       const relWrite = applyRelationshipFieldWrites(data, globalRegistry.get(row.type)?.fields ?? [], row.id);
@@ -3383,6 +3433,9 @@ export async function handleTrackerAddComment(
   args: any,
   workspacePath: string | undefined
 ): Promise<McpToolResult> {
+  if (typeof args?.body !== 'string' || !args.body.trim()) {
+    return { isError: true, content: [{ type: 'text', text: 'A non-empty comment body is required.' }] };
+  }
   try {
     const { getDatabase } = await import("../../database/initialize");
     const db = getDatabase();

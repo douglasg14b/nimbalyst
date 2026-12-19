@@ -24,6 +24,7 @@ import {
   type SessionWakeup,
   type SessionWakeupsStore,
 } from './PGLiteSessionWakeupsStore';
+import { isSessionStopping, sessionStopGeneration, stoppedSince } from './ai/sessionStopGeneration';
 
 const logger = log.scope('SessionWakeupScheduler');
 
@@ -37,7 +38,9 @@ export type WakeupExecutor = (args: {
   sessionId: string;
   workspacePath: string;
   prompt: string;
-}) => Promise<{ triggered: boolean }>;
+  /** True once a user Stop has run on the session since this wakeup began firing (#1744). */
+  isStopped?: () => boolean;
+}) => Promise<{ triggered: boolean; stopped?: boolean }>;
 
 export interface SessionWakeupSchedulerDeps {
   store: SessionWakeupsStore;
@@ -133,6 +136,21 @@ export class SessionWakeupScheduler {
     return row;
   }
 
+  /**
+   * Cancel every wakeup that could still fire for a session. A user Stop ends
+   * the session's scheduled work along with its running turn (#1744).
+   */
+  async cancelActiveForSession(sessionId: string): Promise<SessionWakeup[]> {
+    if (!this.deps) return [];
+    const active = await this.deps.store.listActiveForSession(sessionId);
+    const cancelled: SessionWakeup[] = [];
+    for (const row of active) {
+      const updated = await this.cancel(row.id);
+      if (updated) cancelled.push(updated);
+    }
+    return cancelled;
+  }
+
   /** Move fire_at to now and fire immediately. Used by "Run now" UI. */
   async runNow(id: string): Promise<SessionWakeup | null> {
     if (!this.deps) return null;
@@ -223,8 +241,24 @@ export class SessionWakeupScheduler {
     await this.armNext();
   }
 
+  /** A user Stop ran while this wakeup was firing: record it cancelled, not fired (#1744). */
+  private async markStoppedWhileFiring(id: string): Promise<void> {
+    if (!this.deps) return;
+    logger.info('Wakeup was firing when its session was stopped; marking it cancelled', { id });
+    const cancelled = await this.deps.store.cancelFiring(id);
+    if (cancelled) this.deps.broadcastChanged(cancelled);
+  }
+
   private async fire(row: SessionWakeup): Promise<void> {
     if (!this.deps) return;
+    // #1744: a wakeup that comes due while a Stop is running is one that Stop
+    // covers. Its wakeup cancellation may not have run yet, and it skips rows
+    // already 'firing', so cancel it here rather than fire it.
+    if (isSessionStopping(row.sessionId)) {
+      logger.info('Wakeup came due while its session was being stopped; cancelling it', { id: row.id });
+      await this.cancel(row.id);
+      return;
+    }
     const hasWindow = this.deps.hasWorkspaceWindow
       ? this.deps.hasWorkspaceWindow(row.workspaceId)
       : !!findWindowByWorkspace(row.workspaceId);
@@ -239,6 +273,10 @@ export class SessionWakeupScheduler {
       return;
     }
 
+    // Read at the same point as the check above, before the row turns
+    // 'firing'. A Stop from here on changes it; a firing wakeup checks this.
+    const stopGeneration = sessionStopGeneration(row.sessionId);
+    const isStopped = () => stoppedSince(row.sessionId, stopGeneration);
     const firingRow = await this.deps.store.markFiring(row.id);
     if (!firingRow) {
       logger.warn('Failed to mark wakeup firing (status changed)', { id: row.id });
@@ -251,7 +289,13 @@ export class SessionWakeupScheduler {
         sessionId: row.sessionId,
         workspacePath: row.workspaceId,
         prompt: row.prompt,
+        isStopped,
       });
+
+      if (result.stopped || isStopped()) {
+        await this.markStoppedWhileFiring(row.id);
+        return;
+      }
 
       if (!result.triggered) {
         const waitingRow = await this.deps.store.markWaitingForWorkspace(row.id);
@@ -265,6 +309,10 @@ export class SessionWakeupScheduler {
         notifyWakeupFired(fired);
       }
     } catch (error) {
+      if (isStopped()) {
+        await this.markStoppedWhileFiring(row.id);
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       logger.error('Wakeup execution failed', { id: row.id, error: message });
       const failed = await this.deps.store.markFailed(row.id, message);

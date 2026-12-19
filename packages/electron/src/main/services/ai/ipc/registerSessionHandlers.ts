@@ -2,7 +2,7 @@ import { warnIfUnpublished } from '@nimbalyst/runtime/sync/pushOutcome';
 import { TrayManager } from '../../../tray/TrayManager';
 import { safeHandle } from '../../../utils/ipcRegistry';
 import { logger } from '../../../utils/logger';
-import { getDefaultEffortLevel, getDefaultThinkingMode } from '../../../utils/store';
+import { getDefaultEffortLevelForModel, getDefaultThinkingMode } from '../../../utils/store';
 import { FEATURES, FeatureUsageService } from '../../FeatureUsageService.ts';
 import { getSyncProvider } from '../../SyncManager';
 import { getPendingSubmissionStore } from '../../RepositoryManager';
@@ -20,6 +20,11 @@ import * as fs from 'fs';
 import { remoteSessions } from '../remoteSessions';
 import { registerRemoteSessionHandlers } from './registerRemoteSessionHandlers';
 import { forgetRemoteControlForSession } from '../../../ipc/RemoteControlHandlers';
+import { resolveModelForRun } from '../resolveModelForRun';
+import { loadForkHistory } from '../forkTranscriptHistory';
+import { database } from '../../../database/PGLiteDatabaseWorker';
+import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
+import { replaceDeprecatedSelection } from '@nimbalyst/runtime/ai/retiredProviders';
 
 /**
  * Session CRUD and the send-message entry point.
@@ -32,13 +37,17 @@ export function registerSessionHandlers(ctx: AIServiceContext): void {
   // Create new session with provider and model selection
   safeHandle('ai:createSession', async (
     event,
-    provider: AIProviderType,
+    requestedProvider: AIProviderType,
     documentContext?: DocumentContext,
     workspacePath?: string,
-    modelId?: string,
+    requestedModelId?: string,
     sessionType?: string,
     worktreeId?: string
   ) => {
+    // A new session never runs on a deprecated provider.
+    const replaced = replaceDeprecatedSelection(requestedProvider, requestedModelId);
+    const provider = replaced.provider as AIProviderType;
+    const modelId = replaced.model;
     // TODO: Debug logging - uncomment if needed
     //   provider,
     //   modelId,
@@ -100,11 +109,8 @@ export function registerSessionHandlers(ctx: AIServiceContext): void {
     }
 
     // Get model details if specified
-    let model = modelId;
-    if (!model) {
-      // Use provider defaults when no explicit model is supplied
-      model = await ModelRegistry.getDefaultModel(provider);
-    }
+    const model = await resolveModelForRun(ctx, provider,
+      modelId || await ModelRegistry.getDefaultModel(provider), worktreePath || workspacePath);
 
     // For claude-code, don't pass a model at all - let it handle its own selection
     const providerConfig: any = {
@@ -253,7 +259,7 @@ export function registerSessionHandlers(ctx: AIServiceContext): void {
       }
       // Effort level: explicit session value, else the app-wide default the
       // selector displays (Opus 4.6 adaptive reasoning).
-      const effortLevel = resolveEffortLevel((session.metadata as any)?.effortLevel, getDefaultEffortLevel());
+      const effortLevel = resolveEffortLevel((session.metadata as any)?.effortLevel, getDefaultEffortLevelForModel(session.model, provider));
       if (effortLevel) {
         initConfig.effortLevel = effortLevel;
       }
@@ -262,7 +268,7 @@ export function registerSessionHandlers(ctx: AIServiceContext): void {
 
     // Pass effort level for OpenAI Codex
     if (provider === 'openai-codex') {
-      const effortLevel = resolveEffortLevel((session.metadata as any)?.effortLevel, getDefaultEffortLevel());
+      const effortLevel = resolveEffortLevel((session.metadata as any)?.effortLevel, getDefaultEffortLevelForModel(session.model, provider));
       if (effortLevel) {
         initConfig.effortLevel = effortLevel;
       }
@@ -354,6 +360,16 @@ export function registerSessionHandlers(ctx: AIServiceContext): void {
     if (!session) {
       console.log(`[SESSION] Session not found: ${sessionId} (this is normal if the session was deleted)`);
       return null;
+    }
+
+    // A fork from a message shows its ancestors' rows up to each fork point.
+    // Display only: they travel apart from `messages` (#2117).
+    if (session.branchPointMessageId != null && session.branchedFromSessionId) {
+      try {
+        session.forkHistory = await loadForkHistory(database, (id) => AISessionsRepository.get(id), session);
+      } catch (error) {
+        logger.main.warn(`[SESSION] Could not read fork history for ${sessionId}:`, error);
+      }
     }
 
     // Restore document context state from persisted data (if available)

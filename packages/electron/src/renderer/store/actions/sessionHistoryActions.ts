@@ -26,6 +26,7 @@ import { atom, type Getter, type Setter } from 'jotai';
 import { atomFamily } from '../debug/atomFamilyRegistry';
 import { resolveProviderFromModel } from '../../utils/modelUtils';
 import type { SessionLaunchSource } from '../../../shared/analytics/sessionLaunch';
+import type { TranscriptViewMessage } from '@nimbalyst/runtime/ai/server/transcript/TranscriptProjector';
 import { errorNotificationService } from '../../services/ErrorNotificationService';
 import { saveSessionArchived } from '../../utils/saveSessionArchived';
 import {
@@ -45,6 +46,12 @@ import {
   type SessionMeta,
 } from '../index';
 import { activeWorkspacePathAtom } from '../atoms/openProjects';
+import { forgetDeletedSessionsInManualOrderAtom } from '../atoms/agentMode';
+import {
+  refreshSessionCountsAtom,
+  sessionListLoadedWorkspaceAtom,
+  sessionListWorkspaceAtom,
+} from '../atoms/sessions';
 import { openSessionInOwningProject } from './sessionNotificationNavigation';
 import { activeFileRepoPathAtom } from '../atoms/workspaceRepos';
 import { defaultAgentModelAtom, worktreesFeatureAvailableAtom, alphaFeatureEnabledAtom } from '../atoms/appSettings';
@@ -176,7 +183,7 @@ export const openSessionInTabActionAtom = atom(null, async (get, set, sessionId:
   if (!workspacePath || typeof window === 'undefined' || !window.electronAPI) return;
 
   try {
-    const result = await window.electronAPI.invoke('sessions:list', workspacePath, { includeArchived: false });
+    const result = await window.electronAPI.invoke('sessions:list', workspacePath, { includeArchived: false, includeUncommittedCounts: false });
     if (!result.success) throw new Error('Failed to load session list');
 
     // Callers name only a session id (a session chip, a comment's agent link,
@@ -196,8 +203,15 @@ export const openSessionInTabActionAtom = atom(null, async (get, set, sessionId:
     if (get(activeWorkspacePathAtom) !== workspacePath) return;
 
     const registry = new Map(get(sessionRegistryAtom));
-    for (const row of result.sessions) registry.set(row.id, sessionListMetadata(row, workspacePath));
+    for (const row of result.sessions) {
+      const metadata = sessionListMetadata(row, workspacePath);
+      // This list skipped the Git query, so its rows carry no counts. Keep the
+      // badge already shown instead of zeroing it; the refresh below corrects it.
+      if (!metadata.remoteHostDeviceId) metadata.uncommittedCount = registry.get(row.id)?.uncommittedCount ?? 0;
+      registry.set(row.id, metadata);
+    }
     set(sessionRegistryAtom, registry);
+    void set(refreshSessionCountsAtom, workspacePath);
     await set(selectSessionActionAtom, sessionId);
   } catch (error) {
     console.error('[sessionHistoryActions] Failed to open session:', error);
@@ -332,6 +346,9 @@ export const deleteSessionActionAtom = atom(null, async (get, set, sessionId: st
     const result = await window.electronAPI.invoke('sessions:delete', sessionId);
     if (result.success) {
       set(removeSessionFullAtom, sessionId);
+      // A deleted session never comes back, so its place in the manual order goes too (#2028).
+      // The workspace is the one the delete started in; the user may have switched since.
+      void set(forgetDeletedSessionsInManualOrderAtom, [sessionId], workspacePath);
       const selected = get(selectedWorkstreamAtom(workspacePath));
       if (selected?.id === sessionId) {
         set(setSelectedWorkstreamAtom, { workspacePath, selection: null });
@@ -438,6 +455,61 @@ export const branchSessionActionAtom = atom(null, async (get, set, sessionId: st
 });
 
 /**
+ * "Fork from here" on a user message (#2117): a new session whose history ends
+ * just before `message`, opened with the message's text in its composer to
+ * edit and send. `sessionId` is the session showing the message; a row read
+ * from an ancestor into a fork forks that ancestor at that row.
+ */
+/** Forks in flight, by source session and message row: a double click makes one fork (#2117). */
+const forksInFlight = new Set<string>();
+
+export const forkSessionFromMessageActionAtom = atom(
+  null,
+  async (get, set, { sessionId, message }: {
+    sessionId: string;
+    message: Pick<TranscriptViewMessage, 'rawMessageId' | 'inheritedFrom' | 'text'>;
+  }) => {
+    const workspacePath = getWorkspacePath(get);
+    if (!workspacePath || typeof window === 'undefined' || !window.electronAPI) return;
+    if (message.rawMessageId == null) {
+      errorNotificationService.showError('Could not fork from this message', 'This message has not been saved yet.');
+      return;
+    }
+    const inFlightKey = `${message.inheritedFrom ?? sessionId}\u0000${message.rawMessageId}`;
+    if (forksInFlight.has(inFlightKey)) return;
+    forksInFlight.add(inFlightKey);
+
+    try {
+      const result = await window.electronAPI.invoke('sessions:branch', {
+        parentSessionId: message.inheritedFrom ?? sessionId,
+        branchPointMessageId: message.rawMessageId,
+        workspacePath,
+      });
+
+      if (result.success && result.session) {
+        // Set (and persist) the draft before the tab mounts so hydration keeps it.
+        await set(setSessionDraftInputAtom, {
+          sessionId: result.session.id,
+          draftInput: message.text ?? '',
+          workspacePath,
+          persist: true,
+        });
+        set(refreshSessionListAtom);
+        await set(openSessionInTabActionAtom, result.session.id);
+      } else {
+        console.error('[sessionHistoryActions] Failed to fork from message:', result.error);
+        errorNotificationService.showError('Could not fork from this message', result.error || 'Unknown error');
+      }
+    } catch (err) {
+      console.error('[sessionHistoryActions] Error forking from message:', err);
+      errorNotificationService.showError('Could not fork from this message', String(err));
+    } finally {
+      forksInFlight.delete(inFlightKey);
+    }
+  },
+);
+
+/**
  * Create a new (non-worktree) session.
  *
  * Returns the new session id (or undefined). The legacy string argument is
@@ -535,6 +607,36 @@ export const createNewSessionActionAtom = atom(
       console.error('[sessionHistoryActions] Failed to create session:', error);
     }
     return undefined;
+  },
+);
+
+/** Projects this renderer has already opened a first session for. */
+const firstSessionOpenedFor = new Set<string>();
+
+/**
+ * Agent mode in a project with no sessions opens a new session, so the first
+ * thing a new user sees is the ordinary session view with its composer and
+ * tips, not a separate screen. Once per project per window: after the user
+ * archives or deletes that session, Agent mode shows its "no session selected"
+ * state instead of making another.
+ *
+ * Does nothing until this project's list has loaded, so a project whose
+ * sessions have not arrived yet (or failed to load) never gets a stray one.
+ * Returns the new session id, or undefined when nothing was created.
+ */
+export const openFirstSessionInEmptyProjectActionAtom = atom(
+  null,
+  async (get, set, workspacePath: string): Promise<string | undefined> => {
+    if (getWorkspacePath(get) !== workspacePath) return undefined;
+    if (get(sessionListWorkspaceAtom) !== workspacePath) return undefined;
+    if (get(sessionListLoadedWorkspaceAtom) !== workspacePath) return undefined;
+    if (get(sessionRegistryAtom).size > 0) return undefined;
+    if (get(selectedWorkstreamAtom(workspacePath))) return undefined;
+    if (firstSessionOpenedFor.has(workspacePath)) return undefined;
+    firstSessionOpenedFor.add(workspacePath);
+    // The app opened it, not the user: `app_startup` reports initiator `app`,
+    // which is what separates this from a session someone asked for.
+    return set(createNewSessionActionAtom, { launchSource: 'app_startup' });
   },
 );
 

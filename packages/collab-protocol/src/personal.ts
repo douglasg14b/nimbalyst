@@ -29,6 +29,7 @@ export type ClientMessage =
   | IndexUpdateMessage
   | IndexClientMetadataPatchMessage
   | IndexBatchUpdateMessage
+  | IndexTranscriptSyncBatchMessage
   | IndexDeleteMessage
   | FileIndexUpdateMessage
   | FileIndexDeleteMessage
@@ -115,12 +116,42 @@ export interface IndexClientMetadataPatch {
   isExecuting?: boolean;
   /** Unix timestamp ms when this session was last read by any device */
   lastReadAt?: number;
+  /** Host-owned "transcript not synced" mark; omitted keeps the stored value. */
+  transcriptSyncDisabled?: boolean;
 }
 
 /** Batch update sessions in index (for efficient bulk sync) */
 export interface IndexBatchUpdateMessage {
   type: 'indexBatchUpdate';
   sessions: SessionIndexEntry[];
+}
+
+/** Most rows one indexTranscriptSyncBatch frame may carry. */
+export const MAX_TRANSCRIPT_SYNC_BATCH = 500;
+
+/**
+ * Desktop to server only. Sets the plaintext transcript_sync_disabled column on
+ * existing rows that differ; never creates a row and never touches the encrypted
+ * client metadata. Counted as one socket write. Always answered with
+ * indexTranscriptSyncAck. Sent only when the server advertised
+ * supportsTranscriptSyncBatch on an indexPageResponse.
+ */
+export interface IndexTranscriptSyncBatchMessage {
+  type: 'indexTranscriptSyncBatch';
+  requestId: string;
+  updates: IndexTranscriptSyncUpdate[];
+}
+
+export interface IndexTranscriptSyncUpdate {
+  sessionId: string;
+  transcriptSyncDisabled: boolean;
+}
+
+/** Server to the sending desktop only. updatedCount counts rows whose column changed. */
+export interface IndexTranscriptSyncAckMessage {
+  type: 'indexTranscriptSyncAck';
+  requestId: string;
+  updatedCount: number;
 }
 
 /** Delete session from index */
@@ -370,7 +401,7 @@ export interface FleetActivityRow {
   title: string;
   /** Workspace basename. The card has no room for a path. */
   project: string;
-  state: 'approval' | 'decision' | 'failed' | 'stalled';
+  state: 'approval' | 'decision' | 'failed' | 'stalled' | 'running' | 'completed';
   /** Epoch ms this session entered `state`; the phone ticks the elapsed time itself. */
   since: number;
 }
@@ -389,9 +420,9 @@ export interface FleetActivitySnapshot {
   failed: number;
   stalled: number;
   unread: number;
-  /** Ranked, at most three. Empty means nothing is waiting on the user. */
+  /** Ranked, at most three: waiting/failed/stalled first, then running, then recently finished. */
   rows: FleetActivityRow[];
-  /** Waiting sessions that did not fit in `rows`. */
+  /** Active sessions that did not fit in `rows`. */
   overflow: number;
   revision: number;
   /** Epoch ms the desktop generated this. */
@@ -546,6 +577,7 @@ export type ServerMessage =
   | IndexSyncResponseMessage
   | IndexBroadcastMessage
   | IndexDeleteBroadcastMessage
+  | IndexTranscriptSyncAckMessage
   | ProjectBroadcastMessage
   | FileIndexBroadcastMessage
   | FileIndexDeleteBroadcastMessage
@@ -937,6 +969,12 @@ export interface SessionIndexEntry {
   clientMetadataIv?: string;
   /** Unix timestamp ms when this session was last read by any device */
   lastReadAt?: number;
+  /**
+   * Host-owned "transcript not synced" mark (plaintext column transcript_sync_disabled).
+   * Present is authoritative; absent means fall back to the blob's legacy key.
+   * Writers omit it to keep the stored value.
+   */
+  transcriptSyncDisabled?: boolean;
 }
 
 /** Project entry in the PersonalIndexRoom */

@@ -1,4 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useModelEffortLevelsVersion } from '../../hooks/useModelEffortLevelsVersion';
+import { agyEffortFamilyModelId } from '@nimbalyst/runtime/ai/server/agentCapabilities';
+import { DEFAULT_EFFORT_LEVEL, effortDefaultsAfterChange, getPinnedEffortForModel, resolveDefaultEffortForModel, resolveSessionEffortLevel } from '@nimbalyst/runtime/ai/server/effortLevels';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import type { ChatAttachment } from '@nimbalyst/runtime/ai/server/types';
 import { ModelIdentifier } from '@nimbalyst/runtime/ai/server/types';
@@ -10,7 +13,8 @@ import { createNewSessionActionAtom } from '../../store/actions/sessionHistoryAc
 import { sessionLaunchPopupRequestAtom } from '../../store/atoms/appCommands';
 import {
   defaultAgentModelAtom,
-  defaultEffortLevelAtom,
+  effortDefaultsAtom,
+  recordEffortChoiceAtom,
   defaultThinkingModeAtom,
   developerModeAtom,
   setAgentModeSettingsAtom,
@@ -29,6 +33,7 @@ import {
 } from '../../utils/modelUtils';
 import { isClaudeCliTerminalSession } from './claudeCliInputRouting';
 import { trackSendWallEvent } from '../../utils/sendWallAnalytics';
+import { sendThroughTrustGate } from '../ProjectTrustToast/trustGate';
 import {
   bucketPromptLength,
   toStableAnalyticsCategory,
@@ -104,7 +109,8 @@ export const SessionLaunchPopup: React.FC<SessionLaunchPopupProps> = ({ workspac
   const draftAtom = useMemo(() => sessionLaunchDraftAtom(workspaceKey), [workspaceKey]);
   const [draft, setDraft] = useAtom(draftAtom);
   const defaultModel = useAtomValue(defaultAgentModelAtom);
-  const defaultEffortLevel = useAtomValue(defaultEffortLevelAtom);
+  const effortDefaults = useAtomValue(effortDefaultsAtom);
+  const recordEffortChoice = useSetAtom(recordEffortChoiceAtom);
   const defaultThinkingMode = useAtomValue(defaultThinkingModeAtom);
   const developerMode = useAtomValue(developerModeAtom);
   const sessionRegistry = useAtomValue(sessionRegistryAtom);
@@ -118,9 +124,16 @@ export const SessionLaunchPopup: React.FC<SessionLaunchPopupProps> = ({ workspac
   setDraftRef.current = setDraft;
 
   const selectedModel = draft.model ?? defaultModel;
+  // Gemini CLI effort levels arrive with the model catalog; re-render then.
+  useModelEffortLevelsVersion();
   const parsedModel = selectedModel ? ModelIdentifier.tryParse(selectedModel) : null;
   const provider = parsedModel?.provider ?? 'claude-code';
-  const effortLevel = draft.effortLevel ?? defaultEffortLevel;
+  // A saved default like `agy/gemini-4-neon-low` runs at its suffix unless the
+  // user picks an effort here (which moves the draft to the family id).
+  // Until the user picks one, the effort is the selected model's default: its
+  // pin from settings, else the effort last used with it, else the last used.
+  const modelDefaultEffort = resolveDefaultEffortForModel(selectedModel, effortDefaults) ?? effortDefaults.globalLast ?? DEFAULT_EFFORT_LEVEL;
+  const effortLevel = resolveSessionEffortLevel(draft.effortLevel, selectedModel, modelDefaultEffort) ?? modelDefaultEffort;
   const thinkingMode = resolveThinkingMode(draft.thinkingMode, defaultThinkingMode);
 
   const ensurePendingSessionId = useCallback(() => {
@@ -166,14 +179,23 @@ export const SessionLaunchPopup: React.FC<SessionLaunchPopupProps> = ({ workspac
   }, [setDraft]);
 
   const handleModelChange = useCallback((model: string) => {
-    setDraft((current) => ({ ...current, model }));
+    // A model with a pinned default effort brings it along, replacing an
+    // effort picked for the previous model; without a pin the draft keeps it.
+    const pinned = getPinnedEffortForModel(model, effortDefaults.pinned);
+    setDraft((current) => ({ ...current, model, ...(pinned ? { effortLevel: pinned } : {}) }));
     setAgentModeSettings({ defaultModel: model });
-  }, [setDraft, setAgentModeSettings]);
+  }, [setDraft, setAgentModeSettings, effortDefaults.pinned]);
 
   const handleEffortLevelChange = useCallback((nextEffort: EffortLevel) => {
-    setDraft((current) => ({ ...current, effortLevel: nextEffort }));
-    setAgentModeSettings({ defaultEffortLevel: nextEffort });
-  }, [setDraft, setAgentModeSettings]);
+    setDraft((current) => {
+      const familyModel = agyEffortFamilyModelId(current.model ?? defaultModel);
+      return { ...current, effortLevel: nextEffort, ...(familyModel ? { model: familyModel } : {}) };
+    });
+    // The saved default model, not the draft's: a draft pointing at another
+    // model must not replace the user's default.
+    setAgentModeSettings(effortDefaultsAfterChange(nextEffort, defaultModel));
+    recordEffortChoice({ level: nextEffort, model: agyEffortFamilyModelId(selectedModel) ?? selectedModel });
+  }, [setDraft, setAgentModeSettings, recordEffortChoice, defaultModel, selectedModel]);
 
   const handleThinkingModeChange = useCallback((nextThinkingMode: ThinkingMode) => {
     setDraft((current) => ({ ...current, thinkingMode: nextThinkingMode }));
@@ -184,110 +206,134 @@ export const SessionLaunchPopup: React.FC<SessionLaunchPopupProps> = ({ workspac
     setDraft((current) => ({ ...current, runnerId }));
   }, [setDraft]);
 
+  // The popup as it is now. A send held by the trust gate re-reads this when
+  // it is released, so edits made while the notice waited are what go.
+  const latestRef = useRef({ draft, selectedModel, provider, effortLevel, thinkingMode });
+  latestRef.current = { draft, selectedModel, provider, effortLevel, thinkingMode };
+  const sendInFlightRef = useRef(false);
+
   const handleSend = useCallback(async () => {
-    let prompt = draft.value.trim();
+    const atPress = latestRef.current;
+    const pressProvider = toStableAnalyticsCategory(atPress.provider);
 
     // Denominator for the send wall, before every guard — see
     // shared/analytics/sendOutcomes.ts. This surface always starts a session's
     // first turn, so `isFirstMessageInSession` is unconditionally true here.
-    const blocked = (reason: SendBlockedReason) =>
+    const blocked = (reason: SendBlockedReason, provider: string = pressProvider) =>
       trackSendWallEvent('ai_send_blocked', {
         surface: 'launch_popup',
         reason,
-        provider: toStableAnalyticsCategory(provider),
+        provider,
       });
 
     trackSendWallEvent('ai_message_submit_attempted', {
       surface: 'launch_popup',
-      provider: toStableAnalyticsCategory(provider),
-      promptLengthBucket: bucketPromptLength(prompt.length),
+      provider: pressProvider,
+      promptLengthBucket: bucketPromptLength(atPress.draft.value.trim().length),
       isFirstMessageInSession: true,
-      sessionMode: toStableAnalyticsCategory(draft.mode),
+      sessionMode: toStableAnalyticsCategory(atPress.draft.mode),
     });
 
-    if (!prompt) {
+    if (sendInFlightRef.current) return;
+    if (!atPress.draft.value.trim()) {
       blocked('empty_draft');
       return;
     }
-    if (!workspacePath || !draft.pendingSessionId || !selectedModel || isSubmitting) {
+    if (!workspacePath || !atPress.draft.pendingSessionId || !atPress.selectedModel) {
       blocked('no_session_data');
       return;
     }
 
-    let launchMode = draft.mode;
-    const planCommand = prompt.match(/^\/plan(?:\s|$)/);
-    if (planCommand) {
-      launchMode = 'planning';
-      prompt = prompt.slice(planCommand[0].length).trim();
-      if (!prompt) {
-        setError('Add instructions after /plan before starting the session.');
-        blocked('slash_command_only');
-        return;
-      }
-    }
+    const outcome = await sendThroughTrustGate({
+      workspacePath,
+      inFlight: sendInFlightRef,
+      read: () => {
+        const now = latestRef.current;
+        if (!now.draft.value.trim() || !now.draft.pendingSessionId || !now.selectedModel) return null;
+        return { ...now, selectedModel: now.selectedModel, pendingSessionId: now.draft.pendingSessionId };
+      },
+      send: async (snapshot) => {
+        const { draft: sent } = snapshot;
+        let prompt = sent.value.trim();
+        let launchMode = sent.mode;
+        const planCommand = prompt.match(/^\/plan(?:\s|$)/);
+        if (planCommand) {
+          launchMode = 'planning';
+          prompt = prompt.slice(planCommand[0].length).trim();
+          if (!prompt) {
+            setError('Add instructions after /plan before starting the session.');
+            blocked('slash_command_only', toStableAnalyticsCategory(snapshot.provider));
+            return;
+          }
+        }
 
-    prompt = expandSessionMentions(prompt, sessionRegistry);
-    setIsSubmitting(true);
-    setError(null);
+        prompt = expandSessionMentions(prompt, sessionRegistry);
+        setIsSubmitting(true);
+        setError(null);
 
-    try {
-      let sessionId = createdSessionId;
-      if (!sessionId) {
-        sessionId = await createNewSession({
-          sessionId: draft.pendingSessionId,
-          model: selectedModel,
-          mode: launchMode,
-          selectSession: false,
-          launchSource: 'launch_popup',
-          metadata: {
-            effortLevel,
-            thinkingMode,
-            // Runner sessions are Claude Agent sessions; another provider never gets the binding.
-            ...(draft.runnerId && provider === 'claude-code' ? { runner: { runnerId: draft.runnerId } } : {}),
-          },
-        }) ?? null;
-        if (!sessionId) throw new Error('Failed to create the session.');
-        setCreatedSessionId(sessionId);
-      }
+        try {
+          let sessionId = createdSessionId;
+          if (!sessionId) {
+            sessionId = await createNewSession({
+              sessionId: snapshot.pendingSessionId,
+              model: snapshot.selectedModel,
+              mode: launchMode,
+              selectSession: false,
+              launchSource: 'launch_popup',
+              metadata: {
+                effortLevel: snapshot.effortLevel,
+                thinkingMode: snapshot.thinkingMode,
+                // Runner sessions are Claude Agent sessions; another provider never gets the binding.
+                ...(sent.runnerId && snapshot.provider === 'claude-code' ? { runner: { runnerId: sent.runnerId } } : {}),
+              },
+            }) ?? null;
+            if (!sessionId) throw new Error('Failed to create the session.');
+            setCreatedSessionId(sessionId);
+          }
 
-      const backgroundLaunch = launchSessionPrompt({
-        sessionId,
-        workspacePath,
-        provider,
-        model: selectedModel,
-        prompt,
-        mode: launchMode,
-        attachments: draft.attachments,
-      });
+          const backgroundLaunch = launchSessionPrompt({
+            sessionId,
+            workspacePath,
+            provider: snapshot.provider,
+            model: snapshot.selectedModel,
+            prompt,
+            mode: launchMode,
+            attachments: sent.attachments,
+          });
 
-      setDraft(createEmptySessionLaunchDraft());
-      setCreatedSessionId(null);
-      setOpen(false);
+          // Clear only what was sent. A draft edited after the send began
+          // stays, with a fresh session id so it cannot reuse this session.
+          setDraft((current) => (
+            current.value === sent.value && current.attachments === sent.attachments
+              ? createEmptySessionLaunchDraft()
+              : { ...current, pendingSessionId: crypto.randomUUID() }
+          ));
+          setCreatedSessionId(null);
+          setOpen(false);
 
-      void backgroundLaunch.catch((backgroundError) => {
-        console.error('[SessionLaunchPopup] Background session failed:', backgroundError);
-        errorNotificationService.showError(
-          'Background session failed',
-          backgroundError instanceof Error ? backgroundError.message : 'Failed to start the session.',
-        );
-      });
-    } catch (launchError) {
-      console.error('[SessionLaunchPopup] Failed to launch session:', launchError);
-      setError(launchError instanceof Error ? launchError.message : 'Failed to start the session.');
-    } finally {
-      setIsSubmitting(false);
-    }
+          void backgroundLaunch.catch((backgroundError) => {
+            console.error('[SessionLaunchPopup] Background session failed:', backgroundError);
+            errorNotificationService.showError(
+              'Background session failed',
+              backgroundError instanceof Error ? backgroundError.message : 'Failed to start the session.',
+            );
+          });
+        } catch (launchError) {
+          console.error('[SessionLaunchPopup] Failed to launch session:', launchError);
+          setError(launchError instanceof Error ? launchError.message : 'Failed to start the session.');
+        } finally {
+          setIsSubmitting(false);
+        }
+      },
+    });
+    if (outcome === 'blocked') blocked('trust_not_confirmed');
+    else if (outcome === 'empty') blocked('empty_draft');
   }, [
     createNewSession,
     createdSessionId,
-    draft,
-    effortLevel,
-    isSubmitting,
-    provider,
-    selectedModel,
     sessionRegistry,
     setDraft,
-    thinkingMode,
+    setOpen,
     workspacePath,
   ]);
 

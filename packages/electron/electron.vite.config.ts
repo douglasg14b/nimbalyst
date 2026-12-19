@@ -12,6 +12,8 @@ import {
   stripRequireCacheSelfEviction,
 } from '../../scripts/main-bundle-require-policy.mjs'
 import dedupeWatcherAddsPlugin from './scripts/dedupeWatcherAddsPlugin.mjs'
+import { jotaiDebugLabelPlugin } from './scripts/jotaiDebugLabelPlugin.mjs'
+import { utilityEntryGraphGuard } from './scripts/utilityEntryGraphGuard.ts'
 
 // Plugin to optimize Shiki language imports
 const optimizeShikiPlugin = () => {
@@ -159,6 +161,9 @@ const extensionSdkElectronMainEntry = resolve(extensionSdkSrcDir, 'electronMain.
  */
 const extensionSdkSourceSubpaths = [
   { find: /^@nimbalyst\/extension-sdk\/git-operation-log$/, replacement: resolve(extensionSdkSrcDir, 'gitOperationLog.ts') },
+  // Main-process code imports the narrow entry by name so unit tests, which
+  // resolve the bare specifier to the full SDK barrel, skip its React side.
+  { find: /^@nimbalyst\/extension-sdk\/electronMain$/, replacement: extensionSdkElectronMainEntry },
 ];
 
 // Plugin to resolve workspace package subpaths correctly in production
@@ -311,6 +316,9 @@ const config = {
     plugins: [
       resolveWorkspaceSubpaths(),
       guardMainBundleGraph(),
+      // Utility-process entries must not reach electron, electron-log, the
+      // main logger or the app store through any import.
+      utilityEntryGraphGuard(['gitRunner']),
       neutralizeRequireCacheSelfEviction(),
       staticFileTypeInJimp(),
       {
@@ -370,7 +378,10 @@ const config = {
           extensionBackendBootstrap: resolve(
             __dirname,
             'src/main/extensions/extensionBackendBootstrap.ts'
-          )
+          ),
+          // The git runner utility process (services/git/gitRunnerService.ts).
+          // A standalone entry for the same reason.
+          gitRunner: resolve(__dirname, 'src/main/services/git/gitRunnerEntry.ts')
         },
         external: [
           '@anthropic-ai/claude-agent-sdk', // Exclude from bundle - loaded dynamically at runtime
@@ -474,15 +485,14 @@ const config = {
         };
       })(),
       viteNimbalystPlugin(),
-      // The debug-label plugin names every module-level atom and atomFamily
-      // (`fooAtom.debugLabel = 'fooAtom'`). Without it the atom-write profiler
-      // and the Developer Dashboard's AtomFamily tab can only show `atom42` /
-      // `(unnamed)`. Dev only — it adds an assignment per atom declaration.
-      react(
-        process.env.NODE_ENV === 'production'
-          ? undefined
-          : { babel: { plugins: ['jotai/babel/plugin-debug-label'] } },
-      ),
+      // Names every module-level atom and atomFamily (`fooAtom.debugLabel =
+      // 'fooAtom'`) so the atom-write profiler and the Developer Dashboard's
+      // AtomFamily tab show names instead of `atom42` / `(unnamed)`. Dev only.
+      // Deliberately not `jotai/babel/plugin-debug-label`: any configured Babel
+      // plugin makes plugin-react run Babel on every .ts file, which added
+      // ~12.5s to a cold renderer transform (NIM-7867).
+      process.env.NODE_ENV === 'production' ? null : jotaiDebugLabelPlugin(),
+      react(),
       optimizeExcalidrawPlugin(),
       optimizeShikiPlugin(),
       // Monaco workers are configured in monacoConfig.ts using Vite's native ?worker imports
@@ -533,6 +543,14 @@ const config = {
     server: {
       port: process.env.VITE_PORT ? parseInt(process.env.VITE_PORT, 10) : 5273,
       strictPort: true,
+      // Transform the renderer graph (~3,200 modules, 22s+ cold) as soon as the
+      // server starts instead of when the first window requests it. Both dev
+      // entry points start Vite well before Electron (dev-loop: ~18s of
+      // extension-sdk, worker and main builds), so most of the cold transform
+      // overlaps work that was already happening (NIM-7867).
+      warmup: {
+        clientFiles: ['./index.tsx'],
+      },
       watch: {
         // Force watching runtime source files in dev mode
         ignored: ['!**/runtime/src/**']
@@ -720,8 +738,6 @@ const config = {
         'path',
         'pathe',
         'pdfjs-dist',
-        'posthog-js',
-        'posthog-js/react',
         'prismjs/components/prism-bash',
         'prismjs/components/prism-csharp',
         'prismjs/components/prism-css',

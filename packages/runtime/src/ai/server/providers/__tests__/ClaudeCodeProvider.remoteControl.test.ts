@@ -50,6 +50,11 @@ import os from 'os';
 import { ClaudeCodeProvider } from '../ClaudeCodeProvider';
 import { remoteControlCarryOver } from '../claudeCode/remoteControl';
 import type { StreamChunk } from '../../types';
+import { AISessionsRepository } from '../../../../storage/repositories/AISessionsRepository';
+
+// Each turn reads the session's saved instructions; without a store it refuses to start.
+beforeEach(() => AISessionsRepository.setStore({ get: async () => ({ metadata: {} }) } as never));
+afterEach(() => AISessionsRepository.clearStore());
 
 const SESSION = 'nimbalyst-session-1';
 

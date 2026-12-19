@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Tests for gitignore bypass and replay buffer in WorkspaceEventBus.
  *
@@ -10,6 +11,10 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import * as os from 'os';
+import * as path from 'path';
+import { gitSandboxEnv } from '../../services/testSupport/gitTestSandbox';
 
 // ---------------------------------------------------------------------------
 // Hoisted mocks — must run before vi.mock() factories
@@ -105,7 +110,7 @@ vi.mock('../../utils/logger', () => ({
 vi.mock('../../utils/workspaceDetection', () => ({
   isPathInWorkspace: (filePath: string, workspacePath: string) => {
     if (!filePath || !workspacePath) return false;
-    return filePath === workspacePath || filePath.startsWith(workspacePath + '/');
+    return filePath === workspacePath || filePath.startsWith(workspacePath + '/') || filePath.startsWith(workspacePath + path.sep);
   },
 }));
 
@@ -148,6 +153,7 @@ import {
   drainWorkspaceEvents,
 } from '../WorkspaceEventBus';
 import type { WorkspaceEventListener } from '../WorkspaceEventBus';
+import { logger } from '../../utils/logger';
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -398,6 +404,7 @@ describe('WorkspaceEventBus gitignore bypass', () => {
 
       // Fire event BEFORE bypass is registered — should be dropped
       fireWatchEvent('change', 'temp/bundle.js');
+      await drainWorkspaceEvents(WORKSPACE);
       expect(listener.onChange).not.toHaveBeenCalled();
 
       // Now register bypass — should replay the dropped event
@@ -549,5 +556,195 @@ describe('WorkspaceEventBus gitignore bypass', () => {
 
       unsubscribe(WORKSPACE, 'test-sub');
     });
+  });
+
+  describe('folders excluded by .git/info/exclude', () => {
+    const originalEnv = { ...process.env };
+    let sandbox: string;
+    let workspace: string;
+
+    function replaceProcessEnv(next: NodeJS.ProcessEnv): void {
+      for (const key of Object.keys(process.env)) if (!(key in next)) delete process.env[key];
+      Object.assign(process.env, next);
+    }
+
+    beforeEach(async () => {
+      const actualFs = await vi.importActual<typeof import('fs')>('fs');
+      const actualFsPromises = await vi.importActual<typeof import('fs/promises')>('fs/promises');
+      // A real repository: its ignore rules come from the files on disk.
+      mockGitignoreReadFile.mockImplementation(actualFsPromises.readFile as never);
+      mockGitignoreReadFileSync.mockImplementation(actualFs.readFileSync as never);
+      sandbox = actualFs.realpathSync(actualFs.mkdtempSync(path.join(os.tmpdir(), 'nimbalyst-test-')));
+      // The bus runs git itself: keep hook GIT_* and this machine's excludes out.
+      replaceProcessEnv({ ...gitSandboxEnv(), HOME: path.join(sandbox, 'home'), XDG_CONFIG_HOME: path.join(sandbox, 'xdg') });
+      workspace = path.join(sandbox, 'repo');
+      actualFs.mkdirSync(workspace);
+      execFileSync('git', ['init', '--initial-branch=main'], { cwd: workspace, stdio: 'pipe', env: gitSandboxEnv() });
+      actualFs.writeFileSync(path.join(workspace, '.git', 'info', 'exclude'), '/scratch/\n');
+    });
+
+    afterEach(async () => {
+      replaceProcessEnv(originalEnv);
+      const actualFs = await vi.importActual<typeof import('fs')>('fs');
+      actualFs.rmSync(sandbox, { recursive: true, force: true });
+    });
+
+    it('B7: an open file under an excluded folder still gets add and unlink events', async () => {
+      const listener = createListener();
+      await subscribe(workspace, 'test-sub', listener);
+      const openFile = `${workspace}/scratch/open.txt`;
+      addGitignoreBypass(workspace, openFile, 'open:window:one');
+
+      mockFsAccess.mockResolvedValue(undefined);
+      fireWatchEvent('rename', 'scratch/open.txt');
+      fireWatchEvent('rename', 'scratch/other.txt');
+      await drainWorkspaceEvents(workspace);
+
+      // The sibling is excluded and not open, so only the open file arrives.
+      expect(listener.changes).toEqual([{ path: openFile, type: 'add', bypassed: true }]);
+
+      mockFsAccess.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      fireWatchEvent('rename', 'scratch/open.txt');
+      await drainWorkspaceEvents(workspace);
+
+      expect(listener.changes).toEqual([
+        { path: openFile, type: 'add', bypassed: true },
+        { path: openFile, type: 'unlink', bypassed: true },
+      ]);
+      unsubscribe(workspace, 'test-sub');
+    });
+  });
+});
+
+// Characterization of delivery order and timing the watcher-host split must keep (#2049).
+describe('WorkspaceEventBus delivery order and drains (#2049)', () => {
+  const root = path.resolve(WORKSPACE);
+  const replayPath = path.join(root, 'temp/bundle.js').split(path.sep).join('/');
+  const enoent = () => Object.assign(new Error('not yet visible'), { code: 'ENOENT' });
+
+  beforeEach(() => {
+    mockWatcherCallbacks.length = 0;
+    mockFsWatch.mockClear();
+    mockFsAccess.mockReset();
+    mockFsAccess.mockResolvedValue(undefined);
+    mockGitignoreReadFile.mockReset();
+    mockGitignoreReadFile.mockResolvedValue('temp/\n');
+    mockGitignoreReadFileSync.mockReset();
+    mockGitignoreReadFileSync.mockReturnValue('temp/\n');
+    setGitignoreChangeHandler(null);
+    resetBus();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    setGitignoreChangeHandler(null);
+    resetBus();
+  });
+
+  it('CH-3: onObserved carries the push time before onX, for a live event, a queued burst event and a delayed rename', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const log: Array<[string, string, number?]> = [];
+    await subscribe(root, 'codex', {
+      onObserved: (event, file, at) => { log.push([`observed ${event}`, file, at]); },
+      onChange: (file) => { log.push(['change', file]); },
+      onAdd: (file) => { log.push(['add', file]); },
+      onUnlink: (file) => { log.push(['unlink', file]); },
+    });
+
+    vi.setSystemTime(1_000);
+    fireWatchEvent('change', 'src/live.ts');
+    await drainWorkspaceEvents(root);
+    expect(log).toEqual([['observed change', path.join(root, 'src/live.ts'), 1_000], ['change', path.join(root, 'src/live.ts')]]);
+
+    log.length = 0;
+    vi.setSystemTime(2_000);
+    for (let i = 0; i < 200; i++) fireWatchEvent('change', `src/burst-${i}.ts`);
+    const deliveredInline = log.filter(([kind]) => kind === 'change').length;
+    // A duplicate of a queued event keeps the earliest push time.
+    vi.setSystemTime(2_500);
+    fireWatchEvent('change', 'src/burst-199.ts');
+    vi.setSystemTime(3_000);
+    await drainWorkspaceEvents(root);
+    expect(deliveredInline).toBeLessThan(200);
+    const observed = log.filter(([kind]) => kind === 'observed change');
+    expect(observed).toHaveLength(200);
+    expect(observed.filter(([, , at]) => at !== 2_000)).toEqual([]);
+    expect(log.at(-2)).toEqual(['observed change', path.join(root, 'src/burst-199.ts'), 2_000]);
+    expect(log.at(-1)).toEqual(['change', path.join(root, 'src/burst-199.ts')]);
+
+    log.length = 0;
+    mockFsAccess.mockRejectedValueOnce(enoent()).mockResolvedValueOnce(undefined);
+    vi.setSystemTime(4_000);
+    fireWatchEvent('rename', 'src/renamed.ts');
+    vi.setSystemTime(5_000);
+    await drainWorkspaceEvents(root);
+    expect(log).toEqual([['observed add', path.join(root, 'src/renamed.ts'), 4_000], ['add', path.join(root, 'src/renamed.ts')]]);
+  });
+
+  it('CH-4: a replay reaches every listener as onChange(path, true), structure flag or not, and calls no onObserved', async () => {
+    const editor = { ...createListener(), onObserved: vi.fn() };
+    const tree = { ...createListener(), receiveGitignoredStructureEvents: true, onObserved: vi.fn() };
+    await subscribe(root, 'editor', editor);
+    await subscribe(root, 'tree', tree);
+
+    fireWatchEvent('change', 'temp/bundle.js');
+    await drainWorkspaceEvents(root);
+    expect(editor.changes).toEqual([]);
+    expect(tree.changes).toEqual([]);
+
+    addGitignoreBypass(root, path.join(root, 'temp/bundle.js'));
+    expect(vi.mocked(editor.onChange).mock.calls).toEqual([[replayPath, true]]);
+    expect(vi.mocked(tree.onChange).mock.calls).toEqual([[replayPath, true]]);
+    expect(editor.onObserved).not.toHaveBeenCalled();
+    expect(tree.onObserved).not.toHaveBeenCalled();
+  });
+
+  it('CH-5: the gitignore handler runs before listeners get the .gitignore change itself', async () => {
+    const order: string[] = [];
+    setGitignoreChangeHandler(root => order.push(`handler ${root}`));
+    await subscribe(root, 'test-sub', { ...createListener(), onChange: file => order.push(`change ${file}`) });
+
+    fireWatchEvent('change', '.gitignore');
+    await drainWorkspaceEvents(root);
+    expect(order).toEqual([`handler ${root}`, `change ${path.join(root, '.gitignore')}`]);
+  });
+
+  it('CH-7: a drain without an entry resolves, and a drain waits for a pending rename probe to deliver', async () => {
+    await expect(drainWorkspaceEvents('/Users/test/not-watched')).resolves.toBeUndefined();
+    const listener = createListener();
+    await subscribe(root, 'test-sub', listener);
+
+    mockFsAccess.mockRejectedValueOnce(enoent()).mockResolvedValueOnce(undefined);
+    fireWatchEvent('rename', 'src/new.ts');
+    expect(listener.changes).toEqual([]);
+    await drainWorkspaceEvents(root);
+    expect(listener.changes).toEqual([{ path: path.join(root, 'src/new.ts'), type: 'add', bypassed: undefined }]);
+  });
+
+  it('D3: a replay goes through the guarded fan-out, so a throwing listener stops neither the others nor addGitignoreBypass', async () => {
+    vi.mocked(logger.main.error).mockClear();
+    const failure = new Error('Object has been destroyed');
+    const closedWindow = { ...createListener(), onChange: vi.fn(() => { throw failure; }) };
+    const editor = createListener();
+    await subscribe(root, 'closed-window', closedWindow);
+    await subscribe(root, 'editor', editor);
+    fireWatchEvent('change', 'temp/bundle.js');
+    await drainWorkspaceEvents(root);
+
+    expect(() => addGitignoreBypass(root, path.join(root, 'temp/bundle.js'))).not.toThrow();
+    expect(editor.changes).toEqual([{ path: replayPath, type: 'change', bypassed: true }]);
+    expect(logger.main.error).toHaveBeenCalledWith('[WorkspaceEventBus] File listener failed:', failure);
+    expect(hasGitignoreBypass(root, replayPath)).toBe(true);
+  });
+
+  it('PM1-3: a drain right after a burst waits for a rename queued behind the burst', async () => {
+    const listener = createListener();
+    await subscribe(root, 'codex', listener);
+
+    mockFsAccess.mockRejectedValueOnce(enoent()).mockResolvedValueOnce(undefined);
+    for (let i = 0; i < 200; i++) fireWatchEvent('change', `src/burst-${i}.ts`);
+    fireWatchEvent('rename', 'src/moved.ts');
+    await drainWorkspaceEvents(root);
+    expect(listener.onAdd).toHaveBeenCalledWith(path.join(root, 'src/moved.ts'), undefined);
   });
 });

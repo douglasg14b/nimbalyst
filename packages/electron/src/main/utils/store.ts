@@ -8,8 +8,10 @@ import { execSync } from 'child_process';
 import { existsSync } from 'fs';
 import * as path from 'path';
 import { RecentItem, SessionState, SessionWindow } from '../types';
+import type { UpdateInstallAttempt } from '../services/updateInstallAttempt';
 import { logger } from './logger';
-import { type EffortLevel, type ThinkingMode, parseEffortLevel, parseThinkingMode } from '@nimbalyst/runtime/ai/server/effortLevels';
+import type { PersonalMemberId } from '@nimbalyst/runtime/auth/jwtScopes';
+import { type EffortDefaults, type EffortLevel, type ThinkingMode, collectModelEffortDefaults, parseEffortLevel, parseThinkingMode, resolveDefaultEffortForModel } from '@nimbalyst/runtime/ai/server/effortLevels';
 import {
   clampIslandPanelSize,
   type FleetStatusStyle,
@@ -30,6 +32,8 @@ import { omitModelsField } from '@nimbalyst/runtime/ai/server/utils/modelConfigU
 import { planWorkstreamStatePrune } from './workstreamStatePrune';
 import type { WorktreeDefaultBaseSetting } from '../services/worktreeBaseBranch';
 import type { OpenCodeModelCatalogCache } from '@nimbalyst/runtime/ai/server';
+import { replaceDeprecatedModel } from '@nimbalyst/runtime/ai/retiredProviders';
+import type { ProjectSyncMode } from '../../shared/sync/projectSyncMode';
 
 // Theme can be a built-in theme or an extension theme ID (format: "extensionId:themeId")
 export type AppTheme = 'dark' | 'light' | 'system' | 'auto' | 'crystal-dark' | string;
@@ -82,7 +86,22 @@ export interface DatabaseMaintenanceSettings {
    * entirely. User prompts and agent text are never affected at any setting.
    */
   toolOutputRetentionDays: number;
+  /**
+   * Age in days after which images pasted or attached to prompts have their
+   * saved bytes removed from the database by a daily background pass. One of
+   * `PROMPT_IMAGE_RETENTION_CHOICES`; 0 (the default) keeps them forever, so
+   * background expiration happens only once the user picks a window. Prompt
+   * text, PDFs and the original files on disk are never touched.
+   */
+  promptImageRetentionDays: number;
 }
+
+/** The only windows the prompt image policy accepts. 0 means Forever. */
+export const PROMPT_IMAGE_RETENTION_CHOICES: readonly number[] = [0, 30, 90, 180];
+
+/** Mirrors `SQLiteBackupService`'s clamp so the stored value is the one in effect. */
+const MIN_BACKUP_COPIES_KEPT = 1;
+const MAX_BACKUP_COPIES_KEPT_SETTING = 3;
 
 /**
  * What is actually persisted under `databaseMaintenance`. Internal fields stay
@@ -103,6 +122,14 @@ interface StoredDatabaseMaintenance extends Partial<DatabaseMaintenanceSettings>
    * examined, so that value is ignored and the pass walks once from the start.
    */
   toolOutputRetentionResumeId?: number;
+  /** Resume cursor for the scheduled prompt image pass: every id at or below it was examined. */
+  promptImageRetentionResumeId?: number;
+  /** Image rows the scheduled pass examined but could not remove yet; revisited each run. */
+  promptImageRetentionDeferredIds?: number[];
+  /** Identity of the row at the cursor; a mismatch means the database was replaced. */
+  promptImageRetentionAnchor?: { id: number; createdAt: string; sessionId: string } | null;
+  /** A scope the scheduled pass found work in and is waiting on a backup to cover. */
+  promptImageRetentionPending?: { scopeFixedAt: number; maxId: number } | null;
 }
 
 export const DEFAULT_DATABASE_MAINTENANCE: DatabaseMaintenanceSettings = {
@@ -111,6 +138,7 @@ export const DEFAULT_DATABASE_MAINTENANCE: DatabaseMaintenanceSettings = {
   // Without a default, tool output grew without bound (gigabytes on heavy
   // installs). VACUUM stays an explicit user step; this only frees pages.
   toolOutputRetentionDays: 30,
+  promptImageRetentionDays: 0,
 };
 
 /** How the macOS menu bar fleet strip is drawn. See `getTrayStripStyle`. */
@@ -118,8 +146,21 @@ export type TrayStripStyle = FleetStatusStyle;
 
 interface AppStoreSchema {
   mobileSettingsVersion?: number;
+  /** When OpenCode text began syncing as one row per part; see services/sync/openCodeTextCoalescing.ts. */
+  openCodeTextCoalescingSince?: number;
+  /** Sessions with OpenCode text still unsent, and the row time it starts after. */
+  openCodeHeldText?: Record<string, number>;
   /** Withheld transcripts still owed to personal sync; see services/sync/transcriptBackfill.ts. */
-  transcriptBackfill?: { projects?: string[]; sessions?: string[] };
+  transcriptBackfill?: { projects?: string[]; sessions?: string[]; resend?: string[]; resendAll?: number };
+  // Per personal member id: when this desktop first saw another device on that account,
+  // when the catch-up after that succeeded, or that it was presumed open because it was
+  // already syncing when this version first ran. Until seen (or presumed) no session data
+  // is uploaded (services/sync/otherDeviceGate.ts). Development builds stored the older
+  // `Record<memberId, number>` shape; the gate still reads it.
+  personalSyncOtherDeviceSeen?: {
+    accounts: Record<string, { seenAt?: number; reconciledAt?: number; presumed?: true }>;
+    pendingPresumption?: { orgs: string[] };
+  } | Record<string, number>;
   theme: AppTheme;
   themeIsDark?: boolean; // Whether the current theme is dark (used for extension themes)
   // The active theme's resolved --nim-bg, reported by the renderer once it has
@@ -139,6 +180,8 @@ interface AppStoreSchema {
   loggerConfig?: unknown;
   // Community popup tracking
   launchCount?: number;
+  // `agent_readiness_reported` fires once per install.
+  agentReadinessReported?: boolean;
   discordInvitationDismissed?: boolean;
   communityPopupDismissed?: boolean;
   completedSessionCount?: number;
@@ -175,12 +218,17 @@ interface AppStoreSchema {
   // written as a side effect of changing the selector, so the choice sticks
   // across new sessions.
   defaultEffortLevel?: EffortLevel;
+  // Effort last chosen per model id (provider-qualified). A session with no
+  // explicit effort uses its model's pinned default, then this, then
+  // `defaultEffortLevel`.
+  lastEffortByModel?: Record<string, EffortLevel>;
   defaultThinkingMode?: ThinkingMode;
   // Default GitHub CLI account login for PR review. A per-project
   // override lives on WorkspaceState.prReviewGhAccountOverride.
   prReviewDefaultGhAccount?: string;
   // Analytics
   analyticsEnabled?: boolean;
+  analyticsProvider?: 'posthog' | 'both' | 'usercurrent';
   // User onboarding
   userRole?: string; // The user's selected role (or 'skipped' if permanently dismissed)
   userEmail?: string; // Optional email provided during onboarding
@@ -273,6 +321,8 @@ interface AppStoreSchema {
     enabled: boolean;
     serverUrl: string; // e.g., 'ws://localhost:8790' or 'wss://sync.nimbalyst.com'
     enabledProjects?: string[]; // List of workspace paths enabled for sync
+    projectMode?: ProjectSyncMode; // See SessionSyncConfig.projectMode
+    excludedProjects?: string[];
     // Dev-only: override environment (defaults to 'production' even in dev builds)
     environment?: 'development' | 'production';
   };
@@ -284,6 +334,9 @@ interface AppStoreSchema {
   // Auto-update suppression (when user dismisses an update)
   updateDismissedVersion?: string;
   updateDismissedAt?: number;
+  // Last hand-off of a downloaded update to the installer, kept until a launch
+  // on a different version confirms it took. See services/updateInstallAttempt.ts.
+  updateInstallAttempt?: UpdateInstallAttempt;
   // Voice Mode settings
   voiceMode?: {
     enabled: boolean; // Master toggle for voice mode feature
@@ -535,6 +588,20 @@ export interface AgentPermissions {
    * bypassing every operation. Undefined/false = literal allow-all.
    */
   allowAllUsesClassifier?: boolean;
+  /**
+   * Who set this record. 'default': Nimbalyst applied Agent-verified to a
+   * never-configured folder on open (agents without their own checker then
+   * ask for one click before their first turn). 'user' or absent: an explicit
+   * choice, which behaves exactly as it always has on every agent.
+   */
+  trustSource?: 'default' | 'user';
+  /**
+   * The "Agent-verified was applied" notice for a default-sourced record was
+   * dismissed or the first message was sent. Stored with the record so it
+   * survives remounts, reloads and other windows, and goes away with the
+   * record when the user makes a choice.
+   */
+  defaultNoticeHandled?: boolean;
 }
 
 export interface AgenticCodingWindowState {
@@ -1170,14 +1237,46 @@ export function getDatabaseMaintenanceSettings(): DatabaseMaintenanceSettings {
     toolOutputRetentionDays: stored?.toolOutputRetentionDaysUserSet
       ? stored.toolOutputRetentionDays ?? DEFAULT_DATABASE_MAINTENANCE.toolOutputRetentionDays
       : DEFAULT_DATABASE_MAINTENANCE.toolOutputRetentionDays,
+    promptImageRetentionDays: PROMPT_IMAGE_RETENTION_CHOICES.includes(stored?.promptImageRetentionDays as number)
+      ? (stored!.promptImageRetentionDays as number)
+      : DEFAULT_DATABASE_MAINTENANCE.promptImageRetentionDays,
   };
+}
+
+/**
+ * Validate a settings patch before anything is written. Throws on a value the
+ * IPC contract does not allow, so a bad request leaves the stored settings
+ * untouched. `backupCopiesKept` is clamped rather than rejected, matching what
+ * the backup service has always done with it, but the clamped value is what
+ * gets stored so `get` reports the count actually in effect.
+ */
+function normalizeMaintenancePatch(
+  patch: Partial<DatabaseMaintenanceSettings>,
+): Partial<DatabaseMaintenanceSettings> {
+  const out: Partial<DatabaseMaintenanceSettings> = { ...patch };
+  if (patch.promptImageRetentionDays !== undefined
+    && !PROMPT_IMAGE_RETENTION_CHOICES.includes(patch.promptImageRetentionDays)) {
+    throw new Error(
+      `promptImageRetentionDays must be one of ${PROMPT_IMAGE_RETENTION_CHOICES.join(', ')}; got ${String(patch.promptImageRetentionDays)}`,
+    );
+  }
+  if (patch.backupCopiesKept !== undefined) {
+    if (typeof patch.backupCopiesKept !== 'number' || !Number.isFinite(patch.backupCopiesKept)) {
+      throw new Error(`backupCopiesKept must be a number; got ${String(patch.backupCopiesKept)}`);
+    }
+    out.backupCopiesKept = Math.max(
+      MIN_BACKUP_COPIES_KEPT,
+      Math.min(MAX_BACKUP_COPIES_KEPT_SETTING, Math.floor(patch.backupCopiesKept)),
+    );
+  }
+  return out;
 }
 
 export function setDatabaseMaintenanceSettings(
   patch: Partial<DatabaseMaintenanceSettings>,
 ): DatabaseMaintenanceSettings {
   const stored = getStoredDatabaseMaintenance();
-  const next = { ...getDatabaseMaintenanceSettings(), ...patch };
+  const next = { ...getDatabaseMaintenanceSettings(), ...normalizeMaintenancePatch(patch) };
   getAppStore().set('databaseMaintenance', {
     ...stored,
     ...next,
@@ -1195,6 +1294,42 @@ export function setToolOutputRetentionCursor(lastId: number): void {
   getAppStore().set('databaseMaintenance', {
     ...getStoredDatabaseMaintenance(),
     toolOutputRetentionResumeId: lastId,
+  } satisfies StoredDatabaseMaintenance);
+}
+
+export interface PromptImageRetentionProgress {
+  cursor: number;
+  deferred: number[];
+  anchor: { id: number; createdAt: string; sessionId: string } | null;
+  pending: { scopeFixedAt: number; maxId: number } | null;
+}
+
+export function getPromptImageRetentionProgress(): PromptImageRetentionProgress {
+  const stored = getStoredDatabaseMaintenance();
+  const deferred = Array.isArray(stored?.promptImageRetentionDeferredIds)
+    ? stored.promptImageRetentionDeferredIds.filter((id): id is number => Number.isInteger(id) && id > 0)
+    : [];
+  const anchor = stored?.promptImageRetentionAnchor;
+  const pending = stored?.promptImageRetentionPending;
+  return {
+    cursor: stored?.promptImageRetentionResumeId ?? 0,
+    deferred,
+    anchor: anchor && Number.isInteger(anchor.id) && typeof anchor.createdAt === 'string' && typeof anchor.sessionId === 'string'
+      ? { id: anchor.id, createdAt: anchor.createdAt, sessionId: anchor.sessionId }
+      : null,
+    pending: pending && Number.isFinite(pending.scopeFixedAt) && Number.isInteger(pending.maxId)
+      ? { scopeFixedAt: pending.scopeFixedAt, maxId: pending.maxId }
+      : null,
+  };
+}
+
+export function setPromptImageRetentionProgress(progress: PromptImageRetentionProgress): void {
+  getAppStore().set('databaseMaintenance', {
+    ...getStoredDatabaseMaintenance(),
+    promptImageRetentionResumeId: progress.cursor,
+    promptImageRetentionDeferredIds: [...progress.deferred],
+    promptImageRetentionAnchor: progress.anchor,
+    promptImageRetentionPending: progress.pending,
   } satisfies StoredDatabaseMaintenance);
 }
 
@@ -1815,18 +1950,12 @@ export function getLaunchCount(): number {
   return getAppStore().get('launchCount', 0);
 }
 
-export function isClaudeCodeWindowsWarningDismissed(): boolean {
-  return getAppStore().get('claudeCodeWindowsWarningDismissed', false);
+export function hasReportedAgentReadiness(): boolean {
+  return getAppStore().get('agentReadinessReported', false) === true;
 }
 
-export function dismissClaudeCodeWindowsWarning(): void {
-  getAppStore().set('claudeCodeWindowsWarningDismissed', true);
-}
-
-export function shouldShowClaudeCodeWindowsWarning(): boolean {
-  const isWindows = process.platform === 'win32';
-  const dismissed = isClaudeCodeWindowsWarningDismissed();
-  return isWindows && !dismissed;
+export function markAgentReadinessReported(): void {
+  getAppStore().set('agentReadinessReported', true);
 }
 
 export function isRosettaWarningDismissed(): boolean {
@@ -2125,7 +2254,9 @@ export function setDeveloperMode(enabled: boolean): void {
 
 // Default AI Model Settings
 export function getDefaultAIModel(): string | undefined {
-  return getAppStore().get('defaultAIModel');
+  // The default model only ever seeds new sessions, so a stored model of a
+  // deprecated provider reads as its replacement.
+  return replaceDeprecatedModel(getAppStore().get('defaultAIModel'));
 }
 
 export function setDefaultAIModel(model: string): void {
@@ -2178,6 +2309,49 @@ export function setDefaultEffortLevel(level: EffortLevel): void {
   getAppStore().set('defaultEffortLevel', level);
 }
 
+/** Effort last chosen per model id. Invalid stored entries are dropped. */
+export function getLastEffortByModel(): Record<string, EffortLevel> {
+  const stored = getAppStore().get('lastEffortByModel');
+  const result: Record<string, EffortLevel> = {};
+  if (!stored || typeof stored !== 'object') return result;
+  for (const [modelId, level] of Object.entries(stored)) {
+    if (typeof level === 'string' && parseEffortLevel(level) === level) result[modelId] = level;
+  }
+  return result;
+}
+
+/**
+ * Record the user choosing `level` in an effort selector. It becomes the
+ * effort last used with `modelId` and with any model.
+ */
+export function recordEffortChoice(level: EffortLevel, modelId?: string | null): void {
+  setDefaultEffortLevel(level);
+  if (!modelId) return;
+  getAppStore().set('lastEffortByModel', { ...getLastEffortByModel(), [modelId]: level });
+}
+
+/**
+ * Every source a session with no explicit effort draws from: each provider's
+ * pinned per-model defaults (ai-settings), the per-model last-used efforts,
+ * and the global last-used effort.
+ */
+export function getEffortDefaults(): EffortDefaults {
+  return {
+    pinned: collectModelEffortDefaults(getAiSettingsStore().get('providerSettings')),
+    lastByModel: getLastEffortByModel(),
+    globalLast: getDefaultEffortLevel(),
+  };
+}
+
+/**
+ * The effort a session on `modelId` uses when it has no explicit effort. A
+ * bare model id is qualified with `provider` so it matches the settings keys.
+ */
+export function getDefaultEffortLevelForModel(modelId: string | null | undefined, provider?: string | null): EffortLevel | undefined {
+  const qualified = modelId && provider && !modelId.includes(':') ? `${provider}:${modelId}` : modelId;
+  return resolveDefaultEffortForModel(qualified, getEffortDefaults());
+}
+
 // Default extended-thinking mode for new sessions (GitHub #1034)
 export function getDefaultThinkingMode(): ThinkingMode | undefined {
   const stored = getAppStore().get('defaultThinkingMode');
@@ -2190,6 +2364,11 @@ export function setDefaultThinkingMode(mode: ThinkingMode): void {
 }
 
 // Analytics Settings
+export type AnalyticsProvider = 'posthog' | 'both' | 'usercurrent';
+export function getAnalyticsProvider(): AnalyticsProvider {
+  return 'usercurrent';
+}
+
 export function isAnalyticsEnabled(): boolean {
   try {
     const enabled = getAppStore().get('analyticsEnabled', true); // Default to enabled
@@ -2231,6 +2410,12 @@ export interface SessionSyncConfig {
   enabled: boolean;
   serverUrl: string;
   enabledProjects?: string[];
+  // Which projects personal sync covers (shared/sync/projectSyncMode.ts). Missing
+  // means 'selected': only enabledProjects, as before the mode existed. 'all':
+  // every project on this computer except excludedProjects. Main-owned: only
+  // sync:set-project-mode, the mobile setup pre-select and the settings tool change them.
+  projectMode?: ProjectSyncMode;
+  excludedProjects?: string[];
   docSyncEnabledProjects?: string[]; // workspace paths enabled for document sync (alpha only)
   // Dev-only: override environment (defaults to 'production' even in dev builds)
   environment?: 'development' | 'production';
@@ -2240,10 +2425,12 @@ export interface SessionSyncConfig {
   // Set when sync is enabled or pairing happens. Survives logout/re-login so that
   // login order doesn't affect which index room sessions sync to.
   personalOrgId?: string;
-  personalUserId?: string;
+  personalUserId?: PersonalMemberId;
   personalSyncProfiles?: Record<string, {
     enabledProjects: string[];
     docSyncEnabledProjects: string[];
+    projectMode?: ProjectSyncMode;
+    excludedProjects?: string[];
     preventSleepMode?: 'off' | 'always' | 'pluggedIn';
   }>;
   // DEPRECATED: migrated to preventSleepMode
@@ -2251,6 +2438,9 @@ export interface SessionSyncConfig {
   // Prevent system sleep while sync is active (uses Electron powerSaveBlocker).
   // 'off' = no sleep prevention, 'always' = always prevent, 'pluggedIn' = only when on AC power.
   preventSleepMode?: 'off' | 'always' | 'pluggedIn';
+  // Install-wide: the Mobile App setup has made its one-time "select the
+  // current project" decision. Never cleared (see sync:preselect-mobile-project-once).
+  mobileProjectPreselectDone?: boolean;
 }
 
 // Stytch Auth Configuration (stored separately from session sync)
@@ -2715,6 +2905,12 @@ export function saveAgentPermissions(workspacePath: string, permissions: AgentPe
       // field is dropped on every save and the toggle never sticks.
       ...(permissions.allowAllUsesClassifier !== undefined && {
         allowAllUsesClassifier: permissions.allowAllUsesClassifier,
+      }),
+      ...(permissions.trustSource !== undefined && {
+        trustSource: permissions.trustSource,
+      }),
+      ...(permissions.trustSource === 'default' && permissions.defaultNoticeHandled === true && {
+        defaultNoticeHandled: true,
       }),
     };
   });
@@ -3327,8 +3523,12 @@ export function runMigrations(currentVersion: string): void {
   logger.store.info('[Migrations] Running migrations from', lastKnownVersion || '(unknown/<=0.52.10)', 'to', currentVersion);
 
   // Migration: Auto-switch users from claude-code:opus to claude-code:opus-1m (1M context)
-  // Only runs once — on first upgrade to a version with this migration.
-  // New users get opus-1m by default; this migrates existing users who had opus selected.
+  // Only runs once — on first upgrade from a version at or below 0.56.7.
+  // Historical: it applies only to installs that stored `opus` before then.
+  // Brand-new users now start on plain `claude-code:opus` (nothing is stored
+  // until they pick a model). A fresh install also has no lastKnownVersion and
+  // so passes the check below, but it has no stored default to rewrite; once
+  // lastKnownVersion is written, the migration never runs again.
   if (isUpgradingFromOldVersion || versionLessThanOrEqual(lastKnownVersion, '0.56.7')) {
     const currentDefault = getAppStore().get('defaultAIModel');
     if (currentDefault === 'claude-code:opus') {

@@ -28,6 +28,7 @@
 
 import { BrowserWindow, dialog } from 'electron';
 import { basename } from 'path';
+import { notifyContentModeChanged } from '../menu/menuShortcuts';
 import { existsSync, statSync } from 'fs';
 import { safeHandle } from '../utils/ipcRegistry';
 import { registerRailProjectDragHandlers } from './RailProjectDragHandlers';
@@ -59,12 +60,7 @@ import {
   MAX_ATTACHED_FOLDERS,
 } from '../utils/store';
 import { navigationHistoryService } from '../services/NavigationHistoryService';
-import {
-  setFileSystemService,
-  clearFileSystemService,
-  setFileSystemServiceFor,
-  clearFileSystemServiceFor,
-} from '@nimbalyst/runtime';
+import { setFileSystemService, clearFileSystemService, setFileSystemServiceFor, clearFileSystemServiceFor } from '@nimbalyst/runtime/core/FileSystemService';
 import { logger } from '../utils/logger';
 import { notifyWorkspaceUsageChanged, pruneUnusedGitWatchers, releaseWhenWorkspaceUnused } from '../file/GitWatcherLifecycle';
 
@@ -222,6 +218,8 @@ export function registerMultiProjectRailHandlers(): void {
             stopWorkspaceWatcher(windowId, { keepProjectFileSync: true });
             state.activeWorkspacePath = null;
             clearFileSystemService();
+            // Cmd+N's accelerator follows the mode of the project on screen (#1677).
+            notifyContentModeChanged();
         }
 
         await pruneUnusedGitWatchers();
@@ -297,6 +295,8 @@ export function registerMultiProjectRailHandlers(): void {
         stopWorkspaceWatcher(windowId, { keepProjectFileSync: true });
         state.activeWorkspacePath = workspacePath;
         startWorkspaceWatcher(window, workspacePath);
+        // Cmd+N's accelerator follows the mode of the project on screen (#1677).
+        notifyContentModeChanged();
 
         // Flip the runtime-global FileSystemService so AI tools that resolve
         // via `getFileSystemService()` (no-arg) read from the visible

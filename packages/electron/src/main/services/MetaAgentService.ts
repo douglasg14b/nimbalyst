@@ -42,6 +42,7 @@ import { broadcastSessionCreated } from './session/broadcastSessionCreated';
 import { extractMessageText, extractUserPrompts } from './metaAgentMessageText';
 import { RUNNER_METADATA_KEY, RUNNER_PROVIDER, RUNNER_SYNC_METADATA_KEY, readRunnerIdFromMetadata, readRunnerSyncState, runnerBranchName } from './runner/runnerMetadata';
 import {
+  assertRunnerGithubTokenSaved,
   describeCheckout,
   describeRunnerParentStart,
   requestedBranchNote,
@@ -748,7 +749,8 @@ export class MetaAgentService {
         + 'a local child works in your working directory. Pass runner, or omit branch.',
       );
     }
-    // Checked before anything is created: a refused branch leaves no session behind.
+    // Checked before anything is created: a refused child or branch leaves no session behind.
+    if (childRunnerId) assertRunnerGithubTokenSaved();
     const requestedStart = requestedBranch ? await resolveRequestedBranch(workspaceKey, requestedBranch) : undefined;
     // Runs while the child is created; bounded, and never throws.
     const runnerWarnings = childRunnerId ? runnerSpawnWarnings(childRunnerId) : null;

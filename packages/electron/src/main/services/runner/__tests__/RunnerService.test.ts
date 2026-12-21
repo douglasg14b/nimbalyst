@@ -148,7 +148,7 @@ beforeEach(() => {
   client = new FakeClient();
   sessions = new Map();
   pending = [];
-  settings = { controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth-secret', githubToken: null };
+  settings = { controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth-secret', githubToken: 'github_pat_secret' };
   kits = new RunnerKitStore(() => path.join(root, 'kits'));
   clock = 1_000_000;
   service = new RunnerService(serviceDeps());
@@ -288,6 +288,21 @@ describe('RunnerService turn start', () => {
     expect(client.connect).not.toHaveBeenCalled();
   });
 
+  it('refuses a new session without a GitHub token before touching the runner, but runs a follow-up turn of its own conversation', async () => {
+    usageGate = { check: vi.fn(async () => null), remember: vi.fn() };
+    settings.githubToken = null;
+    addSession('s-1');
+    await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/no GitHub token for runner sessions.*Settings > Runners/s);
+    // A fork's first turn is a new session too.
+    addSession('fork-1');
+    await expect(service.resolve(ctx('fork-1', true))).rejects.toThrow(/no GitHub token/);
+    expect(usageGate.check).not.toHaveBeenCalled();
+    expect(client.connect).not.toHaveBeenCalled();
+
+    sessions.set('s-1', { ...sessions.get('s-1')!, providerSessionId: 'claude-conversation-1' });
+    await expect(service.resolve(ctx('s-1', true))).resolves.not.toBeNull();
+  });
+
   it('refuses an Anthropic API key as the Claude token before touching the runner', async () => {
     addSession('s-1');
     for (const apiKey of ['sk-ant-api03-abc', 'sk-ant-usr-abc']) {
@@ -364,10 +379,12 @@ describe('RunnerService turn start', () => {
     } as any);
     const spawn = client.opsOf('claude')[0].options;
     expect(spawn).toMatchObject({ runnerId: 'runner-1', sessionId: 's-1', cwd: '/workspaces/s-1', args: ['--output-format', 'stream-json'] });
-    // Only allowlisted SDK variables travel, plus the token and the repo's commit identity (a runner clone has none).
+    // Only allowlisted SDK variables travel, plus the tokens and the repo's commit identity (a runner clone has none).
     expect(spawn.env).toEqual({
       CLAUDE_CODE_ENTRYPOINT: 'cli',
       CLAUDE_CODE_OAUTH_TOKEN: 'oauth-secret',
+      GH_TOKEN: 'github_pat_secret',
+      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.https://github.com.helper', GIT_CONFIG_VALUE_0: expect.any(String),
       GIT_AUTHOR_NAME: 'Test', GIT_COMMITTER_NAME: 'Test',
       GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_EMAIL: 'test@example.invalid',
     });
@@ -453,22 +470,17 @@ describe('RunnerService turn start', () => {
     expect((await service.resolve(ctx('s-failed-copy')))!.notices).toBeUndefined();
   });
 
-  it('gives the CLI the GitHub origin and, only with a GitHub token, GH_TOKEN and a credential helper that reads it', async () => {
-    const spawnEnv = async (sessionId: string) => {
+  it('gives the CLI the GitHub origin, GH_TOKEN and a credential helper that reads it; a follow-up turn without a token gets no credentials', async () => {
+    const spawnEnv = async (sessionId: string, followUp = false) => {
       addSession(sessionId);
-      const execution = await service.resolve(ctx(sessionId));
+      if (followUp) sessions.set(sessionId, { ...sessions.get(sessionId)!, providerSessionId: `conversation-${sessionId}` });
+      const execution = await service.resolve(ctx(sessionId, followUp));
       execution!.spawnClaudeCodeProcess({ command: 'claude', args: [], cwd: project, env: {}, signal: new AbortController().signal } as any);
       return client.opsOf('claude').at(-1)!.options.env as Record<string, string>;
     };
     git(project, 'remote', 'add', 'origin', 'git@github.com:acme/widgets.git');
 
-    // No token: the origin travels, no credentials do.
-    let env = await spawnEnv('s-1');
-    expect(env.NIM_GIT_ORIGIN).toBe('https://github.com/acme/widgets.git');
-    expect(Object.keys(env).filter((k) => k === 'GH_TOKEN' || k.startsWith('GIT_CONFIG_'))).toEqual([]);
-
-    settings.githubToken = 'github_pat_secret';
-    env = await spawnEnv('s-2');
+    let env = await spawnEnv('s-2');
     expect(env).toMatchObject({
       NIM_GIT_ORIGIN: 'https://github.com/acme/widgets.git',
       GH_TOKEN: 'github_pat_secret',
@@ -486,6 +498,13 @@ describe('RunnerService turn start', () => {
     env = await spawnEnv('s-3');
     expect(env.NIM_GIT_ORIGIN).toBeUndefined();
     expect(env.GH_TOKEN).toBe('github_pat_secret');
+
+    // A follow-up turn after the token was removed: the origin travels, no credentials do.
+    settings.githubToken = null;
+    git(project, 'remote', 'set-url', 'origin', 'git@github.com:acme/widgets.git');
+    env = await spawnEnv('s-1', true);
+    expect(env.NIM_GIT_ORIGIN).toBe('https://github.com/acme/widgets.git');
+    expect(Object.keys(env).filter((k) => k === 'GH_TOKEN' || k.startsWith('GIT_CONFIG_'))).toEqual([]);
 
     // The token never reaches a log line.
     const logged = JSON.stringify([(service as any).deps.log.info.mock.calls, (service as any).deps.log.warn.mock.calls]);

@@ -211,9 +211,21 @@ export function requestedBranchNote(start: RunnerChildStart, sessionBranch: stri
 
 // ---------------------------------------------------------------- runner status at spawn time
 
+/** Registered by the runner IPC registration, which owns the settings: whether a usable GitHub token for runner sessions is saved. */
+let githubTokenCheck: (() => boolean) | null = null;
+
+export function setRunnerGithubTokenCheck(check: (() => boolean) | null): void {
+  githubTokenCheck = check;
+}
+
+/** Refuses a runner child before anything is created: without a GitHub token its first turn is refused. */
+export function assertRunnerGithubTokenSaved(): void {
+  if (githubTokenCheck && !githubTokenCheck()) {
+    throw new Error('No GitHub token is saved for runner sessions, or its token file cannot be read, so a runner session cannot start. The user adds it in Settings > Runners; until then pass runner: "local".');
+  }
+}
+
 export interface RunnerSpawnStatus {
-  /** A GitHub token for runner sessions is saved (Settings > Runners). */
-  githubTokenSaved: boolean;
   /** The control server's runners; null when no control server is configured. */
   runners: Array<{ runnerId: string; online: boolean }> | null;
   /** Why the control server could not be asked. */
@@ -230,7 +242,7 @@ export function setRunnerSpawnStatusProvider(provider: (() => Promise<RunnerSpaw
 /** How long the spawn result waits for the runner check. */
 export const SPAWN_STATUS_TIMEOUT_MS = 10_000;
 
-/** Warnings for the spawn result about a runner child's runner and GitHub access; never throws, never waits past timeoutMs. */
+/** Warnings for the spawn result about a runner child's runner; never throws, never waits past timeoutMs. */
 export async function runnerSpawnWarnings(runnerId: string, timeoutMs = SPAWN_STATUS_TIMEOUT_MS): Promise<string[]> {
   if (!statusProvider) return [];
   let status: RunnerSpawnStatus;
@@ -248,9 +260,6 @@ export async function runnerSpawnWarnings(runnerId: string, timeoutMs = SPAWN_ST
     clearTimeout(timer);
   }
   const warnings: string[] = [];
-  if (!status.githubTokenSaved) {
-    warnings.push('No GitHub token is saved for runner sessions (Settings > Runners), so the child cannot push or use gh.');
-  }
   if (status.error) {
     warnings.push(`Could not ask the control server about runner ${runnerId}: ${status.error}`);
   } else if (status.runners) {

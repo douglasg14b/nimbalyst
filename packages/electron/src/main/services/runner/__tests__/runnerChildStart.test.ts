@@ -117,13 +117,10 @@ describe('describeCheckout', () => {
 });
 
 describe('runner spawn warnings', () => {
-  it('warns about a missing GitHub token and an offline or unknown runner, and never throws', async () => {
-    setRunnerSpawnStatusProvider(async () => ({ githubTokenSaved: false, runners: [{ runnerId: 'r1', online: false }] }));
-    expect(await runnerSpawnWarnings('r1')).toEqual([
-      expect.stringMatching(/No GitHub token/),
-      expect.stringMatching(/Runner r1 is offline/),
-    ]);
-    setRunnerSpawnStatusProvider(async () => ({ githubTokenSaved: true, runners: [{ runnerId: 'r1', online: true }] }));
+  it('warns about an offline or unknown runner, and never throws', async () => {
+    setRunnerSpawnStatusProvider(async () => ({ runners: [{ runnerId: 'r1', online: false }] }));
+    expect(await runnerSpawnWarnings('r1')).toEqual([expect.stringMatching(/Runner r1 is offline/)]);
+    setRunnerSpawnStatusProvider(async () => ({ runners: [{ runnerId: 'r1', online: true }] }));
     expect(await runnerSpawnWarnings('r1')).toEqual([]);
     expect(await runnerSpawnWarnings('r2')).toEqual([expect.stringMatching(/Runner r2 is not one of the control server's runners/)]);
     setRunnerSpawnStatusProvider(async () => { throw new Error('control server down'); });

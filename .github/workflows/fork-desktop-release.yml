@@ -57,6 +57,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # build.mjs names the upstream base by `git describe --match v*`. The fork repository
+      # carries no upstream tags, so fetch this version's tag from upstream (read-only).
+      - name: Fetch the upstream release tag
+        run: |
+          version="$(jq -r .version packages/electron/package.json)"
+          git fetch --no-tags https://github.com/nimbalyst/nimbalyst.git "refs/tags/v$version:refs/tags/v$version"
+
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

@@ -46,6 +46,8 @@ describe('Claude config bundle', () => {
     write(path.join(configDir, 'skills', 'review', 'SKILL.md'), 'skill\n');
     write(path.join(configDir, 'skills', 'review', '.env.local'), 'X=1\n');
     write(path.join(configDir, 'skills', 'review', 'run.sh'), '#!/bin/sh\necho hi\n');
+    // Where the platform has executable bits the bundle keeps the file's own; Windows uses the `#!` line.
+    if (process.platform !== 'win32') fs.chmodSync(path.join(configDir, 'skills', 'review', 'run.sh'), 0o755);
     write(path.join(configDir, 'skills', 'review', 'node_modules', 'dep', 'index.js'), 'native\n');
     write(path.join(configDir, 'skills', 'review', '.git', 'HEAD'), 'ref\n');
     const deep = `skills/${'a'.repeat(60)}/${'b'.repeat(60)}/${'c'.repeat(60)}/${'d'.repeat(60)}/${'e'.repeat(60)}.md`;

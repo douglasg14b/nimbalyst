@@ -68,6 +68,24 @@ interface PathPair {
   newPath: string;
 }
 
+/**
+ * Rewrites a linked checkout's `.git` file to `<projectPath>/.git/worktrees/<name>` when that
+ * entry exists and the file points elsewhere. Leaves a `.git` directory or unreadable file alone.
+ */
+async function pointAtRepository(worktreePath: string, projectPath: string): Promise<void> {
+  const dotGit = path.join(worktreePath, '.git');
+  let contents: string;
+  try {
+    contents = await fs.readFile(dotGit, 'utf8');
+  } catch {
+    return; // a main checkout's .git directory; repair handles the rest
+  }
+  const target = /^gitdir:\s*(.+?)\s*$/m.exec(contents)?.[1];
+  if (!target) return;
+  const entry = path.join(projectPath, '.git', 'worktrees', path.basename(target));
+  if (target !== entry && existsSync(entry)) await fs.writeFile(dotGit, `gitdir: ${entry}\n`);
+}
+
 /** Nimbalyst's sibling worktree folder convention: `<parent>/<project>_worktrees` */
 function worktreesDirFor(projectPath: string): string {
   return path.join(path.dirname(projectPath), `${path.basename(projectPath)}_worktrees`);
@@ -366,6 +384,11 @@ export class ProjectMigrationService {
     if (live.length === 0) {
       return [];
     }
+    // A cross-volume move copies and keeps the originals, so a copied checkout's `.git` file
+    // still points at the original repository, which is valid. git 2.43's repair then leaves the
+    // copy linked there and repoints the original's entry at the copy. Point each checkout at
+    // its entry in this repository first; repair then fixes the links back.
+    await Promise.all(live.map((p) => pointAtRepository(p, projectPath)));
     try {
       const git = createGit(projectPath, {}, sanitizeGitRepositoryEnv(process.env));
       await git.raw(['worktree', 'repair', ...live]);

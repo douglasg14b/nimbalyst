@@ -230,5 +230,8 @@ describe('ProjectMigrationService.moveProject with worktrees (SQLite backend)', 
     expect(fs.existsSync(path.join(worktreePath, 'a.txt'))).toBe(true);
     expect(git(newWorktreePath, 'rev-parse', '--git-common-dir')).toBe(path.join(newPath, '.git'));
     expect(git(newPath, 'worktree', 'list', '--porcelain')).toContain(`worktree ${newWorktreePath}`);
+    // The kept original stays linked to the original repository.
+    expect(git(worktreePath, 'rev-parse', '--git-common-dir')).toBe(path.join(projectPath, '.git'));
+    expect(git(projectPath, 'worktree', 'list', '--porcelain')).toContain(`worktree ${worktreePath}`);
   });
 });

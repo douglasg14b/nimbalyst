@@ -41,6 +41,7 @@ The fork's footprint in upstream files is kept to a few one-line hooks. Everythi
 | `packages/electron/electron.vite.config.ts` | Compiles in `NIMBALYST_FORK_BUILD`, `NIMBALYST_FORK_COMMIT` and `NIMBALYST_FORK_REPO` next to `OFFICIAL_BUILD`. Upstream builds compile them to off. |
 | `packages/electron/src/renderer/components/GlobalSettings/panels/AdvancedPanel.tsx` | Shows a "Fork build" section (with the commit) instead of the Release Channel section. |
 | `packages/electron/build/normalize-extra-resources.js` | Windows build fix: a directory junction instead of a symlink, so the build works without Developer Mode or admin. Worth offering upstream. |
+| `packages/electron/src/main/services/ProjectMigrationService.ts` | `pointAtRepository` before `git worktree repair`: with git 2.43, a cross-volume project move left the copied worktree linked to the original repository and repointed the original's worktree entry at the copy. Worth offering upstream. |
 
 The feature branches touch these upstream files too. They are kept small so they can go upstream as PRs, and the same conflict rules apply to them:
 

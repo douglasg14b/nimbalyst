@@ -375,6 +375,62 @@ describe('protocol rev 3 client additions', () => {
     expect(Buffer.concat(frames.map((f) => f.payload)).equals(big)).toBe(true);
   });
 
+  it('holds a stdin write until the socket has sent most of it, so pings are not stuck behind a whole upload', async () => {
+    const { client, conn } = await setup();
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r' } });
+    conn.opened(await conn.take('open'), 6, 'op-6');
+    await once(proc, 'opened');
+    conn.ws.pause(); // a slow uplink: the server stops reading, the client's send buffer fills
+    cleanups.push(async () => conn.ws.resume());
+    const big = Buffer.alloc(STDIN_FRAME_BYTES * 32);
+    let acked = false;
+    proc.stdin.write(big, () => (acked = true));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(acked).toBe(false);
+
+    conn.ws.resume();
+    let received = 0;
+    while (received < big.length) received += (await conn.takeData(6)).payload.length;
+    await expect.poll(() => acked).toBe(true);
+  });
+
+  it('fails an op with stdin_lost, instead of reattaching, when the socket dropped after stdin was sent, and kills the orphan', async () => {
+    const { client, conn, control } = await setup();
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r' } });
+    conn.opened(await conn.take('open'), 1, 'op-1');
+    await once(proc, 'opened');
+    proc.stdin.write('first part of a bundle');
+    await conn.takeData(1);
+    const failed = once(proc, 'error');
+    conn.drop();
+    const [error] = await failed;
+    expect(error).toBeInstanceOf(RunnerProcessError);
+    expect(error).toMatchObject({ code: 'stdin_lost' });
+
+    const conn2 = await control.nextConnection();
+    expect((await conn2.take('rpc'))).toMatchObject({ method: 'process.kill', params: { processId: 'op-1', signal: 'SIGKILL' } });
+    const sync = client.listRunners();
+    await conn2.roundTrip();
+    await sync;
+    expect(conn2.sent('open')).toEqual([]);
+  });
+
+  it('keeps an op that sent stdin waiting through runner_offline, so the runner coming back settles it', async () => {
+    const { client, conn } = await setup();
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r' } });
+    conn.opened(await conn.take('open'), 1, 'op-1');
+    await once(proc, 'opened');
+    proc.stdin.write('first part of a bundle');
+    await conn.takeData(1);
+    const errors: unknown[] = [];
+    proc.on('error', (error) => errors.push(error));
+    conn.send({ type: 'detached', channelId: 1, processId: 'op-1', reason: 'runner_offline' });
+    expect(await once(proc, 'detached')).toEqual([{ reason: 'runner_offline' }]);
+    conn.send({ type: 'runner_status', runner: { runnerId: 'runner-1', name: 'one', online: true, lastSeenAt: 'now' } });
+    expect((await conn.take('open')).attachProcessId).toBe('op-1');
+    expect(errors).toEqual([]);
+  });
+
   it('lets one controlRpc wait longer than requestTimeoutMs', async () => {
     const control = await FakeControl.start();
     const client = new ControlClient({ requestTimeoutMs: 30 });

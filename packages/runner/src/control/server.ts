@@ -62,7 +62,7 @@ export interface ControlServerConfig {
   storeFloor?: number;
   /** WebSocket ping interval. Default 15 s. */
   pingIntervalMs?: number;
-  /** A peer with no pong for this long is dropped. Default 45 s. */
+  /** A peer that sent nothing (no pong, no message) for this long is dropped. Default 45 s. */
   deadPeerMs?: number;
   /** An unanswered RPC fails with `timeout` after this long. Default 120 s. */
   rpcTimeoutMs?: number;
@@ -96,7 +96,8 @@ export interface ControlServerHandle {
 interface ClientPeer {
   role: 'client';
   ws: WebSocket;
-  lastPongAt: number;
+  /** Last pong or inbound message. */
+  lastHeardAt: number;
   closed: boolean;
   channels: Set<number>;
   rpcs: Set<string>;
@@ -106,7 +107,8 @@ interface RunnerPeer {
   role: 'runner';
   ws: WebSocket;
   runnerId: string;
-  lastPongAt: number;
+  /** Last pong or inbound message. */
+  lastHeardAt: number;
   closed: boolean;
   channels: Set<number>;
   rpcs: Set<string>;
@@ -657,7 +659,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
   const onConnection = (ws: WebSocket, identity: Identity): void => {
     let peer: Peer;
     if (identity.role === 'client') {
-      const client: ClientPeer = { role: 'client', ws, lastPongAt: Date.now(), closed: false, channels: new Set(), rpcs: new Set() };
+      const client: ClientPeer = { role: 'client', ws, lastHeardAt: Date.now(), closed: false, channels: new Set(), rpcs: new Set() };
       clients.add(client);
       peer = client;
       send(ws, { type: 'welcome', protocolVersion: PROTOCOL_VERSION, role: 'client' });
@@ -668,7 +670,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         dropRunner(existing);
         existing.ws.terminate();
       }
-      const runner: RunnerPeer = { role: 'runner', ws, runnerId: identity.runnerId, lastPongAt: Date.now(), closed: false, channels: new Set(), rpcs: new Set() };
+      const runner: RunnerPeer = { role: 'runner', ws, runnerId: identity.runnerId, lastHeardAt: Date.now(), closed: false, channels: new Set(), rpcs: new Set() };
       runnerConns.set(identity.runnerId, runner);
       peer = runner;
       send(ws, { type: 'welcome', protocolVersion: PROTOCOL_VERSION, role: 'runner', runnerId: identity.runnerId });
@@ -676,10 +678,12 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     peers.add(peer);
 
     ws.on('pong', () => {
-      peer.lastPongAt = Date.now();
+      peer.lastHeardAt = Date.now();
     });
     ws.on('message', (data: RawData, isBinary: boolean) => {
       if (peer.closed) return;
+      // A peer streaming a large upload is alive even while its pongs queue behind the data.
+      peer.lastHeardAt = Date.now();
       const buffer = toBuffer(data);
       if (isBinary) {
         handleBinary(peer, buffer);
@@ -697,11 +701,11 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
   const pingTimer = setInterval(() => {
     const now = Date.now();
     for (const peer of [...peers]) {
-      if (now - peer.lastPongAt > deadPeerMs) {
-        log.warn(`dropping ${peer.role === 'runner' ? `runner ${peer.runnerId}` : 'client'}: no pong for ${now - peer.lastPongAt} ms`, {
+      if (now - peer.lastHeardAt > deadPeerMs) {
+        log.warn(`dropping ${peer.role === 'runner' ? `runner ${peer.runnerId}` : 'client'}: nothing received for ${now - peer.lastHeardAt} ms`, {
           role: peer.role,
           ...(peer.role === 'runner' ? { runnerId: peer.runnerId } : {}),
-          silentMs: now - peer.lastPongAt,
+          silentMs: now - peer.lastHeardAt,
         });
         dropPeer(peer);
         peer.ws.terminate();

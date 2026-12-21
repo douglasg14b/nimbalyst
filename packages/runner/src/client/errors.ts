@@ -22,6 +22,8 @@ export class ControlClientError extends Error {
  * - `client_closed`: `ControlClient.close()` was called; the runner process is left running.
  * - `output_gap`: a non-claude op (kit.export, git.export) reattached and the runner no
  *   longer had all of its stdout; the output is incomplete. Run the op again.
+ * - `stdin_lost`: a non-claude op's channel dropped after stdin bytes were sent on it;
+ *   bytes in flight may never have arrived. Run the op again with fresh input.
  * - anything else: the control server or runner refused the open.
  */
 export type RunnerProcessErrorCode =
@@ -30,6 +32,7 @@ export type RunnerProcessErrorCode =
   | 'spawn_interrupted'
   | 'client_closed'
   | 'output_gap'
+  | 'stdin_lost'
   | RpcError['code'];
 
 export class RunnerProcessError extends Error {

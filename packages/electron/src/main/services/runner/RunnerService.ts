@@ -187,7 +187,7 @@ const PREPARE_DEDUPE_MS = 5 * 60_000;
 /** A turn that changed the dev container observes the new environment at most this often per runner and repo. */
 const TURN_ENV_DEDUPE_MS = 60 * 60_000;
 /** Channel loss during a kit/git op: the op is re-run once (README rev 3). Not a clean non-zero exit. */
-const RETRYABLE_OP_CODES = new Set(['output_gap', 'process_gone', 'spawn_interrupted', 'replaced', 'runner_offline', 'disconnected']);
+const RETRYABLE_OP_CODES = new Set(['output_gap', 'stdin_lost', 'process_gone', 'spawn_interrupted', 'replaced', 'runner_offline', 'disconnected']);
 const DEFAULT_OP_TIMEOUT_MS = 10 * 60_000;
 
 /**
@@ -234,6 +234,8 @@ export class RunnerService {
   private readonly observedAt = new Map<string, number>();
   /** env.observe dedupe: key -> the observe in flight. */
   private readonly observing = new Map<string, Promise<RunnerPrepareResult>>();
+  /** The last push queued per runner and repo; never rejects. See pushTips. */
+  private readonly pushQueues = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: RunnerServiceDeps) {
     this.claudeConfig = new ClaudeConfigSync({
@@ -451,8 +453,27 @@ export class RunnerService {
    * Bundle the tips the runner's mirror lacks, minus the history it already
    * has (`tip ^have`), and send them with git.push. `channelSessionId` only
    * names the channel; git.push needs no session on the runner.
+   *
+   * Pushes to one runner and repo run one at a time: sessions started together
+   * would otherwise each upload the same history. A later push probes the mirror
+   * after the earlier one finished, so it sends only what is still missing.
    */
-  private async pushTips(
+  private pushTips(
+    client: RunnerControlPort, runnerId: string, channelSessionId: string, repoCwd: string, repoId: string,
+    tips: Array<{ ref: string; sha: string }>,
+  ): Promise<void> {
+    const key = `${runnerId}\n${repoId}`;
+    const run = (this.pushQueues.get(key) ?? Promise.resolve())
+      .then(() => this.pushTipsNow(client, runnerId, channelSessionId, repoCwd, repoId, tips));
+    const tail = run.catch(() => {}); // a failed push must not fail the ones queued behind it
+    this.pushQueues.set(key, tail);
+    void tail.then(() => {
+      if (this.pushQueues.get(key) === tail) this.pushQueues.delete(key);
+    });
+    return run;
+  }
+
+  private async pushTipsNow(
     client: RunnerControlPort, runnerId: string, channelSessionId: string, repoCwd: string, repoId: string,
     tips: Array<{ ref: string; sha: string }>,
   ): Promise<void> {

@@ -73,6 +73,12 @@ interface PendingEntry {
 const CONNECT_PATH = '/v1/connect';
 /** Largest stdin payload per binary frame (ws rejects messages over 100 MiB by default). */
 export const STDIN_FRAME_BYTES = 1024 * 1024;
+/**
+ * A stdin write is acknowledged once the socket's send buffer is back under this,
+ * so an upload never queues more than this ahead of ping/pong on a slow link.
+ */
+const STDIN_BUFFERED_LIMIT = 1024 * 1024;
+const DRAIN_POLL_MS = 10;
 
 export class ControlClient extends EventEmitter<ControlClientEvents> {
   private readonly reconnectMinMs: number;
@@ -219,6 +225,19 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
     return true;
   }
 
+  /**
+   * @internal Calls `callback` once the socket has sent all but STDIN_BUFFERED_LIMIT of
+   * what is queued on it, or once that socket is gone (its queued bytes are lost either way).
+   */
+  _whenDrained(callback: () => void): void {
+    const ws = this.ws;
+    const check = (): void => {
+      if (!ws || ws !== this.ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount <= STDIN_BUFFERED_LIMIT) callback();
+      else setTimeout(check, DRAIN_POLL_MS).unref();
+    };
+    check();
+  }
+
   /** @internal */
   _sendEof(channelId: number): boolean {
     return this.sendControl({ type: 'eof', channelId });
@@ -232,7 +251,9 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
     ws.binaryType = 'nodebuffer';
     this.ws = ws;
     ws.on('message', (data, isBinary) => {
-      if (ws === this.ws) this.onMessage(data as Buffer | ArrayBuffer | Buffer[], isBinary);
+      if (ws !== this.ws) return;
+      this.lastPongAt = Date.now(); // any inbound frame proves the server is alive
+      this.onMessage(data as Buffer | ArrayBuffer | Buffer[], isBinary);
     });
     ws.on('pong', () => {
       this.lastPongAt = Date.now();

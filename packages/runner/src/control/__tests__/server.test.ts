@@ -99,8 +99,8 @@ async function setup(overrides: Partial<ControlServerConfig> = {}): Promise<numb
   return control.port;
 }
 
-async function client(port: number, token = CLIENT_TOKEN): Promise<Peer> {
-  const peer = await Peer.connect(port, token);
+async function client(port: number, token = CLIENT_TOKEN, options: { autoPong?: boolean } = {}): Promise<Peer> {
+  const peer = await Peer.connect(port, token, options);
   peers.push(peer);
   await peer.json('welcome');
   return peer;
@@ -241,6 +241,21 @@ describe('control server connections', () => {
     // The client answers pings, so it is still connected.
     c.send({ type: 'list_runners', id: 'still-here' });
     expect((await c.json('runners')).id).toBe('still-here');
+  });
+
+  it('keeps a peer that streams frames but whose pongs are stuck behind them, and still drops a silent one', async () => {
+    const port = await setup({ pingIntervalMs: 30, deadPeerMs: 300 });
+    const streaming = await client(port, CLIENT_TOKEN, { autoPong: false });
+    const silent = await client(port, CLIENT_TOKEN_2, { autoPong: false });
+    const timer = setInterval(() => streaming.sendBinary(encodeDataFrame(999, STREAM_STDIN, Buffer.from('bundle bytes'))), 40);
+    try {
+      await silent.closed;
+      await new Promise((resolve) => setTimeout(resolve, 400)); // past deadPeerMs again
+      streaming.send({ type: 'list_runners', id: 'still-here' });
+      expect((await streaming.json('runners')).id).toBe('still-here');
+    } finally {
+      clearInterval(timer);
+    }
   });
 });
 

@@ -13,8 +13,9 @@ export interface OpenProcessOptions {
   sessionId: string;
   /**
    * What the channel runs (default `claude`). Other ops ignore args/env, stream
-   * raw bytes (no line gating), succeed with exit code 0, and fail with
-   * `output_gap` if a reattach lost part of their stdout.
+   * raw bytes (no line gating), succeed with exit code 0, fail with
+   * `output_gap` if a reattach lost part of their stdout, and fail with
+   * `stdin_lost` instead of reattaching if the channel drops after stdin was sent.
    */
   op?: ChannelOp;
   opArgs?: ChannelOpArgs;
@@ -80,6 +81,8 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
   private heldWrite: { chunk: Buffer; callback: (error?: Error | null) => void } | null = null;
   /** stdin.end() arrived while the channel was down; eof goes out after reattach. */
   private heldFinal: ((error?: Error | null) => void) | null = null;
+  /** Stdin bytes went out on a channel. A non-claude op then fails with `stdin_lost` if the channel drops. */
+  private stdinSent = false;
 
   constructor(client: ControlClient, options: OpenProcessOptions) {
     super();
@@ -242,6 +245,7 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
     if (reason === 'replaced') {
       return this.fail('replaced', `another client attached to process ${this.currentProcessId}`);
     }
+    if (this.failIfStdinLost()) return;
     this.state = 'detached';
     this.emit('detached', { reason });
     // We never send `detach`, so 'requested' means the control server released us while the runner is up.
@@ -256,8 +260,9 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
 
   private readonly onDisconnected = (): void => {
     if (this.state !== 'attached') return; // opening/reattaching settle through _onOpenFailed
-    this.state = 'detached';
     this.currentChannelId = null;
+    if (this.failIfStdinLost()) return;
+    this.state = 'detached';
     this.emit('detached', { reason: 'disconnected' });
   };
 
@@ -287,10 +292,27 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
     });
   }
 
+  /**
+   * A non-claude op's stdin (a bundle, a tar) is not replayed after a reattach, and
+   * bytes in flight on the lost channel may never have arrived, so the op would wait
+   * forever on a truncated input. Fail it so the caller re-runs it with fresh input,
+   * and kill the orphan. The kill goes out on reconnect; if the runner is offline it
+   * is refused and the runner reaps the detached process itself.
+   */
+  private failIfStdinLost(): boolean {
+    // port.forward handles `detached` itself: it closes its mux and kills the op.
+    if (this.op === 'claude' || this.op === 'port.forward' || !this.stdinSent) return false;
+    if (this.currentProcessId !== null) this.sendKill(this.currentProcessId, 'SIGKILL');
+    this.fail('stdin_lost', `${this.op} lost its channel after stdin was sent; its input may be incomplete`);
+    return true;
+  }
+
   private writeStdin(chunk: Buffer, callback: (error?: Error | null) => void): void {
     if (this.isFinished()) return callback(); // like writing to a dead child: dropped
     if (this.state === 'attached' && this.currentChannelId !== null && this.client._sendStdin(this.currentChannelId, chunk)) {
-      return callback();
+      this.stdinSent = true;
+      // Backpressure: the Writable sends its next chunk only once the socket has caught up.
+      return this.client._whenDrained(callback);
     }
     this.heldWrite = { chunk, callback };
   }
@@ -310,7 +332,8 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
     if (held) {
       if (!this.client._sendStdin(channelId, held.chunk)) return;
       this.heldWrite = null;
-      held.callback(); // the Writable now feeds its buffered chunks straight through writeStdin
+      this.stdinSent = true;
+      this.client._whenDrained(held.callback); // the Writable then feeds its buffered chunks straight through writeStdin
     }
     const final = this.heldFinal;
     if (final && this.state === 'attached' && this.client._sendEof(channelId)) {

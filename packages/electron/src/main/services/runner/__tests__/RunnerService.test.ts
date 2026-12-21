@@ -63,6 +63,8 @@ class FakeClient extends EventEmitter {
   failOps = new Set<string>();
   purgeError: Error | null = null;
   pushed: Buffer[] = [];
+  /** Called after each successful git.push, e.g. to record what the mirror now has. */
+  afterPush: (() => void) | null = null;
   imported: Buffer[] = [];
   configs: Buffer[] = [];
   opened: Array<{ options: any; process: FakeProcess }> = [];
@@ -106,7 +108,11 @@ class FakeClient extends EventEmitter {
       return lost;
     }
     const process: FakeProcess = new FakeProcess((data) => {
-      if (op === 'git.push') { this.pushed.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
+      if (op === 'git.push') {
+        this.pushed.push(data);
+        if (!this.failOps.has(op)) this.afterPush?.();
+        process.finish(this.failOps.has(op) ? 1 : 0);
+      }
       if (op === 'kit.import') { this.imported.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
       if (op === 'config.import') { this.configs.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
     });
@@ -512,6 +518,25 @@ describe('RunnerService turn start', () => {
     client.mirror.add(git(project, 'rev-parse', 'HEAD'));
     await service.resolve(ctx('s-1'));
     expect(client.opsOf('git.push')).toHaveLength(0);
+  });
+
+  it('uploads the history once when two sessions start together on the same runner and repo', async () => {
+    addSession('s-1');
+    addSession('s-2');
+    const head = git(project, 'rev-parse', 'HEAD');
+    client.afterPush = () => client.mirror.add(head);
+    await Promise.all([service.resolve(ctx('s-1')), service.resolve(ctx('s-2'))]);
+    expect(client.opsOf('git.push')).toHaveLength(1);
+    // The second waited for the first, then probed again and found the mirror had it.
+    expect(client.rpc.mock.calls.filter(([, method]) => method === 'git.mirrorHas')).toHaveLength(2);
+  });
+
+  it('re-sends the bundle from the start when the push lost stdin with its channel', async () => {
+    addSession('s-1');
+    client.interruptOnce.set('git.push', 'stdin_lost');
+    await service.resolve(ctx('s-1'));
+    expect(client.opsOf('git.push')).toHaveLength(2);
+    expect(bundleHeads(client.pushed[0])).toContain(`${git(project, 'rev-parse', 'HEAD')} refs/nimbalyst/bases/s-1`);
   });
 
   it('keeps a recorded base instead of the current HEAD (a child starts from its parent commit)', async () => {

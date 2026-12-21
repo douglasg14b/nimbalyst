@@ -1,0 +1,99 @@
+name: Fork desktop release (Linux)
+
+# Builds the Linux AppImage of a fork release tag on GitHub's runner and uploads it to
+# that tag's release, for when the local uplink is too slow to upload ~850 MB.
+# Build only: no tests, typecheck or smoke test (the pushed commit already passed the
+# pre-push gate). Runs scripts/fork/build.mjs, so the build is the same as a local one.
+#
+# Usual flow: node scripts/fork/release.mjs tags the commit and creates the release; if
+# the AppImage upload is too slow, stop it and run this with that tag. It replaces the
+# installer, SHA256SUMS.txt and fork-build.json with this build's, rewrites the SHA-256 in
+# the notes, and publishes a draft release.
+#
+# Manual only, and the file must be on the default branch (fork/main) to be dispatchable.
+# The actions are pinned to the SHAs runner-release.yml uses, which the repository's
+# Actions policy already allows.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing fork release tag, fork-v<version>-<n>'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-desktop-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and upload ${{ inputs.tag }}
+    if: github.repository == 'douglasg14b/nimbalyst'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Validate the tag
+        run: |
+          if [[ ! "$TAG" =~ ^fork-v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
+            echo "::error::tag must be fork-v<version>-<n>, got '$TAG'"; exit 1
+          fi
+          GH_TOKEN=${{ github.token }} gh release view "$TAG" --json tagName >/dev/null \
+            || { echo "::error::no release for $TAG; create it with scripts/fork/release.mjs first"; exit 1; }
+
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # FORK.md: Node 24.19+ has crashed in native-addon GC during builds.
+          node-version: '24.18.1'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.9.1
+
+      - name: Build the AppImage
+        run: node scripts/fork/build.mjs
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build=nimbalyst-local/fork-build/last-build.json
+          installer="$(jq -r .installer "$build")"
+          sha="$(jq -r .sha256 "$build")"
+          name="$(basename "$installer")"
+          dir="$(mktemp -d)"
+
+          # The previous upload's SHA-256, to replace in the notes.
+          old=""
+          if gh release download "$TAG" -p fork-build.json -D "$dir/old" 2>/dev/null; then
+            old="$(jq -r .sha256 "$dir/old/fork-build.json")"
+          fi
+
+          printf '%s  %s\n' "$(tr '[:upper:]' '[:lower:]' <<<"$sha")" "$name" > "$dir/SHA256SUMS.txt"
+          jq --arg tag "$TAG" '{tag: $tag, platform, upstreamVersion, exeVersion, commit,
+            installer: (.installer | split("/") | last), sha256, sizeBytes, builtAt}' "$build" > "$dir/fork-build.json"
+
+          gh release upload "$TAG" --clobber "$installer" "$dir/SHA256SUMS.txt" "$dir/fork-build.json"
+
+          if [ -n "$old" ] && [ "$old" != "$sha" ]; then
+            gh release view "$TAG" --json body --jq .body | sed "s/$old/$sha/g" > "$dir/notes.md"
+            gh release edit "$TAG" --notes-file "$dir/notes.md"
+          fi
+          gh release edit "$TAG" --draft=false
+          echo "Published $TAG with $name, SHA-256 $sha" >> "$GITHUB_STEP_SUMMARY"

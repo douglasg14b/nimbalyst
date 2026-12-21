@@ -152,6 +152,7 @@ It:
 - **The assets.** The installer, `SHA256SUMS.txt` and `fork-build.json`. Never `latest.yml` or blockmaps, which would make the fork's releases a live update feed for the official updater.
 - **The notes.** Generated, plus anything passed with `--notes-file`. `--dry-run` shows the tag and notes without publishing.
 - **Re-running.** If an upload fails, run it again. It reuses the tag and uploads only what is missing.
+- **Slow uplink (Linux).** Stop `release.mjs` once it has pushed the tag and created the release. Then run the `Fork desktop release (Linux)` workflow (`gh workflow run fork-desktop-release.yml --ref fork/main -f tag=<tag>`). It builds the AppImage of that tag on GitHub, with no tests or smoke test, uploads it with its `SHA256SUMS.txt` and `fork-build.json`, fixes the SHA-256 in the notes, and publishes the release. The published installer is then GitHub's build, not the one this machine smoke-tested. Local `install.mjs` still installs the local build.
 
 A downloaded release installer cannot be installed through `install.mjs` yet, because it only trusts installers recorded by `build.mjs` on the same machine. On another machine, build there.
 

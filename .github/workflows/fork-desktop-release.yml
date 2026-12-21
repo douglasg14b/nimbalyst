@@ -73,8 +73,15 @@ jobs:
       - name: Install pnpm
         run: npm install -g pnpm@12.9.1
 
+      # Its own step: @vscode/ripgrep's postinstall calls the GitHub API, which rate-limits
+      # shared runners without a token (403), and build.mjs strips GITHUB_TOKEN on purpose.
+      - name: Install dependencies
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: pnpm install --frozen-lockfile
+
       - name: Build the AppImage
-        run: node scripts/fork/build.mjs
+        run: node scripts/fork/build.mjs --skip-install
 
       - name: Upload to the release
         env:

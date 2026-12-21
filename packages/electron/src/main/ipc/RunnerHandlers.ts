@@ -15,8 +15,9 @@
  *   session; prebuild the project's environment there. Answers a status, never
  *   an error, for a non-git project or an unreachable runner.
  * - `runner:state` (main -> renderer): pushed on every refresh; polled every 30 s.
- * - the agents' `list_runners` tool (nimbalyst-host), and the runner and
- *   GitHub token checks behind a runner child's spawn warnings.
+ * - the agents' `list_runners` tool (nimbalyst-host), the runner check behind
+ *   a runner child's spawn warnings, and the GitHub token check that refuses
+ *   a runner child.
  * - port forwards (runnerPorts.ts): `runner:ports:list { sessionId }` (ports
  *   listening in the session's dev container), `runner:ports:forward
  *   { sessionId, port, open? }`, `runner:ports:stop { sessionId, port }`,
@@ -33,7 +34,7 @@ import type { RunnerSettingsUpdate } from '../services/runner/runnerSettings';
 import { LOCAL_RUNNER_ID, describeRunnersForAgent } from '../services/runner/runnerMetadata';
 import { setForwardPortFn, setListRunnersFn } from '../mcp/metaAgentServer';
 import { systemShell } from '../utils/systemShell';
-import { setRunnerSpawnStatusProvider } from '../services/runner/runnerChildStart';
+import { setRunnerGithubTokenCheck, setRunnerSpawnStatusProvider } from '../services/runner/runnerChildStart';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 
 const STATE_POLL_MS = 30_000;
@@ -191,11 +192,11 @@ export function registerRunnerHandlers(): void {
     const [state, caller] = await Promise.all([service.refreshState(), AISessionsRepository.get(callerSessionId)]);
     return JSON.stringify(describeRunnersForAgent(state, caller?.metadata ?? null), null, 2);
   });
+  // The same check the turn start makes: a token file that cannot be read counts as no token.
+  setRunnerGithubTokenCheck(() => !!getRunnerSettingsStore().get().githubToken);
   setRunnerSpawnStatusProvider(async () => {
-    const githubTokenSaved = getRunnerSettingsStore().view().githubTokenSource !== null;
     const state = await service.refreshState();
     return {
-      githubTokenSaved,
       runners: state.configured ? state.runners.map((r) => ({ runnerId: r.runnerId, online: r.online })) : null,
       ...(state.error ? { error: state.error } : {}),
     };

@@ -275,6 +275,9 @@ export class RunnerService {
     if (tokenProblem) throw new Error(`The Claude token for runner sessions was refused. ${tokenProblem} Fix it in Settings > Runners.`);
     // A new session only (a fork's first turn included): a follow-up turn in its own running conversation is not checked.
     const newSession = !ctx.resumesConversation || !session.providerSessionId;
+    if (newSession && !settings.githubToken) {
+      throw new Error('This is a new runner session, but no GitHub token for runner sessions is saved, or its token file cannot be read. Add it in Settings > Runners.');
+    }
     if (newSession && this.deps.usageGate) {
       const limit = await this.deps.usageGate.check(claudeToken);
       if (limit) {

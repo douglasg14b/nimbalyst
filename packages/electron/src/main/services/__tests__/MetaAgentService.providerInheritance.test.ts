@@ -138,6 +138,7 @@ import { getDatabase } from '../../database/initialize';
 import { createWorktreeStore } from '../WorktreeStore';
 import { loadAgentModelCatalog } from '../ai/agentModelCatalog';
 import { MetaAgentService } from '../MetaAgentService';
+import { setRunnerGithubTokenCheck } from '../runner/runnerChildStart';
 
 const GEMINI_PARENT = {
   id: 'parent-gemini-session',
@@ -625,6 +626,22 @@ describe('MetaAgentService runner children', () => {
     await service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { runner: 'local', childReporting: 'none' });
     expect(created().metadata.runner).toBeUndefined();
     expect(created().metadata.runnerSync).toBeUndefined();
+  });
+
+  it('refuses a runner child before creating anything when no GitHub token for runner sessions is saved; a local child still starts', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue(RUNNER_PARENT as any);
+    setRunnerGithubTokenCheck(() => false);
+    try {
+      await expect(
+        service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { childReporting: 'none' })
+      ).rejects.toThrow(/No GitHub token is saved for runner sessions.*Settings > Runners/s);
+      expect(AISessionsRepository.create).not.toHaveBeenCalled();
+
+      await service().createChildSessionInternal(RUNNER_PARENT.id, '/workspace/path', { runner: 'local', childReporting: 'none' });
+      expect(created().metadata.runner).toBeUndefined();
+    } finally {
+      setRunnerGithubTokenCheck(null);
+    }
   });
 
   it('keeps a child of a local session local', async () => {

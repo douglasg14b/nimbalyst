@@ -4,8 +4,9 @@
  * `<userData>/runner-secrets/`):
  * - the client token the desktop presents to the control server;
  * - the Claude token passed to runner CLIs as CLAUDE_CODE_OAUTH_TOKEN;
- * - an optional GitHub token (a fine-grained personal access token) passed to
- *   runner CLIs as GH_TOKEN, for git and the GitHub CLI inside the session.
+ * - the GitHub token (a fine-grained personal access token) passed to runner
+ *   CLIs as GH_TOKEN, for git and the GitHub CLI inside the session; a new
+ *   runner session does not start without it.
  *
  * Secrets never go back to the renderer; it only learns whether each is saved.
  *
@@ -43,7 +44,7 @@ export interface RunnerSettings {
   controlUrl: string;
   clientToken: string | null;
   claudeToken: string | null;
-  /** Optional; a session without it starts the same, only without GitHub credentials. */
+  /** Required to start a new runner session; a follow-up turn without it runs without GitHub credentials. */
   githubToken: string | null;
 }
 

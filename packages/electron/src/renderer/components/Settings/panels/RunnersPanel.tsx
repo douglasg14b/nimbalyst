@@ -209,7 +209,7 @@ export function RunnersPanel() {
           />
           <CredentialCard
             title="GitHub token"
-            description="Optional. A fine-grained personal access token that git and the GitHub CLI (`gh`) use inside runner sessions to fetch, push and open pull requests. See the GitHub token section of the runner setup guide (packages/runner/SETUP.md)."
+            description="Required to start a runner session. A fine-grained personal access token that git and the GitHub CLI (`gh`) use inside runner sessions to fetch, push and open pull requests. See the GitHub token section of the runner setup guide (packages/runner/SETUP.md)."
             filePlaceholder="e.g. ~/.github-runner-token"
             source={settings?.githubTokenSource ?? null}
             ready={settings?.hasGithubToken === true}

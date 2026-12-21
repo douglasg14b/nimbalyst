@@ -415,6 +415,22 @@ describe('protocol rev 3 client additions', () => {
     expect(conn2.sent('open')).toEqual([]);
   });
 
+  it('keeps an op that sent stdin waiting through runner_offline, so the runner coming back settles it', async () => {
+    const { client, conn } = await setup();
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r' } });
+    conn.opened(await conn.take('open'), 1, 'op-1');
+    await once(proc, 'opened');
+    proc.stdin.write('first part of a bundle');
+    await conn.takeData(1);
+    const errors: unknown[] = [];
+    proc.on('error', (error) => errors.push(error));
+    conn.send({ type: 'detached', channelId: 1, processId: 'op-1', reason: 'runner_offline' });
+    expect(await once(proc, 'detached')).toEqual([{ reason: 'runner_offline' }]);
+    conn.send({ type: 'runner_status', runner: { runnerId: 'runner-1', name: 'one', online: true, lastSeenAt: 'now' } });
+    expect((await conn.take('open')).attachProcessId).toBe('op-1');
+    expect(errors).toEqual([]);
+  });
+
   it('lets one controlRpc wait longer than requestTimeoutMs', async () => {
     const control = await FakeControl.start();
     const client = new ControlClient({ requestTimeoutMs: 30 });

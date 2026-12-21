@@ -15,7 +15,8 @@ export interface OpenProcessOptions {
    * What the channel runs (default `claude`). Other ops ignore args/env, stream
    * raw bytes (no line gating), succeed with exit code 0, fail with
    * `output_gap` if a reattach lost part of their stdout, and fail with
-   * `stdin_lost` instead of reattaching if the channel drops after stdin was sent.
+   * `stdin_lost` instead of reattaching if the channel drops after stdin was sent
+   * (except when the runner went offline: the daemon kills such an op itself).
    */
   op?: ChannelOp;
   opArgs?: ChannelOpArgs;
@@ -245,7 +246,9 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
     if (reason === 'replaced') {
       return this.fail('replaced', `another client attached to process ${this.currentProcessId}`);
     }
-    if (this.failIfStdinLost()) return;
+    // runner_offline: the daemon itself kills an op whose stdin had not ended, so waiting for the
+    // runner and reattaching settles it as process_gone, and the caller's retry runs with the runner back.
+    if (reason !== 'runner_offline' && this.failIfStdinLost()) return;
     this.state = 'detached';
     this.emit('detached', { reason });
     // We never send `detach`, so 'requested' means the control server released us while the runner is up.

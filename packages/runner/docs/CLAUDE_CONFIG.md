@@ -8,21 +8,21 @@ A runner session's CLI starts with an empty `~/.claude`. This subsystem makes it
 
 ## Rule: one subsystem, one place
 
-All logic about the user's Claude config lives in two folders and one protocol file. Everything else calls in through one function and holds no knowledge of skills, hooks or runtimes.
+All logic about the user's Claude config lives in two folders and one protocol file. Everything else calls in through one function and holds no knowledge of skills, hooks or runtimes. How the copy crosses the link, as the difference from what the runner has, belongs to the transfer system ([TRANSFER.md](TRANSFER.md)).
 
 | Where | What it owns |
 | --- | --- |
 | `packages/runner/src/protocol/claudeConfig.ts` | The contract: owned entries, container paths, the hook check and skill dependency report types, the install time limit, the runtime table. Imported by both sides. |
-| `packages/electron/src/main/services/runner/claudeConfig/` | Everything on the desktop: collect, rewrite settings paths, write the tar, decide when to send, report, and the in-session notices. |
-| `packages/runner/src/daemon/claudeConfig/` | Everything on the runner: the `config.import` script, the hook check, skill dependency installs (and, later, the dependency cache). |
+| `packages/electron/src/main/services/runner/claudeConfig/` | Everything on the desktop: collect, rewrite settings paths, write the copy as a commit (or a tar for an older runner), decide when to send, report, and the in-session notices. |
+| `packages/runner/src/daemon/claudeConfig/` | Everything on the runner: the import (`config.apply`, and `config.import` for an older desktop), the hook check, skill dependency installs (and, later, the dependency cache). |
 
 Call sites outside those folders, kept to one line each and listed here so they are never lost:
 
-- `RunnerService` (in its turn start) calls `claudeConfig.sync(...)`, giving it a `runOp` that feeds stdin and hands stdout to a consumer, the session's `rememberNotices` (a `mergeMetadata`), and `environment`: the `featuresMissing` and `featuresFailed` of `session.ensure`'s session. It passes the returned plugin paths into `RunnerExecution.plugins`, the notices into `RunnerExecution.notices`, and the settings env names into the CLI's env allowlist.
+- `RunnerService` (in its turn start) calls `claudeConfig.sync(...)`, giving it a `send` that hands the copy to the transfer system and resolves with the report line, the session's `rememberNotices` (a `mergeMetadata`), and `environment`: the `featuresMissing` and `featuresFailed` of `session.ensure`'s session. It passes the returned plugin paths into `RunnerExecution.plugins`, the notices into `RunnerExecution.notices`, and the settings env names into the CLI's env allowlist.
 - `runnerRegistration.ts` gives it the config dir, memory dir and extension plugin loader.
 - `sdkOptionsBuilder.ts` uses `remote.plugins`. `turnPrologue.ts` writes `remote.notices` into the transcript after the turn's prompt.
-- The op name lists: `ChannelOp`, `CHANNEL_OPS` (control server), and `DATA_OPS` and `STDIN_OPS` (daemon).
-- The `config.import` case in `ops.ts` runs the import script in the session host with the home path, the cwd key and `CLAUDE_CONFIG_ENTRIES`. After a good unpack it runs `checkHooks(dockerHookCheckIO(...))`, then `installSkillDeps(dockerSkillDepsIO(...))`, with the session's `ExecTarget`, and writes `configImportLine(...)` to stdout.
+- The transfer system: `transfer/config.ts` (desktop) uses `claudeConfig/commit.ts` and `tar.ts`, and `daemon/transfer/index.ts` starts `ClaudeConfigImport` (`daemon/claudeConfig/import.ts`) for `config.apply` and `config.import`.
+- `ClaudeConfigImport` runs the import script in the session host with the home path, the cwd key and `CLAUDE_CONFIG_ENTRIES`. After a good unpack it runs `checkHooks(dockerHookCheckIO(...))`, then `installSkillDeps(dockerSkillDepsIO(...))`, with the session's `ExecTarget`, and writes `configImportLine(...)` to stdout.
 - `containers.ts` sets `CLAUDE_HOME_MOUNT` to `RUNNER_CLAUDE_HOME`. `buildSetupArg` passes the runtime table as the setup spec's `additionalFeatures`, a host fact a spec cannot override. The built-in default image is built from `RUNNER_DEFAULT_DEV_DOCKERFILE` (protocol: `node:<RUNNER_NODE_VERSION>-bookworm-slim` plus git and Corepack `RUNNER_COREPACK_VERSION`), tagged `nim-default-dev:<12 hex of its sha256>`. `runSetup` logs the setup result's `featuresFailed` as one warning and returns `featuresMissing` and `featuresFailed`; `daemon.ts` puts them on `session.create`'s `SessionInfo`, which the control server passes through `session.ensure` unchanged.
 - Session setup (`nim-session-setup.mjs`): `devcontainerUpArgs` adds `--additional-features <the table as JSON>`. `upWithFeatureFallback` retries `up` once without it and returns `featuresFailed`. After `up`, `missingFeatures` reads the dev container's `devcontainer.metadata` label and returns the table's Features it lacks.- `runnerGit.ts` (desktop): `RUNTIME_KEY`, a hash of the runtime table and the default image's Dockerfile, ends every envKey. `formatEnvKey` (renderer, `runnerFormat.ts`) accepts that suffix when it names an environment in Settings > Runners.
 - The exec prelude (`exec.ts`) is unchanged. `CLI_PATH_PRELUDE` appends the runner's tools to the container's own PATH, which already starts with the Feature's Node. The hook check runs under the same constant.
@@ -36,8 +36,8 @@ The current build follows this layout (steps 1 to 4 of the plan):
 ## The data flow
 
 1. **Scan.** Before a turn, the desktop scans the config and computes a fingerprint (paths, sizes, mtimes). It sends nothing if nothing changed since the last copy to that session and the session was not rebuilt.
-2. **Bundle.** It builds the tar. The copy never includes `node_modules`, `.venv` or `.git`.
-3. **Import.** `config.import` unpacks the tar into the session's home. A complete skill dependency install in the old copy moves into the new one (below).
+2. **Send.** It commits the copy and sends only what the runner does not have yet. The copy never includes `node_modules`, `.venv`, `.git` or `skills/.trash`.
+3. **Import.** The runner unpacks the commit from its store (the `nim-config` volume, which no session mounts) into the session's home. "`config.import`" below means this step, whichever op started it. A complete skill dependency install in the old copy moves into the new one (below).
 4. **Check and install.** It checks every hook inside the dev container and removes the hooks that cannot start. Then it installs the dependencies of each copied folder whose lockfile has none installed. It prints both results in one line.
 5. **Report.** The desktop logs the results and returns the notices for problems the session has not been told about. The turn writes them into the transcript after its prompt. All of this happens before the turn's CLI starts.
 

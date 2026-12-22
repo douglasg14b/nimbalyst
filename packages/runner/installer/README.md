@@ -124,4 +124,5 @@ The signature check protects runners against a leaked GitHub token or a compromi
 | `/var/lib/nimbalyst-runner/update/` | Updater state: `bad-versions`, `pending`, the lock |
 | `/opt/kata` | Kata Containers |
 | Docker volume `nim-mirrors` | Bare git mirrors, one per repository (created by the daemon) |
+| Docker volume `nim-config` | The newest copy of each desktop's Claude config, so only changes are sent (created by the daemon) |
 | Docker volume `nim-registry-mirror` | The image cache |

@@ -155,6 +155,7 @@ export function getRunnerService(): RunnerService {
         },
         save: (list) => setAppSetting(PENDING_PURGES_SETTING, list),
       },
+      configDir: () => path.join(app.getPath('userData'), 'runner-config'),
       tempDir: () => path.join(app.getPath('temp'), 'nimbalyst-runner'),
       claudeSettingsEnv: async () => ClaudeSettingsManager.getInstance().getUserLevelEnv(),
       claudeConfig: async (session) => {

@@ -16,6 +16,7 @@
 // outcome and phases (recordOperation), at the point that decides its outcome.
 import { randomBytes } from 'node:crypto';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
+import { conversationRole } from '../protocol/transfer.ts';
 import type {
   ControlBaseRecord,
   ControlEnvironmentRecord,
@@ -242,9 +243,9 @@ export class Lifecycle {
   private readonly locks = new Map<string, Promise<void>>();
   private readonly activity = new Map<string, Activity>();
   private readonly runtime = new Map<string, RunnerRuntime>();
-  /** Open kit.export channels: channel id -> session and open time. */
+  /** Open channels that save a conversation to the desktop: channel id -> session and open time. */
   private readonly kitExports = new Map<number, { sessionId: string; openedAt: number }>();
-  /** Session -> open time of its last kit.export that exited 0: what a confirmation can vouch for. */
+  /** Session -> open time of its last save that exited 0: what a confirmation can vouch for. */
   private readonly lastKitExport = new Map<string, number>();
   private ticking: Promise<void> | null = null;
   private tickRequested = false;
@@ -531,7 +532,7 @@ export class Lifecycle {
   // ---------- activity (from channels the control server forwards) ----------
 
   channelOpened(channelId: number, sessionId: string, op: string): void {
-    if (op === 'kit.export') this.kitExports.set(channelId, { sessionId, openedAt: this.now() });
+    if (conversationRole(op) === 'save') this.kitExports.set(channelId, { sessionId, openedAt: this.now() });
     else if (op === 'claude') this.touch(sessionId);
   }
 
@@ -541,7 +542,7 @@ export class Lifecycle {
 
   channelClosed(channelId: number, sessionId: string, op: string, exitCode: number | null | undefined): void {
     if (op === 'claude') this.touch(sessionId);
-    if (op === 'kit.import' && exitCode === 0 && this.store.getSession(sessionId)) {
+    if (conversationRole(op) === 'restore' && exitCode === 0 && this.store.getSession(sessionId)) {
       this.store.setKitImportPending(sessionId, false);
       this.event('kit.imported', { sessionId });
     }

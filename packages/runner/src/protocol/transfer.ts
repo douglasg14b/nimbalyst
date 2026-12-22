@@ -10,30 +10,70 @@ export interface TransferSpec {
   readonly stdin: boolean;
   /** Its bytes are a git bundle: compressing them again only costs time. */
   readonly packed: boolean;
+  /**
+   * What it does with the session's conversation. The control server decides from
+   * it when a session's state is safe on the desktop, and when a rebuilt session
+   * has its conversation back.
+   */
+  readonly conversation?: 'save' | 'restore';
 }
 
-export const TRANSFERS = {
-  /** stdin is a git bundle, fetched into the runner's store for opArgs.repoId. Needs no session. */
+export const TRANSFERS: Readonly<Record<TransferOp, TransferSpec>> = {
   'git.push': { stdin: true, packed: true },
-  /** stdout is a git bundle of the session branch and its checkpoint, without opArgs.since. */
   'git.export': { stdin: false, packed: true },
-  /** stdin is a tar of the conversation folder, which replaces the session's. */
-  'kit.import': { stdin: true, packed: false },
-  /** stdout is a tar of the session's conversation folder. */
-  'kit.export': { stdin: false, packed: false },
-  /** stdin is a tar of the user's Claude config; stdout is one result line (CLAUDE_CONFIG.md). */
+  'config.apply': { stdin: true, packed: true },
+  'kit.import': { stdin: true, packed: false, conversation: 'restore' },
+  'kit.export': { stdin: false, packed: false, conversation: 'save' },
   'config.import': { stdin: true, packed: false },
-} as const satisfies Record<string, TransferSpec>;
+};
 
-export type TransferOp = keyof typeof TRANSFERS;
+export type TransferOp =
+  /** stdin is a git bundle, fetched into the runner's store for opArgs.repoId. Needs no session. */
+  | 'git.push'
+  /** stdout is a git bundle of the session branch and its checkpoint, without opArgs.since. */
+  | 'git.export'
+  /**
+   * Puts opArgs.commit of the desktop's Claude config (opArgs.storeId) into the
+   * session. stdin is a git bundle of it minus the commit the runner kept, or
+   * nothing when the runner has it. stdout is CONFIG_STORED_LINE, then
+   * config.import's report line. MISSING_BASE_EXIT when the runner needs all of it.
+   */
+  | 'config.apply'
+  /** Before TRANSFER_VERSION 1: stdin is a tar of the conversation folder, which replaces the session's. */
+  | 'kit.import'
+  /** Before TRANSFER_VERSION 1: stdout is a tar of the session's conversation folder. */
+  | 'kit.export'
+  /** Before TRANSFER_VERSION 1: stdin is a tar of the Claude config; stdout is one report line (CLAUDE_CONFIG.md). */
+  | 'config.import';
 
 export const TRANSFER_OPS = Object.keys(TRANSFERS) as TransferOp[];
+
+/**
+ * What a runner's hello says it supports. 1: content travels as git commits, so
+ * only the difference is sent (config.apply). A runner or control server from
+ * before it reports nothing, and the desktop then uses the tar transfers.
+ */
+export const TRANSFER_VERSION = 1;
+
+/** A transfer's exit code when the commit its bundle builds on is no longer on the runner: send everything. */
+export const MISSING_BASE_EXIT = 3;
+
+/** The one branch in a bundle of a private store (config, conversation). */
+export const NEWEST_REF = 'refs/heads/newest';
+
+/** config.apply's first stdout line: the runner holds the commit, so the next copy may build on it. */
+export const CONFIG_STORED_LINE = '{"stored":true}';
 
 export function isTransferOp(op: string): op is TransferOp {
   return Object.hasOwn(TRANSFERS, op);
 }
 
-/** Whether a channel's bytes are worth compressing on the wire. */
+/** Whether a channel's bytes are a git bundle, not worth compressing on the wire. */
 export function isPackedOp(op: string): boolean {
   return isTransferOp(op) && TRANSFERS[op].packed;
+}
+
+/** What a channel does with the session's conversation, if anything. */
+export function conversationRole(op: string): 'save' | 'restore' | undefined {
+  return isTransferOp(op) ? TRANSFERS[op].conversation : undefined;
 }

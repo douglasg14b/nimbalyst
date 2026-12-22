@@ -48,6 +48,9 @@ export const DEV_LABEL = 'nimbalyst.devcontainer=1';
 /** Bare mirrors, one per repoId: /mirrors/<repoId>.git inside session hosts and git helpers. */
 export const MIRRORS_VOLUME = 'nim-mirrors';
 export const HOST_MIRRORS = '/mirrors';
+/** Each desktop's Claude config: /config/<storeId>.git inside git helpers. No session host mounts it. */
+export const CONFIG_VOLUME = 'nim-config';
+export const HOST_CONFIG = '/config';
 /** Claude state inside the dev container; ~/.claude links here. The desktop rewrites config paths to it. */
 export const CLAUDE_HOME_MOUNT = RUNNER_CLAUDE_HOME;
 export const CLAUDE_IN_CONTAINER = '/usr/local/bin/claude';

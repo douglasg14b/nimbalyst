@@ -1,13 +1,15 @@
-// config.import: unpacks the user's Claude config into a session, checks its hooks
-// in the dev container, installs its skills' dependencies, and reports both as one
-// stdout line. See packages/runner/docs/CLAUDE_CONFIG.md.
+// config.apply and config.import: unpack the user's Claude config into a session,
+// check its hooks in the dev container, install its skills' dependencies, and
+// report both as one stdout line. See packages/runner/docs/CLAUDE_CONFIG.md.
 import { CLAUDE_CONFIG_ENTRIES, RUNNER_CLAUDE_HOME } from '../../protocol/claudeConfig.ts';
+import { CONFIG_STORED_LINE } from '../../protocol/transfer.ts';
 import type { CommandRunner } from '../command.ts';
 import { HOST_CLAUDE_HOME } from '../containers.ts';
 import type { ExecHandle, ExecTarget } from '../exec.ts';
 import { KeyedMutex } from '../inventory.ts';
 import { cwdProjectKey } from '../transfer/conversation.ts';
 import { opHandle, pipeChild, type OpIO } from '../transfer/helper.ts';
+import { ConfigStore, type ConfigCommit, type StoreOptions } from '../transfer/store.ts';
 import { checkHooks, dockerHookCheckIO } from './hookCheck.ts';
 import { CONFIG_IMPORT_SCRIPT, configImportLine } from './importScript.ts';
 import { dockerSkillDepsIO, installSkillDeps } from './skillDeps.ts';
@@ -22,24 +24,44 @@ export class ClaudeConfigImport {
    */
   private readonly imports = new KeyedMutex();
 
-  constructor(opts: { docker: string; run: CommandRunner }) {
+  private readonly store: ConfigStore;
+
+  constructor(opts: StoreOptions) {
     this.docker = opts.docker;
     this.run = opts.run;
+    this.store = new ConfigStore(opts);
   }
 
+  /** config.import: the config is a tar on stdin. */
   start(target: ExecTarget, sessionId: string): ExecHandle {
-    return opHandle((io) => this.imports.run(sessionId, () => this.unpack(target, io)));
+    return opHandle((io) => this.imports.run(sessionId, async () => {
+      const code = await this.extract(target, io);
+      return code === 0 ? this.prepare(target, io) : code;
+    }));
   }
 
-  private async unpack(target: ExecTarget, io: OpIO): Promise<number> {
+  /** config.apply: the config is a commit in the runner's config store, which stdin brings up to it. */
+  apply(target: ExecTarget, sessionId: string, commit: ConfigCommit): ExecHandle {
+    return opHandle((io) => this.imports.run(sessionId, async () => {
+      const code = await this.store.unpack(commit, io, (tar) => this.extract(target, { ...io, stdin: tar }));
+      if (code !== 0) return code;
+      io.stdout.write(`${CONFIG_STORED_LINE}\n`);
+      return this.prepare(target, io);
+    }));
+  }
+
+  private extract(target: ExecTarget, io: OpIO): Promise<number> {
+    return pipeChild(this.docker, ['exec', '-i', target.hostId, 'sh', '-c', CONFIG_IMPORT_SCRIPT, 'sh', HOST_CLAUDE_HOME, cwdProjectKey(target.workspaceDir), ...CLAUDE_CONFIG_ENTRIES], io);
+  }
+
+  /** The hook check and the skill dependency installs, reported as one stdout line. */
+  private async prepare(target: ExecTarget, io: OpIO): Promise<number> {
     const { docker, run } = this;
-    const code = await pipeChild(docker, ['exec', '-i', target.hostId, 'sh', '-c', CONFIG_IMPORT_SCRIPT, 'sh', HOST_CLAUDE_HOME, cwdProjectKey(target.workspaceDir), ...CLAUDE_CONFIG_ENTRIES], io);
-    if (code !== 0) return code;
     const hooks = await checkHooks(dockerHookCheckIO({ docker, run, home: HOST_CLAUDE_HOME, target }));
     // Nobody reads the report of an abandoned import; the next import installs.
-    if (io.signal.aborted) return code;
+    if (io.signal.aborted) return 0;
     const deps = await installSkillDeps(dockerSkillDepsIO({ docker, run, home: HOST_CLAUDE_HOME, containerHome: RUNNER_CLAUDE_HOME, entries: CLAUDE_CONFIG_ENTRIES, target }));
     io.stdout.write(configImportLine(hooks, deps));
-    return code;
+    return 0;
   }
 }

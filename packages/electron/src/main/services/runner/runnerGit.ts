@@ -16,11 +16,19 @@
 
 import { execFile } from 'child_process';
 import { createHash } from 'crypto';
+import { Readable } from 'stream';
 
 import { RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES } from '@nimbalyst/runner/protocol';
 
-/** `timeoutMs` kills git after that long (network commands); local commands run unbounded. */
-export type GitExec = (cwd: string, args: string[], options?: { timeoutMs?: number }) => Promise<string>;
+export interface GitExecOptions {
+  /** Kills git after that long (network commands); local commands run unbounded. */
+  timeoutMs?: number;
+  /** Added to the app's git environment. */
+  env?: Record<string, string>;
+  /** Streamed to git's stdin. */
+  input?: AsyncIterable<Buffer | string>;
+}
+export type GitExec = (cwd: string, args: string[], options?: GitExecOptions) => Promise<string>;
 
 /** The host sets the app's git environment (enhanced PATH, sanitized GIT_* vars); tests keep process.env. */
 let gitEnv: () => NodeJS.ProcessEnv = () => process.env;
@@ -33,9 +41,14 @@ export const execGit: GitExec = (cwd, args, options) =>
   new Promise((resolve, reject) => {
     // LC_ALL=C keeps git's messages (e.g. the empty-bundle refusal) in English.
     // No credential prompt can block the main process: git and Git Credential Manager fail instead.
-    const env = { ...gitEnv(), LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+    const env = { ...gitEnv(), LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...options?.env };
     const timeoutMs = options?.timeoutMs ?? 0;
-    execFile('git', args, { cwd, env, maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: timeoutMs }, (error, stdout, stderr) => {
+    let inputError: Error | undefined;
+    const child = execFile('git', args, { cwd, env, maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: timeoutMs }, (error, stdout, stderr) => {
+      if (inputError) {
+        reject(inputError);
+        return;
+      }
       if (error) {
         const timedOut = timeoutMs > 0 && (error as { killed?: boolean }).killed;
         const detail = timedOut ? `no answer within ${Math.round(timeoutMs / 1000)} s` : (stderr || error.message || '').toString().trim();
@@ -44,6 +57,17 @@ export const execGit: GitExec = (cwd, args, options) =>
       }
       resolve(String(stdout));
     });
+    if (options?.input) {
+      const stdin = child.stdin!;
+      stdin.on('error', () => {}); // git stopped reading: its own exit says why
+      const source = Readable.from(options.input);
+      source.on('error', (error) => {
+        // The input could not be read (a file vanished): half of it must not count as all of it.
+        inputError = error;
+        child.kill();
+      });
+      source.pipe(stdin);
+    }
   });
 
 export const runnerRefs = {

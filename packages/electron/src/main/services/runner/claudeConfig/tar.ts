@@ -1,7 +1,20 @@
-// The Claude config copy as a tar for a runner session's config.import.
+// The Claude config copy as a tar for a runner session's config.import, for
+// runners from before config.apply.
 import * as fs from 'fs/promises';
-import type { ClaudeConfigScan } from './collect';
+import type { ClaudeConfigEntry, ClaudeConfigScan } from './collect';
 import { rewriteSettingsFile, SETTINGS_FILES } from './settings';
+
+/** A file as the runner gets it: settings rewritten for it, or null to leave the file out. */
+export async function readConfigFile(entry: ClaudeConfigEntry, configDir: string): Promise<{ data: Buffer; executable: boolean } | null> {
+  let data: Buffer = await fs.readFile(entry.source);
+  if (SETTINGS_FILES.has(entry.archivePath)) {
+    const rewritten = rewriteSettingsFile(data, configDir);
+    if (!rewritten) return null;
+    data = rewritten;
+  }
+  // The file's own executable bit where the platform has one; on Windows, a `#!` line.
+  return { data, executable: entry.executable ?? data.subarray(0, 2).toString('latin1') === '#!' };
+}
 
 /** Reads the scanned files and writes the tar. */
 export async function buildClaudeConfigTar(scan: ClaudeConfigScan, configDir: string): Promise<Buffer> {
@@ -11,16 +24,8 @@ export async function buildClaudeConfigTar(scan: ClaudeConfigScan, configDir: st
       chunks.push(...tarEntry(`${e.archivePath}/`, Buffer.alloc(0), 0o755, e.mtimeMs, '5'));
       continue;
     }
-    let data: Buffer = await fs.readFile(e.source);
-    if (SETTINGS_FILES.has(e.archivePath)) {
-      const rewritten = rewriteSettingsFile(data, configDir);
-      if (!rewritten) continue;
-      data = rewritten;
-    }
-    // The file's own executable bit where the platform has one; on Windows, a `#!` line.
-    const executable = e.executable ?? data.subarray(0, 2).toString('latin1') === '#!';
-    const mode = executable ? 0o755 : 0o644;
-    chunks.push(...tarEntry(e.archivePath, data, mode, e.mtimeMs, '0'));
+    const file = await readConfigFile(e, configDir);
+    if (file) chunks.push(...tarEntry(e.archivePath, file.data, file.executable ? 0o755 : 0o644, e.mtimeMs, '0'));
   }
   chunks.push(Buffer.alloc(1024));
   return Buffer.concat(chunks);

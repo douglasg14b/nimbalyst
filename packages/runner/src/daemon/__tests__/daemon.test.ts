@@ -139,7 +139,7 @@ describe('daemon <-> control server', () => {
     const peer = await accept(0);
     expect(peer.authorization).toBe('Bearer runner-token');
     expect(peer.path).toBe('/v1/connect');
-    expect(await peer.next('hello')).toEqual({ type: 'hello', name: 'test-runner', daemonVersion: '9.9.9', processes: [] });
+    expect(await peer.next('hello')).toEqual({ type: 'hello', name: 'test-runner', daemonVersion: '9.9.9', transferVersion: 1, processes: [] });
   });
 
   it('answers session RPCs, including idempotent create and typed errors', async () => {

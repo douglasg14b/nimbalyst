@@ -9,7 +9,7 @@ import type { CommandRunner } from '../command.ts';
 import { DaemonError } from '../errors.ts';
 import type { ExecHandle, ExecTarget } from '../exec.ts';
 import { exportKit, importKit } from './conversation.ts';
-import { RepoStore, validateShas } from './store.ts';
+import { RepoStore, validateConfigCommit, validateShas } from './store.ts';
 import { exportWorkspace } from './workspace.ts';
 
 export interface TransferRequest {
@@ -50,6 +50,8 @@ export class Transfers {
         return exportKit(docker, running(target, sessionId));
       case 'kit.import':
         return importKit(docker, running(target, sessionId));
+      case 'config.apply':
+        return this.config.apply(running(target, sessionId), sessionId, validateConfigCommit(opArgs));
       case 'config.import':
         return this.config.start(running(target, sessionId), sessionId);
     }

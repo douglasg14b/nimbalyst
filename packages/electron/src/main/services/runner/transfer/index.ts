@@ -15,6 +15,7 @@ import { runnerRefs, type RunnerGit } from '../runnerGit';
 import type { KitReceipt, RunnerKitStore } from '../runnerKitStore';
 import type { RunnerSyncState } from '../runnerMetadata';
 import { TransferChannel } from './channel';
+import { ConfigTransfer } from './config';
 import { ProjectTransfer, type CollectedCommits, type ProjectTarget, type Tip } from './project';
 
 /** The runner session a transfer is for. */
@@ -22,6 +23,8 @@ export interface TransferTarget {
   client: RunnerControlPort;
   runnerId: string;
   sessionId: string;
+  /** What the runner supports (TRANSFER_VERSION); 0 for one from before content travelled as commits. */
+  transferVersion: number;
 }
 
 export interface Collected extends CollectedCommits {
@@ -32,6 +35,8 @@ export interface Collected extends CollectedCommits {
 export interface RunnerTransferDeps {
   git: RunnerGit;
   kits: RunnerKitStore;
+  /** Where this computer keeps what it last sent of the Claude config. */
+  configDir: () => string;
   /** Scratch directory for bundles. */
   tempDir: () => string;
   log: RunnerLog;
@@ -41,12 +46,19 @@ export interface RunnerTransferDeps {
 export class RunnerTransfer {
   private readonly channel: TransferChannel;
   private readonly project: ProjectTransfer;
+  private readonly config: ConfigTransfer;
 
   constructor(private readonly deps: RunnerTransferDeps) {
-    this.channel = new TransferChannel({ log: deps.log, timeoutMs: deps.timeoutMs });
-    this.project = new ProjectTransfer({
-      channel: this.channel, git: deps.git, log: deps.log, tempFile: (sessionId, name) => this.tempFile(sessionId, name),
-    });
+    const { git, log } = deps;
+    const tempFile = (sessionId: string, name: string) => this.tempFile(sessionId, name);
+    this.channel = new TransferChannel({ log, timeoutMs: deps.timeoutMs });
+    this.project = new ProjectTransfer({ channel: this.channel, git, log, tempFile });
+    this.config = new ConfigTransfer({ channel: this.channel, dir: deps.configDir, tempFile });
+  }
+
+  /** The TRANSFER_VERSION the runner reported; 0 when it, or the control server, is from before there was one. */
+  async versionOf(client: RunnerControlPort, runnerId: string): Promise<number> {
+    return (await client.listRunners()).find((runner) => runner.runnerId === runnerId)?.transferVersion ?? 0;
   }
 
   /**
@@ -70,7 +82,9 @@ export class RunnerTransfer {
   }
 
   /** Before a turn: the session has this copy of the user's Claude config. Resolves with the runner's report line. */
-  async sendConfig({ client, runnerId, sessionId }: TransferTarget, copy: ConfigCopy): Promise<string> {
+  async sendConfig(target: TransferTarget, copy: ConfigCopy): Promise<string> {
+    if (target.transferVersion >= 1) return this.config.send(target, copy);
+    const { client, runnerId, sessionId } = target;
     const tar = await buildClaudeConfigTar(copy.scan, copy.configDir);
     let report = '';
     await this.channel.run({

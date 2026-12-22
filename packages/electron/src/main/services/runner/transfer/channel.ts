@@ -55,7 +55,7 @@ function counter(onBytes: (bytes: number) => void): Transform {
 export class TransferChannel {
   constructor(private readonly deps: TransferChannelDeps) {}
 
-  /** Resolves on exit code 0; anything else rejects. */
+  /** Resolves on exit code 0; anything else rejects, with the runner's `exitCode` when the op itself failed. */
   async run(request: TransferRequest): Promise<void> {
     try {
       await this.attempt(request);
@@ -88,7 +88,10 @@ export class TransferChannel {
       process.once('exit', (code, signal) => {
         clearTimeout(timer);
         if (code === 0) resolve();
-        else reject(new Error(`${label} failed (exit ${code ?? signal ?? 'unknown'})${stderr.trim() ? `: ${stderr.trim()}` : ''}`));
+        else {
+          const detail = stderr.trim() ? `: ${stderr.trim()}` : '';
+          reject(Object.assign(new Error(`${label} failed (exit ${code ?? signal ?? 'unknown'})${detail}`), { exitCode: code }));
+        }
       });
     });
     const output = counter((bytes) => { received += bytes; });

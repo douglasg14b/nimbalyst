@@ -9,6 +9,7 @@ import { runnerRefs, type RunnerGit } from '../runnerGit';
 import type { RunnerSyncState } from '../runnerMetadata';
 import type { TransferChannel } from './channel';
 import type { TransferTarget } from './index';
+import { KeyedQueue } from './queue';
 
 export interface Tip {
   ref: string;
@@ -37,8 +38,7 @@ export interface ProjectTransferDeps {
 }
 
 export class ProjectTransfer {
-  /** The last send queued per runner and repo; never rejects. */
-  private readonly queues = new Map<string, Promise<void>>();
+  private readonly sends = new KeyedQueue();
 
   constructor(private readonly deps: ProjectTransferDeps) {}
 
@@ -51,14 +51,7 @@ export class ProjectTransfer {
    * after the earlier one finished, so it sends only what is still missing.
    */
   send(target: ProjectTarget, tips: Tip[]): Promise<void> {
-    const key = `${target.runnerId}\n${target.repoId}`;
-    const run = (this.queues.get(key) ?? Promise.resolve()).then(() => this.sendNow(target, tips));
-    const tail = run.catch(() => {}); // a failed send must not fail the ones queued behind it
-    this.queues.set(key, tail);
-    void tail.then(() => {
-      if (this.queues.get(key) === tail) this.queues.delete(key);
-    });
-    return run;
+    return this.sends.run(`${target.runnerId}\n${target.repoId}`, () => this.sendNow(target, tips));
   }
 
   private async sendNow({ client, runnerId, sessionId, repoCwd, repoId }: ProjectTarget, tips: Tip[]): Promise<void> {

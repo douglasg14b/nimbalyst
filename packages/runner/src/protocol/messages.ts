@@ -24,6 +24,8 @@ export interface RunnerInfo {
   /** Free-form capacity hints from the runner (cpu count, memory, running sessions). */
   capacity?: Record<string, number>;
   daemonVersion?: string;
+  /** The transfers the runner supports (TRANSFER_VERSION in transfer.ts); absent from an older one. */
+  transferVersion?: number;
 }
 
 /** A live process on a runner. Survives client detach and control server disconnects. */
@@ -396,6 +398,12 @@ export interface ChannelOpArgs {
   repoId?: string;
   /** git.export: commits the desktop already has. */
   since?: string[];
+  /** config.apply: the commit to use. */
+  commit?: string;
+  /** config.apply: which desktop's config this is. */
+  storeId?: string;
+  /** config.apply: the project's folder under memory/ in the commit; omitted for none. */
+  memoryKey?: string;
 }
 
 // ---------- Client <-> control server ----------
@@ -462,7 +470,7 @@ export interface RunnerInventorySession {
 }
 
 export type RunnerToControl =
-  | { type: 'hello'; name: string; daemonVersion: string; capacity?: Record<string, number>; processes: ProcessInfo[] }
+  | { type: 'hello'; name: string; daemonVersion: string; transferVersion?: number; capacity?: Record<string, number>; processes: ProcessInfo[] }
   /** On connect, every 60 s, and after any lifecycle change (rev 3). Rev 4 adds the disk store and its bases. */
   | {
       type: 'inventory';

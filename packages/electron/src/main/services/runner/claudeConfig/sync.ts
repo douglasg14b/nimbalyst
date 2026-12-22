@@ -139,7 +139,7 @@ export class ClaudeConfigSync {
       if (scan.bytes > MAX_CLAUDE_CONFIG_BYTES) {
         throw new Error(`it is ${Math.round(scan.bytes / 1024 / 1024)} MB, over the ${MAX_CLAUDE_CONFIG_BYTES / 1024 / 1024} MB limit`);
       }
-      const { hookCheck: report, skillDeps: depsReport } = parseConfigImport(await send({ scan, configDir: source.configDir }));
+      const { hookCheck: report, skillDeps: depsReport } = parseConfigImport(await send({ scan, configDir: source.configDir, memoryDir: source.memoryDir }));
       const hooks = report?.hooks ?? [];
       const skillDeps = depsReport?.installs ?? [];
       this.copies.set(sessionId, { fingerprint: scan.fingerprint, plugins: scan.plugins, hooks, skillDeps });

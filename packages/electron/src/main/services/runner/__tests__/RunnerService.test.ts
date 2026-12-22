@@ -57,6 +57,8 @@ class FakeProcess extends EventEmitter {
 class FakeClient extends EventEmitter {
   connect = vi.fn(async (_url: string, _token: string) => {});
   close = vi.fn(async () => {});
+  /** No transferVersion: a runner that takes tars. transfer.test.ts covers the ones that take commits. */
+  listRunners = vi.fn(async () => [{ runnerId: 'runner-1', name: 'VM', online: true, lastSeenAt: '' }]);
   rebuilt = false;
   mirror = new Set<string>();
   kitBytes = Buffer.from('kit-v1');
@@ -175,6 +177,7 @@ function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceD
     git: new RunnerGit(),
     kits,
     pendingPurges: { load: () => pending, save: (list) => { pending = list; } },
+    configDir: () => path.join(root, 'config'),
     tempDir: () => path.join(root, 'tmp'),
     claudeSettingsEnv: async () => claudeSettingsEnv,
     claudeConfig: async () => claudeConfig,

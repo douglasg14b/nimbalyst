@@ -2,7 +2,7 @@
 // config dir, Nimbalyst's extension plugins under nimbalyst-plugins/, and the
 // project's auto-memory under memory/. node_modules and .git folders are left
 // out (a local node_modules holds this machine's native builds, which a Linux
-// runner cannot load).
+// runner cannot load), and so are deleted skills.
 import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -43,9 +43,13 @@ export interface ClaudeConfigScan {
 export interface ConfigCopy {
   scan: ClaudeConfigScan;
   configDir: string;
+  /** Where memory/ in the scan came from: one folder per project. */
+  memoryDir: string | null;
 }
 
-const SKIPPED_DIRS =new Set(['node_modules', '.git']);
+const SKIPPED_DIRS = new Set(['node_modules', '.git']);
+/** Skills the user deleted; the CLI does not read them. */
+const SKIPPED_PATHS = new Set(['skills/.trash']);
 const PLUGINS_ENTRY = 'nimbalyst-plugins';
 
 /** Lists what the tar will hold, without reading file contents. */
@@ -103,8 +107,9 @@ async function addPath(abs: string, archivePath: string, entries: ClaudeConfigEn
   entries.push({ archivePath, source: abs, dir: true, size: 0, mtimeMs: Math.floor(stat.mtimeMs) });
   const children = await fs.readdir(abs).catch(() => [] as string[]);
   for (const child of children.sort()) {
-    if (SKIPPED_DIRS.has(child)) continue;
-    await addPath(path.join(abs, child), `${archivePath}/${child}`, entries, seen);
+    const childPath = `${archivePath}/${child}`;
+    if (SKIPPED_DIRS.has(child) || SKIPPED_PATHS.has(childPath)) continue;
+    await addPath(path.join(abs, child), childPath, entries, seen);
   }
   seen.delete(real);
 }

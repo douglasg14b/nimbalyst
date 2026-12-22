@@ -6,14 +6,18 @@
 //
 // Readers outside this file: session hosts mount the volume read-only, and
 // docker/nim-session-setup.mjs clones workspaces from it.
+import { PassThrough, type Readable } from 'node:stream';
+
 import { noopLogger, type Logger } from '../../log/logger.ts';
 import type { SessionRepoSpec } from '../../protocol/messages.ts';
+import { MISSING_BASE_EXIT } from '../../protocol/transfer.ts';
 import type { CommandRunner } from '../command.ts';
-import { COMMIT_SHA, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLUME } from '../containers.ts';
+import { COMMIT_SHA, CONFIG_VOLUME, HOST_CONFIG, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLUME } from '../containers.ts';
 import { DaemonError } from '../errors.ts';
 import type { ExecHandle } from '../exec.ts';
 import { KeyedMutex } from '../inventory.ts';
-import { helperRunArgs, opHandle, runHelper, type HelperSpec } from './helper.ts';
+import { GIT_STORE_FUNCTIONS } from './gitStore.ts';
+import { helperRunArgs, opHandle, runHelper, type ChildIO, type HelperSpec } from './helper.ts';
 
 /** Fetches a bundle from stdin into the repo's store (created on first use). */
 export const GIT_PUSH_SCRIPT = `set -e
@@ -139,5 +143,75 @@ export class RepoStore {
 
   private helper(image: string, readOnly: boolean, script: string, args: string[]): HelperSpec {
     return { image, volume: MIRRORS_VOLUME, target: HOST_MIRRORS, readOnly, entrypoint: 'sh', args: ['-c', script, 'sh', ...args] };
+  }
+}
+
+/**
+ * Takes a bundle on stdin (or nothing), makes "$2" the store's only commit, and
+ * prints it as the tar config.import takes: config/ at the root, and the
+ * project's memory/"$3" as memory/.
+ */
+export const CONFIG_UNPACK_SCRIPT = `set -e
+store="${HOST_CONFIG}/$1.git"; c="$2"; key="$3"
+${GIT_STORE_FUNCTIONS}
+b="$(mktemp)"
+trap 'rm -f "$b"' EXIT
+cat > "$b"
+open_store
+receive "$c" "$b" || { echo "the runner does not have the config this builds on" >&2; exit ${MISSING_BASE_EXIT}; }
+keep_only "$c"
+t="$(g rev-parse -q --verify "$c:config" || g mktree </dev/null)"
+if [ -n "$key" ] && m="$(g rev-parse -q --verify "$c:memory/$key")"; then
+  t="$({ g ls-tree -z "$t"; printf '040000 tree %s\\tmemory\\0' "$m"; } | g mktree -z)"
+fi
+g -c tar.umask=0022 archive --format=tar "$t"
+`;
+
+export interface ConfigCommit {
+  storeId: string;
+  commit: string;
+  memoryKey?: string;
+}
+
+const STORE_NAME = /^[A-Za-z0-9-]{1,64}$/;
+
+export function validateConfigCommit({ storeId, commit, memoryKey }: { storeId?: unknown; commit?: unknown; memoryKey?: unknown }): ConfigCommit {
+  if (typeof storeId !== 'string' || !STORE_NAME.test(storeId)) throw new DaemonError('bad_request', 'opArgs.storeId is not valid');
+  if (typeof commit !== 'string' || !COMMIT_SHA.test(commit)) throw new DaemonError('bad_request', 'opArgs.commit must be a commit sha');
+  if (memoryKey === undefined) return { storeId, commit };
+  if (typeof memoryKey !== 'string' || !STORE_NAME.test(memoryKey)) throw new DaemonError('bad_request', 'opArgs.memoryKey is not valid');
+  return { storeId, commit, memoryKey };
+}
+
+/** The desktops' Claude configs, only the newest version of each. */
+export class ConfigStore {
+  private readonly opts: StoreOptions;
+  private readonly uses = new KeyedMutex();
+
+  constructor(opts: StoreOptions) {
+    this.opts = opts;
+  }
+
+  /**
+   * Receives the commit from `io.stdin` and hands its files to `extract` as a tar.
+   * Resolves with the first exit code that is not 0. The next copy may drop this
+   * commit, so it waits until these files are out.
+   */
+  unpack({ storeId, commit, memoryKey = '' }: ConfigCommit, io: ChildIO, extract: (tar: Readable) => Promise<number>): Promise<number> {
+    return this.uses.run(storeId, async () => {
+      const { docker, run } = this.opts;
+      const image = await this.opts.helperImage();
+      await run(docker, ['volume', 'create', '--label', `${LABEL_MANAGED}=1`, CONFIG_VOLUME]);
+      const tar = new PassThrough();
+      const unpacked = runHelper(docker, run, {
+        image, volume: CONFIG_VOLUME, target: HOST_CONFIG, readOnly: false, entrypoint: 'sh', args: ['-c', CONFIG_UNPACK_SCRIPT, 'sh', storeId, commit, memoryKey],
+      }, { ...io, stdout: tar });
+      void unpacked.finally(() => tar.end());
+      // No tar when the commit could not be received: an empty one must not replace the session's config.
+      const hasTar = new Promise<boolean>((resolve) => tar.once('readable', () => resolve(tar.readableLength > 0)));
+      const extractCode = (await hasTar) ? await extract(tar) : 1;
+      tar.resume(); // an extract that stopped early must not leave the helper blocked on its output
+      return (await unpacked) || extractCode;
+    });
   }
 }

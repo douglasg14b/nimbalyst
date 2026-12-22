@@ -419,6 +419,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         };
         if (message.capacity) info.capacity = message.capacity;
         if (typeof message.daemonVersion === 'string') info.daemonVersion = message.daemonVersion;
+        if (typeof message.transferVersion === 'number') info.transferVersion = message.transferVersion;
         registry.set(runner.runnerId, { info, processes: Array.isArray(message.processes) ? message.processes : [] });
         log.info(`runner ${runner.runnerId} hello (${info.name})`, { runnerId: runner.runnerId, runnerName: info.name, daemonVersion: info.daemonVersion });
         lifecycle.runnerOnline(runner.runnerId, { name: info.name, ...(info.daemonVersion ? { daemonVersion: info.daemonVersion } : {}), ...(info.capacity ? { capacity: info.capacity } : {}) });

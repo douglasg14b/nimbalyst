@@ -10,6 +10,7 @@ import {
   type SessionCreateParams,
   type SessionInfo,
 } from '../protocol/messages.ts';
+import { TRANSFER_VERSION } from '../protocol/transfer.ts';
 import { validateBaseId, validateSessionId, type SessionRecord, type SessionStore } from './containers.ts';
 import { DaemonError, toRpcError } from './errors.ts';
 import type { Inventory } from './inventory.ts';
@@ -60,6 +61,7 @@ export class RunnerDaemon {
       type: 'hello',
       name: this.opts.name,
       daemonVersion: this.opts.daemonVersion,
+      transferVersion: TRANSFER_VERSION,
       capacity: this.opts.capacity?.(),
       processes: this.opts.processes.list(),
     };

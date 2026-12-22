@@ -67,7 +67,7 @@ export interface RunnerLog {
 }
 
 /** The parts of `ControlClient` this service uses; tests pass a fake. */
-export type RunnerControlPort = Pick<ControlClient, 'connect' | 'close' | 'on' | 'controlRpc' | 'rpc' | 'openProcess'>;
+export type RunnerControlPort = Pick<ControlClient, 'connect' | 'close' | 'on' | 'controlRpc' | 'rpc' | 'openProcess' | 'listRunners'>;
 
 export interface RunnerSessionRecord {
   id: string;
@@ -121,6 +121,8 @@ export interface RunnerServiceDeps {
   git: RunnerGit;
   kits: RunnerKitStore;
   pendingPurges: { load(): PendingPurge[]; save(list: PendingPurge[]): void };
+  /** Where this computer keeps what it last sent of the Claude config (transfer/config.ts). */
+  configDir: () => string;
   /** Scratch directory for bundles. */
   tempDir: () => string;
   /** The `env` block of the user's Claude settings (~/.claude/settings.json). */
@@ -238,7 +240,7 @@ export class RunnerService {
 
   constructor(private readonly deps: RunnerServiceDeps) {
     this.transfer = new RunnerTransfer({
-      git: deps.git, kits: deps.kits, tempDir: deps.tempDir, log: deps.log, timeoutMs: deps.opTimeoutMs,
+      git: deps.git, kits: deps.kits, configDir: deps.configDir, tempDir: deps.tempDir, log: deps.log, timeoutMs: deps.opTimeoutMs,
     });
     this.claudeConfig = new ClaudeConfigSync({
       source: deps.claudeConfig, settingsEnv: deps.claudeSettingsEnv, log: deps.log,
@@ -301,7 +303,8 @@ export class RunnerService {
     const repo = await this.prepareRepo(session, repoCwd);
     const envKey = await this.envKeyOrNull(repoCwd, repo.baseSha, sessionId);
 
-    const target: ProjectTarget = { client, runnerId, sessionId, repoCwd, repoId: repo.repoId };
+    const transferVersion = await this.transfer.versionOf(client, runnerId);
+    const target: ProjectTarget = { client, runnerId, sessionId, transferVersion, repoCwd, repoId: repo.repoId };
     await this.transfer.sendProject(target, repo);
 
     // Working in the session again: a purge left over from an earlier archive must not run later.
@@ -475,8 +478,9 @@ export class RunnerService {
       const ref = runnerRefs.prepare(runnerKey(runnerId));
       // Git bundles named refs only; this one also keeps HEAD's history alive in the mirror.
       if (await git.resolveRef(workspacePath, ref) !== head) await git.updateRef(workspacePath, ref, head);
+      const transferVersion = await this.transfer.versionOf(client, runnerId);
       await this.transfer.sendCommit(
-        { client, runnerId, sessionId: `prepare-${runnerKey(runnerId)}`, repoCwd: workspacePath, repoId },
+        { client, runnerId, sessionId: `prepare-${runnerKey(runnerId)}`, transferVersion, repoCwd: workspacePath, repoId },
         { ref, sha: head },
       );
       const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: head });

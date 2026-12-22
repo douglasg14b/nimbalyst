@@ -3,6 +3,7 @@
 // operations record (duration and outcome of every lifecycle step) in
 // SQLite (`node:sqlite`). The store
 // only reads and writes rows; the lifecycle module decides what to write.
+/// <reference path="./nodeSqlite.d.ts" />
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';

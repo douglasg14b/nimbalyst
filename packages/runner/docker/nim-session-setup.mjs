@@ -262,12 +262,26 @@ async function applyCheckpoint(ws, checkpointSha) {
 }
 
 /**
+ * Where the session branch starts: its head in the mirror (`headRef`), or baseSha
+ * for a new branch. The mirror can have a session's last commits without its
+ * branch pointing at them. The checkpoint's parent is the branch head it was
+ * made at, so a rebuild starts there when that is further along.
+ */
+async function startCommit(ws, { baseSha, checkpointSha }, headRef) {
+  let start = baseSha;
+  const head = await git(['rev-parse', '-q', '--verify', `${headRef}^{commit}`], { cwd: ws, allowFail: true });
+  if (head.code === 0) start = head.stdout.trim();
+  else if (!(await commitExists(ws, baseSha))) throw new SetupError(3, `the mirror lacks ${baseSha}; git.push it first`);
+  if (checkpointSha && (await git(['merge-base', '--is-ancestor', start, `${checkpointSha}^1`], { cwd: ws, allowFail: true })).code === 0) start = `${checkpointSha}^1`;
+  return start;
+}
+
+/**
  * A fresh workspace: a full local clone of the mirror (no alternates), the
- * session branch at its head in the mirror or at baseSha for a new branch, and
- * the checkpoint's tree on a rebuild. A failure removes the half-made workspace.
+ * session branch at its start commit, and the checkpoint's tree on a rebuild. A failure removes the half-made workspace.
  */
 async function cloneWorkspace(spec) {
-  const { repoId, baseSha, branch, checkpointSha } = spec.repo;
+  const { repoId, branch, checkpointSha } = spec.repo;
   const ws = spec.workspaceDir;
   const mirror = `${spec.mirrorsDir}/${repoId}.git`;
   if (!isDir(mirror)) throw new SetupError(3, `the runner has no mirror for repo ${repoId}; git.push it first`);
@@ -279,11 +293,7 @@ async function cloneWorkspace(spec) {
       log(`cloning again: ${err.message}`);
       return clone();
     });
-    let start = baseSha;
-    const head = await git(['rev-parse', '-q', '--verify', `refs/remotes/origin/${branch}^{commit}`], { cwd: ws, allowFail: true });
-    if (head.code === 0) start = head.stdout.trim();
-    else if (!(await commitExists(ws, baseSha))) throw new SetupError(3, `the mirror lacks ${baseSha}; git.push it first`);
-    await git(['checkout', '-q', '-B', branch, start], { cwd: ws });
+    await git(['checkout', '-q', '-B', branch, await startCommit(ws, spec.repo, `refs/remotes/origin/${branch}`)], { cwd: ws });
     await git(['config', 'nimbalyst.branch', branch], { cwd: ws });
     await git(['remote', 'remove', 'origin'], { cwd: ws });
     if (checkpointSha) await applyCheckpoint(ws, checkpointSha);
@@ -296,9 +306,9 @@ async function cloneWorkspace(spec) {
 
 /**
  * A workspace cloned from a base: fetch what the mirror has (into a private
- * ref namespace), then put the session branch where a fresh clone would
- * (the mirror's branch head, else baseSha), drop tracked changes and untracked
- * files (ignored ones such as node_modules stay), and apply the checkpoint.
+ * ref namespace), then put the session branch where a fresh clone would, drop
+ * tracked changes and untracked files (ignored ones such as node_modules stay),
+ * and apply the checkpoint.
  */
 async function retargetWorkspace(spec) {
   const { repoId, baseSha, branch, checkpointSha } = spec.repo;
@@ -309,11 +319,7 @@ async function retargetWorkspace(spec) {
   const previous = (await git(['config', '--get', 'nimbalyst.branch'], { cwd: ws, allowFail: true })).stdout.trim();
   await git(['fetch', '-q', '--no-tags', '--no-write-fetch-head', mirror, `+refs/*:${MIRROR_NS}/*`], { cwd: ws });
   try {
-    let start = baseSha;
-    const head = await git(['rev-parse', '-q', '--verify', `${MIRROR_NS}/heads/${branch}^{commit}`], { cwd: ws, allowFail: true });
-    if (head.code === 0) start = head.stdout.trim();
-    else if (!(await commitExists(ws, baseSha))) throw new SetupError(3, `the mirror lacks ${baseSha}; git.push it first`);
-    await git(['checkout', '-q', '-f', '-B', branch, start], { cwd: ws });
+    await git(['checkout', '-q', '-f', '-B', branch, await startCommit(ws, spec.repo, `${MIRROR_NS}/heads/${branch}`)], { cwd: ws });
     await git(['reset', '-q', '--hard'], { cwd: ws });
     await git(['clean', '-q', '-fd'], { cwd: ws });
     await git(['config', 'nimbalyst.branch', branch], { cwd: ws });

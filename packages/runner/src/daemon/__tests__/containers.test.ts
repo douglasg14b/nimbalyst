@@ -584,6 +584,41 @@ describe('setup spec', () => {
     expect(JSON.parse(r.stdout.trim().split('\n').pop()!)).toEqual({ error: 'workspaceDir must be an absolute path' });
   });
 
+  it.skipIf(process.platform === 'win32').each(['clone', 'retarget'])('starts a rebuilt session at its last commit when its branch in the mirror is behind (%s)', async (how) => {
+    const dir = await mkdtemp(join(tmpdir(), 'nim-setup-'));
+    try {
+      const git = (cwd: string, ...args: string[]) => {
+        const r = spawnSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { cwd, encoding: 'utf8' });
+        if (r.status !== 0) throw new Error(r.stderr);
+        return r.stdout.trim();
+      };
+      const commit = async (text: string) => {
+        await writeFile(join(dir, 'src', 'file.txt'), text);
+        git(join(dir, 'src'), 'add', '.');
+        git(join(dir, 'src'), 'commit', '-q', '-m', text);
+        return git(join(dir, 'src'), 'rev-parse', 'HEAD');
+      };
+      git(dir, 'init', '-q', '-b', 'main', 'src');
+      const [baseSha, first, last, checkpointSha] = [await commit('base'), await commit('first turn'), await commit('last turn'), await commit('uncommitted')];
+      git(join(dir, 'src'), 'branch', 'runner/x', first);
+      const mirror = join(dir, 'mirrors', `${baseSha}.git`);
+      git(dir, 'clone', '-q', '--bare', 'src', mirror);
+      const ws = join(dir, 'ws');
+      if (how === 'retarget') git(dir, 'clone', '-q', mirror, ws);
+      const spec = {
+        workspaceDir: ws, mirrorsDir: join(dir, 'mirrors'), claudeHome: join(dir, 'home'), claudeHomeMount: '/home', cliBinary: '/cli', cliInContainer: '/opt/cli', ghBinary: '/gh', ghInContainer: '/opt/gh',
+        additionalFeatures: {}, idLabel: 'nimtest=1', defaultImage: 'none', retarget: how === 'retarget', repo: { repoId: baseSha, baseSha, branch: 'runner/x', checkpointSha },
+      };
+      // No Docker behind it, so the setup ends right after the workspace.
+      const script = fileURLToPath(new URL('../../../docker/nim-session-setup.mjs', import.meta.url));
+      spawnSync(process.execPath, [script, JSON.stringify(spec)], { env: { ...process.env, DOCKER_HOST: 'unix:///nonexistent' } });
+      expect(git(ws, 'rev-parse', 'HEAD', 'runner/x').split('\n')).toEqual([last, last]);
+      expect(await readFile(join(ws, 'file.txt'), 'utf8')).toBe('uncommitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('passes a rev 3 control server\'s repo and image on as the spec and refuses a non-object setup', () => {
     const repo = { repoId: SHA, baseSha: SHA, branch: 'b' };
     expect(setupFromParams({ sessionId: 's', repo, image: 'img' } as never)).toEqual({ repo, defaultImage: 'img' });

@@ -54,11 +54,13 @@ export function supportsEffortLevel(modelId?: string): boolean {
     variant === 'fable-5-1' ||
     variant === 'fable-5' ||
     variant === 'opus' ||
+    variant === 'opus-5-5' ||
     variant === 'opus-5' ||
     variant === 'opus-4-8' ||
     variant === 'opus-4-7' ||
     variant === 'opus-4-6' ||
     variant === 'sonnet' ||
+    variant === 'sonnet-5-5' ||
     variant === 'sonnet-5' ||
     variant === 'sonnet-4-6' ||
     variant === 'haiku'

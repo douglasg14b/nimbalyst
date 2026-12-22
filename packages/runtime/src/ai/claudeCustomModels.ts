@@ -82,7 +82,7 @@ export function getClaudeCustomModelOption(model: string): ClaudeCustomModelOpti
 
 /**
  * Built-in variant implied by a `behavesAs` id: `claude-opus-4-8` -> `opus-4-8`,
- * `claude-sonnet-5-5` -> `sonnet`. Undefined when unrecognized.
+ * `claude-sonnet-5-6` -> `sonnet`. Undefined when unrecognized.
  */
 export function variantForBehavesAs(behavesAs: string | undefined): ClaudeCodeVariant | undefined {
   if (!behavesAs) return undefined;

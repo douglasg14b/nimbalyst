@@ -33,6 +33,13 @@ export const CLAUDE_MODELS: ModelDefinition[] = [
     contextWindow: 1000000,
   },
   {
+    id: 'claude-opus-5-6',
+    displayName: 'Claude Opus 5.6 (1M)',
+    shortName: 'Opus 5.6',
+    maxTokens: 8192,
+    contextWindow: 1000000,
+  },
+  {
     id: 'claude-opus-5-5',
     displayName: 'Claude Opus 5.5 (1M)',
     shortName: 'Opus 5.5',
@@ -74,6 +81,14 @@ export const CLAUDE_MODELS: ModelDefinition[] = [
     shortName: 'Opus 4.6',
     maxTokens: 8192,
     contextWindow: 200000,
+  },
+  {
+    id: 'claude-sonnet-5-6',
+    displayName: 'Claude Sonnet 5.6 (1M)',
+    shortName: 'Sonnet 5.6',
+    maxTokens: 8192,
+    // Native 1M window, adaptive thinking only, like Sonnet 5.5.
+    contextWindow: 1000000,
   },
   {
     id: 'claude-sonnet-5-5',
@@ -314,13 +329,13 @@ export const OPENAI_MODELS: ModelDefinition[] = [
  *   the previous generation selectable after bumping a canonical row to the
  *   next version.
  */
-export type ClaudeCodeVariant = 'fable' | 'fable-5-1' | 'fable-5' | 'opus' | 'opus-5' | 'sonnet' | 'sonnet-5' | 'haiku' | 'opus-4-8' | 'opus-4-7' | 'opus-4-6' | 'sonnet-4-6' | 'haiku-4-5';
-export type ClaudeCodeVariantInput = ClaudeCodeVariant | 'opus-5-5' | 'sonnet-5-5' | 'fable-5-2' | 'haiku-5-5';
+export type ClaudeCodeVariant = 'fable' | 'fable-5-1' | 'fable-5' | 'opus' | 'opus-5-5' | 'opus-5' | 'sonnet' | 'sonnet-5-5' | 'sonnet-5' | 'haiku' | 'opus-4-8' | 'opus-4-7' | 'opus-4-6' | 'sonnet-4-6' | 'haiku-4-5';
+export type ClaudeCodeVariantInput = ClaudeCodeVariant | 'opus-5-6' | 'sonnet-5-6' | 'fable-5-2' | 'haiku-5-5';
 
 /**
  * Accepted input aliases for Claude Agent model identifiers.
  *
- * `opus-5-5`, `sonnet-5-5`, `fable-5-2`, and `haiku-5-5` normalize to their
+ * `opus-5-6`, `sonnet-5-6`, `fable-5-2`, and `haiku-5-5` normalize to their
  * canonical picker entries. Older version inputs remain pinned to that generation.
  */
 export const CLAUDE_CODE_ACCEPTED_VARIANT_INPUTS: readonly ClaudeCodeVariantInput[] = [
@@ -329,12 +344,14 @@ export const CLAUDE_CODE_ACCEPTED_VARIANT_INPUTS: readonly ClaudeCodeVariantInpu
   'fable-5-1',
   'fable-5',
   'opus',
+  'opus-5-6',
   'opus-5-5',
   'opus-5',
   'opus-4-8',
   'opus-4-7',
   'opus-4-6',
   'sonnet',
+  'sonnet-5-6',
   'sonnet-5-5',
   'sonnet-5',
   'sonnet-4-6',
@@ -349,13 +366,15 @@ const CLAUDE_CODE_VARIANT_INPUT_MAP: Readonly<Record<ClaudeCodeVariantInput, Cla
   'fable-5-1': 'fable-5-1',
   'fable-5': 'fable-5',
   opus: 'opus',
-  'opus-5-5': 'opus',
+  'opus-5-6': 'opus',
+  'opus-5-5': 'opus-5-5',
   'opus-5': 'opus-5',
   'opus-4-8': 'opus-4-8',
   'opus-4-7': 'opus-4-7',
   'opus-4-6': 'opus-4-6',
   sonnet: 'sonnet',
-  'sonnet-5-5': 'sonnet',
+  'sonnet-5-6': 'sonnet',
+  'sonnet-5-5': 'sonnet-5-5',
   'sonnet-5': 'sonnet-5',
   'sonnet-4-6': 'sonnet-4-6',
   haiku: 'haiku',
@@ -371,9 +390,11 @@ export const CLAUDE_CODE_VARIANT_VERSIONS: Record<ClaudeCodeVariant, string> = {
   fable: '5.2',
   'fable-5-1': '5.1',
   'fable-5': '5',
-  opus: '5.5',
+  opus: '5.6',
+  'opus-5-5': '5.5',
   'opus-5': '5',
-  sonnet: '5.5',
+  sonnet: '5.6',
+  'sonnet-5-5': '5.5',
   'sonnet-5': '5',
   haiku: '5.5',
   'opus-4-8': '4.8',
@@ -388,8 +409,10 @@ export const CLAUDE_CODE_MODEL_LABELS: Record<ClaudeCodeVariant, string> = {
   'fable-5-1': 'Fable',
   'fable-5': 'Fable',
   opus: 'Opus',
+  'opus-5-5': 'Opus',
   'opus-5': 'Opus',
   sonnet: 'Sonnet',
+  'sonnet-5-5': 'Sonnet',
   'sonnet-5': 'Sonnet',
   haiku: 'Haiku',
   'opus-4-8': 'Opus',
@@ -405,9 +428,11 @@ export const CLAUDE_CODE_MODEL_LABELS: Record<ClaudeCodeVariant, string> = {
  * string (or missing entry) means "pass the variant name straight through".
  */
 export const CLAUDE_CODE_PINNED_SDK_MODELS: Partial<Record<ClaudeCodeVariant, string>> = {
-  opus: 'claude-opus-5-5',
+  opus: 'claude-opus-5-6',
+  'opus-5-5': 'claude-opus-5-5',
   'opus-5': 'claude-opus-5',
-  sonnet: 'claude-sonnet-5-5',
+  sonnet: 'claude-sonnet-5-6',
+  'sonnet-5-5': 'claude-sonnet-5-5',
   'sonnet-5': 'claude-sonnet-5',
   fable: 'claude-fable-5-2',
   'fable-5-1': 'claude-fable-5-1',
@@ -422,7 +447,8 @@ export const CLAUDE_CODE_PINNED_SDK_MODELS: Partial<Record<ClaudeCodeVariant, st
 
 /**
  * Shared UI/SDK gate. Mirrors the CLI's `rejects_disabled_thinking` model
- * capability (CLI 2.1.284: Opus 5.5, Sonnet 5.5, Fable); the CLI silently
+ * capability (CLI 2.1.284: Opus 5.5, Sonnet 5.5, Fable; Opus 5.6 and Sonnet 5.6
+ * are treated the same); the CLI silently
  * ignores a disabled request for those, so the toggle would be a no-op.
  */
 export function canDisableClaudeThinking(model: string | undefined): boolean {
@@ -465,8 +491,10 @@ export const CLAUDE_CODE_NATIVE_1M_VARIANTS: readonly ClaudeCodeVariant[] = [
   'fable-5-1',
   'fable-5',
   'opus',
+  'opus-5-5',
   'opus-5',
   'sonnet',
+  'sonnet-5-5',
   'sonnet-5',
   'haiku',
   'opus-4-8',
@@ -580,7 +608,7 @@ export function resolveClaudeCodeParentContextWindow(
 export const CLAUDE_CODE_SAFE_FALLBACK_MODEL = 'claude-code:opus' as const;
 
 export const DEFAULT_MODELS = {
-  claude: 'claude:claude-opus-5-5',
+  claude: 'claude:claude-opus-5-6',
   openai: 'openai:gpt-6.1-sol',
   // Plain `opus` (not `opus-1m`): a plan-gated auto-upgrade gives Max/Team/
   // Enterprise 1M on the plain alias, while an explicit `[1m]` would spend usage

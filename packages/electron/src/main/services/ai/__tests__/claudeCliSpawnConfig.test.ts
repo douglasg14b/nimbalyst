@@ -24,7 +24,7 @@ describe('buildClaudeCliSpawnConfig', () => {
     expect(cfg.args).toContain('--mcp-config');
     expect(cfg.args[cfg.args.indexOf('--mcp-config') + 1]).toBe('/tmp/mcp.json');
     expect(cfg.args).toContain('--model');
-    expect(cfg.args[cfg.args.indexOf('--model') + 1]).toBe('claude-opus-5-5');
+    expect(cfg.args[cfg.args.indexOf('--model') + 1]).toBe('claude-opus-5-6');
   });
 
   // NIM-2372: strict mode is gone. It made the binary ignore its own ecosystem —
@@ -191,7 +191,7 @@ describe('buildClaudeCliSpawnConfig', () => {
   it('resolves a combined 1M model id to the CLI `[1m]` form (never passes the `-1m` suffix or provider prefix to --model)', () => {
     const cfg = buildClaudeCliSpawnConfig({ ...base, model: 'claude-code-cli:opus-1m' });
     expect(cfg.args).toContain('--model');
-    expect(cfg.args[cfg.args.indexOf('--model') + 1]).toBe('claude-opus-5-5[1m]');
+    expect(cfg.args[cfg.args.indexOf('--model') + 1]).toBe('claude-opus-5-6[1m]');
   });
 
   // NIM-806: the genuine CLI ships its own built-in AskUserQuestion that renders
@@ -355,7 +355,7 @@ describe('buildClaudeCliSpawnConfig', () => {
       'mcp__nimbalyst-session-context',
     ]);
     // value-bearing flags survived intact, ahead of the variadics
-    expect(cfg.args[cfg.args.indexOf('--model') + 1]).toBe('claude-opus-5-5');
+    expect(cfg.args[cfg.args.indexOf('--model') + 1]).toBe('claude-opus-5-6');
     expect(cfg.args[cfg.args.indexOf('--mcp-config') + 1]).toBe('/tmp/mcp.json');
     expect(cfg.args[cfg.args.indexOf('--session-id') + 1]).toBe(id);
     expect(cfg.args.indexOf('--model')).toBeLessThan(allowIdx);
@@ -474,15 +474,17 @@ describe('resolveClaudeCliModelArg', () => {
     expect(resolveClaudeCliModelArg('claude-code-cli:NotAVariant')).toBeUndefined();
   });
 
-  it('resolves explicit 5.5 versions while preserving pinned 5 versions', () => {
+  it('resolves explicit 5.6 versions while preserving pinned 5.5 and 5 versions', () => {
+    expect(resolveClaudeCliModelArg('claude-code-cli:opus-5-6')).toBe('claude-opus-5-6');
+    expect(resolveClaudeCliModelArg('claude-code-cli:sonnet-5-6')).toBe('claude-sonnet-5-6');
     expect(resolveClaudeCliModelArg('claude-code-cli:opus-5-5')).toBe('claude-opus-5-5');
     expect(resolveClaudeCliModelArg('claude-code-cli:opus-5')).toBe('claude-opus-5');
     expect(resolveClaudeCliModelArg('claude-code-cli:sonnet-5-5')).toBe('claude-sonnet-5-5');
     expect(resolveClaudeCliModelArg('claude-code-cli:sonnet-5')).toBe('claude-sonnet-5');
   });
   it('strips the provider prefix and translates -1m to the CLI `[1m]` form (NIM-809)', () => {
-    expect(resolveClaudeCliModelArg('claude-code-cli:opus-1m')).toBe('claude-opus-5-5[1m]');
-    expect(resolveClaudeCliModelArg('claude-code-cli:sonnet')).toBe('claude-sonnet-5-5');
+    expect(resolveClaudeCliModelArg('claude-code-cli:opus-1m')).toBe('claude-opus-5-6[1m]');
+    expect(resolveClaudeCliModelArg('claude-code-cli:sonnet')).toBe('claude-sonnet-5-6');
     expect(resolveClaudeCliModelArg('claude-code:haiku')).toBe('claude-haiku-5-5');
     expect(resolveClaudeCliModelArg('claude-code:haiku-4-5')).toBe('claude-haiku-4-5-20251001');
   });
@@ -516,9 +518,9 @@ describe('resolveClaudeCliModelArg', () => {
   });
 
   it('passes a bare variant through (normalized), translating -1m to [1m]', () => {
-    expect(resolveClaudeCliModelArg('opus')).toBe('claude-opus-5-5');
-    expect(resolveClaudeCliModelArg('opus-1m')).toBe('claude-opus-5-5[1m]');
-    expect(resolveClaudeCliModelArg('SONNET')).toBe('claude-sonnet-5-5');
+    expect(resolveClaudeCliModelArg('opus')).toBe('claude-opus-5-6');
+    expect(resolveClaudeCliModelArg('opus-1m')).toBe('claude-opus-5-6[1m]');
+    expect(resolveClaudeCliModelArg('SONNET')).toBe('claude-sonnet-5-6');
   });
 
   it('passes an unrecognized bare model name through unchanged (CLI accepts full model names)', () => {

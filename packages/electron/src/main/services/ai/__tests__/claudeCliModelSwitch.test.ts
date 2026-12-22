@@ -26,7 +26,7 @@ describe('buildClaudeCliModelSwitchCommand', () => {
   });
 
   it('maps opus-1m to the CLI 1M alias', () => {
-    expect(buildClaudeCliModelSwitchCommand('claude-code-cli:opus-1m')).toBe('/model claude-opus-5-5[1m]');
+    expect(buildClaudeCliModelSwitchCommand('claude-code-cli:opus-1m')).toBe('/model claude-opus-5-6[1m]');
   });
 
   it('keeps pinned opus versions when switching', () => {
@@ -83,9 +83,9 @@ describe('switchClaudeCliModel', () => {
           'Switch model?\n  1. Yes, switch to Opus 5 (1M context)\n  2. No, go back',
       },
     );
-    expect(result).toEqual({ switched: true, cliArg: 'claude-opus-5-5[1m]', confirmed: true });
+    expect(result).toEqual({ switched: true, cliArg: 'claude-opus-5-6[1m]', confirmed: true });
     // command, Enter, then the confirmation Enter accepting the highlighted Yes
-    expect(writes).toEqual(['/model claude-opus-5-5[1m]', '\r', '\r']);
+    expect(writes).toEqual(['/model claude-opus-5-6[1m]', '\r', '\r']);
   });
 
   it('does not send a confirmation Enter when no dialog appeared', async () => {

@@ -312,6 +312,30 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     expect(progress).toContainEqual(expect.stringMatching(/^The runner could not fetch this project from GitHub \(repo\.fetch .*does not (appear to be|exist).*\)\. Uploading \d+\.\d MB of its history from this computer\.$/s));
   }, 30_000);
 
+  it('upload nothing the runner got from GitHub before its fetch was reported as failed', async () => {
+    const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    fs.writeFileSync(rig.volume('git'), `#!/bin/sh\n"${real}" "$@" || exit\ncase "$*" in *"fetch --progress --no-tags"*) exit 1;; esac\n`, { mode: 0o755 });
+    expect(await metered(() => start('s1'))).toBeLessThan(300 * KB);
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('could not fetch from'));
+    expect(git(rig.workspace('s1'), 'rev-parse', 'HEAD')).toBe(git(project, 'rev-parse', 'HEAD'));
+  }, 30_000);
+
+  it('end without waiting for another upload of the same project', async () => {
+    const execution = await start('s1');
+    const ws = rig.workspace('s1');
+    write(path.join(ws, 'done.txt'), 'by the agent\n');
+    git(ws, 'add', '.');
+    git(ws, 'commit', '-q', '-m', 'agent work');
+    const upload = client.openProcess({ runnerId: rig.runnerId, sessionId: 's2', op: 'git.push', opArgs: { repoId: git(project, 'rev-list', '--max-parents=0', 'HEAD') }, args: [], env: {} });
+    upload.on('error', () => {});
+    const before = rig.dockerCalls().length;
+    upload.stdin.write('the start of a long upload');
+    await vi.waitFor(() => expect(rig.dockerCalls().length).toBeGreaterThan(before), { timeout: 5000 });
+    await end('s1', execution);
+    expect(git(project, 'rev-parse', git(ws, 'config', 'nimbalyst.branch'))).toBe(git(ws, 'rev-parse', 'HEAD'));
+    upload.kill('SIGKILL');
+  }, 15_000);
+
   it('upload a project that is not on GitHub', async () => {
     git(project, 'remote', 'set-url', 'origin', 'https://gitlab.com/acme/widget.git');
     await start('s1');

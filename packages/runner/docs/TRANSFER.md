@@ -53,7 +53,7 @@ If the fetch fails, step 3 uploads everything that is missing. Above 5 MB the se
 
 A runner session that a local agent spawns in a GitHub project must start from a pushed commit, so step 3 stays empty (`assertCheckoutPushed` in `runnerChildStart.ts`). Sessions started by hand are never refused, nor are children of runner sessions.
 
-After a turn, `git.export` leaves out the commits the desktop has and the files of the previous checkpoint. The same bundle goes into the runner's own store on its way out, so the desktop does not send an agent's commits back before the next turn.
+After a turn, `git.export` leaves out the commits the desktop has and the files of the previous checkpoint. The same bundle goes into the runner's own store on its way out, so the desktop does not send an agent's commits back before the next turn. It is skipped while another transfer of the project runs, because a turn must not wait for someone's long upload.
 
 `repo.fetch` accepts only `https://github.com/<owner>/<repo>.git` and full commit ids. The GitHub token exists only in the environment of that one helper container: never on a command line, in git config or in a log. It is the only transfer that gets an environment, and its helper is the only one with a network.
 
@@ -73,7 +73,7 @@ After the runner evicts a session, the desktop's copy is the only one. So:
 ## Failing and retrying
 
 - **All or nothing.** Stores are written with `fetch.unpackLimit=1`: git writes one pack that appears only when complete, so a commit that is there has all its files.
-- **A transfer may take as long as it needs, but fails when nothing moves.** The limit is 2 minutes for `git.push` and `repo.fetch`, which report git's progress, and 10 minutes for the others, which can be silent while they install dependencies.
+- **A transfer may take as long as it needs, but fails when nothing moves.** The limit is 2 minutes for `repo.fetch`, which reports git's progress all along, and 10 minutes for the others: installing dependencies is silent, and the last megabyte of an upload counts as sent once it is queued on the desktop, long before a slow link has carried it.
 - **One retry** when the channel is lost. Input cannot be resumed, so it is sent again from the start.
 - **Stopping** a transfer removes its helper container by name. A signal to the local docker command is not enough: the container ignores it and would block the project's next transfer.
 - **One write per store at a time.** A waiting transfer says so in its output.

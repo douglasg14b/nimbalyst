@@ -76,6 +76,7 @@ export class ProjectTransfer {
 
     const fetched = await this.fetchFromGithub(target, state.missing);
     if (fetched.shas.length > 0) {
+      // After a failure too: the runner may have finished a fetch this computer lost sight of.
       for (const sha of fetched.shas) probes.add(sha);
       state = await ask();
       if (state.missing.length === 0) return;
@@ -96,11 +97,12 @@ export class ProjectTransfer {
   }
 
   /** Has the runner fetch what was pushed of these tips. A failure is an answer, not an error: the upload is the fallback. */
-  private async fetchFromGithub(target: ProjectTarget, missing: Tip[]): Promise<{ shas: string[]; error?: string }> {
+  private async fetchFromGithub(target: ProjectTarget, missing: Tip[]): Promise<{ /** Asked for, not necessarily there. */ shas: string[]; error?: string }> {
     const { github, repoCwd, repoId, sessionId, runnerId } = target;
     if (!github || target.transferVersion < 1) return { shas: [] };
+    let shas: string[] = [];
     try {
-      const shas = await this.deps.git.pushedCommits(repoCwd, missing.map((tip) => tip.sha));
+      shas = await this.deps.git.pushedCommits(repoCwd, missing.map((tip) => tip.sha));
       if (shas.length === 0) return { shas };
       await this.deps.channel.run({
         ...target, op: 'repo.fetch', opArgs: { repoId, url: github.url, shas, tips: missing },
@@ -110,7 +112,7 @@ export class ProjectTransfer {
     } catch (error) {
       const reason = (error as Error).message;
       this.deps.log.warn(`[runner] ${sessionId}: runner ${runnerId} could not fetch from ${github.url}; sending from here instead: ${reason}`);
-      return { shas: [], error: reason };
+      return { shas, error: reason };
     }
   }
 

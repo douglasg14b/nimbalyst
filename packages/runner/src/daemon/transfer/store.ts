@@ -164,11 +164,13 @@ export class RepoStore {
   /**
    * Stores a bundle this runner made itself, on its way to the desktop. Otherwise
    * the desktop would have to send an agent's commits back before the next turn.
-   * Resolves whatever happens: without it, the desktop does send them.
+   * Resolves whatever happens: without it, the desktop does send them. So it does
+   * not wait for another transfer either, which may be an upload of many minutes.
    */
   async keep(rawRepoId: unknown, sessionId: string, bundle: Readable, signal: AbortSignal): Promise<void> {
     try {
       const repoId = validateRepoId(rawRepoId);
+      if (this.writes.isHeld(repoId)) return;
       const stderr = new PassThrough().resume();
       await this.runWrite('git.export', repoId, sessionId, (image) => this.helper(image, false, GIT_PUSH_SCRIPT, [repoId]), { stdin: bundle, stderr, signal });
     } catch (err) {

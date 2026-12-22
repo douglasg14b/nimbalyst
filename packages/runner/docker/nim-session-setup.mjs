@@ -273,7 +273,12 @@ async function cloneWorkspace(spec) {
   if (!isDir(mirror)) throw new SetupError(3, `the runner has no mirror for repo ${repoId}; git.push it first`);
   await checkBranchName(branch);
   try {
-    await git(['clone', '-q', '--no-checkout', '--no-hardlinks', mirror, ws]);
+    // Copies the mirror's files, so it fails when a transfer to the mirror replaces one of them meanwhile.
+    const clone = () => git(['clone', '-q', '--no-checkout', '--no-hardlinks', mirror, ws]);
+    await clone().catch((err) => {
+      log(`cloning again: ${err.message}`);
+      return clone();
+    });
     let start = baseSha;
     const head = await git(['rev-parse', '-q', '--verify', `refs/remotes/origin/${branch}^{commit}`], { cwd: ws, allowFail: true });
     if (head.code === 0) start = head.stdout.trim();

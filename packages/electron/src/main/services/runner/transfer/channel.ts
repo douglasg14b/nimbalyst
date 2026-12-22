@@ -19,8 +19,6 @@ export interface TransferRequest {
   opArgs?: OpenProcessOptions['opArgs'];
   /** Reaches only the ops that take one (takesEnv in the protocol). */
   env?: Record<string, string>;
-  /** See TransferTarget; absent for the ops of older runners. */
-  transferVersion?: number;
   /** A factory, since a retry reads the input again from the start. */
   input?: () => Readable;
   /** Called once per attempt; without it the output is drained. */
@@ -35,10 +33,13 @@ export interface TransferChannelDeps {
 
 /** Channel loss: the op is run again once (runner README rev 3). Not a clean non-zero exit. */
 const RETRYABLE_CODES = new Set(['output_gap', 'stdin_lost', 'process_gone', 'spawn_interrupted', 'replaced', 'runner_offline', 'disconnected']);
-/** For the ops that report git's progress while they work. */
+/** For repo.fetch, which reports git's progress all along. */
 const STALL_MS = 2 * 60_000;
-const REPORTS_PROGRESS: ReadonlySet<TransferOp> = new Set(['git.push', 'repo.fetch']);
-/** For the others, which may be silent for minutes: skill installs, a workspace with large new files, an older runner. */
+/**
+ * For the others, which may look idle for minutes: skill installs, a workspace
+ * with large new files, and an upload, whose last megabyte counts as sent once it
+ * is queued here, long before a slow link has carried it.
+ */
 const SILENT_STALL_MS = 10 * 60_000;
 const STDERR_TAIL = 2000;
 const PROGRESS_LINE = /\d+% \(\d+\/\d+\)|^(remote: )?(Enumerating|Counting|Compressing|Total) /;
@@ -81,7 +82,7 @@ export class TransferChannel {
     }
   }
 
-  private async attempt({ client, runnerId, sessionId, op, opArgs, env, transferVersion = 0, input, consume }: TransferRequest): Promise<void> {
+  private async attempt({ client, runnerId, sessionId, op, opArgs, env, input, consume }: TransferRequest): Promise<void> {
     const label = `${op} on runner ${runnerId}`;
     const startedAt = Date.now();
     let sent = 0;
@@ -89,7 +90,7 @@ export class TransferChannel {
     let stderr = '';
     const process = client.openProcess({ runnerId, sessionId, op, ...(opArgs ? { opArgs } : {}), args: [], env: env ?? {} });
 
-    const stallMs = this.deps.stallMs ?? (transferVersion >= 1 && REPORTS_PROGRESS.has(op) ? STALL_MS : SILENT_STALL_MS);
+    const stallMs = this.deps.stallMs ?? (op === 'repo.fetch' ? STALL_MS : SILENT_STALL_MS);
     let stalled = (): void => {};
     const timer = setTimeout(() => stalled(), stallMs);
     const moved = () => { timer.refresh(); };

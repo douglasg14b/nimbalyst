@@ -9,7 +9,7 @@
 import { statfs } from 'node:fs/promises';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import type { CommandRunner } from './command.ts';
-import { helperRunArgs } from './ops.ts';
+import { helperRunArgs } from './transfer/helper.ts';
 
 export const MIRROR_CONTAINER = 'nim-registry-mirror';
 export const MIRROR_VOLUME = 'nim-registry-mirror';

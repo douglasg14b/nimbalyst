@@ -6,7 +6,7 @@ import { delimiter, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { CLAUDE_CONFIG_ENTRIES, type SkillDepsReport } from '../../../protocol/claudeConfig.ts';
-import { cwdProjectKey } from '../../ops.ts';
+import { cwdProjectKey } from '../../transfer/conversation.ts';
 import { CONFIG_IMPORT_SCRIPT, configImportLine } from '../importScript.ts';
 import {
   installSkillDeps, planSkillDeps, SKILL_DEPS_FAILED_FILE, SKILL_DEPS_INSTALL_SCRIPT, SKILL_DEPS_LIST_SCRIPT, SKILL_DEPS_MARKER, type SkillDepsIO,

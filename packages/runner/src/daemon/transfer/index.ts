@@ -1,0 +1,62 @@
+// The runner's side of the transfer system (packages/runner/docs/TRANSFER.md):
+// starts a transfer by name. The names and their properties are in
+// protocol/transfer.ts.
+import { noopLogger, type Logger } from '../../log/logger.ts';
+import type { ChannelOpArgs } from '../../protocol/messages.ts';
+import type { TransferOp } from '../../protocol/transfer.ts';
+import { ClaudeConfigImport } from '../claudeConfig/import.ts';
+import type { CommandRunner } from '../command.ts';
+import { DaemonError } from '../errors.ts';
+import type { ExecHandle, ExecTarget } from '../exec.ts';
+import { exportKit, importKit } from './conversation.ts';
+import { RepoStore, validateShas } from './store.ts';
+import { exportWorkspace } from './workspace.ts';
+
+export interface TransferRequest {
+  op: TransferOp;
+  sessionId: string;
+  opArgs: ChannelOpArgs;
+  /** The running session, for transfers that act inside it; null when it is not running. */
+  target: ExecTarget | null;
+}
+
+export interface TransfersOptions {
+  run: CommandRunner;
+  docker: string;
+  helperImage: () => Promise<string>;
+  logger?: Logger;
+}
+
+export class Transfers {
+  readonly store: RepoStore;
+  private readonly opts: TransfersOptions;
+  private readonly config: ClaudeConfigImport;
+
+  constructor(opts: TransfersOptions) {
+    this.opts = { ...opts, logger: opts.logger ?? noopLogger };
+    this.store = new RepoStore(this.opts);
+    this.config = new ClaudeConfigImport(this.opts);
+  }
+
+  /** Validates and starts a transfer. Throws a DaemonError for a bad request or a session that is not running. */
+  start({ op, sessionId, opArgs, target }: TransferRequest): ExecHandle {
+    const { docker, run } = this.opts;
+    switch (op) {
+      case 'git.push':
+        return this.store.receive(opArgs.repoId, sessionId);
+      case 'git.export':
+        return exportWorkspace(docker, run, running(target, sessionId), sessionId, validateShas(opArgs.since, 'opArgs.since'));
+      case 'kit.export':
+        return exportKit(docker, running(target, sessionId));
+      case 'kit.import':
+        return importKit(docker, running(target, sessionId));
+      case 'config.import':
+        return this.config.start(running(target, sessionId), sessionId);
+    }
+  }
+}
+
+function running(target: ExecTarget | null, sessionId: string): ExecTarget {
+  if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.ensure first`);
+  return target;
+}

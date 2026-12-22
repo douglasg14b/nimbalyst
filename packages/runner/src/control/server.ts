@@ -5,13 +5,14 @@
 // (lifecycle.ts, policy.ts). Behavior: packages/runner/README.md.
 import { createServer, type IncomingMessage, type RequestListener, type ServerResponse } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
-import { WebSocket, WebSocketServer, type RawData } from 'ws';
+import { WebSocket, WebSocketServer, type PerMessageDeflateOptions, type RawData } from 'ws';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { MetricsRegistry, OtlpMetricsExporter } from '../log/metrics.ts';
 import { parseControl, peekChannelId, toBuffer } from '../protocol/frames.ts';
 import {
+  CHANNEL_OPS,
   PROTOCOL_VERSION,
   type ChannelOp,
   type ClientToControl,
@@ -24,12 +25,18 @@ import {
   type RunnerRpcMethod,
   type RunnerToControl,
 } from '../protocol/messages.ts';
+import { isPackedOp } from '../protocol/transfer.ts';
 import { ControlError, Lifecycle, toControlError, type RunnerLink } from './lifecycle.ts';
 import { ControlMetrics } from './metrics.ts';
 import { OPERATION_KINDS, OPERATION_OUTCOMES, parseSince, summarizeOperations } from './operations.ts';
 import { ControlStore } from './store.ts';
 
-const CHANNEL_OPS: ChannelOp[] = ['claude', 'kit.export', 'kit.import', 'git.push', 'git.export', 'port.forward', 'config.import'];
+/**
+ * Compression for desktop connections (docs/TRANSFER.md): a desktop may be on a
+ * slow link, and what it sends and gets is mostly JSON. The context is kept between
+ * messages, so even small ones shrink. Runner connections are not compressed.
+ */
+const DESKTOP_COMPRESSION: PerMessageDeflateOptions = { serverNoContextTakeover: false, clientNoContextTakeover: false };
 
 export interface ControlServerConfig {
   /** 0 or omitted picks a free port. */
@@ -96,6 +103,8 @@ export interface ControlServerHandle {
 interface ClientPeer {
   role: 'client';
   ws: WebSocket;
+  /** The connection under `ws`, for its byte counts. */
+  socket: Socket;
   /** Last pong or inbound message. */
   lastHeardAt: number;
   closed: boolean;
@@ -126,6 +135,9 @@ interface Channel {
   processId: string | null;
   sessionId: string;
   op: ChannelOp;
+  /** Payload bytes before compression, from the desktop and to it. */
+  bytesUp: number;
+  bytesDown: number;
 }
 
 type RpcReply = { ok: true; result: unknown } | { ok: false; error: RpcError };
@@ -268,7 +280,9 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
       const key = processKey(channel.runner.runnerId, channel.processId);
       if (processChannels.get(key) === channel.channelId) processChannels.delete(key);
     }
-    lifecycle.channelClosed(channel.channelId, channel.sessionId, channel.op, exitCode);
+    const { channelId, sessionId, op, bytesUp, bytesDown } = channel;
+    log.info(`channel ${channelId} (${op}) closed: ${bytesUp} bytes from the desktop, ${bytesDown} to it`, { channelId, sessionId, op, bytesUp, bytesDown });
+    lifecycle.channelClosed(channelId, sessionId, op, exitCode);
   };
 
   const finishRpc = (controlId: string): PendingRpc | undefined => {
@@ -351,7 +365,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         }
         const channelId = ++lastChannelId;
         // An attach carries no op; the channel is treated as claude traffic unless it said otherwise.
-        channels.set(channelId, { channelId, client, runner, openId: message.id, processId: null, sessionId: message.sessionId, op });
+        channels.set(channelId, { channelId, client, runner, openId: message.id, processId: null, sessionId: message.sessionId, op, bytesUp: 0, bytesDown: 0 });
         client.channels.add(channelId);
         runner.channels.add(channelId);
         const open: Extract<ControlToRunner, { type: 'open' }> = {
@@ -487,7 +501,9 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     const target = peer.role === 'client' ? (channel.client === peer ? channel.runner : null) : channel.runner === peer ? channel.client : null;
     if (!target) return;
     lifecycle.channelTraffic(channel.sessionId, channel.op);
-    if (target.ws.readyState === WebSocket.OPEN) target.ws.send(frame, { binary: true });
+    if (peer.role === 'client') channel.bytesUp += frame.length;
+    else channel.bytesDown += frame.length;
+    if (target.ws.readyState === WebSocket.OPEN) target.ws.send(frame, { binary: true, compress: !isPackedOp(channel.op) });
   };
 
   // ---------- disconnects ----------
@@ -504,6 +520,8 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
       send(channel.runner.ws, { type: 'detach', channelId });
     }
     for (const controlId of [...client.rpcs]) finishRpc(controlId);
+    const { bytesRead, bytesWritten } = client.socket;
+    log.info(`client disconnected: ${bytesRead} bytes received from it on the wire, ${bytesWritten} sent`, { wireBytesUp: bytesRead, wireBytesDown: bytesWritten, compression: client.ws.extensions || 'none' });
   };
 
   const dropRunner = (runner: RunnerPeer): void => {
@@ -634,7 +652,8 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     res.writeHead(404).end();
   };
   const server = config.tls ? createTlsServer(config.tls, handleRequest) : createServer(handleRequest);
-  const wss = new WebSocketServer({ noServer: true });
+  const desktopSockets = new WebSocketServer({ noServer: true, perMessageDeflate: DESKTOP_COMPRESSION });
+  const runnerSockets = new WebSocketServer({ noServer: true });
 
   const reject = (socket: Duplex, status: string): void => {
     socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
@@ -653,13 +672,14 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
       reject(socket, '401 Unauthorized');
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, identity));
+    const sockets = identity.role === 'client' ? desktopSockets : runnerSockets;
+    sockets.handleUpgrade(req, socket, head, (ws) => onConnection(ws, identity, req.socket));
   });
 
-  const onConnection = (ws: WebSocket, identity: Identity): void => {
+  const onConnection = (ws: WebSocket, identity: Identity, socket: Socket): void => {
     let peer: Peer;
     if (identity.role === 'client') {
-      const client: ClientPeer = { role: 'client', ws, lastHeardAt: Date.now(), closed: false, channels: new Set(), rpcs: new Set() };
+      const client: ClientPeer = { role: 'client', ws, socket, lastHeardAt: Date.now(), closed: false, channels: new Set(), rpcs: new Set() };
       clients.add(client);
       peer = client;
       send(ws, { type: 'welcome', protocolVersion: PROTOCOL_VERSION, role: 'client' });
@@ -746,7 +766,8 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         peer.ws.terminate();
       }
       peers.clear();
-      wss.close();
+      desktopSockets.close();
+      runnerSockets.close();
       server.closeAllConnections();
       server.close(() => {
         // A tick in flight may still write; let it finish before closing the database.

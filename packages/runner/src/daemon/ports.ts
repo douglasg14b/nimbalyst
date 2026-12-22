@@ -12,7 +12,7 @@ import type { ListeningPort } from '../protocol/messages.ts';
 import type { CommandRunner } from './command.ts';
 import { DaemonError } from './errors.ts';
 import type { ExecHandle, ExecTarget } from './exec.ts';
-import { opHandle, pipeChild } from './ops.ts';
+import { opHandle, pipeChild } from './transfer/helper.ts';
 
 /**
  * Plain CommonJS for `node -e <script> <mode> ...` in the session host (no

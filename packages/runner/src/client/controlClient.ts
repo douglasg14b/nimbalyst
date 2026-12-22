@@ -213,13 +213,14 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
    * @internal Returns false when the socket is not usable; the caller keeps the bytes.
    * Large writes (a kit tar, a git bundle) go out as frames of at most STDIN_FRAME_BYTES,
    * all queued at once, so the payload never exceeds a peer's maximum message size.
+   * `compress: false` is for bytes that are compressed already.
    */
-  _sendStdin(channelId: number, payload: Uint8Array): boolean {
+  _sendStdin(channelId: number, payload: Uint8Array, compress = true): boolean {
     // Between terminate() and the close event ws.send() drops data silently, so check readyState too.
     if (!this.connected || this.ws?.readyState !== WebSocket.OPEN) return false;
     let off = 0;
     do {
-      this.ws.send(encodeDataFrame(channelId, STREAM_STDIN, payload.subarray(off, off + STDIN_FRAME_BYTES)));
+      this.ws.send(encodeDataFrame(channelId, STREAM_STDIN, payload.subarray(off, off + STDIN_FRAME_BYTES)), { compress });
       off += STDIN_FRAME_BYTES;
     } while (off < payload.length);
     return true;

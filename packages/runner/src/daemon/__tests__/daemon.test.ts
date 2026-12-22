@@ -18,7 +18,8 @@ import { decodeDataFrame, encodeDataFrame, toBuffer } from '../../protocol/frame
 import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT, type ControlToRunner, type RunnerToControl } from '../../protocol/messages.ts';
 import { ControlConnection } from '../controlConnection.ts';
 import { RunnerDaemon } from '../daemon.ts';
-import { DEVCONTAINER_CONFIG_SCRIPT, DockerOps } from '../ops.ts';
+import { DockerOps } from '../ops.ts';
+import { DEVCONTAINER_CONFIG_SCRIPT } from '../transfer/store.ts';
 import { SKILL_DEPS_LIST_SCRIPT } from '../claudeConfig/skillDeps.ts';
 import { ProcessManager } from '../processManager.ts';
 import { readReleaseVersion, StatusFile, type DaemonStatus } from '../status.ts';

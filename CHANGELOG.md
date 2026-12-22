@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Extensions that are off by default, such as Memory and Crew, no longer start background processes in every open workspace until you turn them on, and the Memory index and file watcher skip copies of files inside git worktrees, which removes the sustained high CPU use (#2121, #2122).
 - A running session no longer keeps the GPU busy: spinners and pulsing status indicators now animate at about 10 frames a second and pause while the window is in the background (#2191).
 - Remote runner sessions now start on a slow connection: sending the project's history to the runner no longer gets the desktop disconnected from the control server, an upload cut off by a reconnect is retried instead of hanging for 10 minutes, and sessions started together send the history once.
+- Starting a remote runner session no longer fails with "git.push did not finish within 600 s" after an earlier upload of the same project was interrupted. Needs an updated runner.
+- Remote runner sessions use about a fifth of the data for live output, conversations and Claude config, now that the connection between this computer and the control server is compressed. Needs an updated control server.
 - Runner sessions now refuse an Anthropic API key as the Claude token, which would have silently billed your API account. Settings > Runners rejects it and asks for an OAuth token from `claude setup-token`, and a saved key can no longer start a session.
 
 ### Removed

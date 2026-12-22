@@ -5,6 +5,7 @@
 import { EventEmitter } from 'node:events';
 import { Readable, Writable } from 'node:stream';
 import { STREAM_STDERR, STREAM_STDOUT, type ChannelOp, type ChannelOpArgs, type RunnerInfo, type StreamTag } from '../protocol/messages.ts';
+import { isPackedOp } from '../protocol/transfer.ts';
 import { ControlClientError, RunnerProcessError, type RunnerProcessErrorCode } from './errors.ts';
 import type { ChannelSink, ControlClient, OpenedInfo, OpenRequest } from './controlClient.ts';
 
@@ -312,7 +313,7 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
 
   private writeStdin(chunk: Buffer, callback: (error?: Error | null) => void): void {
     if (this.isFinished()) return callback(); // like writing to a dead child: dropped
-    if (this.state === 'attached' && this.currentChannelId !== null && this.client._sendStdin(this.currentChannelId, chunk)) {
+    if (this.state === 'attached' && this.currentChannelId !== null && this.client._sendStdin(this.currentChannelId, chunk, !isPackedOp(this.op))) {
       this.stdinSent = true;
       // Backpressure: the Writable sends its next chunk only once the socket has caught up.
       return this.client._whenDrained(callback);
@@ -333,7 +334,7 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
     if (channelId === null) return;
     const held = this.heldWrite;
     if (held) {
-      if (!this.client._sendStdin(channelId, held.chunk)) return;
+      if (!this.client._sendStdin(channelId, held.chunk, !isPackedOp(this.op))) return;
       this.heldWrite = null;
       this.stdinSent = true;
       this.client._whenDrained(held.callback); // the Writable then feeds its buffered chunks straight through writeStdin

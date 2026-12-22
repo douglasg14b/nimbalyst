@@ -2,6 +2,7 @@
 // See packages/runner/README.md for the behavioral rules; this file is the
 // shape of every message. Text WebSocket frames carry exactly one of these as
 // JSON; binary frames carry process bytes (see frames.ts).
+import { TRANSFER_OPS, type TransferOp } from './transfer.ts';
 
 export const PROTOCOL_VERSION = 4;
 
@@ -383,21 +384,14 @@ export interface RpcError {
 }
 
 /**
- * What a channel runs (rev 3). claude: the CLI (default). kit.export: stdout is a
- * tar of ~/.claude/projects/<cwd-key>/. kit.import: stdin is that tar, extracted
- * into the session's home volume (send before the CLI starts). git.push: stdin is
- * a git bundle fetched into the mirror for opArgs.repoId. git.export: writes the
- * checkpoint ref refs/nimbalyst/checkpoints/<sessionId> (temp index, add -A,
- * write-tree, commit-tree on HEAD; HEAD and branch untouched), then stdout is a
- * bundle of the session branch plus that ref excluding opArgs.since. Non-claude
- * ops report success through `exit` code 0. port.forward: stdin and stdout carry
- * the port mux (src/protocol/portMux.ts) to loopback ports in the session's dev
- * container; it runs until the client ends stdin and is killed on detach.
- * config.import: stdin is a tar of the user's Claude config, unpacked into the
- * session's home volume, then its hooks are checked (see protocol/claudeConfig.ts
- * and packages/runner/docs/CLAUDE_CONFIG.md); stdout is one result line.
+ * What a channel runs (rev 3). claude: the CLI (default). port.forward: stdin and
+ * stdout carry the port mux (src/protocol/portMux.ts) to loopback ports in the
+ * session's dev container; it runs until the client ends stdin and is killed on
+ * detach. The rest are transfers, described in transfer.ts. Every op but claude
+ * reports success through `exit` code 0.
  */
-export type ChannelOp = 'claude' | 'kit.export' | 'kit.import' | 'git.push' | 'git.export' | 'port.forward' | 'config.import';
+export type ChannelOp = 'claude' | 'port.forward' | TransferOp;
+export const CHANNEL_OPS: readonly ChannelOp[] = ['claude', 'port.forward', ...TRANSFER_OPS];
 export interface ChannelOpArgs {
   repoId?: string;
   /** git.export: commits the desktop already has. */

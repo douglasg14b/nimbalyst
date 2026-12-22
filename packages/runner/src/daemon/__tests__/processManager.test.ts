@@ -10,7 +10,9 @@ import { DaemonError } from '../errors.ts';
 import type { CommandRunner } from '../command.ts';
 import { DockerExecBackend, buildDockerExec, parseProcStats } from '../exec.ts';
 import { parseDockerSize } from '../inventory.ts';
-import { KIT_IMPORT_SCRIPT, cwdProjectKey, missingFrom, opHandle, validateShas } from '../ops.ts';
+import { KIT_IMPORT_SCRIPT, cwdProjectKey } from '../transfer/conversation.ts';
+import { opHandle } from '../transfer/helper.ts';
+import { missingFrom, validateShas } from '../transfer/store.ts';
 import { ProcessManager } from '../processManager.ts';
 import { FakeBackend, FakeHandle, NodeBackend, RecordingSink, TARGET, flush, waitUntil } from './fakes.ts';
 

@@ -13,8 +13,9 @@ import {
 import { validateBaseId, validateSessionId, type SessionRecord, type SessionStore } from './containers.ts';
 import { DaemonError, toRpcError } from './errors.ts';
 import type { Inventory } from './inventory.ts';
-import { DATA_OPS, validateRepoId, validateShas, type DataOp, type OpRunner } from './ops.ts';
+import { DATA_OPS, type DataOp, type OpRunner } from './ops.ts';
 import type { ProcessManager } from './processManager.ts';
+import { validateRepoId, validateShas } from './transfer/store.ts';
 
 export interface RunnerDaemonOptions {
   store: SessionStore;

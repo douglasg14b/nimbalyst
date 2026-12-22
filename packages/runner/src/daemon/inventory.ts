@@ -158,3 +158,14 @@ export class Mutex {
     return result;
   }
 }
+
+/** A Mutex per key, made on first use. */
+export class KeyedMutex {
+  private readonly locks = new Map<string, Mutex>();
+
+  run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    let lock = this.locks.get(key);
+    if (!lock) this.locks.set(key, (lock = new Mutex()));
+    return lock.run(fn);
+  }
+}

@@ -3,14 +3,15 @@
  * create_session makes it.
  *
  * A runner child works on its own session branch (`runner/<slug>`), starting at
- * one commit that the desktop sends to the runner (the runner never fetches from
- * GitHub). That commit is:
+ * one commit. The runner gets it from GitHub when it is there, so that this
+ * computer need not upload it (see packages/runner/docs/TRANSFER.md). It is:
  * - with `branch`: the tip of that branch, which must be on origin and match the
  *   local branch exactly. The caller may work in a worktree Nimbalyst did not
  *   create, and only the caller can say which branch that is;
  * - without, for a runner parent: the parent's session branch as last fetched;
  * - without, for a local parent: HEAD of its Nimbalyst worktree, else of the
  *   project checkout (often main). The spawn result says which branch that was.
+ *   It must be on origin too (assertCheckoutPushed).
  */
 
 import { execGit, githubHttpsUrl, type GitExec } from './runnerGit';
@@ -166,6 +167,28 @@ export async function describeCheckout(cwd: string, git: GitExec = execGit): Pro
     cwd,
     warnings: count ? [uncommittedWarning(count, cwd, branch)] : [],
   };
+}
+
+/**
+ * Refuses a start from a checkout whose commit was not pushed, naming the push
+ * to run; does nothing in a project that is not on GitHub. Asks git's own record
+ * of origin, which every push updates, not the network.
+ */
+export async function assertCheckoutPushed(start: RunnerChildStart, git: GitExec = execGit): Promise<void> {
+  const cwd = start.cwd!;
+  let originUrl: string;
+  try {
+    originUrl = (await git(cwd, ['config', '--get', 'remote.origin.url'])).trim();
+  } catch {
+    return; // no origin
+  }
+  if (!githubHttpsUrl(originUrl)) return;
+  if ((await git(cwd, ['for-each-ref', '--count=1', '--contains', start.sha, 'refs/remotes/origin'])).trim()) return;
+  const push = start.branch ? `git push -u origin ${start.branch}` : 'git push origin HEAD:refs/heads/<new branch>';
+  throw new Error(
+    `The runner child would start at ${short(start.sha)}${start.subject ? ` ("${start.subject}")` : ''}, the commit checked out in ${cwd}${start.branch ? ` (on ${start.branch})` : ''}, which is not on origin. `
+    + `Push it first (\`${push}\` in that directory), then spawn again: the runner gets the project from GitHub. To start from another branch that is pushed, pass branch.`,
+  );
 }
 
 /** The start of a runner child of a runner parent: the parent's session branch as last fetched. */

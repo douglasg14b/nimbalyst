@@ -16,9 +16,12 @@ export interface TransferSpec {
    * has its conversation back.
    */
   readonly conversation?: 'save' | 'restore';
+  /** The channel's env reaches it. It carries a credential; every other transfer gets none. */
+  readonly env?: true;
 }
 
 export const TRANSFERS: Readonly<Record<TransferOp, TransferSpec>> = {
+  'repo.fetch': { stdin: false, packed: false, env: true },
   'git.push': { stdin: true, packed: true },
   'git.export': { stdin: false, packed: true },
   'config.apply': { stdin: true, packed: true },
@@ -30,6 +33,12 @@ export const TRANSFERS: Readonly<Record<TransferOp, TransferSpec>> = {
 };
 
 export type TransferOp =
+  /**
+   * The runner fetches opArgs.shas from GitHub (opArgs.url) into its store for
+   * opArgs.repoId, so they do not cross the desktop's link, and sets opArgs.tips.
+   * env.GH_TOKEN, when given, is the credential. Needs no session.
+   */
+  | 'repo.fetch'
   /** stdin is a git bundle, fetched into the runner's store for opArgs.repoId. Needs no session. */
   | 'git.push'
   /** stdout is a git bundle of the session branch and its checkpoint, without opArgs.since. */
@@ -59,7 +68,8 @@ export const TRANSFER_OPS = Object.keys(TRANSFERS) as TransferOp[];
 
 /**
  * What a runner's hello says it supports. 1: content travels as git commits, so
- * only the difference is sent (config.apply, conversation.*). A runner or control server from
+ * only the difference is sent (config.apply, conversation.*), and the runner can
+ * get the project's commits from GitHub itself (repo.fetch). A runner or control server from
  * before it reports nothing, and the desktop then uses the tar transfers.
  */
 export const TRANSFER_VERSION = 1;
@@ -80,6 +90,11 @@ export function isTransferOp(op: string): op is TransferOp {
 /** Whether a channel's bytes are a git bundle, not worth compressing on the wire. */
 export function isPackedOp(op: string): boolean {
   return isTransferOp(op) && TRANSFERS[op].packed;
+}
+
+/** Whether a channel's env is for what it runs. It is dropped for everything else. */
+export function takesEnv(op: string): boolean {
+  return op === 'claude' || (isTransferOp(op) && TRANSFERS[op].env === true);
 }
 
 /** What a channel does with the session's conversation, if anything. */

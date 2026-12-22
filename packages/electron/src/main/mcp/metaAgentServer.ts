@@ -54,7 +54,7 @@ type SpawnSessionArgs = {
 const RUNNER_SCHEMA = {
   type: "string",
   description:
-    "Optional runner id (Claude Agent sessions only): the new session's Claude Code runs in a VM on that runner instead of this computer. Call list_runners for the ids. Omit to inherit: a child of a runner session runs on the same runner, a child of a local session runs locally. Pass \"local\" to run a child of a runner session locally. A runner child works on its own runner/<name> branch. Without branch it starts from your runner branch (runner parent) or from the HEAD of your Nimbalyst worktree, else of the project checkout (often main), not from a worktree or branch you switched to yourself. Uncommitted changes do not travel, and useWorktree creates no local worktree for it. The result's runnerStart says which commit the child got.",
+    "Optional runner id (Claude Agent sessions only): the new session's Claude Code runs in a VM on that runner instead of this computer. Call list_runners for the ids. Omit to inherit: a child of a runner session runs on the same runner, a child of a local session runs locally. Pass \"local\" to run a child of a runner session locally. A runner child works on its own runner/<name> branch. Without branch it starts from your runner branch (runner parent) or from the HEAD of your Nimbalyst worktree, else of the project checkout (often main), not from a worktree or branch you switched to yourself. That HEAD must be pushed when the project is on GitHub, or the spawn is refused with the push to run (not for a runner parent). Uncommitted changes do not travel, and useWorktree creates no local worktree for it. The result's runnerStart says which commit the child got.",
 } as const;
 
 const BRANCH_SCHEMA = {

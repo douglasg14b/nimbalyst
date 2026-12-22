@@ -41,7 +41,8 @@ export interface RunnerTransferDeps {
   /** Scratch directory for bundles. */
   tempDir: () => string;
   log: RunnerLog;
-  timeoutMs?: number;
+  /** See TransferChannelDeps. */
+  stallMs?: number;
 }
 
 export class RunnerTransfer {
@@ -53,7 +54,7 @@ export class RunnerTransfer {
   constructor(private readonly deps: RunnerTransferDeps) {
     const { git, log } = deps;
     const tempFile = (sessionId: string, name: string) => this.tempFile(sessionId, name);
-    this.channel = new TransferChannel({ log, timeoutMs: deps.timeoutMs });
+    this.channel = new TransferChannel({ log, stallMs: deps.stallMs });
     this.project = new ProjectTransfer({ channel: this.channel, git, log, tempFile });
     this.config = new ConfigTransfer({ channel: this.channel, dir: deps.configDir, tempFile });
     this.conversation = new ConversationTransfer({ channel: this.channel, kits: deps.kits, log, tempFile });

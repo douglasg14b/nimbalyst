@@ -6,6 +6,7 @@
  */
 import { execFileSync } from 'child_process';
 import { randomBytes } from 'crypto';
+import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -16,6 +17,8 @@ import { startTransferRig, type TransferRig } from '../../../../../../../runner/
 import { scanClaudeConfig } from '../../claudeConfig/collect';
 import { RunnerGit } from '../../runnerGit';
 import { RunnerKitStore } from '../../runnerKitStore';
+import { RunnerService, type RunnerSessionRecord } from '../../RunnerService';
+import { TransferChannel } from '../channel';
 import { RunnerTransfer, type TransferTarget } from '../index';
 import type { ProjectTarget } from '../project';
 
@@ -186,6 +189,181 @@ describe.skipIf(process.platform !== 'linux')('the Claude config', () => {
     await send(target);
     expect(read(home(target, 'CLAUDE.md'))).toBe('global rules\n');
     expect(fs.existsSync(rig.volume('nim-config'))).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
+  const GITHUB = 'https://github.com/acme/widget.git';
+  let project: string;
+  let github: string;
+  let configDir: string;
+  let service: RunnerService;
+  let sessions: Map<string, RunnerSessionRecord>;
+  let progress: string[];
+
+  const commit = (file: string, bytes: number) => {
+    write(path.join(project, file), randomBytes(bytes));
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', file);
+    return git(project, 'rev-parse', 'HEAD');
+  };
+
+  beforeEach(async () => {
+    project = path.join(root, 'project');
+    github = path.join(root, 'github.git');
+    fs.mkdirSync(project);
+    git(root, 'init', '-q', '--bare', github);
+    git(project, 'init', '-q', '-b', 'main');
+    for (const [key, value] of [['user.name', 'Test'], ['user.email', 'test@example.invalid'], [`url.${github}.pushInsteadOf`, GITHUB]]) git(project, 'config', key, value);
+    git(project, 'remote', 'add', 'origin', GITHUB);
+    commit('history.bin', 1000 * KB);
+    git(project, 'push', '-q', 'origin', 'main');
+
+    configDir = path.join(root, 'claude');
+    write(path.join(configDir, 'skills', 'a', 'SKILL.md'), randomBytes(200 * KB).toString('hex'));
+    write(path.join(configDir, 'CLAUDE.md'), 'global rules\n');
+
+    await connect();
+    rig.serveGithub(GITHUB, github);
+    sessions = new Map();
+    progress = [];
+    service = new RunnerService({
+      settings: { get: () => ({ controlUrl: rig.url, clientToken: rig.clientToken, claudeToken: 'oauth-secret', githubToken: 'github-secret' }) },
+      createClient: () => new ControlClient(),
+      sessions: {
+        get: async (id) => sessions.get(id) ?? null,
+        mergeMetadata: async (id, patch) => { sessions.set(id, { ...sessions.get(id)!, metadata: { ...sessions.get(id)!.metadata, ...patch } }); },
+      },
+      git: new RunnerGit(), kits: new RunnerKitStore(() => path.join(root, 'kits')),
+      configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'),
+      pendingPurges: { load: () => [], save: () => {} },
+      claudeSettingsEnv: async () => ({}),
+      claudeConfig: async () => ({ configDir, memoryDir: null, pluginDirs: [] }),
+      log, exitWaitMs: 50,
+    });
+    // Connected before anything is measured, as the app is.
+    await service.refreshState();
+  });
+
+  afterEach(() => service.resetConnection());
+
+  const start = (sessionId: string) => {
+    if (!sessions.has(sessionId)) sessions.set(sessionId, { id: sessionId, title: 'Work', metadata: { runner: { runnerId: rig.runnerId } }, providerSessionId: null, workspacePath: project, worktreePath: null });
+    return service.resolve({ sessionId, workspacePath: project, resumesConversation: false, onProgress: (text) => progress.push(text) });
+  };
+  const end = async (sessionId: string, execution: Awaited<ReturnType<typeof start>>) => {
+    execution!.onTurnEnd!();
+    await service.whenSynced(sessionId);
+  };
+  const opsUsed = () => rig.dockerCalls().map(({ args }) => args.join(' '));
+
+  it('stay within the byte budget', async () => {
+    // First ever on this runner: the config once, nothing of the pushed history.
+    const first = await metered(() => start('s1'));
+    expect(first).toBeLessThan(300 * KB);
+    expect(git(rig.workspace('s1'), 'rev-parse', 'HEAD')).toBe(git(project, 'rev-parse', 'HEAD'));
+
+    // A new session on a known runner, commits pushed, config unchanged.
+    commit('pushed.bin', 500 * KB);
+    git(project, 'push', '-q', 'origin', 'main');
+    let execution: Awaited<ReturnType<typeof start>> = null;
+    expect(await metered(async () => { execution = await start('s2'); })).toBeLessThan(100 * KB);
+    expect(git(rig.workspace('s2'), 'rev-parse', 'HEAD')).toBe(git(project, 'rev-parse', 'HEAD'));
+
+    // The end of a turn: the new part of the conversation and the commits.
+    const conversation = path.join(rig.home('s2'), 'projects', '-workspaces-s2', 'c.jsonl');
+    write(conversation, randomBytes(100 * KB).toString('hex'));
+    write(path.join(rig.workspace('s2'), 'agent.bin'), randomBytes(50 * KB));
+    expect(await metered(() => end('s2', execution))).toBeLessThan(200 * KB);
+
+    // A follow-up turn with nothing changed.
+    expect(await metered(async () => { execution = await start('s2'); })).toBeLessThan(20 * KB);
+    expect(await metered(() => end('s2', execution))).toBeLessThan(20 * KB);
+
+    // One small config file changed.
+    write(path.join(configDir, 'CLAUDE.md'), 'global rules, edited\n');
+    expect(await metered(() => start('s2'))).toBeLessThan(70 * KB);
+    expect(read(path.join(rig.home('s2'), 'CLAUDE.md'))).toBe('global rules, edited\n');
+  }, 60_000);
+
+  it('send only the commits that were not pushed, and give the token to nothing but the fetch', async () => {
+    commit('local.bin', 100 * KB);
+    const bytes = await metered(() => start('s1'));
+    expect(bytes).toBeLessThan(450 * KB); // the config and the one commit, not the 1000 KB before it
+    expect(git(rig.workspace('s1'), 'rev-parse', 'HEAD')).toBe(git(project, 'rev-parse', 'HEAD'));
+    expect(progress.filter((line) => /Uploading/.test(line))).toEqual([]);
+
+    const calls = rig.dockerCalls();
+    const withToken = calls.filter(({ env }) => Object.values(env).some((value) => value.includes('github-secret')));
+    expect(withToken).toHaveLength(1);
+    expect(withToken[0].args).toEqual(expect.arrayContaining(['-e', 'GH_TOKEN', GITHUB]));
+    expect(JSON.stringify(calls.map(({ args }) => args))).not.toContain('github-secret');
+    // Every other helper stays without a network.
+    expect(calls.filter(({ args }) => args[0] === 'run' && !args.includes('none'))).toEqual(withToken);
+    expect(JSON.stringify(log)).not.toContain('github-secret');
+  }, 30_000);
+
+  it('upload everything when the runner cannot fetch, saying why', async () => {
+    commit('large.bin', 6000 * KB);
+    git(project, 'push', '-q', 'origin', 'main');
+    fs.rmSync(github, { recursive: true });
+    await start('s1');
+    expect(git(rig.workspace('s1'), 'rev-parse', 'HEAD')).toBe(git(project, 'rev-parse', 'HEAD'));
+    expect(progress).toContainEqual(expect.stringMatching(/^The runner could not fetch this project from GitHub \(repo\.fetch .*does not (appear to be|exist).*\)\. Uploading \d+\.\d MB of its history from this computer\.$/s));
+  }, 30_000);
+
+  it('upload a project that is not on GitHub', async () => {
+    git(project, 'remote', 'set-url', 'origin', 'https://gitlab.com/acme/widget.git');
+    await start('s1');
+    expect(git(rig.workspace('s1'), 'rev-parse', 'HEAD')).toBe(git(project, 'rev-parse', 'HEAD'));
+    expect(opsUsed().some((call) => call.includes('gitlab'))).toBe(false);
+  }, 30_000);
+
+  it('bring a rebuilt session back to its branch when the runner gets that branch from GitHub', async () => {
+    const execution = await start('s1');
+    const ws = rig.workspace('s1');
+    write(path.join(ws, 'done.txt'), 'by the agent\n');
+    git(ws, 'add', '.');
+    git(ws, 'commit', '-q', '-m', 'agent work');
+    write(path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'c.jsonl'), 'conversation\n');
+    await end('s1', execution);
+    const tip = git(ws, 'rev-parse', 'HEAD');
+    const branch = git(ws, 'config', 'nimbalyst.branch');
+    git(project, 'push', '-q', 'origin', branch);
+
+    await client.controlRpc('session.purge', { sessionId: 's1', reason: 'test' });
+    fs.rmSync(rig.volume('nim-mirrors'), { recursive: true });
+    await start('s1');
+    expect(git(ws, 'rev-parse', branch)).toBe(tip);
+    expect(read(path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'c.jsonl'))).toBe('conversation\n');
+  }, 30_000);
+});
+
+describe('the stall limit', () => {
+  /** A process that says something every `everyMs`, `times` times, then exits (or never does). */
+  function talking(everyMs: number, times: number, exits: boolean) {
+    const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });
+    let said = 0;
+    const timer = setInterval(() => {
+      if (said < times) proc.stderr.write(`Receiving objects:  ${(said += 1)}% (${said}/100)\r`);
+      else {
+        clearInterval(timer);
+        if (!exits) return void proc.stderr.write('\nwaiting for another transfer of this repository\n');
+        proc.stdout.end();
+        proc.emit('exit', 0, null);
+      }
+    }, everyMs);
+    return proc;
+  }
+  const run = (proc: ReturnType<typeof talking>) =>
+    new TransferChannel({ log, stallMs: 150 }).run({ client: { openProcess: () => proc } as never, runnerId: 'r', sessionId: 's', op: 'git.push' });
+
+  it('lets a slow transfer take its time, and stops one in which nothing moves, with the runner\'s last words', async () => {
+    await run(talking(40, 10, true));
+
+    const stuck = talking(20, 3, false);
+    await expect(run(stuck)).rejects.toThrow('git.push on runner r was stopped: nothing moved for 0 s: waiting for another transfer of this repository');
+    expect(stuck.kill).toHaveBeenCalledWith('SIGKILL');
   });
 });
 

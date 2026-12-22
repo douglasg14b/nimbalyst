@@ -5,7 +5,7 @@
 import { EventEmitter } from 'node:events';
 import { Readable, Writable } from 'node:stream';
 import { STREAM_STDERR, STREAM_STDOUT, type ChannelOp, type ChannelOpArgs, type RunnerInfo, type StreamTag } from '../protocol/messages.ts';
-import { isPackedOp } from '../protocol/transfer.ts';
+import { isPackedOp, takesEnv } from '../protocol/transfer.ts';
 import { ControlClientError, RunnerProcessError, type RunnerProcessErrorCode } from './errors.ts';
 import type { ChannelSink, ControlClient, OpenedInfo, OpenRequest } from './controlClient.ts';
 
@@ -23,7 +23,7 @@ export interface OpenProcessOptions {
   opArgs?: ChannelOpArgs;
   /** Passed to `claude` unchanged. Ignored when attaching and for non-claude ops. Default []. */
   args?: string[];
-  /** The process's whole environment; nothing is inherited from the runner. Ignored when attaching and for non-claude ops. Default {}. */
+  /** The process's whole environment; nothing is inherited from the runner. Ignored when attaching and for ops that take none (takesEnv). Default {}. */
   env?: Record<string, string>;
   /** Defaults to the session's workspace directory on the runner. */
   cwd?: string;
@@ -101,7 +101,7 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
       ...(!attaching && !isClaude ? { op: this.op, ...(options.opArgs !== undefined ? { opArgs: options.opArgs } : {}) } : {}),
       // An attach never re-sends the spawn environment (it carries the OAuth token).
       args: attaching || !isClaude ? [] : (options.args ?? []),
-      env: attaching || !isClaude ? {} : (options.env ?? {}),
+      env: attaching || !takesEnv(this.op) ? {} : (options.env ?? {}),
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       ...(options.attachProcessId !== undefined ? { attachProcessId: options.attachProcessId } : {}),
     };

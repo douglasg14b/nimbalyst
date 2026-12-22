@@ -115,13 +115,15 @@ vi.mock('../ai/claudeCliLauncherSingleton', () => ({
   ClaudeCliLauncherConfig: { setMetaAgentServerPort: vi.fn() },
 }));
 
-const { describeCheckoutMock, resolveRequestedBranchMock, runnerSpawnWarningsMock } = vi.hoisted(() => ({
+const { assertCheckoutPushedMock, describeCheckoutMock, resolveRequestedBranchMock, runnerSpawnWarningsMock } = vi.hoisted(() => ({
+  assertCheckoutPushedMock: vi.fn(async () => {}),
   describeCheckoutMock: vi.fn(async (cwd: string) => ({ sha: 'head-sha', branch: 'main', subject: 'Head commit', from: 'checkout' as const, cwd, warnings: [] as string[] })),
   resolveRequestedBranchMock: vi.fn(async (_repoCwd: string, branch: string) => ({ sha: 'branch-tip', branch, subject: 'Branch tip', from: 'branch' as const, warnings: [] as string[] })),
   runnerSpawnWarningsMock: vi.fn(async (_runnerId: string) => [] as string[]),
 }));
 vi.mock('../runner/runnerChildStart', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../runner/runnerChildStart')>()),
+  assertCheckoutPushed: assertCheckoutPushedMock,
   describeCheckout: describeCheckoutMock,
   resolveRequestedBranch: resolveRequestedBranchMock,
   runnerSpawnWarnings: runnerSpawnWarningsMock,
@@ -650,6 +652,23 @@ describe('MetaAgentService runner children', () => {
     expect(created().metadata.runner).toBeUndefined();
     expect(describeCheckoutMock).not.toHaveBeenCalled();
     expect(result.runnerId).toBeNull();
+  });
+
+  it('requires a pushed start only of a local session\'s child on another computer\'s runner', async () => {
+    assertCheckoutPushedMock.mockRejectedValue(new Error('not on origin. Push it first'));
+    try {
+      const spawn = (parent: object, runner?: string) => {
+        vi.mocked(AISessionsRepository.get).mockResolvedValue({ ...CLAUDE_PARENT, workspacePath: '/workspace/path', ...parent } as any);
+        return service().createChildSessionInternal(CLAUDE_PARENT.id, '/workspace/path', { runner, childReporting: 'none' });
+      };
+      await expect(spawn({ metadata: {} }, 'runner-a')).rejects.toThrow(/not on origin/);
+      expect(AISessionsRepository.create).not.toHaveBeenCalled();
+      await spawn({ metadata: {} }, 'local-runner');
+      await spawn({ metadata: { runner: { runnerId: 'runner-a' } } });
+      expect(AISessionsRepository.create).toHaveBeenCalledTimes(2);
+    } finally {
+      assertCheckoutPushedMock.mockResolvedValue(undefined);
+    }
   });
 
   it('accepts useWorktree for a runner child without creating a local worktree, keeping it under the caller', async () => {

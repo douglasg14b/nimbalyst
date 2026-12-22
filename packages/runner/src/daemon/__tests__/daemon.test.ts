@@ -531,6 +531,22 @@ describe('DockerOps.readDevcontainerConfig', () => {
   });
 });
 
+describe('DockerOps repo.fetch', () => {
+  it('takes only a GitHub repository, full commit ids and branch refs, and runs nothing for anything else', () => {
+    let runs = 0;
+    const ops = new DockerOps({ run: async () => (runs++, { code: 0, stdout: '', stderr: '' }), helperImage: async () => 'host:x' });
+    const good = { repoId: 'a'.repeat(40), url: 'https://github.com/acme/widget.git', shas: ['b'.repeat(40)] };
+    for (const bad of [
+      { url: 'https://github.com.evil.test/acme/widget.git' }, { url: 'https://token@github.com/acme/widget.git' }, { url: 'ext::sh -c id' }, { url: undefined },
+      { shas: [] }, { shas: ['main'] }, { shas: ['--upload-pack=x'] },
+      { tips: [{ ref: 'refs/tags/v1', sha: 'b'.repeat(40) }] }, { tips: [{ ref: 'refs/heads/../../x', sha: 'b'.repeat(40) }] }, { tips: [{ ref: 'refs/heads/x', sha: 'x' }] },
+    ]) {
+      expect(() => ops.start({ op: 'repo.fetch', sessionId: 's1', target: null, opArgs: { ...good, ...bad } as never }), JSON.stringify(bad)).toThrow(expect.objectContaining({ code: 'bad_request' }));
+    }
+    expect(runs).toBe(0);
+  });
+});
+
 describe('DockerOps config.import', () => {
   // A docker that accepts anything: the import step's `docker exec` succeeds at once, and the
   // hook check and the installs go through the fake runner below.

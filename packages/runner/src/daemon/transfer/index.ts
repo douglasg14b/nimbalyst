@@ -16,6 +16,8 @@ export interface TransferRequest {
   op: TransferOp;
   sessionId: string;
   opArgs: ChannelOpArgs;
+  /** The channel's env, for repo.fetch. */
+  env?: Record<string, string>;
   /** The running session, for transfers that act inside it; null when it is not running. */
   target: ExecTarget | null;
 }
@@ -39,13 +41,18 @@ export class Transfers {
   }
 
   /** Validates and starts a transfer. Throws a DaemonError for a bad request or a session that is not running. */
-  start({ op, sessionId, opArgs, target }: TransferRequest): ExecHandle {
+  start({ op, sessionId, opArgs, env, target }: TransferRequest): ExecHandle {
     const { docker, run } = this.opts;
     switch (op) {
+      case 'repo.fetch':
+        return this.store.fetchFromGithub(opArgs, env?.GH_TOKEN, sessionId);
       case 'git.push':
         return this.store.receive(opArgs.repoId, sessionId);
       case 'git.export':
-        return exportWorkspace(docker, run, running(target, sessionId), sessionId, validateShas(opArgs.since, 'opArgs.since'));
+        return exportWorkspace(
+          docker, run, running(target, sessionId), sessionId, validateShas(opArgs.since, 'opArgs.since'),
+          (bundle, signal) => this.store.keep(opArgs.repoId, sessionId, bundle, signal),
+        );
       case 'conversation.save':
         return saveConversation(docker, running(target, sessionId), validateShas(opArgs.since, 'opArgs.since')[0]);
       case 'conversation.restore':

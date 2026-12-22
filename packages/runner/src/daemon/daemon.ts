@@ -10,7 +10,7 @@ import {
   type SessionCreateParams,
   type SessionInfo,
 } from '../protocol/messages.ts';
-import { TRANSFER_VERSION } from '../protocol/transfer.ts';
+import { takesEnv, TRANSFER_VERSION } from '../protocol/transfer.ts';
 import { validateBaseId, validateSessionId, type SessionRecord, type SessionStore } from './containers.ts';
 import { DaemonError, toRpcError } from './errors.ts';
 import type { Inventory } from './inventory.ts';
@@ -126,7 +126,8 @@ export class RunnerDaemon {
         if (!DATA_OPS.includes(op as DataOp)) throw new DaemonError('bad_request', `unknown op ${String(op)}`);
         if (!this.opts.ops) throw new DaemonError('bad_request', `this runner does not support ${op}`);
         const opArgs = msg.opArgs && typeof msg.opArgs === 'object' ? msg.opArgs : {};
-        const handle = this.opts.ops.start({ op: op as DataOp, sessionId, opArgs, target: this.opts.store.execTarget(sessionId) });
+        const env = takesEnv(op) && msg.env && typeof msg.env === 'object' ? msg.env : {};
+        const handle = this.opts.ops.start({ op: op as DataOp, sessionId, opArgs, env, target: this.opts.store.execTarget(sessionId) });
         this.opts.processes.spawnOp({ channelId, sessionId, op: op as DataOp, handle });
         return;
       }

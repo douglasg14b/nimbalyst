@@ -20,26 +20,27 @@ import { FakeBackend, FakeStore } from './fakes.ts';
 /**
  * `docker run` and `docker exec` as a local process: container paths in the
  * command become folders under this script's own, and only declared variables
- * reach it. Every argv is logged.
+ * reach it. Every argv is logged, with the variables. HOME is this script's
+ * folder, so a .gitconfig there can stand in for GitHub.
  */
 const LOCAL_DOCKER = `#!/usr/bin/env node
 const fs = require('fs'), path = require('path');
 const { spawn } = require('child_process');
 const args = process.argv.slice(2);
-fs.appendFileSync(path.join(__dirname, 'docker.log'), JSON.stringify(args) + '\\n');
 if (args[0] !== 'run' && args[0] !== 'exec') process.exit(0);
-const env = { PATH: __dirname + path.delimiter + process.env.PATH, HOME: __dirname };
-const folders = {};
+const declared = {}, folders = {};
 let i = 1, entrypoint = [];
 for (; args[i].startsWith('-'); i++) {
   const flag = args[i];
   if (flag === '-i' || flag === '--rm') continue;
   const value = args[++i];
   if (flag === '--entrypoint') entrypoint = [value];
-  if (flag === '-e') { const at = value.indexOf('='); if (at < 0) env[value] = process.env[value] ?? ''; else env[value.slice(0, at)] = value.slice(at + 1); }
+  if (flag === '-e') { const at = value.indexOf('='); if (at < 0) declared[value] = process.env[value] ?? ''; else declared[value.slice(0, at)] = value.slice(at + 1); }
   if (flag === '--mount') { const m = /src=([^,]+),dst=([^,]+)/.exec(value); folders[m[2]] = path.join(__dirname, m[1]); }
 }
 const name = args[i++];
+fs.appendFileSync(path.join(__dirname, 'docker.log'), JSON.stringify({ args, env: declared }) + '\\n');
+const env = { PATH: __dirname + path.delimiter + process.env.PATH, HOME: __dirname, ...declared };
 if (args[0] === 'exec') { folders['${HOST_CLAUDE_HOME}'] = path.join(__dirname, 'home-' + name); folders['/workspaces/'] = path.join(__dirname, 'ws-'); }
 for (const dir of Object.values(folders)) if (!dir.endsWith('ws-')) fs.mkdirSync(dir, { recursive: true });
 const local = (s) => Object.entries(folders).reduce((out, [from, to]) => out.split(from).join(to), s);
@@ -65,10 +66,10 @@ class CloningStore extends FakeStore {
     const repo = params.setup?.repo;
     const ws = join(this.dir, `ws-${params.sessionId}`);
     if (repo) {
-      const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+      const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' }).trim();
       git(this.dir, 'clone', '-q', '--no-checkout', join(this.dir, 'nim-mirrors', `${repo.repoId}.git`), ws);
       git(ws, 'fetch', '-q', 'origin', '+refs/*:refs/mirror/*');
-      git(ws, 'checkout', '-q', '-B', repo.branch, repo.baseSha);
+      git(ws, 'checkout', '-q', '-B', repo.branch, git(ws, 'for-each-ref', '--format=%(objectname)', `refs/mirror/heads/${repo.branch}`) || repo.baseSha);
       git(ws, 'config', 'nimbalyst.branch', repo.branch);
       git(ws, 'config', 'user.name', 'Agent');
       git(ws, 'config', 'user.email', 'agent@example.invalid');
@@ -94,8 +95,10 @@ export interface TransferRig {
   workspace(sessionId: string): string;
   /** A Docker volume as a folder. */
   volume(name: string): string;
-  /** Every docker command so far, as argv. */
-  dockerCalls(): string[][];
+  /** Every docker run and exec so far. */
+  dockerCalls(): Array<{ args: string[]; env: Record<string, string> }>;
+  /** From now on, `url` means this bare repository to the runner's git. */
+  serveGithub(url: string, repository: string): void;
   close(): Promise<void>;
 }
 
@@ -141,7 +144,12 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
     volume: (name) => join(dir, name),
     dockerCalls: () => {
       const log = join(dir, 'docker.log');
-      return existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as string[]) : [];
+      return existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : [];
+    },
+    serveGithub: (url, repository) => {
+      writeFileSync(join(dir, '.gitconfig'), `[url "${repository}"]\n\tinsteadOf = ${url}\n`);
+      // GitHub serves any commit it has by its id.
+      execFileSync('git', ['config', 'uploadpack.allowAnySHA1InWant', 'true'], { cwd: repository });
     },
     close: async () => {
       connection?.stop();

@@ -13,6 +13,8 @@ export const VERBATIM_ATTRIBUTES = '* -text -eol -ident -filter -working-tree-en
  *   the bundle does not lead to it, e.g. because it builds on a commit that is gone.
  * - `keep_only <commit>`: drops everything else. The store would otherwise grow
  *   with every version of files that change on every transfer.
+ * - `tidy`: for a store that keeps everything, merges small packs as they add up.
+ *   It drops nothing, and a failure is left for the next time.
  */
 export const GIT_STORE_FUNCTIONS = `
 g() { git -c safe.directory='*' -c fetch.unpackLimit=1 -c gc.auto=0 -c maintenance.auto=false -c user.name=Nimbalyst -c user.email=checkpoint@nimbalyst.invalid -C "$store" "$@"; }
@@ -37,4 +39,5 @@ keep_only() {
   g repack -adq
   g prune --expire=now
 }
+tidy() { g repack -q -d --geometric=2 || true; }
 `;

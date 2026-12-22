@@ -25,6 +25,8 @@ export interface OpRequest {
   op: DataOp;
   sessionId: string;
   opArgs: ChannelOpArgs;
+  /** The channel's env, for the ops that take one (takesEnv in protocol/transfer.ts). */
+  env?: Record<string, string>;
   /** The running session, for ops that act inside it; null when it is not running. */
   target: ExecTarget | null;
 }

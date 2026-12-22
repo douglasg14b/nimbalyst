@@ -5,6 +5,7 @@ import path from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execGit } from '../runnerGit';
 import {
+  assertCheckoutPushed,
   describeCheckout,
   resolveRequestedBranch,
   runnerSpawnWarnings,
@@ -113,6 +114,29 @@ describe('describeCheckout', () => {
     } finally {
       await git(wt, 'checkout', '-q', 'feature/pushed');
     }
+  });
+});
+
+describe('assertCheckoutPushed', () => {
+  it('accepts a commit that is on origin under any branch, and refuses one that is not with the push to run', async () => {
+    await git(repo, 'checkout', '-q', 'feature/local-only'); // same commit as the pushed main
+    await expect(assertCheckoutPushed(await describeCheckout(repo))).resolves.toBeUndefined();
+    await git(repo, 'checkout', '-q', 'feature/ahead');
+    try {
+      await expect(assertCheckoutPushed(await describeCheckout(repo))).rejects.toThrow(/\("Unpushed"\).*\(on feature\/ahead\).*not on origin\. Push it first \(`git push -u origin feature\/ahead`/);
+      await git(repo, 'checkout', '-q', '--detach');
+      await expect(assertCheckoutPushed(await describeCheckout(repo))).rejects.toThrow(/git push origin HEAD:refs\/heads\//);
+    } finally {
+      await git(repo, 'checkout', '-q', 'main');
+    }
+  });
+
+  it('asks nothing of a project that is not on GitHub', async () => {
+    await commit(other, 'e.txt', 'Never pushed');
+    await git(other, 'remote', 'set-url', 'origin', 'https://gitlab.com/acme/widget.git');
+    await expect(assertCheckoutPushed(await describeCheckout(other))).resolves.toBeUndefined();
+    await git(other, 'remote', 'remove', 'origin');
+    await expect(assertCheckoutPushed(await describeCheckout(other))).resolves.toBeUndefined();
   });
 });
 

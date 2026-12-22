@@ -162,10 +162,21 @@ export class Mutex {
 /** A Mutex per key, made on first use. */
 export class KeyedMutex {
   private readonly locks = new Map<string, Mutex>();
+  private readonly pending = new Map<string, number>();
 
-  run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
     let lock = this.locks.get(key);
     if (!lock) this.locks.set(key, (lock = new Mutex()));
-    return lock.run(fn);
+    this.pending.set(key, (this.pending.get(key) ?? 0) + 1);
+    try {
+      return await lock.run(fn);
+    } finally {
+      this.pending.set(key, this.pending.get(key)! - 1);
+    }
+  }
+
+  /** Whether a run() for this key would wait. */
+  isHeld(key: string): boolean {
+    return (this.pending.get(key) ?? 0) > 0;
   }
 }

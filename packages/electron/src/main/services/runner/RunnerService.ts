@@ -30,12 +30,13 @@ import {
   type ControlClient,
   type RunnerProcess,
 } from '@nimbalyst/runner/client';
-import type {
-  ControlBaseRecord,
-  ControlBaseState,
-  ControlEvent,
-  ControlRunnerRecord,
-  ControlSessionRecord,
+import {
+  withGithubCredentialHelper,
+  type ControlBaseRecord,
+  type ControlBaseState,
+  type ControlEvent,
+  type ControlRunnerRecord,
+  type ControlSessionRecord,
 } from '@nimbalyst/runner/protocol';
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type {
@@ -52,7 +53,7 @@ import {
   runnerBranchName,
   type RunnerSyncState,
 } from './runnerMetadata';
-import { runnerRefs, withGithubCredentialHelper, type RunnerGit } from './runnerGit';
+import { runnerRefs, type RunnerGit } from './runnerGit';
 import type { RunnerKitStore } from './runnerKitStore';
 import { RunnerStartProgress, SETUP_PROGRESS_EVENT } from './runnerStartProgress';
 import { ClaudeConfigSync, type ClaudeConfigSource } from './claudeConfig';
@@ -132,8 +133,6 @@ export interface RunnerServiceDeps {
   log: RunnerLog;
   /** How long turn-end sync waits for the CLI to exit before copying anyway. */
   exitWaitMs?: number;
-  /** Upper bound for one kit/git channel op. */
-  opTimeoutMs?: number;
   /** How long the first connection to the control server may take. */
   connectTimeoutMs?: number;
   /** How often a start's progress is read; tests shorten it. */
@@ -240,7 +239,7 @@ export class RunnerService {
 
   constructor(private readonly deps: RunnerServiceDeps) {
     this.transfer = new RunnerTransfer({
-      git: deps.git, kits: deps.kits, configDir: deps.configDir, tempDir: deps.tempDir, log: deps.log, timeoutMs: deps.opTimeoutMs,
+      git: deps.git, kits: deps.kits, configDir: deps.configDir, tempDir: deps.tempDir, log: deps.log,
     });
     this.claudeConfig = new ClaudeConfigSync({
       source: deps.claudeConfig, settingsEnv: deps.claudeSettingsEnv, log: deps.log,
@@ -303,8 +302,10 @@ export class RunnerService {
     const repo = await this.prepareRepo(session, repoCwd);
     const envKey = await this.envKeyOrNull(repoCwd, repo.baseSha, sessionId);
 
-    const transferVersion = await this.transfer.versionOf(client, runnerId);
-    const target: ProjectTarget = { client, runnerId, sessionId, transferVersion, repoCwd, repoId: repo.repoId };
+    const target: ProjectTarget = {
+      ...await this.projectTarget(client, runnerId, sessionId, repoCwd, repo.repoId),
+      ...(ctx.onProgress ? { report: ctx.onProgress } : {}),
+    };
     await this.transfer.sendProject(target, repo);
 
     // Working in the session again: a purge left over from an earlier archive must not run later.
@@ -449,6 +450,17 @@ export class RunnerService {
     return { repoId, baseSha, branch, sync };
   }
 
+  /** What transfers of this project to this runner need to know. `sessionId` may only name the channel. */
+  private async projectTarget(client: RunnerControlPort, runnerId: string, sessionId: string, repoCwd: string, repoId: string): Promise<ProjectTarget> {
+    // The local runner is on this computer's own link: fetching from GitHub would use it more, not less.
+    const url = this.connectionOf(runnerId) === 'local' ? undefined : await this.deps.git.githubOrigin(repoCwd);
+    return {
+      client, runnerId, sessionId, repoCwd, repoId,
+      transferVersion: await this.transfer.versionOf(client, runnerId),
+      ...(url ? { github: { url, token: this.deps.settings.get().githubToken } } : {}),
+    };
+  }
+
   // ---------------------------------------------------------------- prebuilt environments
 
   /**
@@ -478,9 +490,8 @@ export class RunnerService {
       const ref = runnerRefs.prepare(runnerKey(runnerId));
       // Git bundles named refs only; this one also keeps HEAD's history alive in the mirror.
       if (await git.resolveRef(workspacePath, ref) !== head) await git.updateRef(workspacePath, ref, head);
-      const transferVersion = await this.transfer.versionOf(client, runnerId);
       await this.transfer.sendCommit(
-        { client, runnerId, sessionId: `prepare-${runnerKey(runnerId)}`, transferVersion, repoCwd: workspacePath, repoId },
+        await this.projectTarget(client, runnerId, `prepare-${runnerKey(runnerId)}`, workspacePath, repoId),
         { ref, sha: head },
       );
       const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: head });
@@ -506,7 +517,7 @@ export class RunnerService {
     if (!envKey || envKey === sessionEnvKey) return;
     const key = `turn\n${runnerId}\n${repoId}\n${envKey}`;
     await this.observeOnce(key, TURN_ENV_DEDUPE_MS, envKey, async () => {
-      await this.transfer.sendProject(target, repo);
+      await this.transfer.sendProject({ ...target, report: undefined }, repo); // the turn is over: nobody waits for this
       const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: branchHead });
       this.deps.log.info(`[runner] session ${sessionId} changed its dev container (${sessionEnvKey} -> ${envKey}); observed it on runner ${runnerId}: ${base ? `base ${base.baseId} ${base.state}` : 'no prebuilt environment'}`);
       this.notifyStateSoon();

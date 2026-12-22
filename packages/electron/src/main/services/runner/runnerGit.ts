@@ -10,8 +10,7 @@
  * - `refs/nimbalyst/prepare/<runnerKey>`: the project HEAD last sent to a
  *   runner ahead of a session (prebuilt environments), not tied to a session.
  *
- * Bundles go to the runner's mirror (git.push) and come back from the session
- * workspace (git.export); the runner never holds git credentials.
+ * What moves between here and a runner, and how, is in transfer/.
  */
 
 import { execFile } from 'child_process';
@@ -109,27 +108,6 @@ export function githubHttpsUrl(remoteUrl: string): string | undefined {
   return `https://github.com/${match[1]}/${match[2]}.git`;
 }
 
-/**
- * Git credential helper for github.com, set through git's environment config: on `get`
- * it answers with the GH_TOKEN of the calling process's environment, so the token itself
- * is never written into git config or onto disk. Other actions (store, erase) do nothing.
- * Kept as a plain string: `$1` and `$GH_TOKEN` are for the shell git runs the helper in.
- */
-export const GITHUB_CREDENTIAL_HELPER =
-  '!f() { test "$1" = get || return 0; printf \'username=x-access-token\\n\'; printf \'password=%s\\n\' "$GH_TOKEN"; }; f';
-
-/** `env` plus one GIT_CONFIG_* entry that adds the GitHub credential helper after any entries already there. */
-export function withGithubCredentialHelper(env: Record<string, string>): Record<string, string> {
-  const existing = Number.parseInt(env.GIT_CONFIG_COUNT ?? '', 10);
-  const index = Number.isInteger(existing) && existing > 0 ? existing : 0;
-  return {
-    ...env,
-    GIT_CONFIG_COUNT: String(index + 1),
-    [`GIT_CONFIG_KEY_${index}`]: 'credential.https://github.com.helper',
-    [`GIT_CONFIG_VALUE_${index}`]: GITHUB_CREDENTIAL_HELPER,
-  };
-}
-
 /** First-parent ancestors probed with `git.mirrorHas`: 0, 1, 2, 4, ... back to 1024. */
 const PROBE_DEPTH = 1024;
 
@@ -221,6 +199,21 @@ export class RunnerGit {
     const picked: string[] = [];
     for (let i = 0; i < chain.length; i = i === 0 ? 1 : i * 2) picked.push(chain[i]);
     return picked;
+  }
+
+  /**
+   * The newest commits GitHub has, as far as this repository knows, on the way to
+   * each tip: the tip itself when it was pushed, else the commits its unpushed
+   * ones build on. Empty when nothing of a tip was ever pushed.
+   */
+  async pushedCommits(cwd: string, tips: string[]): Promise<string[]> {
+    const pushed = new Set<string>();
+    for (const tip of tips) {
+      const lines = (await this.git(cwd, ['rev-list', '--boundary', tip, '--not', '--remotes=origin'])).split(/\s+/).filter(Boolean);
+      if (lines.length === 0) pushed.add(tip);
+      for (const line of lines) if (line.startsWith('-')) pushed.add(line.slice(1));
+    }
+    return [...pushed];
   }
 
   /**

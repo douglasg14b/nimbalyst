@@ -40,8 +40,9 @@ import { getSettingsService } from './SettingsService';
 import { startExtensionSessionService } from './extensionSessions/extensionSessionsService';
 import { broadcastSessionCreated } from './session/broadcastSessionCreated';
 import { extractMessageText, extractUserPrompts } from './metaAgentMessageText';
-import { RUNNER_METADATA_KEY, RUNNER_PROVIDER, RUNNER_SYNC_METADATA_KEY, readRunnerIdFromMetadata, readRunnerSyncState, runnerBranchName } from './runner/runnerMetadata';
+import { LOCAL_RUNNER_ID, RUNNER_METADATA_KEY, RUNNER_PROVIDER, RUNNER_SYNC_METADATA_KEY, readRunnerIdFromMetadata, readRunnerSyncState, runnerBranchName } from './runner/runnerMetadata';
 import {
+  assertCheckoutPushed,
   assertRunnerGithubTokenSaved,
   describeCheckout,
   describeRunnerParentStart,
@@ -842,6 +843,9 @@ export class MetaAgentService {
         } catch (error) {
           throw new Error(`A runner session needs a git repository with a commit to start from (${(error as Error)?.message ?? error}).`);
         }
+        // A runner parent's commits may exist only here and on its runner, and
+        // the runner on this computer needs nothing from GitHub.
+        if (!readRunnerIdFromMetadata(callerMetadata) && childRunnerId !== LOCAL_RUNNER_ID) await assertCheckoutPushed(childStart);
       }
       // Fixed now (not at the first turn) so the spawn result can name it.
       const childRunnerBranch = childRunnerId ? runnerBranchName(sessionId, title) : undefined;

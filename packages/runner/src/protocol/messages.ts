@@ -404,6 +404,12 @@ export interface ChannelOpArgs {
   storeId?: string;
   /** config.apply: the project's folder under memory/ in the commit; omitted for none. */
   memoryKey?: string;
+  /** repo.fetch: https://github.com/<owner>/<repo>.git */
+  url?: string;
+  /** repo.fetch: the commits to fetch. */
+  shas?: string[];
+  /** repo.fetch: refs to set afterwards, for those whose commit the store then has. Session setup finds a branch by its ref. */
+  tips?: Array<{ ref: string; sha: string }>;
 }
 
 // ---------- Client <-> control server ----------
@@ -424,7 +430,7 @@ export type ClientToControl =
       id: string;
       runnerId: string;
       sessionId: string;
-      /** Default 'claude'. Other ops ignore args/env/attach and end with `exit`. */
+      /** Default 'claude'. Other ops ignore args/attach, and env unless takesEnv (transfer.ts), and end with `exit`. */
       op?: ChannelOp;
       opArgs?: ChannelOpArgs;
       args: string[];

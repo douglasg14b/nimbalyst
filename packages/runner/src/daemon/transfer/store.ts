@@ -8,8 +8,9 @@
 // docker/nim-session-setup.mjs clones workspaces from it.
 import { PassThrough, type Readable } from 'node:stream';
 
-import { noopLogger, type Logger } from '../../log/logger.ts';
-import type { SessionRepoSpec } from '../../protocol/messages.ts';
+import { errorMessage, noopLogger, type Logger } from '../../log/logger.ts';
+import { GITHUB_REPO_URL, withGithubCredentialHelper } from '../../protocol/github.ts';
+import type { ChannelOpArgs, SessionRepoSpec } from '../../protocol/messages.ts';
 import { MISSING_BASE_EXIT } from '../../protocol/transfer.ts';
 import type { CommandRunner } from '../command.ts';
 import { COMMIT_SHA, CONFIG_VOLUME, HOST_CONFIG, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLUME } from '../containers.ts';
@@ -19,18 +20,40 @@ import { KeyedMutex } from '../inventory.ts';
 import { GIT_STORE_FUNCTIONS } from './gitStore.ts';
 import { helperRunArgs, opHandle, runHelper, type ChildIO, type HelperSpec } from './helper.ts';
 
-/** Fetches a bundle from stdin into the repo's store (created on first use). */
+/**
+ * Fetches a bundle from stdin into the repo's store (created on first use).
+ * --progress: the desktop gives up on a transfer in which nothing moves.
+ */
 export const GIT_PUSH_SCRIPT = `set -e
-m="${HOST_MIRRORS}/$1.git"
-[ -d "$m" ] || git init -q --bare "$m"
+store="${HOST_MIRRORS}/$1.git"
+${GIT_STORE_FUNCTIONS}
 b="$(mktemp)"
 trap 'rm -f "$b"' EXIT
 cat > "$b"
-g() { git -c safe.directory='*' -C "$m" "$@"; }
+open_store
 g bundle verify -q "$b" >/dev/null
 set -- '+refs/*:refs/*'
 if g bundle list-heads "$b" HEAD | grep -q .; then set -- "$@" '+HEAD:refs/nimbalyst/pushed-head'; fi
-g fetch -q --no-write-fetch-head "$b" "$@"
+g fetch --progress --no-write-fetch-head "$b" "$@"
+tidy
+`;
+
+/**
+ * Fetches commits from GitHub ("$2") into the repo's store: "$3" of them, then
+ * pairs of a ref to set and its commit, where the store has it afterwards.
+ */
+export const REPO_FETCH_SCRIPT = `set -e
+store="${HOST_MIRRORS}/$1.git"; url="$2"; n="$3"; shift 3
+${GIT_STORE_FUNCTIONS}
+open_store
+specs=""
+while [ "$n" -gt 0 ]; do specs="$specs +$1:refs/nimbalyst/github/$1"; shift; n=$((n - 1)); done
+g fetch --progress --no-tags --no-write-fetch-head "$url" $specs
+while [ $# -gt 0 ]; do
+  if g cat-file -e "$2^{commit}" 2>/dev/null; then g update-ref "$1" "$2"; fi
+  shift 2
+done
+tidy
 `;
 
 /** Prints "<sha> <type>" for each sha on stdin, or "<sha> missing". */
@@ -55,6 +78,9 @@ for f in .devcontainer/devcontainer.json .devcontainer.json; do
   if g cat-file -e "$c:$f" 2>/dev/null; then g show "$c:$f"; exit; fi
 done
 `;
+
+/** The refs a desktop keeps for a session: its branch, base and checkpoint. */
+const TIP_REF = /^refs\/(heads|nimbalyst)\/(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
 
 export function validateRepoId(repoId: unknown): string {
   if (typeof repoId !== 'string' || !COMMIT_SHA.test(repoId)) throw new DaemonError('bad_request', 'repoId must be the repository root commit sha');
@@ -111,15 +137,59 @@ export class RepoStore {
   /** git.push: takes a bundle on stdin. */
   receive(rawRepoId: unknown, sessionId: string): ExecHandle {
     const repoId = validateRepoId(rawRepoId);
-    return opHandle((io) =>
-      this.writes.run(repoId, async () => {
-        const image = await this.opts.helperImage();
-        await this.opts.run(this.opts.docker, ['volume', 'create', '--label', `${LABEL_MANAGED}=1`, MIRRORS_VOLUME]);
-        const code = await runHelper(this.opts.docker, this.opts.run, this.helper(image, false, GIT_PUSH_SCRIPT, [repoId]), { ...io, stdout: io.stderr });
-        this.log[code === 0 ? 'info' : 'warn'](`git.push into store ${repoId.slice(0, 12)}: exit ${code}`, { sessionId, repoId: repoId.slice(0, 12), code });
-        return code;
-      }),
-    );
+    return this.write('git.push', repoId, sessionId, (image) => this.helper(image, false, GIT_PUSH_SCRIPT, [repoId]));
+  }
+
+  /**
+   * repo.fetch: gets commits from GitHub instead of from the desktop. The only
+   * helper with a network; the token exists only in its environment.
+   */
+  fetchFromGithub(opArgs: ChannelOpArgs, token: string | undefined, sessionId: string): ExecHandle {
+    const repoId = validateRepoId(opArgs.repoId);
+    const shas = validateShas(opArgs.shas, 'opArgs.shas');
+    const tips = opArgs.tips ?? [];
+    if (typeof opArgs.url !== 'string' || !GITHUB_REPO_URL.test(opArgs.url)) throw new DaemonError('bad_request', 'opArgs.url must be https://github.com/<owner>/<repo>.git');
+    if (shas.length === 0) throw new DaemonError('bad_request', 'opArgs.shas is empty');
+    if (!Array.isArray(tips) || tips.some((t) => typeof t?.ref !== 'string' || !TIP_REF.test(t.ref))) throw new DaemonError('bad_request', 'opArgs.tips must name branches or nimbalyst refs');
+    validateShas(tips.map((t) => t.sha), 'opArgs.tips');
+    if (token !== undefined && typeof token !== 'string') throw new DaemonError('bad_request', 'env.GH_TOKEN must be a string');
+    const args = [repoId, opArgs.url, String(shas.length), ...shas, ...tips.flatMap((t) => [t.ref, t.sha])];
+    return this.write('repo.fetch', repoId, sessionId, (image) => ({
+      ...this.helper(image, false, REPO_FETCH_SCRIPT, args),
+      network: true,
+      env: { GIT_TERMINAL_PROMPT: '0', ...(token ? withGithubCredentialHelper({ GH_TOKEN: token }) : {}) },
+    }));
+  }
+
+  /**
+   * Stores a bundle this runner made itself, on its way to the desktop. Otherwise
+   * the desktop would have to send an agent's commits back before the next turn.
+   * Resolves whatever happens: without it, the desktop does send them.
+   */
+  async keep(rawRepoId: unknown, sessionId: string, bundle: Readable, signal: AbortSignal): Promise<void> {
+    try {
+      const repoId = validateRepoId(rawRepoId);
+      const stderr = new PassThrough().resume();
+      await this.runWrite('git.export', repoId, sessionId, (image) => this.helper(image, false, GIT_PUSH_SCRIPT, [repoId]), { stdin: bundle, stderr, signal });
+    } catch (err) {
+      this.log.warn(`git.export: the runner's store did not take the commits: ${errorMessage(err)}`, { sessionId, err: errorMessage(err) });
+    }
+  }
+
+  private write(op: string, repoId: string, sessionId: string, spec: (image: string) => HelperSpec): ExecHandle {
+    return opHandle((io) => this.runWrite(op, repoId, sessionId, spec, { ...io, stdout: io.stderr }));
+  }
+
+  private runWrite(op: string, repoId: string, sessionId: string, spec: (image: string) => HelperSpec, io: ChildIO): Promise<number> {
+    if (this.writes.isHeld(repoId)) io.stderr.write('waiting for another transfer of this repository\n');
+    return this.writes.run(repoId, async () => {
+      const { docker, run } = this.opts;
+      const image = await this.opts.helperImage();
+      await run(docker, ['volume', 'create', '--label', `${LABEL_MANAGED}=1`, MIRRORS_VOLUME]);
+      const code = await runHelper(docker, run, spec(image), io);
+      this.log[code === 0 ? 'info' : 'warn'](`${op} into store ${repoId.slice(0, 12)}: exit ${code}`, { sessionId, repoId: repoId.slice(0, 12), code });
+      return code;
+    });
   }
 
   /**

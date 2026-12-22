@@ -7,7 +7,7 @@ import { pipeline } from 'stream/promises';
 import type { RunnerLog } from '../RunnerService';
 import { runnerRefs, type RunnerGit } from '../runnerGit';
 import type { RunnerSyncState } from '../runnerMetadata';
-import type { TransferChannel } from './channel';
+import { formatBytes, type TransferChannel } from './channel';
 import type { TransferTarget } from './index';
 import { KeyedQueue } from './queue';
 
@@ -20,7 +20,14 @@ export interface Tip {
 export interface ProjectTarget extends TransferTarget {
   repoCwd: string;
   repoId: string;
+  /** Where the runner can get the project's pushed commits itself. Absent for a project that is not on GitHub. */
+  github?: { url: string; token: string | null };
+  /** Tells the user what a slow send is about, one line each. */
+  report?: (text: string) => void;
 }
+
+/** An upload above this is worth telling the user about. */
+const LARGE_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 export interface CollectedCommits {
   branchSha?: string;
@@ -43,8 +50,10 @@ export class ProjectTransfer {
   constructor(private readonly deps: ProjectTransferDeps) {}
 
   /**
-   * Bundle the tips the runner's store lacks, minus the history it already has
-   * (`tip ^have`), and send them with git.push.
+   * The runner's store has the tips afterwards. What it lacks it gets from
+   * GitHub, as far as it was pushed; the rest is bundled here without the
+   * history the runner has by then (`tip ^have`). When GitHub does not work out,
+   * everything it lacks comes from here.
    *
    * Sends to one runner and repo run one at a time: sessions started together
    * would otherwise each upload the same history. A later send asks the runner
@@ -54,21 +63,54 @@ export class ProjectTransfer {
     return this.sends.run(`${target.runnerId}\n${target.repoId}`, () => this.sendNow(target, tips));
   }
 
-  private async sendNow({ client, runnerId, sessionId, repoCwd, repoId }: ProjectTarget, tips: Tip[]): Promise<void> {
-    const { git } = this.deps;
-    const probes = [...new Set((await Promise.all(tips.map((tip) => git.probeCommits(repoCwd, tip.sha)))).flat())];
-    const { missing } = await client.rpc(runnerId, 'git.mirrorHas', { repoId, shas: probes });
-    const missingSet = new Set(missing);
-    const send = tips.filter((tip) => missingSet.has(tip.sha));
-    if (send.length === 0) return;
-    const present = probes.filter((sha) => !missingSet.has(sha));
+  private async sendNow(target: ProjectTarget, tips: Tip[]): Promise<void> {
+    const { client, runnerId, sessionId, repoCwd, repoId, report } = target;
+    const { git, log } = this.deps;
+    const probes = new Set((await Promise.all(tips.map((tip) => git.probeCommits(repoCwd, tip.sha)))).flat());
+    const ask = async () => {
+      const missing = new Set((await client.rpc(runnerId, 'git.mirrorHas', { repoId, shas: [...probes] })).missing);
+      return { missing: tips.filter((tip) => missing.has(tip.sha)), present: [...probes].filter((sha) => !missing.has(sha)) };
+    };
+    let state = await ask();
+    if (state.missing.length === 0) return;
+
+    const fetched = await this.fetchFromGithub(target, state.missing);
+    if (fetched.shas.length > 0) {
+      for (const sha of fetched.shas) probes.add(sha);
+      state = await ask();
+      if (state.missing.length === 0) return;
+    }
+
     const file = this.deps.tempFile(sessionId, 'push.bundle');
     try {
-      if (!await git.createBundle(repoCwd, file, send.map((tip) => tip.ref), present)) return;
-      this.deps.log.info(`[runner] ${sessionId}: sending ${send.map((t) => t.ref).join(', ')} to runner ${runnerId}`);
-      await this.deps.channel.run({ client, runnerId, sessionId, op: 'git.push', opArgs: { repoId }, input: () => fs.createReadStream(file) });
+      if (!await git.createBundle(repoCwd, file, state.missing.map((tip) => tip.ref), state.present)) return;
+      const { size } = fs.statSync(file);
+      log.info(`[runner] ${sessionId}: sending ${state.missing.map((t) => t.ref).join(', ')} to runner ${runnerId} (${formatBytes(size)})`);
+      if (size > LARGE_UPLOAD_BYTES) {
+        report?.(`${fetched.error ? `The runner could not fetch this project from GitHub (${fetched.error}). ` : ''}Uploading ${formatBytes(size)} of its history from this computer.`);
+      }
+      await this.deps.channel.run({ ...target, op: 'git.push', opArgs: { repoId }, input: () => fs.createReadStream(file) });
     } finally {
       fs.rmSync(file, { force: true });
+    }
+  }
+
+  /** Has the runner fetch what was pushed of these tips. A failure is an answer, not an error: the upload is the fallback. */
+  private async fetchFromGithub(target: ProjectTarget, missing: Tip[]): Promise<{ shas: string[]; error?: string }> {
+    const { github, repoCwd, repoId, sessionId, runnerId } = target;
+    if (!github || target.transferVersion < 1) return { shas: [] };
+    try {
+      const shas = await this.deps.git.pushedCommits(repoCwd, missing.map((tip) => tip.sha));
+      if (shas.length === 0) return { shas };
+      await this.deps.channel.run({
+        ...target, op: 'repo.fetch', opArgs: { repoId, url: github.url, shas, tips: missing },
+        env: github.token ? { GH_TOKEN: github.token } : {},
+      });
+      return { shas };
+    } catch (error) {
+      const reason = (error as Error).message;
+      this.deps.log.warn(`[runner] ${sessionId}: runner ${runnerId} could not fetch from ${github.url}; sending from here instead: ${reason}`);
+      return { shas: [], error: reason };
     }
   }
 

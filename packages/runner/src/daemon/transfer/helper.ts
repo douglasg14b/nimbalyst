@@ -92,12 +92,17 @@ export interface HelperSpec {
   readOnly: boolean;
   entrypoint: string;
   args: string[];
+  /** Docker's default network instead of none. */
+  network?: boolean;
+  /** Set in the container. The values go through the docker client's environment, never its argv. */
+  env?: Record<string, string>;
 }
 
-/** `docker run` argv for a short-lived helper container: no network, one daemon-owned named volume. */
+/** `docker run` argv for a short-lived helper container with one daemon-owned named volume. */
 export function helperRunArgs(spec: HelperSpec, name?: string): string[] {
   return [
-    'run', '--rm', '-i', ...(name ? ['--name', name] : []), '--network', 'none', '--entrypoint', spec.entrypoint,
+    'run', '--rm', '-i', ...(name ? ['--name', name] : []), ...(spec.network ? [] : ['--network', 'none']), '--entrypoint', spec.entrypoint,
+    ...Object.keys(spec.env ?? {}).flatMap((key) => ['-e', key]),
     '--label', `${LABEL_MANAGED}=helper`,
     '--mount', `type=volume,src=${spec.volume},dst=${spec.target}${spec.readOnly ? ',readonly' : ''}`,
     spec.image, ...spec.args,
@@ -116,7 +121,8 @@ const REMOVE_ATTEMPTS = 10;
 export async function runHelper(docker: string, run: CommandRunner, spec: HelperSpec, io: ChildIO): Promise<number> {
   if (io.signal.aborted) return 1;
   const name = `nim-helper-${randomUUID()}`;
-  const child = spawn(docker, helperRunArgs(spec, name), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const env = spec.env ? { ...process.env, ...spec.env } : process.env;
+  const child = spawn(docker, helperRunArgs(spec, name), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env });
   let closed = false;
   const done = pipe(docker, child, io).finally(() => (closed = true));
   const stop = async (): Promise<void> => {

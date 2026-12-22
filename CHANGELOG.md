@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Starting a remote runner session no longer fails with "git.push did not finish within 600 s" after an earlier upload of the same project was interrupted. Needs an updated runner.
 - Remote runner sessions use about a fifth of the data for live output, conversations and Claude config, now that the connection between this computer and the control server is compressed. Needs an updated control server.
 - Remote runner sessions copy your Claude config (skills, rules, hooks, settings) to a runner once, then send only what changed: a few KB for most edits instead of all of it, and nothing when a second session starts. Needs an updated control server and runner.
+- After each turn, a remote runner session sends back only the new part of its conversation instead of all of it, so long sessions no longer get slower to save. Earlier saves are kept on this computer. Needs an updated control server and runner.
 - Runner sessions now refuse an Anthropic API key as the Claude token, which would have silently billed your API account. Settings > Runners rejects it and asks for an OAuth token from `claude setup-token`, and a saved key can no longer start a session.
 
 ### Removed

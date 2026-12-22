@@ -8,7 +8,7 @@ import { ClaudeConfigImport } from '../claudeConfig/import.ts';
 import type { CommandRunner } from '../command.ts';
 import { DaemonError } from '../errors.ts';
 import type { ExecHandle, ExecTarget } from '../exec.ts';
-import { exportKit, importKit } from './conversation.ts';
+import { exportKit, importKit, restoreConversation, saveConversation } from './conversation.ts';
 import { RepoStore, validateConfigCommit, validateShas } from './store.ts';
 import { exportWorkspace } from './workspace.ts';
 
@@ -46,6 +46,10 @@ export class Transfers {
         return this.store.receive(opArgs.repoId, sessionId);
       case 'git.export':
         return exportWorkspace(docker, run, running(target, sessionId), sessionId, validateShas(opArgs.since, 'opArgs.since'));
+      case 'conversation.save':
+        return saveConversation(docker, running(target, sessionId), validateShas(opArgs.since, 'opArgs.since')[0]);
+      case 'conversation.restore':
+        return restoreConversation(docker, running(target, sessionId), validateShas([opArgs.commit], 'opArgs.commit')[0]);
       case 'kit.export':
         return exportKit(docker, running(target, sessionId));
       case 'kit.import':

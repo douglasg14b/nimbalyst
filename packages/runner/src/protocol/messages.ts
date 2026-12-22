@@ -396,9 +396,9 @@ export type ChannelOp = 'claude' | 'port.forward' | TransferOp;
 export const CHANNEL_OPS: readonly ChannelOp[] = ['claude', 'port.forward', ...TRANSFER_OPS];
 export interface ChannelOpArgs {
   repoId?: string;
-  /** git.export: commits the desktop already has. */
+  /** git.export, conversation.save: commits the desktop already has. */
   since?: string[];
-  /** config.apply: the commit to use. */
+  /** config.apply, conversation.restore: the commit to use. */
   commit?: string;
   /** config.apply: which desktop's config this is. */
   storeId?: string;

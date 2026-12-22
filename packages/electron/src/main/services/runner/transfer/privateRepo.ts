@@ -43,12 +43,14 @@ export class PrivateRepo {
     return (await execGit(this.dir, args, { ...options, env: { ...IDENTITY, GIT_DIR: this.dir, ...options.env } })).trim();
   }
 
-  /** The object a revision names, or null. */
+  /** The object a revision names; null when there is none. A repository git cannot read rejects: it is not an empty one. */
   async resolve(revision: string): Promise<string | null> {
     try {
       return (await this.git(['rev-parse', '--verify', '--quiet', revision])) || null;
-    } catch {
-      return null;
+    } catch (error) {
+      const { stderr, code } = error as { stderr?: string; code?: unknown };
+      if (code === 1 && !stderr) return null; // how --quiet says "no such revision"
+      throw error;
     }
   }
 

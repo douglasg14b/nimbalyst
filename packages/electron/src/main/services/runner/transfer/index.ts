@@ -12,10 +12,11 @@ import type { ConfigCopy } from '../claudeConfig/collect';
 import { buildClaudeConfigTar } from '../claudeConfig/tar';
 import type { RunnerControlPort, RunnerLog } from '../RunnerService';
 import { runnerRefs, type RunnerGit } from '../runnerGit';
-import type { KitReceipt, RunnerKitStore } from '../runnerKitStore';
+import type { RunnerKitStore } from '../runnerKitStore';
 import type { RunnerSyncState } from '../runnerMetadata';
 import { TransferChannel } from './channel';
 import { ConfigTransfer } from './config';
+import { ConversationTransfer } from './conversation';
 import { ProjectTransfer, type CollectedCommits, type ProjectTarget, type Tip } from './project';
 
 /** The runner session a transfer is for. */
@@ -47,6 +48,7 @@ export class RunnerTransfer {
   private readonly channel: TransferChannel;
   private readonly project: ProjectTransfer;
   private readonly config: ConfigTransfer;
+  private readonly conversation: ConversationTransfer;
 
   constructor(private readonly deps: RunnerTransferDeps) {
     const { git, log } = deps;
@@ -54,6 +56,7 @@ export class RunnerTransfer {
     this.channel = new TransferChannel({ log, timeoutMs: deps.timeoutMs });
     this.project = new ProjectTransfer({ channel: this.channel, git, log, tempFile });
     this.config = new ConfigTransfer({ channel: this.channel, dir: deps.configDir, tempFile });
+    this.conversation = new ConversationTransfer({ channel: this.channel, kits: deps.kits, log, tempFile });
   }
 
   /** The TRANSFER_VERSION the runner reported; 0 when it, or the control server, is from before there was one. */
@@ -95,13 +98,13 @@ export class RunnerTransfer {
     return report;
   }
 
-  hasConversation(sessionId: string): boolean {
-    return this.deps.kits.has(sessionId);
+  hasConversation(sessionId: string): Promise<boolean> {
+    return this.conversation.has(sessionId);
   }
 
   /** After the runner rebuilt the session: its conversation as last saved here. */
-  async restoreConversation(target: TransferTarget): Promise<void> {
-    await this.channel.run({ ...target, op: 'kit.import', input: () => this.deps.kits.openRead(target.sessionId) });
+  restoreConversation(target: TransferTarget): Promise<void> {
+    return this.conversation.restore(target);
   }
 
   /**
@@ -110,24 +113,15 @@ export class RunnerTransfer {
    * it was, so the runner must not be told it can drop the session.
    */
   async collect(target: ProjectTarget, sync: RunnerSyncState): Promise<Collected> {
-    const { client, runnerId, sessionId } = target;
     const { branch } = sync;
     if (!branch) throw new Error('no session branch recorded');
-    const received: { kit?: KitReceipt } = {};
+    const conversation = await this.conversation.receive(target);
     try {
-      await this.channel.run({
-        client, runnerId, sessionId, op: 'kit.export',
-        consume: async (stdout) => {
-          received.kit?.discard(); // a re-run replaces an earlier attempt's partial kit
-          received.kit = await this.deps.kits.receive(sessionId, stdout);
-        },
-      });
-      if (!received.kit) throw new Error('kit.export produced no kit');
       const commits = await this.project.collect(target, { ...sync, branch });
-      received.kit.commit();
-      return { ...commits, conversationBytes: received.kit.bytes };
+      await conversation.keep();
+      return { ...commits, conversationBytes: conversation.bytes };
     } catch (error) {
-      received.kit?.discard();
+      conversation.discard();
       throw error;
     }
   }

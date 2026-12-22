@@ -22,6 +22,8 @@ export const TRANSFERS: Readonly<Record<TransferOp, TransferSpec>> = {
   'git.push': { stdin: true, packed: true },
   'git.export': { stdin: false, packed: true },
   'config.apply': { stdin: true, packed: true },
+  'conversation.save': { stdin: false, packed: true, conversation: 'save' },
+  'conversation.restore': { stdin: true, packed: true, conversation: 'restore' },
   'kit.import': { stdin: true, packed: false, conversation: 'restore' },
   'kit.export': { stdin: false, packed: false, conversation: 'save' },
   'config.import': { stdin: true, packed: false },
@@ -39,6 +41,13 @@ export type TransferOp =
    * config.import's report line. MISSING_BASE_EXIT when the runner needs all of it.
    */
   | 'config.apply'
+  /**
+   * stdout is a git bundle of the session's conversation, without opArgs.since[0]
+   * (what the desktop saved last). Empty when nothing changed since then.
+   */
+  | 'conversation.save'
+  /** stdin is a git bundle of opArgs.commit, whose files replace the session's conversation. */
+  | 'conversation.restore'
   /** Before TRANSFER_VERSION 1: stdin is a tar of the conversation folder, which replaces the session's. */
   | 'kit.import'
   /** Before TRANSFER_VERSION 1: stdout is a tar of the session's conversation folder. */
@@ -50,7 +59,7 @@ export const TRANSFER_OPS = Object.keys(TRANSFERS) as TransferOp[];
 
 /**
  * What a runner's hello says it supports. 1: content travels as git commits, so
- * only the difference is sent (config.apply). A runner or control server from
+ * only the difference is sent (config.apply, conversation.*). A runner or control server from
  * before it reports nothing, and the desktop then uses the tar transfers.
  */
 export const TRANSFER_VERSION = 1;

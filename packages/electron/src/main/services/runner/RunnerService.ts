@@ -337,7 +337,7 @@ export class RunnerService {
       this.deps.log.info(`[runner] session ${sessionId} was cloned from prebuilt environment ${ensured.session.fromBase} (${envKey}) on runner ${runnerId}`);
     }
     if (ensured.rebuilt) {
-      if (this.transfer.hasConversation(sessionId)) {
+      if (await this.transfer.hasConversation(sessionId)) {
         this.deps.log.info(`[runner] session ${sessionId} was rebuilt on runner ${runnerId}; restoring its conversation`);
         await this.transfer.restoreConversation(target);
       } else if (ctx.resumesConversation) {

@@ -1,7 +1,7 @@
 // Runner daemon entry point: `node src/daemon/main.ts`.
 //
 // Env: CONTROL_URL, RUNNER_TOKEN (required); RUNNER_NAME, REPLAY_BUFFER_BYTES (8 MiB),
-// DETACHED_TTL_MS (30 min), DEFAULT_IMAGE (default: Node 24 slim plus git, built per session host),
+// DETACHED_TTL_MS (24 h), DEFAULT_IMAGE (default: Node 24 slim plus git, built per session host),
 // DESTROY_VOLUMES=1 to drop named volumes on destroy.
 // Isolation: ISOLATION (`kata` | `runc`, default runc), KATA_RUNTIME
 // (io.containerd.kata.v2), SESSION_HOST_CONTEXT (build context for the session
@@ -236,7 +236,7 @@ async function main(): Promise<void> {
   const controlUrl = required('CONTROL_URL');
   const token = required('RUNNER_TOKEN');
   const replayBufferBytes = positiveInt('REPLAY_BUFFER_BYTES', 8 * 1024 * 1024);
-  const detachedTtlMs = positiveInt('DETACHED_TTL_MS', 30 * 60 * 1000);
+  const detachedTtlMs = positiveInt('DETACHED_TTL_MS', 24 * 60 * 60 * 1000);
   const defaultImage = process.env.DEFAULT_IMAGE || BUILTIN_DEFAULT_IMAGE;
   const isolation = (process.env.ISOLATION || 'runc') as Isolation;
   if (isolation !== 'kata' && isolation !== 'runc') {

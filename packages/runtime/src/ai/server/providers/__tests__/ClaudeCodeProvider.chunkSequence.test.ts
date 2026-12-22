@@ -1285,6 +1285,83 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
     ]);
   });
 
+  describe('a runner turn that lost its CLI', () => {
+    const gone = () => { throw new Error('Failed to spawn Claude Code process: process p-1 is gone (exited or reaped while detached)'); };
+    const recovered = { type: 'assistant', uuid: 'a-2', session_id: 'sdk-session-1', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'All fixed.' }] } };
+
+    async function lostTurn(recover: () => Promise<unknown>, onChunk?: (provider: ClaudeCodeProvider) => void) {
+      const { provider, stubs } = await makeProvider();
+      const runner = { cwd: '/workspaces/s-1', spawnClaudeCodeProcess: vi.fn() as never, describe: 'runner test', recover: vi.fn(recover), onTurnEnd: vi.fn() };
+      ClaudeCodeProvider.setRunnerExecutionLoader(async () => runner as never);
+      const nonBlocking = (provider as unknown as { logAgentMessageNonBlocking: ReturnType<typeof vi.fn> }).logAgentMessageNonBlocking;
+      try {
+        onChunk?.(provider);
+        const chunks = await runTurn(provider, 'fix it');
+        const prompts = stubs.logAgentMessage.mock.calls.filter((c) => c[2] === 'input');
+        return { chunks, stubs, runner, prompts, rows: nonBlocking.mock.calls };
+      } finally {
+        ClaudeCodeProvider.setRunnerExecutionLoader(null);
+      }
+    }
+
+    it('stores what it missed and completes without an error when the turn had finished', async () => {
+      queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, gone]));
+      const { chunks, stubs, rows, runner } = await lostTurn(async () => ({ kind: 'recovered', finished: true, chunks: [recovered] }));
+
+      expect(chunks.map((c) => c.type)).toEqual(['complete']);
+      expect(stubs.logError).not.toHaveBeenCalled();
+      const row = rows.find((c) => c[6] === 'a-2')!;
+      expect(JSON.parse(row[3])).toEqual(recovered);
+      expect(row[7]).toBe(true); // searchable, like a reply that arrived live
+      expect(runner.onTurnEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('stores what it missed and still ends as an error, saying what to do, when the turn was cut off', async () => {
+      queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, gone]));
+      const { chunks, stubs, rows } = await lostTurn(async () => ({ kind: 'recovered', finished: false, chunks: [recovered] }));
+
+      expect(rows.some((c) => c[6] === 'a-2')).toBe(true);
+      expect(chunks.map((c) => c.type)).toEqual(['error', 'complete']);
+      expect(String((chunks[0] as { error?: unknown }).error)).toMatch(/Send a message to continue/);
+      expect(stubs.logError).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not count an earlier turn\'s answer as this turn\'s end', async () => {
+      queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, gone]));
+      const { chunks } = await lostTurn(async () => ({ kind: 'recovered', finished: true, chunks: [] }));
+      expect(chunks.map((c) => c.type)).toEqual(['error', 'complete']);
+    });
+
+    it('runs the turn again without showing the prompt twice when the CLI never started', async () => {
+      queryMock
+        .mockImplementationOnce(() => scriptQuery([gone]))
+        .mockImplementation(() => scriptQuery([INIT_CHUNK, { type: 'result', subtype: 'success', is_error: false, num_turns: 1 }]));
+      const { chunks, prompts, runner } = await lostTurn(async () => ({ kind: 'retry' }));
+
+      expect(queryMock).toHaveBeenCalledTimes(2);
+      expect(prompts).toHaveLength(1);
+      expect(chunks.map((c) => c.type)).toEqual(['complete']);
+      expect(runner.onTurnEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports the original error when nothing could be recovered', async () => {
+      queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, gone]));
+      const { chunks } = await lostTurn(async () => null);
+      expect(String((chunks[0] as { error?: unknown }).error)).toContain('is gone');
+    });
+
+    it('ends at once when the user stops it while it recovers', async () => {
+      queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, gone]));
+      let provider: ClaudeCodeProvider;
+      const { chunks, stubs } = await lostTurn(
+        () => { setTimeout(() => provider.abort(), 0); return new Promise(() => {}); },
+        (p) => { provider = p; },
+      );
+      expect(chunks.map((c) => c.type)).toEqual(['complete']);
+      expect(stubs.logError).not.toHaveBeenCalled();
+    });
+  });
+
   it('yields the runner failure as an error and starts no local query', async () => {
     const { provider } = await makeProvider();
     ClaudeCodeProvider.setRunnerExecutionLoader(async () => { throw new Error('control server unreachable'); });

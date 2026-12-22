@@ -11,6 +11,23 @@ import type { Options as ClaudeAgentSdkOptions, Query } from '@anthropic-ai/clau
 import { ClaudeCodeDeps } from './dependencyInjection';
 import type { BlockingUsageLimit } from './usageLimit';
 
+/** A message of the CLI in the shape the SDK streams it. */
+export interface RecoveredChunk {
+  type: 'assistant' | 'user';
+  uuid: string;
+  [field: string]: unknown;
+}
+
+/** What the host could do about a turn that lost its CLI. */
+export type RunnerRecovery =
+  /** The CLI never started, and can now: run the turn again. */
+  | { kind: 'retry' }
+  /**
+   * The CLI ended while nobody was connected. `chunks` is what it did since the last
+   * stored message; `finished` says whether the conversation ends with a completed answer.
+   */
+  | { kind: 'recovered'; chunks: RecoveredChunk[]; finished: boolean };
+
 export interface RunnerExecution {
   /** Working directory inside the runner's dev container (e.g. /workspaces/<id>). */
   cwd: string;
@@ -34,6 +51,11 @@ export interface RunnerExecution {
   notices?: string[];
   /** Called with each query started on this execution, so the host can `reinitialize()` it after a control server gap. */
   onQuery?(query: Query): void;
+  /**
+   * Called when a turn on this execution failed, before the error is reported.
+   * Null: nothing to recover, report the error. Must not reject.
+   */
+  recover?(params: { claudeSessionId: string | null }): Promise<RunnerRecovery | null>;
   /**
    * Called once when a turn that ran on this execution has ended (not for a
    * superseded or retried turn). The host copies the session's state back

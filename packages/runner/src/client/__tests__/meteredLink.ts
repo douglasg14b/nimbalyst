@@ -8,14 +8,21 @@ export interface MeteredLink {
   up(): number;
   /** Bytes from the control server to the desktop. */
   down(): number;
+  /** Drops the connections and refuses new ones, as a sleeping computer does, until the returned function runs. */
+  cut(): () => void;
   close(): Promise<void>;
 }
 
 export async function meteredLink(targetPort: number, options: { upBytesPerSecond?: number } = {}): Promise<MeteredLink> {
   let up = 0;
   let down = 0;
+  let isCut = false;
   const sockets = new Set<Socket>();
   const server = createServer((desktop) => {
+    if (isCut) {
+      desktop.destroy();
+      return;
+    }
     const control = connect(targetPort, '127.0.0.1');
     for (const [socket, other] of [[desktop, control], [control, desktop]] as const) {
       sockets.add(socket);
@@ -42,6 +49,11 @@ export async function meteredLink(targetPort: number, options: { upBytesPerSecon
     port: (server.address() as AddressInfo).port,
     up: () => up,
     down: () => down,
+    cut: () => {
+      isCut = true;
+      for (const socket of sockets) socket.destroy();
+      return () => { isCut = false; };
+    },
     close: () =>
       new Promise((resolve) => {
         for (const socket of sockets) socket.destroy();

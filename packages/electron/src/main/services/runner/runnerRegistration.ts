@@ -8,6 +8,7 @@ import type {
   RunnerExecution,
   RunnerExecutionContext,
 } from '@nimbalyst/runtime/ai/server/providers/claudeCode/runnerExecution';
+import { database } from '../../database/PGLiteDatabaseWorker';
 import { logger } from '../../utils/logger';
 import { getAppSetting, getRecentItems, setAppSetting } from '../../utils/store';
 import { getRawGitRemote } from '../../utils/gitUtils';
@@ -142,6 +143,13 @@ export function getRunnerService(): RunnerService {
           for (const window of BrowserWindow.getAllWindows()) {
             if (!window.isDestroyed()) window.webContents.send('sessions:session-updated', sessionId, patch);
           }
+        },
+        storedMessageIds: async (sessionId) => {
+          const { rows } = await database.query<{ provider_message_id: string }>(
+            'SELECT provider_message_id FROM ai_agent_messages WHERE session_id = $1 AND provider_message_id IS NOT NULL',
+            [sessionId],
+          );
+          return new Set(rows.map((row) => row.provider_message_id));
         },
       },
       git: new RunnerGit(),

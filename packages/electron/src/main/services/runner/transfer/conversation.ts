@@ -45,6 +45,16 @@ export class ConversationTransfer {
     return this.deps.kits.has(sessionId) || (await this.saved(sessionId)) !== null;
   }
 
+  /** A conversation file as last saved; null when there is none, or only a tar from an older runner. */
+  async read(sessionId: string, conversationId: string): Promise<string | null> {
+    const saved = await this.saved(sessionId);
+    if (!saved) return null;
+    const repo = this.repo(sessionId);
+    const files = (await repo.git(['ls-tree', '-r', '-z', '--name-only', saved])).split('\0');
+    const file = files.find((name) => name.endsWith(`/${conversationId}.jsonl`));
+    return file ? repo.git(['show', `${saved}:${file}`]) : null;
+  }
+
   /** The conversation as of now, not kept until the caller says so. */
   receive(target: TransferTarget): Promise<ConversationReceipt> {
     return target.transferVersion >= 1 ? this.receiveCommit(target) : this.receiveKit(target);

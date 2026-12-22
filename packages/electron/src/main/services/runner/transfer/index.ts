@@ -103,6 +103,11 @@ export class RunnerTransfer {
     return this.conversation.has(sessionId);
   }
 
+  /** A conversation of the session as last saved here, one JSON entry per line. */
+  readConversation(sessionId: string, conversationId: string): Promise<string | null> {
+    return this.conversation.read(sessionId, conversationId);
+  }
+
   /** After the runner rebuilt the session: its conversation as last saved here. */
   restoreConversation(target: TransferTarget): Promise<void> {
     return this.conversation.restore(target);

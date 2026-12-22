@@ -28,7 +28,7 @@ import {
   readLatestSdkDebugLogTail,
 } from './spawnCrashDiagnostics';
 import { classifyAbnormalChildExit } from './abnormalExit';
-import { RunnerStartError } from './runnerExecution';
+import { RunnerStartError, type RecoveredChunk, type RunnerRecovery } from './runnerExecution';
 import type { TurnState } from './turnState';
 import { usageLimitSystemMessage } from './usageLimit';
 
@@ -151,7 +151,15 @@ export interface HandleTurnErrorHost extends TurnEpilogueHost {
   getAbnormalExitRetryCount(): number;
   maxAbnormalExitRetries: number;
   consumeAbnormalExitRetry(): void;
+  /** Asks the runner's host about a failed turn (see RunnerExecution.recover); 'stopped' when the user stopped waiting for it. */
+  recoverRunnerTurn(): Promise<RunnerRecovery | 'stopped' | null>;
+  /** Saves a message the turn missed, as if it had arrived live. */
+  storeRecoveredChunk(sessionId: string, chunk: RecoveredChunk): void;
 }
+
+/** Shown when a turn's CLI ended on the runner, mid-work, while this computer was away. */
+const RUNNER_TURN_CUT_OFF = 'This session was stopped on the runner while this computer was disconnected. '
+  + 'What it did until then has been copied back. Send a message to continue.';
 
 /**
  * What the caller must do after the error was handled. `retry` is returned
@@ -167,8 +175,9 @@ export interface TurnErrorOutcome {
  * needs to stop showing a spinner.
  *
  * Three outcomes: a user abort (silent, just `complete`), a retryable native
- * subprocess crash (nothing emitted — the caller replays the turn), or a real
- * error (`error` + `complete`).
+ * subprocess crash or runner start (nothing emitted — the caller replays the
+ * turn), or a real error (`error` + `complete`). A runner turn that finished
+ * while this computer was disconnected ends like the first, with its messages.
  */
 export async function* handleTurnError(
   host: HandleTurnErrorHost,
@@ -182,18 +191,28 @@ export async function* handleTurnError(
   const isRunnerStart = error instanceof RunnerStartError;
   const isAbort = !isRunnerStart && (error.name === 'AbortError' || error.message?.includes('aborted'));
 
+  const recovery = isAbort || isRunnerStart ? null : await host.recoverRunnerTurn();
+  if (recovery && recovery !== 'stopped' && recovery.kind === 'retry') return { retry: true };
+  let endsQuietly = isAbort || recovery === 'stopped';
+  if (recovery && recovery !== 'stopped') {
+    if (sessionId) for (const chunk of recovery.chunks) host.storeRecoveredChunk(sessionId, chunk);
+    // Without any output of this turn, the finished answer is an earlier turn's.
+    if (recovery.finished && (recovery.chunks.length > 0 || state.sawAssistantOutputThisTurn)) endsQuietly = true;
+    else error = new Error(RUNNER_TURN_CUT_OFF, { cause: error });
+  }
+
   // #1361: a native subprocess fault reaches here as a bare
   // `exited with code <wait status>`. Classify it before anything else
   // consumes error.message, so both the transcript and the retry decision
   // work from the fault rather than the integer.
-  const abnormalExit = isAbort || isRunnerStart ? null : classifyAbnormalChildExit({
+  const abnormalExit = endsQuietly || isRunnerStart ? null : classifyAbnormalChildExit({
     errorMessage: error.message,
     stderrLines: state.stderrLines,
     producedOutput: state.sawAssistantOutputThisTurn || state.completeEmitted,
   });
 
   // Only log details for non-abort errors
-  if (!isAbort) {
+  if (!endsQuietly) {
     console.error(`[CLAUDE-CODE] ========== ERROR in sendMessage ==========`);
     console.error(`[CLAUDE-CODE] Error occurred after ${errorTime}ms`);
     console.error(`[CLAUDE-CODE] Error name: ${error.name}`);
@@ -248,7 +267,7 @@ export async function* handleTurnError(
     }
   }
 
-  if (isAbort) {
+  if (endsQuietly) {
     // Abort is expected - user cancelled, don't log as error
     await host.flushPendingWrites();
     if (sessionId) await host.processTranscriptMessages(sessionId);

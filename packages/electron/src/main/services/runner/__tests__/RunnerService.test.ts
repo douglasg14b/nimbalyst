@@ -173,6 +173,7 @@ function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceD
         const s = sessions.get(id)!;
         sessions.set(id, { ...s, metadata: { ...(s.metadata ?? {}), ...patch } });
       },
+      storedMessageIds: async () => new Set(),
     },
     git: new RunnerGit(),
     kits,
@@ -665,6 +666,37 @@ describe('RunnerService turn start', () => {
     addSession('s-1');
     client.rebuilt = true;
     await expect(service.resolve(ctx('s-1', true))).rejects.toThrow(/no copy of its conversation/);
+  });
+});
+
+describe('RunnerService turn that lost its CLI', () => {
+  const spawnCli = (execution: Awaited<ReturnType<RunnerService['resolve']>>) =>
+    execution!.spawnClaudeCodeProcess({ command: 'claude', args: [], env: {}, signal: new AbortController().signal } as any) as unknown as FakeProcess;
+  const fail = (process: FakeProcess, code: string) => process.emit('error', Object.assign(new Error(code), { code }));
+
+  it('retries once when the VM stopped before the CLI could start, and again only after a CLI did start', async () => {
+    addSession('s-1');
+    const run = async (code: string, opened = false) => {
+      const execution = await service.resolve(ctx('s-1'));
+      const cli = spawnCli(execution);
+      if (opened) cli.emit('opened', { processId: 'p-1' });
+      fail(cli, code);
+      return execution!.recover!({ claudeSessionId: null });
+    };
+    expect(await run('not_found')).toEqual({ kind: 'retry' });
+    expect(await run('not_found')).toBeNull();
+    // The state of the process is unknown: a second CLI could run next to it.
+    expect(await run('spawn_interrupted')).toBeNull();
+    expect(await run('not_found')).toEqual({ kind: 'retry' });
+    expect(await run('replaced', true)).toBeNull();
+    expect(await run('not_found')).toEqual({ kind: 'retry' });
+  });
+
+  it('leaves a turn that failed for another reason alone', async () => {
+    addSession('s-1');
+    const execution = await service.resolve(ctx('s-1'));
+    spawnCli(execution).emit('opened', { processId: 'p-1' });
+    expect(await execution!.recover!({ claudeSessionId: 'conv' })).toBeNull();
   });
 });
 

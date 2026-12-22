@@ -13,6 +13,8 @@
  *   runner rebuilt the session, restore its conversation before the CLI starts;
  * - turn end: collect the conversation, the session branch and the checkpoint,
  *   then `session.kitConfirmed`;
+ * - a turn that lost its CLI while this computer was away: the same, and the
+ *   messages it missed go to the transcript;
  * - archive/delete: `session.purge`, retried on the next start when it fails.
  *
  * Prebuilt environments (protocol rev 4): every ensure names the session's
@@ -35,6 +37,7 @@ import {
   type ControlBaseRecord,
   type ControlBaseState,
   type ControlEvent,
+  type ControlRpcMethods,
   type ControlRunnerRecord,
   type ControlSessionRecord,
 } from '@nimbalyst/runner/protocol';
@@ -42,6 +45,7 @@ import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   RunnerExecution,
   RunnerExecutionContext,
+  RunnerRecovery,
 } from '@nimbalyst/runtime/ai/server/providers/claudeCode/runnerExecution';
 import type { BlockingUsageLimit } from '@nimbalyst/runtime/ai/server/providers/claudeCode/usageLimit';
 import { runnerMcpServers } from './runnerMcpProxy';
@@ -55,6 +59,7 @@ import {
 } from './runnerMetadata';
 import { runnerRefs, type RunnerGit } from './runnerGit';
 import type { RunnerKitStore } from './runnerKitStore';
+import { missedMessages } from './missedMessages';
 import { RunnerStartProgress, SETUP_PROGRESS_EVENT } from './runnerStartProgress';
 import { ClaudeConfigSync, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
@@ -86,6 +91,8 @@ export interface RunnerSessionPort {
   get(sessionId: string): Promise<RunnerSessionRecord | null>;
   /** Shallow-merge top-level metadata keys. */
   mergeMetadata(sessionId: string, patch: Record<string, unknown>): Promise<void>;
+  /** The Claude message ids (uuids) already in the session's transcript. */
+  storedMessageIds(sessionId: string): Promise<Set<string>>;
 }
 
 export interface PendingPurge {
@@ -226,6 +233,10 @@ export class RunnerService {
   private readonly claudeConfig: ClaudeConfigSync;
   /** The latest CLI process per session; turn-end sync waits for its exit. */
   private readonly processes = new Map<string, RunnerProcess>();
+  /** How the latest CLI process of a session was lost; none while it runs or after it exited by itself. */
+  private readonly lost = new Map<string, { code?: string; opened: boolean }>();
+  /** Sessions whose turn is being retried because their VM had stopped; a CLI that starts clears it. */
+  private readonly retried = new Set<string>();
   /** Turn-end sync in flight per session; the next turn waits for it. */
   private readonly pendingSync = new Map<string, Promise<void>>();
   private readonly stateListeners = new Set<(state: RunnerStateSnapshot) => void>();
@@ -318,7 +329,7 @@ export class RunnerService {
       onError: (error) => this.deps.log.warn(`[runner] session ${sessionId}: cannot read the progress of its start: ${message(error)}`),
       ...this.deps.startProgressPoll,
     });
-    const ensured = await client.controlRpc('session.ensure', {
+    const ensureParams = {
       sessionId,
       runnerId,
       repo: {
@@ -328,25 +339,8 @@ export class RunnerService {
         ...(repo.sync.checkpointSha ? { checkpointSha: repo.sync.checkpointSha } : {}),
         ...(envKey ? { envKey } : {}),
       },
-    }, { timeoutMs: ENSURE_TIMEOUT_MS }).catch((error: unknown) => {
-      // The whole reason (dev container setup output included) becomes the session's transcript error.
-      progress?.stop();
-      throw Object.assign(new Error(`Runner ${runnerId} could not start this session: ${message(error)}`), { code: (error as { code?: unknown }).code });
-    });
-    await progress?.finish();
-    if (ensured.session.fromBase) {
-      this.deps.log.info(`[runner] session ${sessionId} was cloned from prebuilt environment ${ensured.session.fromBase} (${envKey}) on runner ${runnerId}`);
-    }
-    if (ensured.rebuilt) {
-      if (await this.transfer.hasConversation(sessionId)) {
-        this.deps.log.info(`[runner] session ${sessionId} was rebuilt on runner ${runnerId}; restoring its conversation`);
-        await this.transfer.restoreConversation(target);
-      } else if (ctx.resumesConversation) {
-        throw new Error(
-          `Runner ${runnerId} no longer had this session and this desktop holds no copy of its conversation, so it cannot be resumed. Start a new session.`,
-        );
-      }
-    }
+    };
+    const ensured = await this.ensureSession(target, ensureParams, ctx.resumesConversation, progress);
 
     // After the conversation, which replaces the home's projects/ folder (memory included).
     const { plugins, settingsEnvNames, notices } = await this.claudeConfig.sync({
@@ -366,6 +360,7 @@ export class RunnerService {
     );
     this.notifyStateSoon();
 
+    let recovering = false;
     const spawner = createRunnerSpawner({
       client: client as ControlClient,
       runnerId,
@@ -383,9 +378,49 @@ export class RunnerService {
       plugins: plugins.map((path) => ({ type: 'local' as const, path })),
       ...(notices.length ? { notices } : {}),
       onQuery: (query) => { this.queries.set(sessionId, query); },
-      onTurnEnd: () => this.scheduleTurnEndSync(target, envKey),
+      recover: async ({ claudeSessionId }) => {
+        const lost = this.lost.get(sessionId);
+        // The VM stopped between session.ensure and the CLI's start (this computer slept): a retry starts it. Once.
+        if (lost && !lost.opened) {
+          if (lost.code !== 'not_found' || this.retried.delete(sessionId)) return null;
+          this.retried.add(sessionId);
+          return { kind: 'retry' };
+        }
+        if (lost?.code !== 'process_gone' || !claudeSessionId || target.transferVersion < 1) return null;
+        recovering = true;
+        return this.recoverTurn(target, ensureParams, claudeSessionId);
+      },
+      // A recovery has copied the state back already.
+      onTurnEnd: () => { if (!recovering) this.scheduleTurnEndSync(target, envKey); },
       onUsageLimit: (limit) => this.deps.usageGate?.remember(claudeToken, limit),
     };
+  }
+
+  /** The session is running on its runner, with its conversation. */
+  private async ensureSession(
+    target: ProjectTarget, params: ControlRpcMethods['session.ensure']['params'], resumesConversation: boolean, progress?: RunnerStartProgress,
+  ): Promise<ControlRpcMethods['session.ensure']['result']> {
+    const { client, runnerId, sessionId } = target;
+    const ensured = await client.controlRpc('session.ensure', params, { timeoutMs: ENSURE_TIMEOUT_MS }).catch((error: unknown) => {
+      // The whole reason (dev container setup output included) becomes the session's transcript error.
+      progress?.stop();
+      throw Object.assign(new Error(`Runner ${runnerId} could not start this session: ${message(error)}`), { code: (error as { code?: unknown }).code });
+    });
+    await progress?.finish();
+    if (ensured.session.fromBase) {
+      this.deps.log.info(`[runner] session ${sessionId} was cloned from prebuilt environment ${ensured.session.fromBase} (${params.repo?.envKey}) on runner ${runnerId}`);
+    }
+    if (ensured.rebuilt) {
+      if (await this.transfer.hasConversation(sessionId)) {
+        this.deps.log.info(`[runner] session ${sessionId} was rebuilt on runner ${runnerId}; restoring its conversation`);
+        await this.transfer.restoreConversation(target);
+      } else if (resumesConversation) {
+        throw new Error(
+          `Runner ${runnerId} no longer had this session and this desktop holds no copy of its conversation, so it cannot be resumed. Start a new session.`,
+        );
+      }
+    }
+    return ensured;
   }
 
   /**
@@ -549,16 +584,44 @@ export class RunnerService {
   }
 
   private scheduleTurnEndSync(target: ProjectTarget, envKey: string | null): void {
-    const { runnerId, sessionId } = target;
-    // Registered synchronously so the next turn's resolve() cannot slip past it.
-    const run = this.syncAfterTurn(target, envKey).catch((error) => {
+    void this.trackSync(target, this.syncAfterTurn(target, envKey));
+  }
+
+  /** Makes the next turn wait for `work`. Resolves to null when it fails, which is logged. Call it synchronously, so the next turn's resolve() cannot slip past. */
+  private trackSync<T>({ runnerId, sessionId }: ProjectTarget, work: Promise<T>): Promise<T | null> {
+    const run = work.catch((error) => {
       this.deps.log.error(`[runner] session ${sessionId}: copying state back from runner ${runnerId} failed; the runner keeps it until the next turn: ${message(error)}`);
+      return null;
     });
-    this.pendingSync.set(sessionId, run);
-    void run.finally(() => {
-      if (this.pendingSync.get(sessionId) === run) this.pendingSync.delete(sessionId);
+    const settled = run.then(() => {});
+    this.pendingSync.set(sessionId, settled);
+    void settled.finally(() => {
+      if (this.pendingSync.get(sessionId) === settled) this.pendingSync.delete(sessionId);
       this.notifyStateSoon();
     });
+    return run;
+  }
+
+  /**
+   * The CLI ended on the runner while this computer was disconnected (it slept
+   * past the runner's limit): start the VM again, collect the turn's state, and
+   * find the messages that never arrived. Null when that fails.
+   */
+  private recoverTurn(
+    target: ProjectTarget, ensureParams: ControlRpcMethods['session.ensure']['params'], claudeSessionId: string,
+  ): Promise<RunnerRecovery | null> {
+    const { sessionId, runnerId } = target;
+    return this.trackSync(target, (async (): Promise<RunnerRecovery | null> => {
+      this.deps.log.info(`[runner] session ${sessionId}: its CLI on runner ${runnerId} ended while disconnected; copying back what it did`);
+      const { rebuilt } = await this.ensureSession({ ...target, report: undefined }, ensureParams, true);
+      if (rebuilt) return null; // the runner lost the turn; it has the last saved conversation again
+      await this.saveTurn(target);
+      const conversation = await this.transfer.readConversation(sessionId, claudeSessionId);
+      if (conversation === null) return null;
+      const missed = missedMessages(conversation, await this.deps.sessions.storedMessageIds(sessionId));
+      this.deps.log.info(`[runner] session ${sessionId}: recovered ${missed.chunks.length} message(s); the turn ${missed.finished ? 'had finished' : 'was cut off'}`);
+      return { kind: 'recovered', ...missed };
+    })());
   }
 
   /** Test hook: resolves when the session's turn-end sync (if any) is done. */
@@ -566,11 +629,21 @@ export class RunnerService {
     return this.pendingSync.get(sessionId) ?? Promise.resolve();
   }
 
+  private async syncAfterTurn(target: ProjectTarget, envKey: string | null): Promise<void> {
+    const { sync, runnerBranchHead } = await this.saveTurn(target);
+    // After the confirm, so a failure here never costs the turn its copy-back.
+    try {
+      await this.observeChangedEnvironment(target, envKey, sync, runnerBranchHead);
+    } catch (error) {
+      this.deps.log.warn(`[runner] session ${target.sessionId}: checking its dev container after the turn failed: ${message(error)}`);
+    }
+  }
+
   /**
    * Collect the turn's state, then kitConfirmed. Any failure confirms nothing,
    * so the runner never evicts state this desktop does not hold.
    */
-  private async syncAfterTurn(target: ProjectTarget, envKey: string | null): Promise<void> {
+  private async saveTurn(target: ProjectTarget): Promise<{ sync: RunnerSyncState; runnerBranchHead?: string }> {
     const { client, sessionId } = target;
     await this.waitForCliExit(sessionId);
     const sync = readRunnerSyncState((await this.deps.sessions.get(sessionId))?.metadata);
@@ -581,13 +654,7 @@ export class RunnerService {
       [RUNNER_SYNC_METADATA_KEY]: { ...sync, kitSeq, branchSha, checkpointSha, uncommitted },
     });
     this.deps.log.info(`[runner] session ${sessionId}: kit ${kitSeq} stored (${conversationBytes} bytes received), ${sync.branch} at ${branchSha ?? sync.baseSha}, checkpoint ${checkpointSha ?? 'none'}${uncommitted ? ' (uncommitted changes)' : ''}`);
-
-    // After the confirm, so a failure here never costs the turn its copy-back.
-    try {
-      await this.observeChangedEnvironment(target, envKey, sync, runnerBranchHead);
-    } catch (error) {
-      this.deps.log.warn(`[runner] session ${sessionId}: checking its dev container after the turn failed: ${message(error)}`);
-    }
+    return { sync, runnerBranchHead };
   }
 
   private waitForCliExit(sessionId: string): Promise<void> {
@@ -613,10 +680,22 @@ export class RunnerService {
   private watchProcess(sessionId: string, process: RunnerProcess): void {
     const { log } = this.deps;
     this.processes.set(sessionId, process);
-    process.on('opened', (o) => log.info(`[runner] session ${sessionId} process ${o.processId} opened`));
+    this.lost.delete(sessionId);
+    let opened = false;
+    process.on('opened', (o) => {
+      opened = true;
+      this.retried.delete(sessionId);
+      log.info(`[runner] session ${sessionId} process ${o.processId} opened`);
+    });
     process.on('detached', (d) => log.warn(`[runner] session ${sessionId} detached (${d.reason})`));
     process.on('reattached', (r) => log.info(`[runner] session ${sessionId} reattached, replayed ${r.replayedBytes} bytes`));
-    process.on('error', (error) => log.error(`[runner] session ${sessionId} process error: ${error.message}`));
+    process.on('error', (error) => {
+      if (this.processes.get(sessionId) === process) {
+        this.lost.set(sessionId, { code: (error as { code?: string }).code, opened });
+        this.processes.delete(sessionId); // no exit will follow: turn-end sync must not wait for one
+      }
+      log.error(`[runner] session ${sessionId} process error: ${error.message}`);
+    });
     process.on('exit', (code, signal) => log.info(`[runner] session ${sessionId} process exited code=${code} signal=${signal}`));
     process.on('gap', (gap) => {
       // Looked up at event time: the query is created after the process.

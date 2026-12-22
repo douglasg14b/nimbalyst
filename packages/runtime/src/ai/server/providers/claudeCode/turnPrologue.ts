@@ -249,6 +249,8 @@ export interface BuildTurnQueryParams {
   attachments?: any[];
   paths: ResolvedTurnPaths;
   prepared: PreparedTurnAttachments;
+  /** This turn is a retry whose first attempt already logged the prompt. */
+  promptLogged?: boolean;
 }
 
 export interface TurnQuerySetup extends BuildSdkOptionsResult {
@@ -344,7 +346,7 @@ export async function buildTurnQuery(
   let runnerExecution: RunnerExecution | null;
   // The prompt is normally logged once the SDK options exist. A runner start that reports
   // progress or fails logs it before that, so the session keeps what was asked above both.
-  let promptLogged = false;
+  let promptLogged = params.promptLogged ?? false;
   const logPromptEarly = async () => {
     if (promptLogged || !sessionId) return;
     await host.logAgentMessage(sessionId, 'claude-code', 'input', JSON.stringify({ prompt: state.message }),

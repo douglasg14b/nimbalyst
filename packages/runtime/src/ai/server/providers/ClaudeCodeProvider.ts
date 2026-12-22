@@ -328,6 +328,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
   private frozenInstructions?: ClaudeInstructionPreference;
 
   private markMessagesAsHidden: boolean = false; // Flag to mark next messages as hidden
+  private retryPromptLogged = false; // The next sendMessage retries a turn whose prompt is already in the transcript
   private helperMethod: 'native' | 'custom' = 'native';
 
   // Lead query reference for interruptWithMessage support
@@ -832,6 +833,8 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
     // (e.g., auto-context /context command running while a queued prompt fires)
     const hideMessages = this.markMessagesAsHidden;
     this.markMessagesAsHidden = false;
+    const promptLogged = this.retryPromptLogged;
+    this.retryPromptLogged = false;
     this.resetStreamClosedTurnState();
 
     // Everything this turn mutates and later reads lives in one object passed by
@@ -1039,7 +1042,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
           useRunnerExecution: () => { this.toolHooksService?.disableLocalFileTracking(); },
         },
         state,
-        { documentContext, sessionId, workspacePath, attachments, paths, prepared },
+        { documentContext, sessionId, workspacePath, attachments, paths, prepared, promptLogged },
       );
 
       // Superseded or stopped while the prompt was being built. Starting now would
@@ -2247,6 +2250,23 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
           getAbnormalExitRetryCount: () => this.abnormalExitRetryCount,
           maxAbnormalExitRetries: ClaudeCodeProvider.MAX_ABNORMAL_EXIT_RETRIES,
           consumeAbnormalExitRetry: () => { this.abnormalExitRetryCount++; },
+          recoverRunnerTurn: async () => {
+            const recover = turnRunnerExecution?.recover;
+            if (!recover) return null;
+            // The host compares the runner's conversation with what is stored here.
+            await this.flushPendingWrites();
+            const { signal } = turnController;
+            const stopped = new Promise<'stopped'>((resolve) => {
+              if (signal.aborted) resolve('stopped');
+              else signal.addEventListener('abort', () => resolve('stopped'), { once: true });
+            });
+            const claudeSessionId = (sessionId && this.sessions.getSessionId(sessionId)) || null;
+            return Promise.race([stopped, recover({ claudeSessionId })]);
+          },
+          storeRecoveredChunk: (sid, chunk) => this.logAgentMessageNonBlocking(
+            sid, 'claude-code', 'output', JSON.stringify(capClaudeCodeChunkForStorage(slimClaudeCodeChunkForStorage(chunk))),
+            undefined, state.hideMessages, chunk.uuid, isSearchableAssistantChunk(chunk),
+          ),
         },
         state,
         error,
@@ -2255,6 +2275,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
       if (outcome.retry) {
         // sendMessage consumes this flag at entry, so restore it for the retry.
         this.markMessagesAsHidden = state.hideMessages;
+        this.retryPromptLogged = true;
         // The retry's own finally runs first and owns Remote Control's state.
         turnRetried = true;
         yield* this.sendMessage(

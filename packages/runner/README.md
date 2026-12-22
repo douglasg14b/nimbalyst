@@ -97,7 +97,7 @@ There are no acknowledgements, so a socket drop can lose stdout that was in flig
 ### Process lifetime (runner)
 
 - **Normal end:** the process ends when the CLI exits after `eof`, or through `process.kill` or `session.destroy`. On exit the runner sends `exit {channelId|null, processId, code, signal}`.
-- **Detached reaper:** a process detached for longer than `DETACHED_TTL_MS` (default 30 min) is killed.
+- **Detached reaper:** a process detached for longer than `DETACHED_TTL_MS` (default 24 hours, so a session keeps working while the desktop's computer sleeps overnight) is killed. Until then a finished session's CLI also stays, and keeps its VM running. When the desktop comes back too late, it starts the VM again, copies the turn's state back and adds the messages it missed to the transcript.
 - **Killing:** the runner runs the CLI as `sh -c 'echo $$ > /tmp/nim-claude-<processId>.pid; exec claude "$@"' sh <args>` and kills that PID inside the container. Killing the local `docker exec` does not stop the process inside the container. This was measured: it kept running for over a minute.
 
 ## RPCs (client to control server to runner)

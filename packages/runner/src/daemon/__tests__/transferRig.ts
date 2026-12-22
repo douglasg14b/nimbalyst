@@ -62,6 +62,7 @@ class CloningStore extends FakeStore {
   override async create(params: SessionCreateParams): Promise<SessionRecord> {
     const fresh = !this.records.has(params.sessionId);
     const rec = await super.create(params);
+    rec.state = 'running'; // a stopped host is started again
     if (!fresh) return rec;
     const repo = params.setup?.repo;
     const ws = join(this.dir, `ws-${params.sessionId}`);
@@ -93,6 +94,10 @@ export interface TransferRig {
   /** The session's Claude home on the runner. */
   home(sessionId: string): string;
   workspace(sessionId: string): string;
+  /** Ends the session's CLI and stops its VM, as the runner does with a session nobody came back to. */
+  stopSession(sessionId: string): Promise<void>;
+  /** The runner no longer has the session or its volumes. */
+  forgetSession(sessionId: string): Promise<void>;
   /** A Docker volume as a folder. */
   volume(name: string): string;
   /** Every docker run and exec so far. */
@@ -141,6 +146,11 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
     runnerId: 'runner-1',
     home: (sessionId) => join(dir, `home-ctr-${sessionId}`),
     workspace: (sessionId) => join(dir, `ws-${sessionId}`),
+    stopSession: async (sessionId) => {
+      await processes.killSession(sessionId);
+      await store.stop(sessionId);
+    },
+    forgetSession: async (sessionId) => { await store.purge(sessionId); },
     volume: (name) => join(dir, name),
     dockerCalls: () => {
       const log = join(dir, 'docker.log');

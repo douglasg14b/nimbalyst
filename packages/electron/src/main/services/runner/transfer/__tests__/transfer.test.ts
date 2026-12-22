@@ -200,6 +200,7 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
   let service: RunnerService;
   let sessions: Map<string, RunnerSessionRecord>;
   let progress: string[];
+  let storedIds: Set<string>;
 
   const commit = (file: string, bytes: number) => {
     write(path.join(project, file), randomBytes(bytes));
@@ -227,12 +228,14 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     rig.serveGithub(GITHUB, github);
     sessions = new Map();
     progress = [];
+    storedIds = new Set();
     service = new RunnerService({
       settings: { get: () => ({ controlUrl: rig.url, clientToken: rig.clientToken, claudeToken: 'oauth-secret', githubToken: 'github-secret' }) },
       createClient: () => new ControlClient(),
       sessions: {
         get: async (id) => sessions.get(id) ?? null,
         mergeMetadata: async (id, patch) => { sessions.set(id, { ...sessions.get(id)!, metadata: { ...sessions.get(id)!.metadata, ...patch } }); },
+        storedMessageIds: async () => storedIds,
       },
       git: new RunnerGit(), kits: new RunnerKitStore(() => path.join(root, 'kits')),
       configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'),
@@ -361,6 +364,65 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     expect(git(ws, 'rev-parse', branch)).toBe(tip);
     expect(read(path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'c.jsonl'))).toBe('conversation\n');
   }, 30_000);
+
+  describe('recover a turn whose process ended while this computer slept', () => {
+    const entry = (uuid: string, type: 'user' | 'assistant', content: unknown, extra: object = {}) =>
+      `${JSON.stringify({ type, uuid, sessionId: 'conv', message: { role: type, content, ...extra } })}\n`;
+    const text = (value: string) => [{ type: 'text', text: value }];
+    const conversation = () => path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'conv.jsonl');
+
+    /** Starts a turn, sleeps while the runner adds `missed` to the conversation and stops the session, and wakes up. */
+    async function sleepThrough(missed: string, whileAsleep: () => Promise<unknown> = async () => {}) {
+      const execution = (await start('s1'))!;
+      const cli = execution.spawnClaudeCodeProcess({ command: 'claude', args: [], env: {}, signal: new AbortController().signal }) as unknown as EventEmitter;
+      await new Promise((resolve) => cli.once('opened', resolve));
+      write(conversation(), entry('u1', 'user', 'fix it') + entry('a1', 'assistant', [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }], { stop_reason: 'tool_use' }));
+      storedIds.add('a1');
+
+      const failed = new Promise<Error>((resolve) => cli.once('error', resolve));
+      const wake = rig.link.cut();
+      fs.appendFileSync(conversation(), missed);
+      write(path.join(rig.workspace('s1'), 'overnight.txt'), 'done while asleep\n');
+      await rig.stopSession('s1');
+      await whileAsleep();
+      wake();
+      expect(await failed).toMatchObject({ code: 'process_gone' });
+      return execution;
+    }
+
+    it('gives back what the runner did meanwhile, and saves it here', async () => {
+      const execution = await sleepThrough(
+        entry('r1', 'user', [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }])
+        + entry('p1', 'user', text('<task-notification>'))
+        + entry('a2', 'assistant', text('All fixed.'), { stop_reason: 'end_turn' }),
+      );
+
+      const recovery = await execution.recover!({ claudeSessionId: 'conv' });
+      expect(recovery).toMatchObject({ kind: 'recovered', finished: true });
+      expect((recovery as { chunks: Array<{ uuid: string }> }).chunks.map((chunk) => chunk.uuid)).toEqual(['r1', 'a2']);
+
+      execution.onTurnEnd!();
+      await service.whenSynced('s1');
+      const sync = sessions.get('s1')!.metadata!.runnerSync as { kitSeq: number; checkpointSha: string };
+      expect(sync.kitSeq).toBe(1); // once: the turn's end does not copy everything a second time
+      expect(git(project, 'show', `${sync.checkpointSha}:overnight.txt`)).toBe('done while asleep');
+    }, 30_000);
+
+    it('says the turn was cut off when it did not reach its end', async () => {
+      const execution = await sleepThrough(entry('r1', 'user', [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }]));
+      expect(await execution.recover!({ claudeSessionId: 'conv' })).toMatchObject({ kind: 'recovered', finished: false, chunks: [{ uuid: 'r1' }] });
+    }, 30_000);
+
+    it('never passes off the previous conversation as this turn when the runner lost the session', async () => {
+      const first = await start('s1');
+      write(conversation(), entry('a0', 'assistant', text('Earlier answer.'), { stop_reason: 'end_turn' }));
+      await end('s1', first);
+      const execution = await sleepThrough('', () => fs.promises.rm(rig.home('s1'), { recursive: true }).then(() => rig.forgetSession('s1')));
+
+      expect(await execution.recover!({ claudeSessionId: 'conv' })).toBeNull();
+      expect(read(conversation())).toContain('Earlier answer.'); // the runner has the saved copy again for the next turn
+    }, 30_000);
+  });
 });
 
 describe('the stall limit', () => {

@@ -10,6 +10,8 @@ vi.mock('../../../services/BrowserSessionService', () => ({
 vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({
   AISessionsRepository: { get: vi.fn(async () => null) },
 }));
+// Imported on first use; the real one loads most of the app, which can take longer than a test may.
+vi.mock('../../../window/WindowManager', () => ({ findWorkspaceWindowMatch: () => null }));
 
 import {
   __resetAgentBrowserTabsForTests,

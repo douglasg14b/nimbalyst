@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import type { ControlEvent } from '@nimbalyst/runner/protocol';
 import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
-import { LOCAL_RUNNER_ID, runnerBasesAtom, runnerStateAtom, type RunnerRecord } from '../../../store/atoms/runners';
+import { LOCAL_RUNNER_ID, runnerBasesAtom, runnerRepoNamesAtom, runnerStateAtom, type RunnerRecord } from '../../../store/atoms/runners';
 import { refreshRunnerState } from '../../../store/listeners/runnerListeners';
 import { LocalRunnerSection } from './LocalRunnerSection';
 import { buttonClass, cellClass, headingClass, hintClass, inputClass, labelClass, sectionClass } from './runnersPanelStyles';
@@ -274,6 +274,7 @@ export function RunnersPanel() {
                       <thead className="text-[var(--nim-text-muted)]">
                         <tr>
                           <th className={cellClass}>Session</th>
+                          <th className={cellClass}>Repository</th>
                           <th className={cellClass}>VM</th>
                           <th className={cellClass}>Disk</th>
                           <th className={cellClass}>Last active</th>
@@ -284,6 +285,7 @@ export function RunnersPanel() {
                         {sessions.map((session) => (
                           <tr key={session.sessionId} className="border-t border-[var(--nim-border)]" title={session.lastError ?? undefined}>
                             <td className={`${cellClass} font-mono`}>{session.branch ?? session.sessionId}</td>
+                            <td className={cellClass}><RepoName repoId={session.repoId} /></td>
                             <td className={cellClass}>{RUNNER_VM_STATE_LABELS[session.state] ?? session.state}</td>
                             <td className={cellClass}>{formatRunnerBytes(sessionDiskBytes(session))}</td>
                             <td className={cellClass}>{formatRunnerTime(session.lastActiveAt)}</td>
@@ -324,6 +326,12 @@ export function RunnersPanel() {
       )}
     </div>
   );
+}
+
+/** A repository's name; the start of its id when it was never opened on this computer. */
+function RepoName({ repoId }: { repoId: string | undefined }) {
+  const name = useAtomValue(runnerRepoNamesAtom)[repoId ?? ''];
+  return name ? <span className="runners-panel-repo">{name}</span> : <span className="runners-panel-repo font-mono">{shortSha(repoId)}</span>;
 }
 
 /**
@@ -368,8 +376,8 @@ function RunnerBasesList(props: { runnerId: string; store: RunnerRecord['store']
             {bases.map((base) => (
               <tr key={base.baseId} className="border-t border-[var(--nim-border)]">
                 <td className={cellClass} title={base.envKey}>{formatEnvKey(base.envKey)}</td>
-                <td className={`${cellClass} font-mono`} title={`Repository ${base.repoId}, built from commit ${base.commit}`}>
-                  {shortSha(base.repoId)}
+                <td className={cellClass} title={`Root commit ${base.repoId}, built from commit ${base.commit}`}>
+                  <RepoName repoId={base.repoId} />
                 </td>
                 <td className={`${cellClass} ${stateClass(base.state)}`} title={base.state === 'failed' ? base.lastError : undefined}>
                   <span className="inline-flex items-center gap-1">

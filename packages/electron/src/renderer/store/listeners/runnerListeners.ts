@@ -8,6 +8,7 @@ import { store } from '../index';
 import {
   localRunnerStatusAtom,
   runnerPortsAtom,
+  runnerRepoNamesAtom,
   runnerStateAtom,
   type LocalRunnerStatus,
   type RunnerPortsSnapshot,
@@ -28,7 +29,20 @@ export async function refreshLocalRunnerStatus(): Promise<void> {
 }
 
 function apply(state: RunnerStateSnapshot | null | undefined): void {
-  if (state && typeof state === 'object') store.set(runnerStateAtom, state);
+  if (!state || typeof state !== 'object') return;
+  store.set(runnerStateAtom, state);
+  void refreshRepoNames(state);
+}
+
+/** Separate from the state itself: finding a name may read the history of several projects. */
+async function refreshRepoNames(state: RunnerStateSnapshot): Promise<void> {
+  const repoIds = [...new Set([...state.bases, ...state.sessions].flatMap((record) => record.repoId ?? []))];
+  if (repoIds.length === 0) return;
+  try {
+    store.set(runnerRepoNamesAtom, await window.electronAPI.invoke('runner:repo-names', { repoIds }));
+  } catch (error) {
+    console.error('[RunnerListeners] Failed to read repository names:', error);
+  }
 }
 
 function applyPorts(snapshot: RunnerPortsSnapshot | null | undefined): void {

@@ -27,6 +27,9 @@ export interface RunnerStateSnapshot {
 /** Null until main answers the first `runner:get-state`. */
 export const runnerStateAtom = atom<RunnerStateSnapshot | null>(null);
 
+/** Repository names by repo id (root commit), for the repos opened on this computer. */
+export const runnerRepoNamesAtom = atom<Record<string, string>>({});
+
 /** The local runner's runner id; mirrors LOCAL_RUNNER_ID in main's services/runner/runnerMetadata.ts. */
 export const LOCAL_RUNNER_ID = 'local-runner';
 

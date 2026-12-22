@@ -9,7 +9,9 @@ import type {
   RunnerExecutionContext,
 } from '@nimbalyst/runtime/ai/server/providers/claudeCode/runnerExecution';
 import { logger } from '../../utils/logger';
-import { getAppSetting, setAppSetting } from '../../utils/store';
+import { getAppSetting, getRecentItems, setAppSetting } from '../../utils/store';
+import { getRawGitRemote } from '../../utils/gitUtils';
+import { parseGitRemoteUrl } from '../GitStatusService';
 import { ClaudeSettingsManager } from '../ClaudeSettingsManager';
 import { resolveClaudeConfigDir } from '@nimbalyst/runtime/ai/server/providers/claudeCode/claudeConfigDir';
 import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCode/dependencyInjection';
@@ -17,7 +19,8 @@ import { claudeProjectKey } from './claudeConfig';
 import { deleteSecretFile, readSecretFile, writeSecretFile } from '../../utils/fileUtils';
 import { RunnerService, type PendingPurge, type RunnerSessionRecord } from './RunnerService';
 import { RunnerSettingsStore } from './runnerSettings';
-import { RunnerGit } from './runnerGit';
+import { RunnerGit, execGit } from './runnerGit';
+import { RunnerRepoNames } from './runnerRepoNames';
 import { RunnerKitStore } from './runnerKitStore';
 import { RunnerPorts } from './runnerPorts';
 import { RunnerUsageGate, type RememberedUsageLimits } from './runnerUsageGate';
@@ -26,6 +29,9 @@ import { connectDockerEngine, dockerEndpoints, type DockerEnginePort } from './l
 import { LocalRunnerManager } from './local/localRunner';
 import { LOCAL_RUNNER_SETTING, localRunnerOptions, type LocalRunnerSettingsStorePort } from './local/localRunnerSettings';
 
+/** A project on a dead network mount must not hold up the names of the others. */
+const REPO_ID_TIMEOUT_MS = 10_000;
+
 const PENDING_PURGES_SETTING = 'runnerPendingPurges';
 /** Usage limits runner turns hit, by token hash, until they reset (runnerUsageGate.ts). */
 const USAGE_LIMITS_SETTING = 'runnerUsageLimits';
@@ -33,6 +39,7 @@ const USAGE_LIMITS_SETTING = 'runnerUsageLimits';
 let settingsStore: RunnerSettingsStore | null = null;
 let service: RunnerService | null = null;
 let ports: RunnerPorts | null = null;
+let repoNames: RunnerRepoNames | null = null;
 let localRunner: LocalRunnerManager | null = null;
 let engine: { connected: Promise<DockerEnginePort>; at: number } | null = null;
 
@@ -173,6 +180,19 @@ export function getRunnerService(): RunnerService {
     service = created;
   }
   return service;
+}
+
+/** Names for the repo ids runners report, from the projects opened on this computer. */
+export function getRunnerRepoNames(): RunnerRepoNames {
+  if (!repoNames) {
+    const git = new RunnerGit((cwd, args) => execGit(cwd, args, { timeoutMs: REPO_ID_TIMEOUT_MS }));
+    repoNames = new RunnerRepoNames({
+      projects: () => getRecentItems('workspaces').map((item) => item.path),
+      repoId: (projectPath) => git.repoId(projectPath),
+      remoteName: async (projectPath) => parseGitRemoteUrl((await getRawGitRemote(projectPath)) ?? '')?.remote ?? null,
+    });
+  }
+  return repoNames;
 }
 
 /** Port forwards for runner sessions. They end when a session is archived or deleted, and when the runner settings change. */

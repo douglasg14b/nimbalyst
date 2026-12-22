@@ -5,6 +5,8 @@
  *   two tokens. Tokens go in, never out: the renderer only sees `has*Token`.
  * - `runner:get-state`: runners and sessions from every control server set up
  *   (the remote one and the local runner's).
+ * - `runner:repo-names { repoIds }`: names for the repo ids in that state, from
+ *   the projects opened on this computer; ids it does not know are left out.
  * - `runner:get-events`: the control servers' recent events.
  * - the local runner (local/localRunner.ts): `runner:local:get-status`,
  *   `runner:local:get-settings` / `runner:local:save-settings`,
@@ -27,7 +29,7 @@
 
 import { BrowserWindow } from 'electron';
 import { safeHandle } from '../utils/ipcRegistry';
-import { getLocalRunner, getRunnerPorts, getRunnerService, getRunnerSettingsStore, localRunnerSettingsStore } from '../services/runner/runnerRegistration';
+import { getLocalRunner, getRunnerPorts, getRunnerRepoNames, getRunnerService, getRunnerSettingsStore, localRunnerSettingsStore } from '../services/runner/runnerRegistration';
 import { localRunnerSettingsView, updateLocalRunnerSettings, type LocalRunnerSettingsUpdate } from '../services/runner/local/localRunnerSettings';
 import { logger } from '../utils/logger';
 import type { RunnerSettingsUpdate } from '../services/runner/runnerSettings';
@@ -62,6 +64,11 @@ export function registerRunnerHandlers(): void {
   });
 
   safeHandle('runner:get-state', () => getRunnerService().refreshState());
+
+  safeHandle('runner:repo-names', (_event, params: { repoIds?: string[] }) => {
+    if (!Array.isArray(params?.repoIds)) throw new Error('runner:repo-names requires repoIds');
+    return getRunnerRepoNames().resolve(params.repoIds);
+  });
 
   // ---- The local runner (containers on this machine's Docker engine)
 

@@ -15,6 +15,7 @@ import { DEFAULT_ENV_KEY, RUNTIME_KEY, RunnerGit, githubHttpsUrl, runtimeKey, wi
 import { RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION } from '@nimbalyst/runner/protocol';
 import { formatEnvKey } from '../../../../renderer/components/Runners/runnerFormat';
 import { RunnerKitStore } from '../runnerKitStore';
+import { RunnerRepoNames } from '../runnerRepoNames';
 import { LOCAL_RUNNER_ID } from '../runnerMetadata';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -860,6 +861,29 @@ describe('RunnerGit', () => {
     expect(answer).toContain('password=dummy-token-123\n');
     // Another host gets nothing from this helper (and with prompts off, git fails instead of asking).
     expect(() => fill('https://gitlab.com/acme/widgets.git')).toThrow();
+  });
+});
+
+describe('RunnerRepoNames', () => {
+  it('names repos after the most recent project that has them, and leaves out repos never opened here', async () => {
+    const ids: Record<string, string> = { '/p/fork': 'aaa', '/p/upstream': 'aaa', '/p/no-origin': 'bbb' };
+    const repoId = vi.fn(async (dir: string) => ids[dir] ?? Promise.reject(new Error('not a git repository')));
+    const names = new RunnerRepoNames({
+      projects: () => ['/p/deleted', '/p/fork', '/p/upstream', '/p/no-origin'],
+      repoId,
+      remoteName: async (dir) => (dir === '/p/no-origin' ? null : `me${dir.slice(2)}`),
+      now: () => clock,
+    });
+    const expected = { aaa: 'me/fork', bbb: 'no-origin' };
+    expect(await names.resolve(['aaa', 'bbb', 'ccc'])).toEqual(expected);
+    // The state is polled: the history walk must not repeat.
+    expect(await names.resolve(['aaa', 'bbb', 'ccc'])).toEqual(expected);
+    expect(repoId).toHaveBeenCalledTimes(4);
+
+    // A project that had no commits yet is found once it has some.
+    ids['/p/deleted'] = 'ccc';
+    clock += 5 * 60_000;
+    expect(await names.resolve(['ccc'])).toEqual({ ccc: 'me/deleted' });
   });
 });
 

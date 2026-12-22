@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 <!-- Changes to existing functionality go here -->
+- Settings > Runners shows the name of the repository each prebuilt environment and runner session belongs to, instead of an ID, for projects you have opened on this computer.
 
 ### Fixed
 <!-- Bug fixes go here -->

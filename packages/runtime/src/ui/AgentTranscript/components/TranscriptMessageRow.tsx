@@ -2,6 +2,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { isStandaloneChildSessionUpdate, parseChildSessionUpdate } from '../utils/parseChildSessionUpdate';
 import type { TranscriptViewMessage } from '../../../ai/server/types';
 import { isInteractiveWidgetTool } from '../../../ai/server/interactivePromptTools';
+import { RUNNER_START_REMINDER_KIND } from '../../../ai/server/transcript/types';
 import { MessageSegment } from './MessageSegment';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ProviderIcon } from '../../icons/ProviderIcons';
@@ -127,7 +128,50 @@ const SystemReminderCard: React.FC<{
   );
 };
 
-const WRITE_TOOL_NAMES = new Set(['write', 'notebookedit']);
+const isRunnerStart = (message: TranscriptViewMessage | undefined): boolean =>
+  message?.type === 'system_message' && message.systemMessage?.reminderKind === RUNNER_START_REMINDER_KIND;
+
+/** What a runner session's start is waiting for: the latest line, with the earlier ones on expand. */
+const RunnerStartCard: React.FC<{ steps: readonly TranscriptViewMessage[] }> = ({ steps }) => {
+  const [isExpanded, setIsExpanded] = useState(false);
+  const latest = steps[steps.length - 1];
+
+  return (
+    <div className="rich-transcript-runner-start ml-6 mb-2 rounded-md border border-[var(--nim-border)] bg-[var(--nim-bg-tertiary)] px-3 py-2 text-xs text-[var(--nim-text-muted)]">
+      <button
+        type="button"
+        onClick={() => setIsExpanded(v => !v)}
+        className="flex w-full items-center gap-2 text-left hover:text-[var(--nim-text)]"
+        aria-expanded={isExpanded}
+      >
+        <MaterialSymbol
+          icon="chevron_right"
+          size={14}
+          className={`shrink-0 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
+        />
+        <MaterialSymbol icon="developer_board" size={14} className="shrink-0" />
+        <span className="min-w-0 truncate" title={latest.text}>{latest.text}</span>
+        <span className="ml-auto shrink-0 text-[10px] text-[var(--nim-text-faint)]">
+          {formatMessageTime(latest.createdAt?.getTime() ?? 0)}
+        </span>
+      </button>
+      {isExpanded && (
+        <ol className="m-0 mt-2 p-0 list-none flex flex-col gap-1 select-text">
+          {steps.map((step) => (
+            <li key={step.id} className="flex gap-2">
+              <span className="min-w-0 break-words">{step.text}</span>
+              <span className="ml-auto shrink-0 text-[10px] text-[var(--nim-text-faint)]">
+                {formatMessageTime(step.createdAt?.getTime() ?? 0)}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+};
+
+const WRITE_TOOL_NAMES =new Set(['write', 'notebookedit']);
 
 const isFileModifyingTool = (name?: string): boolean => {
   if (!name) return false;
@@ -283,6 +327,7 @@ export type TranscriptRowKind =
   | 'attachmentDenied'
   | 'permissionDenied'
   | 'system'
+  | 'runnerStart'
   | 'message';
 
 export interface TranscriptRowInfo {
@@ -292,7 +337,9 @@ export interface TranscriptRowInfo {
   toolEntries: readonly TranscriptToolEntry[] | null;
   /** attachmentDenied rows: the user message whose attachments were refused. */
   priorUserMessage: TranscriptViewMessage | null;
-  turn: TranscriptTurnSummary | null;
+  /** runnerStart rows: every line of that start; the rows after the first are hidden. */
+  runnerSteps: readonly TranscriptViewMessage[] | null;
+  turn:TranscriptTurnSummary | null;
   isLastMessage: boolean;
   showLoginWidget: boolean;
   showRestartLine: boolean;
@@ -397,6 +444,7 @@ export function computeTranscriptRowInfos(
       isNewGroup: prevNonToolIdx < 0 || messages[prevNonToolIdx].type !== message.type || changedUserAuthor,
       toolEntries: null,
       priorUserMessage: null,
+      runnerSteps: null,
       turn: null,
       isLastMessage: false,
       showLoginWidget: false,
@@ -408,6 +456,10 @@ export function computeTranscriptRowInfos(
     if (prev) {
       if (sameEntries(prev.toolEntries, info.toolEntries)) info.toolEntries = prev.toolEntries;
       if (sameTurn(prev.turn, info.turn)) info.turn = prev.turn;
+      const steps = info.runnerSteps;
+      if (steps && prev.runnerSteps?.length === steps.length && prev.runnerSteps.every((step, k) => step === steps[k])) {
+        info.runnerSteps = prev.runnerSteps;
+      }
     }
     infos[i] =
       prev &&
@@ -415,6 +467,7 @@ export function computeTranscriptRowInfos(
       prev.isNewGroup === info.isNewGroup &&
       prev.toolEntries === info.toolEntries &&
       prev.priorUserMessage === info.priorUserMessage &&
+      prev.runnerSteps === info.runnerSteps &&
       prev.turn === info.turn &&
       prev.isLastMessage === info.isLastMessage &&
       prev.showLoginWidget === info.showLoginWidget &&
@@ -503,6 +556,18 @@ export function computeTranscriptRowInfos(
       // so the ToolPermission widget already shows the reason. Other deny
       // sources stay visible because no re-prompt happens for those paths.
       info.kind = message.systemMessage.deniedReasonType === 'classifier' ? 'hidden' : 'permissionDenied';
+      return;
+    }
+
+    if (isRunnerStart(message)) {
+      if (isRunnerStart(messages[i - 1])) {
+        info.kind = 'hidden';
+        return;
+      }
+      let end = i + 1;
+      while (isRunnerStart(messages[end])) end++;
+      info.kind = 'runnerStart';
+      info.runnerSteps = messages.slice(i, end);
       return;
     }
 
@@ -735,6 +800,13 @@ export const TranscriptMessageRow = React.memo(function TranscriptMessageRow({
       return (
         <div data-message-index={index} ref={setRef}>
           <SystemReminderCard message={message} />
+        </div>
+      );
+
+    case 'runnerStart':
+      return (
+        <div data-message-index={index} ref={setRef}>
+          <RunnerStartCard steps={info.runnerSteps ?? [message]} />
         </div>
       );
 

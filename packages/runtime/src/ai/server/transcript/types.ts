@@ -84,6 +84,9 @@ export type PermissionDeniedReasonType =
   | 'rule'
   | 'asyncAgent';
 
+/** `reminderKind` of the lines that say what a runner session's start is waiting for; the transcript shows them as one card. */
+export const RUNNER_START_REMINDER_KIND = 'runner_start';
+
 export interface SystemMessagePayload {
   systemType: 'status' | 'slash_command' | 'error' | 'init' | 'permission_denied';
   statusCode?: string;

@@ -164,9 +164,51 @@ function failureParts(stdout, stderr) {
   return { head, output };
 }
 
+/** Calls onLine with each complete line of the chunks it is given. */
+function lineReader(onLine) {
+  let rest = '';
+  return (chunk) => {
+    const lines = (rest + chunk).split('\n');
+    rest = lines.pop();
+    for (const line of lines) onLine(line);
+  };
+}
+
+/**
+ * The step a line of build output starts: an image build step ("step 2/5: RUN ..."), the
+ * image export, or a lifecycle command. Null for any other line, so no command output
+ * (which may hold secrets) is ever reported.
+ */
+export function progressStep(line) {
+  const text = line.replace(ANSI, '').trim();
+  const step = /^#\d+ \[(?:[^\]]*\s)?(\d+\/\d+)\] (.+)$/.exec(text);
+  if (step) return `step ${step[1]}: ${step[2]}`.slice(0, 200);
+  if (/^#\d+ exporting to image$/.test(text)) return 'saving the image';
+  const command = /^Running the (\w+) from /.exec(text);
+  return command ? `running ${command[1]}` : null;
+}
+
+/** Reads `docker build` output (plain progress) and reports each step it starts. */
+const buildProgress = (report) => lineReader((line) => {
+  const step = progressStep(line);
+  if (step) report(step);
+});
+
+/** The same for the devcontainer CLI's `--log-format json` stderr, whose `raw` records hold that output. */
+export function devcontainerProgress(report) {
+  const output = buildProgress(report);
+  return lineReader((line) => {
+    if (!line.startsWith('{')) return;
+    let rec;
+    try { rec = JSON.parse(line); } catch { return; }
+    if (rec?.type === 'raw' && typeof rec.text === 'string') output(rec.text);
+  });
+}
+
 /**
  * Runs a command with an argv array. Resolves with its exit code and output;
- * throws SetupError(1) on a non-zero exit unless `allowFail`.
+ * throws SetupError(1) on a non-zero exit unless `allowFail`. `onStderr` gets
+ * stderr as it arrives.
  */
 export function run(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -174,7 +216,11 @@ export function run(cmd, args, opts = {}) {
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; if (stderr.length > 1 << 20) stderr = stderr.slice(-(1 << 19)); });
+    child.stderr.on('data', (d) => {
+      stderr += d;
+      if (stderr.length > 1 << 20) stderr = stderr.slice(-(1 << 19));
+      opts.onStderr?.(d);
+    });
     child.stdin.on('error', () => {});
     child.stdin.end(opts.input ?? '');
     const timer = opts.timeoutMs ? setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs) : null;
@@ -197,6 +243,8 @@ export function run(cmd, args, opts = {}) {
 
 const git = (args, opts = {}) => run('git', ['-c', 'safe.directory=*', ...args], { what: `git ${args[0]}`, ...opts });
 const log = (line) => process.stderr.write(`[nim-session-setup] ${line}\n`);
+/** The step the setup is at; the daemon passes these lines on (containers.ts SETUP_PROGRESS). */
+const progress = (step) => log(`progress: ${step}`);
 const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
 
 async function commitExists(ws, rev) {
@@ -556,6 +604,7 @@ async function devcontainerUp(spec) {
   // Both attempts share up's 40 minutes.
   const { up, featuresFailed } = await upWithFeatureFallback(spec, (args) => run('devcontainer', args, {
     what: 'devcontainer up', timeoutMs: Math.max(60_000, 40 * 60_000 - (Date.now() - started)), allowFail: true,
+    onStderr: devcontainerProgress(progress),
   }));
   if (up.code !== 0) throw new SetupError(1, `devcontainer up failed (exit ${up.code}): ${devcontainerFailure(up.stdout, up.stderr)}`);
   let outcome = null;
@@ -572,7 +621,9 @@ async function devcontainerUp(spec) {
   await pointDockerdAtMirror(spec, devId);
   // Both CLI steps share up's 40 minutes, which stay inside the daemon's limit for the whole script.
   const left = Math.max(60_000, 40 * 60_000 - (Date.now() - started));
-  const cmds = await run('devcontainer', devcontainerUserCommandsArgs(spec, devId), { what: 'devcontainer run-user-commands', timeoutMs: left, allowFail: true });
+  const cmds = await run('devcontainer', devcontainerUserCommandsArgs(spec, devId), {
+    what: 'devcontainer run-user-commands', timeoutMs: left, allowFail: true, onStderr: devcontainerProgress(progress),
+  });
   if (cmds.code !== 0) throw new SetupError(1, `devcontainer up failed (exit ${cmds.code}): ${devcontainerFailure(cmds.stdout, cmds.stderr)}`);
   log(`devcontainer up in ${Math.round((Date.now() - started) / 1000)}s`);
   const label = hasFeatures(spec)
@@ -599,7 +650,9 @@ async function defaultContainer(spec) {
     const image = spec.defaultImage;
     if (spec.defaultDockerfile && (await run('docker', ['image', 'inspect', '--format', '{{.Id}}', image], { allowFail: true })).code !== 0) {
       log(`building ${image}`);
-      await run('docker', ['build', '-q', '-t', image, '-'], { input: spec.defaultDockerfile, what: 'docker build (default dev image)', timeoutMs: 15 * 60_000 });
+      await run('docker', ['build', '-t', image, '-'], {
+        input: spec.defaultDockerfile, what: 'docker build (default dev image)', timeoutMs: 15 * 60_000, onStderr: buildProgress(progress),
+      });
     }
     await run('docker', ['rm', '-f', 'nim-dev'], { allowFail: true });
     const ws = spec.workspaceDir;

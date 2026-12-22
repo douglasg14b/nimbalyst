@@ -56,6 +56,8 @@ export interface RunnerExecutionContext {
   resumesConversation: boolean;
   /** The turn's prompt text, so a host that refuses the start can send it again later. */
   prompt?: string;
+  /** Tells the user what a slow start is waiting for (a dev container build and its steps), one line each. */
+  onProgress?: (text: string) => void;
 }
 
 /** Resolves to null for a session whose CLI runs locally. A rejection fails the turn; it never falls back to local. */
@@ -98,15 +100,16 @@ export async function loadRunnerExecution(params: {
   sessions: { getSessionId: (sessionId: string) => string | null | undefined };
   documentContext?: any;
   prompt?: string;
+  onProgress?: (text: string) => void;
 }): Promise<RunnerExecution | null> {
-  const { sessionId, workspacePath, sessions, documentContext, prompt } = params;
+  const { sessionId, workspacePath, sessions, documentContext, prompt, onProgress } = params;
   const loader = ClaudeCodeDeps.runnerExecutionLoader;
   if (!loader || !sessionId || !workspacePath) return null;
   // Same condition buildSdkOptions uses to set `resume` / `forkSession`.
   const resumesConversation =
     !!sessions.getSessionId(sessionId) || !!documentContext?.branchedFromSessionId;
   try {
-    return await loader({ sessionId, workspacePath, resumesConversation, ...(prompt !== undefined ? { prompt } : {}) });
+    return await loader({ sessionId, workspacePath, resumesConversation, ...(prompt !== undefined ? { prompt } : {}), ...(onProgress ? { onProgress } : {}) });
   } catch (error) {
     throw new RunnerStartError((error as Error)?.message ?? String(error), { cause: error, usageLimit: usageLimitOf(error) });
   }

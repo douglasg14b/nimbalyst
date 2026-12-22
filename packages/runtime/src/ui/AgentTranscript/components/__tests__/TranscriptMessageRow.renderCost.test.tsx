@@ -316,6 +316,18 @@ describe('fork from a message (#2117)', () => {
     });
   });
 
+  it('shows a runner start as one row on its first line, so an expanded card survives new steps', () => {
+    const step = (index: number, text: string) =>
+      msg(index, { type: 'system_message', text, systemMessage: { systemType: 'status', reminderKind: 'runner_start' } });
+    const messages = [msg(0, { type: 'user_message', text: 'hi' }), step(1, 'Building'), step(2, 'step 1/2')];
+    const before = infosFor(messages, null);
+    expect(before.map((info) => info.kind)).toEqual(['message', 'runnerStart', 'hidden']);
+
+    const after = infosFor([...messages, step(3, 'step 2/2'), msg(4, { text: 'done' })], before);
+    expect(after.map((info) => info.kind)).toEqual(['message', 'runnerStart', 'hidden', 'hidden', 'message']);
+    expect(after[1].runnerSteps?.map((s) => s.text)).toEqual(['Building', 'step 1/2', 'step 2/2']);
+  });
+
   it('marks the fork point with a divider that opens the parent', () => {
     const onOpenSession = vi.fn();
     render(row(msg(0, { type: 'system_message', text: '', inheritedFrom: 'p', forkDivider: { sessionId: 'p', title: 'Parent work' } }),

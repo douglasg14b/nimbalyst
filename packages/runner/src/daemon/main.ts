@@ -291,6 +291,9 @@ async function main(): Promise<void> {
     runcLimits,
     // Called only when a session host is created, after `ops` below exists.
     readDevcontainerConfig: (repo): Promise<string | null> => ops.readDevcontainerConfig(repo),
+    onProgress: (sessionId, text) => {
+      control?.send({ type: 'event', sessionId, kind: 'setup.progress', detail: { text } });
+    },
     logger,
   });
   let reporter: InventoryReporter | null = null;

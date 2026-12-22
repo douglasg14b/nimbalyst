@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- A runner session that waits for its dev container to be built says so in the transcript, with the current build step and how long the build took. The steps need an updated runner; an older one shows only that a build is running and when it is done.
 
 ### Changed
 <!-- Changes to existing functionality go here -->

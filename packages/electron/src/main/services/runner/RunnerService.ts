@@ -59,6 +59,7 @@ import {
 } from './runnerMetadata';
 import { runnerRefs, withGithubCredentialHelper, type RunnerGit } from './runnerGit';
 import type { KitReceipt, RunnerKitStore } from './runnerKitStore';
+import { RunnerStartProgress, SETUP_PROGRESS_EVENT } from './runnerStartProgress';
 import { ClaudeConfigSync, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
 
@@ -136,6 +137,8 @@ export interface RunnerServiceDeps {
   opTimeoutMs?: number;
   /** How long the first connection to the control server may take. */
   connectTimeoutMs?: number;
+  /** How often a start's progress is read; tests shorten it. */
+  startProgressPoll?: { firstPollMs: number; pollMs: number };
   /** Clock for the environment-observe dedupe; tests move it. */
   now?: () => number;
   /** Refuses a new runner session while the runner token's Claude usage limit is reached (runnerUsageGate.ts). */
@@ -182,6 +185,8 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
  * then create the session cold with another 30 (devcontainer up, clone).
  */
 const ENSURE_TIMEOUT_MS = 65 * 60_000;
+/** One read of a start's progress; short, since the last one is waited for before the turn goes on. */
+const START_PROGRESS_TIMEOUT_MS = 5000;
 /** A runner pick for the same runner, repo, environment and HEAD within this window observes nothing new. */
 const PREPARE_DEDUPE_MS = 5 * 60_000;
 /** A turn that changed the dev container observes the new environment at most this often per runner and repo. */
@@ -305,6 +310,12 @@ export class RunnerService {
     if (this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId)) this.setPending(sessionId, null);
 
     // A new environment's prebuild can take up to 30 minutes, then a cold create up to 30 more.
+    const progress = ctx.onProgress && new RunnerStartProgress(sessionId, {
+      events: (id) => client.controlRpc('state.events', { sessionId: id, limit: 50 }, { timeoutMs: START_PROGRESS_TIMEOUT_MS }),
+      report: ctx.onProgress,
+      onError: (error) => this.deps.log.warn(`[runner] session ${sessionId}: cannot read the progress of its start: ${message(error)}`),
+      ...this.deps.startProgressPoll,
+    });
     const ensured = await client.controlRpc('session.ensure', {
       sessionId,
       runnerId,
@@ -317,8 +328,10 @@ export class RunnerService {
       },
     }, { timeoutMs: ENSURE_TIMEOUT_MS }).catch((error: unknown) => {
       // The whole reason (dev container setup output included) becomes the session's transcript error.
+      progress?.stop();
       throw Object.assign(new Error(`Runner ${runnerId} could not start this session: ${message(error)}`), { code: (error as { code?: unknown }).code });
     });
+    await progress?.finish();
     if (ensured.session.fromBase) {
       this.deps.log.info(`[runner] session ${sessionId} was cloned from prebuilt environment ${ensured.session.fromBase} (${envKey}) on runner ${runnerId}`);
     }
@@ -959,7 +972,9 @@ export class RunnerService {
       if (!(await this.isConfigured(connection))) continue;
       try {
         const client = await this.clientForConnection(connection, { start: false });
-        events.push(...await client.controlRpc('state.events', params));
+        // A build's steps would push everything else out of the list; the session's transcript has them.
+        const latest = await client.controlRpc('state.events', { ...params, ...(params.limit ? { limit: params.limit * 4 } : {}) });
+        events.push(...latest.filter((event) => event.kind !== SETUP_PROGRESS_EVENT));
         read += 1;
       } catch (error) {
         if ((error as { code?: string }).code !== 'local_stopped') errors.push(error);

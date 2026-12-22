@@ -45,6 +45,7 @@ import {
 import { BUILTIN_TOOL_NAMES } from '@anthropic-ai/claude-agent-sdk';
 import { metaAgentBlockedNativeTools } from './toolPolicy';
 import { loadRunnerExecution, type RunnerExecution } from './runnerExecution';
+import { RUNNER_START_REMINDER_KIND } from '../../transcript/types';
 import type { TurnState } from './turnState';
 
 /** Text attachments above this go to a file on disk instead of inline in the prompt. */
@@ -341,6 +342,17 @@ export async function buildTurnQuery(
   // Inside the caller's try: a control server or runner failure fails this turn as an
   // error chunk. It never falls back to running the CLI locally.
   let runnerExecution: RunnerExecution | null;
+  // The prompt is normally logged once the SDK options exist. A runner start that reports
+  // progress or fails logs it before that, so the session keeps what was asked above both.
+  let promptLogged = false;
+  const logPromptEarly = async () => {
+    if (promptLogged || !sessionId) return;
+    await host.logAgentMessage(sessionId, 'claude-code', 'input', JSON.stringify({ prompt: state.message }),
+      promptLogMetadata(host, documentContext, attachments, state.message), state.hideMessages, undefined, true /* searchable */);
+    promptLogged = true;
+  };
+  const { signal } = host.abortController;
+  let progressRows = Promise.resolve();
   try {
     runnerExecution = await loadRunnerExecution({
       sessionId,
@@ -348,14 +360,26 @@ export async function buildTurnQuery(
       sessions: host.sessions,
       documentContext,
       prompt: state.originalMessage,
+      onProgress: (text) => {
+        progressRows = progressRows.then(async () => {
+          // The runner's build goes on after a stop, but the session no longer waits for it.
+          if (signal.aborted || !sessionId) return;
+          await logPromptEarly();
+          await host.logAgentMessage(sessionId, 'claude-code', 'output', JSON.stringify({
+            type: 'system',
+            subtype: 'informational',
+            level: 'notice',
+            content: text,
+          }), { reminderKind: RUNNER_START_REMINDER_KIND }, false, undefined, false);
+        }).catch((error) => {
+          console.warn('[CLAUDE-CODE] Failed to log runner start progress:', error);
+        });
+      },
     });
+    await progressRows;
   } catch (error) {
-    // The prompt is normally logged once the SDK options exist, which a failed runner
-    // start never reaches. Log it now so the session keeps what was asked above the error.
-    if (sessionId) {
-      await host.logAgentMessage(sessionId, 'claude-code', 'input', JSON.stringify({ prompt: state.message }),
-        promptLogMetadata(host, documentContext, attachments, state.message), state.hideMessages, undefined, true /* searchable */);
-    }
+    await progressRows;
+    await logPromptEarly();
     throw error;
   }
   if (runnerExecution) host.useRunnerExecution(runnerExecution);
@@ -457,7 +481,7 @@ export async function buildTurnQuery(
   // Log the raw input to the SDK (include attachments and mode in metadata for UI restoration)
   if (sessionId) {
     const metadataToLog = promptLogMetadata(host, documentContext, attachments, state.message);
-    await host.logAgentMessage(sessionId, 'claude-code', 'input', JSON.stringify({
+    if (!promptLogged) await host.logAgentMessage(sessionId, 'claude-code', 'input', JSON.stringify({
       prompt: state.message,
       options: {
         model: options.model,

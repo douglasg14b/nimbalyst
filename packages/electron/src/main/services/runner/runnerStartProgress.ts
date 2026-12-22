@@ -1,0 +1,106 @@
+/**
+ * What a runner session is waiting for while `session.ensure` is pending, as
+ * lines for its transcript. A new project's dev container can take many minutes
+ * to build, and the RPC says nothing until it is done.
+ *
+ * Read from the control server's events: `session.waiting_for_base` names the
+ * prebuild the session waits for, whose own events are under the builder session
+ * `pb-<baseId>`; the runner sends the step a build is at as `setup.progress`.
+ * A runner from before that event gives the first and last line only.
+ */
+
+import type { ControlEvent } from '@nimbalyst/runner/protocol';
+
+/** The control server stores a runner's `setup.progress` event under this kind. */
+export const SETUP_PROGRESS_EVENT = 'runner.setup.progress';
+/** Events that end a start; older ones belong to an earlier start of the session. */
+const START_ENDED = new Set(['session.created', 'session.started', 'session.rebuilt', 'session.create_failed']);
+/** A start shorter than this says nothing. */
+const FIRST_POLL_MS = 5000;
+const POLL_MS = 5000;
+
+export interface RunnerStartProgressDeps {
+  /** A session's latest events, newest first. */
+  events: (sessionId: string) => Promise<ControlEvent[]>;
+  report: (text: string) => void;
+  onError: (error: unknown) => void;
+  firstPollMs?: number;
+  pollMs?: number;
+}
+
+function duration(seconds: unknown): string {
+  if (typeof seconds !== 'number') return '';
+  const minutes = Math.floor(seconds / 60);
+  return ` after ${minutes ? `${minutes} min ` : ''}${seconds % 60} s`;
+}
+
+export class RunnerStartProgress {
+  private timer: ReturnType<typeof setTimeout>;
+  private polling: Promise<void> = Promise.resolve();
+  private stopped = false;
+  /** The last event of the session's earlier starts; set by the first poll. */
+  private after: number | null = null;
+  private lastStep = 0;
+  private readonly said = new Set<string>();
+
+  constructor(private readonly sessionId: string, private readonly deps: RunnerStartProgressDeps) {
+    this.timer = this.schedule(deps.firstPollMs ?? FIRST_POLL_MS);
+  }
+
+  /** The start succeeded: report how the build ended, if anything was reported. */
+  async finish(): Promise<void> {
+    this.stop();
+    await this.polling;
+    if (this.said.size > 0) await this.poll();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearTimeout(this.timer);
+  }
+
+  private schedule(ms: number): ReturnType<typeof setTimeout> {
+    return setTimeout(() => {
+      this.polling = this.poll().then(() => {
+        if (!this.stopped) this.timer = this.schedule(this.deps.pollMs ?? POLL_MS);
+      });
+    }, ms);
+  }
+
+  private say(text: string): void {
+    if (this.said.has(text)) return;
+    this.said.add(text);
+    this.deps.report(text);
+  }
+
+  /** Never throws: progress must not fail the turn. */
+  private async poll(): Promise<void> {
+    try {
+      const all = await this.deps.events(this.sessionId);
+      const after = this.after ??= all.find((e) => START_ENDED.has(e.kind))?.id ?? 0;
+      const own = all.filter((e) => e.id > after);
+      const waiting = own.find((e) => e.kind === 'session.waiting_for_base');
+      const waited = own.find((e) => e.kind === 'session.waited_for_base' && e.id > (waiting?.id ?? 0));
+      const build = waiting ? await this.deps.events(`pb-${String(waiting.detail?.baseId)}`) : [];
+
+      if (waiting && !waited) {
+        this.say(build.some((e) => e.kind !== 'base.queued')
+          ? "Building this project's dev container on the runner. The session starts when it is ready."
+          : "Waiting to build this project's dev container. The runner is building another one first.");
+      }
+      if (waited) {
+        this.say(waited.detail?.state === 'ready'
+          ? `Dev container ready${duration(waited.detail.seconds)}. Starting the session.`
+          : "The dev container was not built ahead of the session, so it is being built in the session.");
+      }
+      // The newest step only: steps that passed since the last poll are not worth a line each.
+      const step = [...own, ...(waited ? [] : build)].filter((e) => e.kind === SETUP_PROGRESS_EVENT).sort((a, b) => b.id - a.id)[0];
+      if (step && step.id > this.lastStep && typeof step.detail?.text === 'string') {
+        this.lastStep = step.id;
+        this.say(`Dev container: ${step.detail.text}`);
+      }
+    } catch (error) {
+      this.deps.onError(error);
+    }
+  }
+}

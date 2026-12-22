@@ -16,6 +16,8 @@ export interface CommandOptions {
   timeoutMs?: number;
   /** Written to the command's stdin, which is then closed. */
   input?: string;
+  /** Gets stderr as it arrives; the result still holds all of it. */
+  onStderr?: (chunk: string) => void;
 }
 
 export type CommandRunner = (cmd: string, args: string[], opts?: CommandOptions) => Promise<CommandResult>;
@@ -37,6 +39,8 @@ export const runCommand: CommandRunner = (cmd, args, opts = {}) =>
         resolve({ code, stdout: String(stdout), stderr: errText });
       },
     );
+    const { onStderr } = opts;
+    if (onStderr) child.stderr?.on('data', (chunk) => onStderr(String(chunk)));
     if (opts.input !== undefined) {
       child.stdin?.on('error', () => {}); // a command that exits early must not crash the daemon with EPIPE
       child.stdin?.end(opts.input);

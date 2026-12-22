@@ -533,6 +533,83 @@ describe('RunnerService turn start', () => {
     expect(client.opsOf('claude')).toEqual([]);
   });
 
+  describe('progress of a slow start', () => {
+    /** Newest first, as the control server answers; ids grow over the whole log. */
+    let log: Array<{ id: number; at: string; sessionId: string; kind: string; detail?: Record<string, unknown> }>;
+    const add = (sessionId: string, kind: string, detail?: Record<string, unknown>) => {
+      log.unshift({ id: log.length + 1, at: '', sessionId, kind, ...(detail ? { detail } : {}) });
+    };
+    let release: (error?: Error) => void;
+    let lines: string[];
+
+    beforeEach(() => {
+      log = [];
+      lines = [];
+      const answer = client.controlRpc.getMockImplementation()!;
+      const ensured = new Promise<void>((resolve, reject) => { release = (error) => (error ? reject(error) : resolve()); });
+      client.controlRpc.mockImplementation(async (method, params, options) => {
+        if (method === 'state.events') return log.filter((e) => !params.sessionId || e.sessionId === params.sessionId) as any;
+        if (method === 'session.ensure') await ensured;
+        return answer(method, params, options);
+      });
+      service = new RunnerService(serviceDeps({ startProgressPoll: { firstPollMs: 5, pollMs: 5 } }));
+      addSession('s-1');
+    });
+    const start = () => service.resolve({ ...ctx('s-1'), onProgress: (text: string) => { lines.push(text); } });
+    const said = (text: string) => vi.waitFor(() => expect(lines.at(-1)).toContain(text));
+
+    it('follows the prebuild the session waits for, then says it is ready', async () => {
+      // An earlier start of the same session, whose steps are not this one's.
+      add('s-1', 'runner.setup.progress', { text: 'old step' });
+      add('s-1', 'session.create_failed');
+      add('pb-b-1', 'base.queued', { ahead: 1 });
+      add('s-1', 'session.waiting_for_base', { baseId: 'b-1' });
+      const turn = start();
+      await said('building another one first');
+      add('pb-b-1', 'base.building');
+      await said("Building this project's dev container");
+      add('pb-b-1', 'runner.setup.progress', { text: 'step 2/5: RUN pnpm install' });
+      await said('step 2/5: RUN pnpm install');
+      add('s-1', 'session.waited_for_base', { baseId: 'b-1', state: 'ready', seconds: 252 });
+      add('s-1', 'session.created');
+      release();
+      await turn;
+      expect(lines).toHaveLength(4);
+      expect(lines[3]).toBe('Dev container ready after 4 min 12 s. Starting the session.');
+    });
+
+    it('reports the build inside the session when there was no prebuild to use', async () => {
+      add('s-1', 'session.waiting_for_base', { baseId: 'b-1' });
+      add('s-1', 'session.waited_for_base', { baseId: 'b-1', state: 'failed', seconds: 9 });
+      add('s-1', 'runner.setup.progress', { text: 'running postCreateCommand' });
+      const turn = start();
+      await said('running postCreateCommand');
+      expect(lines[0]).toContain('is being built in the session');
+      release();
+      await turn;
+    });
+
+    it('fails the turn only for the start itself, never for an unreadable event log', async () => {
+      const answer = client.controlRpc.getMockImplementation()!;
+      let reads = 0;
+      client.controlRpc.mockImplementation(async (method, params, options) => {
+        if (method === 'state.events') { reads += 1; throw new Error('timeout'); }
+        return answer(method, params, options);
+      });
+      const turn = start();
+      await vi.waitFor(() => expect(reads).toBeGreaterThan(1));
+      release();
+      await turn;
+      expect(lines).toEqual([]);
+    });
+
+    it('leaves build steps out of the recent events in Settings', async () => {
+      add('s-1', 'session.created');
+      add('pb-b-1', 'runner.setup.progress', { text: 'step 1/5' });
+      expect((await service.getEvents({ limit: 1 })).map((e) => e.kind)).toEqual(['session.created']);
+    });
+  });
+
   it('sends nothing when the mirror already has the base', async () => {
     addSession('s-1');
     client.mirror.add(git(project, 'rev-parse', 'HEAD'));

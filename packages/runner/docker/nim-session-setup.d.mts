@@ -30,6 +30,8 @@ export declare const RUNNER_ENV: 'NIMBALYST_RUNNER';
 export declare const FAILURE_OUTPUT_CHARS: number;
 export declare function errorTail(stderr: string, lines?: number): string;
 export declare function devcontainerFailure(stdout: string, stderr: string): string;
+export declare function progressStep(line: string): string | null;
+export declare function devcontainerProgress(report: (step: string) => void): (chunk: string | Buffer) => void;
 export declare function devcontainerUpArgs(spec: SetupSpec, withFeatures?: boolean): string[];
 export declare function featureFailureSummary(stdout: string, stderr: string): string;
 export interface UpRun { code: number; stdout: string; stderr: string }

@@ -5,7 +5,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { posix, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionRepoSpec } from '../../protocol/messages.ts';
 import type { CommandResult, CommandRunner } from '../command.ts';
@@ -32,8 +32,8 @@ import { parseHostRequirements, stripJsonc } from '../hostRequirements.ts';
 import { buildSessions } from '../inventory.ts';
 import net from 'node:net';
 import {
-  FAILURE_OUTPUT_CHARS, MIRROR_RELAY_PORT, RUNNER_ENV, SetupError, binaryMounts, devMirrorUrl, devcontainerFailure, devcontainerUpArgs, devcontainerUserCommandsArgs,
-  featureFailureSummary, mergeDaemonJson, mirrorUrl, missingFeatures, startMirrorRelay, timed, upWithFeatureFallback, validateSpec,
+  FAILURE_OUTPUT_CHARS, MIRROR_RELAY_PORT, RUNNER_ENV, SetupError, binaryMounts, devMirrorUrl, devcontainerFailure, devcontainerProgress, devcontainerUpArgs, devcontainerUserCommandsArgs,
+  featureFailureSummary, mergeDaemonJson, mirrorUrl, missingFeatures, progressStep, startMirrorRelay, timed, upWithFeatureFallback, validateSpec,
 } from '../../../docker/nim-session-setup.mjs';
 
 const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' });
@@ -76,6 +76,9 @@ interface HarnessOptions {
   runcLimits?: boolean;
   readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
   logger?: Logger;
+  onProgress?: (sessionId: string, step: string) => void;
+  /** Runs while the setup script does, before its result. */
+  runSetup?: (onStderr: ((chunk: string) => void) | undefined) => Promise<void>;
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -85,7 +88,7 @@ async function harness(opts: HarnessOptions = {}) {
   const volumes = new Set(opts.volumes ?? []);
   const calls: string[][] = [];
   const setupSpecs: Record<string, unknown>[] = [];
-  const run: CommandRunner = async (cmd, args) => {
+  const run: CommandRunner = async (cmd, args, options) => {
     calls.push([cmd, ...args]);
     if (cmd === 'filefrag') {
       const file = args.at(-1)!;
@@ -124,6 +127,7 @@ async function harness(opts: HarnessOptions = {}) {
     if (a0 === 'exec' && args[2] === '/usr/local/bin/nim-session-setup') {
       const spec = JSON.parse(args[3]) as Record<string, unknown>;
       setupSpecs.push(spec);
+      await opts.runSetup?.(options?.onStderr);
       return opts.setup ? opts.setup(spec) : ok('progress line\n{"devId":"dev-1","user":"node","workspaceDir":"/workspaces/project"}\n');
     }
     if (a0 === 'exec' && line.includes('docker ps -a') && line.includes('label=nimbalyst.devcontainer=1')) return ok(opts.devContainers ?? '');
@@ -142,6 +146,7 @@ async function harness(opts: HarnessOptions = {}) {
     ...(opts.readDevcontainerConfig ? { readDevcontainerConfig: opts.readDevcontainerConfig } : {}),
     ...(opts.runcLimits !== undefined ? { runcLimits: opts.runcLimits } : {}),
     ...(opts.logger ? { logger: opts.logger } : {}),
+    ...(opts.onProgress ? { onProgress: opts.onProgress, progressIntervalMs: 20 } : {}),
   });
   const sessionFile = (sid: string, img: string) => posix.join(dir, 'sessions', sid, img);
   const baseFile = (bid: string, img: string) => posix.join(dir, 'bases', bid, img);
@@ -437,6 +442,42 @@ describe('setup spec', () => {
     // --remote-env reaches onCreate/updateContent/postCreate/postStart commands (checked against @devcontainers/cli 0.92.0).
     expect(cmds[cmds.indexOf('--remote-env') + 1]).toBe(`${RUNNER_ENV}=1`);
     expect(RUNNER_ENV).toBe('NIMBALYST_RUNNER');
+  });
+
+  it('reports the steps of a build, never its output', () => {
+    // Captured from @devcontainers/cli 0.93.0 `up` and `run-user-commands` with `--log-format json`, trimmed.
+    const stderr = [
+      '{"type":"start","level":3,"timestamp":1,"text":"Run: docker buildx build --load --build-arg SECRET=x -t vsc-ws"}',
+      '{"type":"raw","level":3,"timestamp":2,"text":"#3 [internal] load .dockerignore\\n#3 DONE 0.0s\\n\\n#4 [dev_container_auto_added_stage_label 1/3] FROM docker.io/library/node:24@sha256:b1bd\\n#4 DONE 0.1s\\n\\n#5 [dev_contain"}',
+      '{"type":"raw","level":3,"timestamp":3,"text":"er_auto_added_stage_label 2/3] RUN echo one && sleep 1\\n"}',
+      '{"type":"raw","level":3,"timestamp":4,"text":"#5 0.190 one\\n#5 DONE 1.2s\\n\\n#6 [3/3] COPY . .\\n\\n#7 exporting to image\\n#7 exporting layers 0.0s done\\n"}',
+      '{"type":"raw","level":3,"timestamp":5,"text":"\\u001b[1mRunning the postCreateCommand from devcontainer.json...\\u001b[0m\\r\\n\\r\\n","channel":"postCreate"}',
+      '{"type":"raw","level":3,"timestamp":6,"text":"hello\\n","channel":"postCreate"}',
+      '',
+    ].join('\n');
+    const steps: string[] = [];
+    const read = devcontainerProgress((step) => steps.push(step));
+    // stderr arrives in arbitrary chunks.
+    for (let i = 0; i < stderr.length; i += 37) read(stderr.slice(i, i + 37));
+    expect(steps).toEqual([
+      'step 1/3: FROM docker.io/library/node:24@sha256:b1bd', 'step 2/3: RUN echo one && sleep 1', 'step 3/3: COPY . .',
+      'saving the image', 'running postCreateCommand',
+    ]);
+    expect(progressStep(`#8 [2/2] RUN ${'x'.repeat(500)}`)).toHaveLength(200);
+  });
+
+  it('passes on the latest step of a running setup, and nothing for a quick one', async () => {
+    const steps: string[] = [];
+    const h = await harness({
+      onProgress: (sessionId, step) => { steps.push(`${sessionId} ${step}`); },
+      runSetup: async (onStderr) => {
+        onStderr?.('[nim-session-setup] progress: step 1/3: FROM x\n[nim-session-setup] progress: step 2/3: RUN a\n[nim-session-setup] other\n[nim-ses');
+        await vi.waitFor(() => expect(steps).toEqual(['s1 step 2/3: RUN a']));
+        onStderr?.('sion-setup] progress: step 3/3: RUN b\n');
+      },
+    });
+    await h.manager.create({ sessionId: 's1' });
+    expect(steps).toEqual(['s1 step 2/3: RUN a']);
   });
 
   it('reports a failing postCreateCommand from run-user-commands the way up reported it', () => {

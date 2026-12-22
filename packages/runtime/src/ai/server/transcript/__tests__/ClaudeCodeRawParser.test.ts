@@ -1152,6 +1152,12 @@ describe('ClaudeCodeRawParser', () => {
       expect(await new ClaudeCodeRawParser().parseMessage(informational('info'), makeContext())).toEqual([]);
     });
 
+    it('keeps the kind of a runner start line, which the transcript groups by', async () => {
+      const line = { ...informational('notice', 'Dev container: step 2/5'), metadata: { reminderKind: 'runner_start' } };
+      expect(await new ClaudeCodeRawParser().parseMessage(line, makeContext()))
+        .toEqual([expect.objectContaining({ systemType: 'status', reminderKind: 'runner_start' })]);
+    });
+
     it('ignores an informational message with blank content', async () => {
       expect(await new ClaudeCodeRawParser().parseMessage(informational('warning', '  '), makeContext())).toEqual([]);
     });

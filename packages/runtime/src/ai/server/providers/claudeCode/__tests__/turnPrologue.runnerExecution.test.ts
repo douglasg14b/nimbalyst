@@ -116,6 +116,37 @@ describe('buildTurnQuery with runner execution', () => {
     expect(buildSdkOptionsMock).not.toHaveBeenCalled();
   });
 
+  it('logs the prompt once, above the progress of a slow start, and nothing more after a stop', async () => {
+    const abortController = new AbortController();
+    const logged: Array<[string, any]> = [];
+    const logAgentMessage = vi.fn(async (_id: string, _source: string, direction: string, content: string) => {
+      logged.push([direction, JSON.parse(content)]);
+    });
+    buildSdkOptionsMock.mockResolvedValue({
+      options: {},
+      promptInput: (async function* () {})(),
+      promptController: { end() {}, isEnded: () => false, push: () => true },
+      helperMethod: 'native',
+    });
+    ClaudeCodeDeps.setRunnerExecutionLoader(async (ctx) => {
+      ctx.onProgress?.('Building');
+      ctx.onProgress?.('step 1/2');
+      return { cwd: '/workspaces/s-1', spawnClaudeCodeProcess: vi.fn() as any, describe: 'runner test' };
+    });
+    await runTurn(makeHost({ abortController, logAgentMessage }));
+    expect(logged.map(([direction, row]) => [direction, row.prompt ?? row.content]))
+      .toEqual([['input', 'hi'], ['output', 'Building'], ['output', 'step 1/2']]);
+
+    logged.length = 0;
+    ClaudeCodeDeps.setRunnerExecutionLoader(async (ctx) => {
+      abortController.abort();
+      ctx.onProgress?.('step 2/2');
+      throw new Error('stopped');
+    });
+    await expect(runTurn(makeHost({ abortController, logAgentMessage }))).rejects.toThrow('stopped');
+    expect(logged.map(([direction]) => direction)).toEqual(['input']);
+  });
+
   it('fails the turn instead of running locally when the runner cannot be reached', async () => {
     ClaudeCodeDeps.setRunnerExecutionLoader(async () => { throw new Error('control server unreachable'); });
     describeUnusable.mockReturnValue(null);

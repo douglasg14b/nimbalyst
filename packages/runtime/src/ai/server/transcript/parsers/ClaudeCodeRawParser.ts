@@ -321,6 +321,7 @@ export class ClaudeCodeRawParser implements IRawMessageParser {
             type: 'system_message',
             text: content,
             systemType: parsed.level === 'warning' ? 'error' : 'status',
+            reminderKind: this.extractReminderKind(msg.metadata),
             searchable: false,
             createdAt: msg.createdAt,
           });

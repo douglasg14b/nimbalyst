@@ -189,8 +189,15 @@ export interface ContainerManagerOptions {
    * there is none); its hostRequirements size a new session host (Kata, or runc with runcLimits). Default: none.
    */
   readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
+  /** The step a session's setup is at (an image build step, a lifecycle command), while it runs. Default: not reported. */
+  onProgress?: (sessionId: string, step: string) => void;
+  /** Reports at most one step per this long, the latest: cached image steps pass in a burst. Default 3 s. */
+  progressIntervalMs?: number;
   logger?: Logger;
 }
+
+/** A step line of the setup script's stderr (nim-session-setup.mjs `progress`). */
+const SETUP_PROGRESS = /^\[nim-session-setup\] progress: (.+)$/;
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 export const COMMIT_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -378,6 +385,8 @@ export class ContainerManager implements SessionStore {
       vmLimits: DEFAULT_SESSION_VM_LIMITS,
       runcLimits: false,
       readDevcontainerConfig: async () => null,
+      onProgress: () => {},
+      progressIntervalMs: 3000,
       logger: noopLogger,
       ...opts,
     };
@@ -675,7 +684,8 @@ export class ContainerManager implements SessionStore {
     }
     const builds = this.imageBuilds;
     const imageWait = Date.now();
-    await this.ensureSessionHostImage();
+    const slowImage = setTimeout(() => this.opts.onProgress(sessionId, "building the runner's own session image"), this.opts.progressIntervalMs);
+    await this.ensureSessionHostImage().finally(() => clearTimeout(slowImage));
     if (this.imageBuilds !== builds) timings.host_image_build = Date.now() - imageWait;
     const rec: SessionRecord = { sessionId, containerId: '', devId: '', workspaceDir: WORKSPACE_DIR, state: 'starting', user: '' };
     this.records.set(sessionId, rec);
@@ -738,7 +748,8 @@ export class ContainerManager implements SessionStore {
   private async runSetup(rec: SessionRecord, setup: SessionSetupSpec, retarget: boolean): Promise<{ timings: Record<string, number>; features: SetupFeatures }> {
     const arg = JSON.stringify(buildSetupArg(setup, { defaultImage: this.opts.defaultImage, retarget, registryMirror: this.opts.registryMirror }));
     const started = Date.now();
-    const r = await this.docker(['exec', rec.containerId, SETUP_COMMAND, arg], 45 * 60_000);
+    const progress = this.setupProgress(rec.sessionId);
+    const r = await this.docker(['exec', rec.containerId, SETUP_COMMAND, arg], 45 * 60_000, progress.onStderr).finally(progress.stop);
     const elapsed = Date.now() - started;
     // The script prints its whole reason as {"error"} on stdout (stderr also holds its progress
     // lines); an older script or a crash leaves only stderr.
@@ -861,7 +872,27 @@ export class ContainerManager implements SessionStore {
     }
   }
 
-  private docker(args: string[], timeoutMs?: number): Promise<CommandResult> {
-    return this.opts.run(this.opts.docker, args, timeoutMs === undefined ? undefined : { timeoutMs });
+  /** Reads the setup script's stderr and reports the step it is at; a setup shorter than the interval reports nothing. */
+  private setupProgress(sessionId: string): { onStderr: (chunk: string) => void; stop: () => void } {
+    let rest = '';
+    let latest = '';
+    let reported = '';
+    const timer = setInterval(() => {
+      if (latest === reported) return;
+      reported = latest;
+      this.opts.onProgress(sessionId, latest);
+    }, this.opts.progressIntervalMs);
+    return {
+      onStderr: (chunk) => {
+        const lines = (rest + chunk).split('\n');
+        rest = lines.pop() ?? '';
+        for (const line of lines) latest = SETUP_PROGRESS.exec(line)?.[1] ?? latest;
+      },
+      stop: () => clearInterval(timer),
+    };
+  }
+
+  private docker(args: string[], timeoutMs?: number, onStderr?: (chunk: string) => void): Promise<CommandResult> {
+    return this.opts.run(this.opts.docker, args, timeoutMs === undefined ? undefined : { timeoutMs, ...(onStderr ? { onStderr } : {}) });
   }
 }

@@ -119,4 +119,4 @@ End with:
 - the results of the fork's tests, the typecheck, the build and the smoke test;
 - the fork commit, the installer path and SHA-256 (from `nimbalyst-local/fork-build/last-build.json`), and the release URL;
 - the user's install step, verbatim:
-  > Quit Nimbalyst, including the tray icon. Then, from a normal terminal in this checkout (not inside Nimbalyst): `node scripts/fork/install.mjs`
+  > Quit Nimbalyst, including the tray icon. Then, from a normal terminal in this checkout (not inside Nimbalyst): `node scripts/fork/install.mjs` (installs the release just published; with `no-release`, use `node scripts/fork/install.mjs --local`)

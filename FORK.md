@@ -13,7 +13,8 @@ All from the fork checkout, on `fork/main`:
 | Build the installer | `node scripts/fork/build.mjs` |
 | Boot the build on an empty scratch profile | `node scripts/fork/smoke-test.mjs` |
 | Rehearse the install (read-only, safe while Nimbalyst runs) | `node scripts/fork/install.mjs --dry-run` |
-| Install (Nimbalyst closed, normal terminal) | `node scripts/fork/install.mjs` |
+| Install the newest fork release from GitHub (Nimbalyst closed, normal terminal) | `node scripts/fork/install.mjs` |
+| Install this machine's build instead | `node scripts/fork/install.mjs --local` |
 | Push `main` and `fork/main` to your fork | `node scripts/fork/push.mjs` |
 | Publish the smoke-tested build as a GitHub Release on your fork | `node scripts/fork/release.mjs` |
 | Have an agent do the whole update and publish | `/fork-update` in a Claude Code or Nimbalyst session |
@@ -129,6 +130,8 @@ Quit Nimbalyst first, including the tray icon; running sessions stop, and their 
 node scripts/fork/install.mjs
 ```
 
+By default it installs the newest fork release published on your fork (`fork-v*`, not drafts or runner releases); `--release <tag>` picks another. It downloads the installer, `SHA256SUMS.txt` and `fork-build.json` with `gh` into `nimbalyst-local/fork-build/downloads/<tag>/`, reuses an installer already downloaded there, and refuses unless all three agree and the build is for this OS. `fork-build.json` supplies the fork commit and version that the checks below use. `--local` installs this machine's `build.mjs` output instead (the installer recorded in `nimbalyst-local/fork-build/last-build.json`).
+
 It:
 
 1. Refuses while any Nimbalyst process exists, and lists them. It never stops them.
@@ -152,9 +155,7 @@ It:
 - **The assets.** The installer, `SHA256SUMS.txt` and `fork-build.json`. Never `latest.yml` or blockmaps, which would make the fork's releases a live update feed for the official updater.
 - **The notes.** Generated, plus anything passed with `--notes-file`. `--dry-run` shows the tag and notes without publishing.
 - **Re-running.** If an upload fails, run it again. It reuses the tag and uploads only what is missing.
-- **Slow uplink (Linux).** Stop `release.mjs` once it has pushed the tag and created the release. Then run the `Fork desktop release (Linux)` workflow (`gh workflow run fork-desktop-release.yml --ref fork/main -f tag=<tag>`). It builds the AppImage of that tag on GitHub, with no tests or smoke test, uploads it with its `SHA256SUMS.txt` and `fork-build.json`, fixes the SHA-256 in the notes, and publishes the release. The published installer is then GitHub's build, not the one this machine smoke-tested. Local `install.mjs` still installs the local build.
-
-A downloaded release installer cannot be installed through `install.mjs` yet, because it only trusts installers recorded by `build.mjs` on the same machine. On another machine, build there.
+- **Slow uplink (Linux).** Stop `release.mjs` once it has pushed the tag and created the release. Then run the `Fork desktop release (Linux)` workflow (`gh workflow run fork-desktop-release.yml --ref fork/main -f tag=<tag>`). It builds the AppImage of that tag on GitHub, with no tests or smoke test, uploads it with its `SHA256SUMS.txt` and `fork-build.json`, fixes the SHA-256 in the notes, and publishes the release. The published installer is then GitHub's build, not the one this machine smoke-tested. `install.mjs` installs it like any other release; `install.mjs --local` installs the local build.
 
 ## Rolling back
 

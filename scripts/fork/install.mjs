@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 // Install the fork build over the existing Nimbalyst install. See FORK.md.
 //
-//   node scripts/fork/install.mjs [--dry-run] [--backup-only] [--interactive]
-//                                 [--installer <file>] [--backup-root <dir>] [--ignore-env-overrides]
+//   node scripts/fork/install.mjs [--release <tag> | --local | --installer <file>]
+//                                 [--dry-run] [--backup-only] [--interactive]
+//                                 [--backup-root <dir>] [--ignore-env-overrides]
+//
+// By default it installs the newest fork release published on GitHub (downloaded with
+// gh and checked against its SHA256SUMS.txt and fork-build.json). --release picks a
+// tag; --local (or --installer with the recorded file) installs this machine's build.mjs output.
 //
 // Run it from a normal terminal with Nimbalyst closed, never from inside Nimbalyst.
 //  1. Refuses while any Nimbalyst process runs (lists them; never stops them).
@@ -16,12 +21,13 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync,
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { currentPlatform } from './lib/platform.mjs';
+import { fetchReleaseInstaller } from './lib/releaseInstaller.mjs';
 import {
   ELECTRON_DIR, LAST_BUILD_FILE, asarAppVersion, compareVersions, fileContains, formatGb, formatVersion,
-  freeBytes, info, parseArgs, plainVersion, readJson, readJsonIfExists, runMain, sha256File, step, stop, warn,
+  freeBytes, info, originRepo, parseArgs, plainVersion, readJson, readJsonIfExists, runMain, sha256File, step, stop, warn,
 } from './lib/util.mjs';
 
-const USAGE = 'node scripts/fork/install.mjs [--dry-run] [--backup-only] [--interactive] [--installer <file>] [--backup-root <dir>] [--ignore-env-overrides]';
+const USAGE = 'node scripts/fork/install.mjs [--release <tag> | --local | --installer <file>] [--dry-run] [--backup-only] [--interactive] [--backup-root <dir>] [--ignore-env-overrides]';
 const OVERRIDE_VARS = ['NIMBALYST_USER_DATA_DIR', 'NIMBALYST_USER_DATA_PATH', 'RUN_ONE_DEV_MODE', 'PLAYWRIGHT', 'ELECTRON_RUN_AS_NODE'];
 
 /** Every file under `root`, skipping top-level cache folders, with size and mtime. */
@@ -51,9 +57,13 @@ runMain(async () => {
     interactive: { type: 'boolean', default: false },
     ignoreEnvOverrides: { type: 'boolean', default: false },
     installer: { type: 'string', default: null },
-    backupRoot: { type: 'string', default: path.join(homedir(), 'NimbalystBackups') },
+    release: { type: 'string', default: null },
+    local: { type: 'boolean', default: false },
+    backupRoot:{ type: 'string', default: path.join(homedir(), 'NimbalystBackups') },
   });
   if (args.help) { console.log(USAGE); return 0; }
+  if (args.release && (args.local || args.installer)) stop('--release installs from GitHub; it cannot be combined with --local or --installer.');
+  const fromRelease = !args.local && !args.installer;
 
   const platform = currentPlatform();
   const findings = [];
@@ -87,13 +97,23 @@ runMain(async () => {
     info('None set.');
   }
 
-  step('Locating the fork installer');
-  const lastBuild = readJsonIfExists(LAST_BUILD_FILE);
-  let installer = args.installer ?? lastBuild?.installer ?? null;
+  step(fromRelease ? 'Downloading the fork release from GitHub' : 'Locating the fork installer');
+  const lastBuild = fromRelease ? null : readJsonIfExists(LAST_BUILD_FILE);
+  let installer = fromRelease ? null : args.installer ?? lastBuild?.installer ?? null;
   let installerHash = null;
   let forkCommit = null;
   let forkVersion = null;
-  if (!installer) {
+  if (fromRelease) {
+    const { owner, repo } = originRepo();
+    const fetched = await fetchReleaseInstaller({ repo: `${owner}/${repo}`, tag: args.release, platformId: platform.id });
+    if (fetched.problem) {
+      check(fetched.problem);
+    } else {
+      ({ installer, installerHash } = fetched);
+      forkCommit = fetched.record.commit;
+      forkVersion = plainVersion(fetched.record.upstreamVersion);
+    }
+  } else if (!installer) {
     check(`no --installer given and no ${LAST_BUILD_FILE}. Run node scripts/fork/build.mjs first.`);
   } else if (!existsSync(installer)) {
     check(`installer not found: ${installer}`);

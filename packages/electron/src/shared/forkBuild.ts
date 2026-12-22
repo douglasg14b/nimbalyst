@@ -25,6 +25,7 @@ export function getForkRepo(): string {
 }
 
 export const FORK_UPDATE_INSTRUCTIONS =
-  'This fork build does not update itself. In the fork checkout, run `node scripts/fork/update.mjs` ' +
-  '(merges the newest upstream release into fork/main, builds and smoke-tests), then quit Nimbalyst and run ' +
-  '`node scripts/fork/install.mjs`. See FORK.md.';
+  'This fork build does not update itself. To install the newest fork release published on GitHub, quit ' +
+  'Nimbalyst and run `node scripts/fork/install.mjs` in the fork checkout. To build it yourself, run ' +
+  '`node scripts/fork/update.mjs` (merges the newest upstream release into fork/main, builds and smoke-tests), ' +
+  'then quit Nimbalyst and run `node scripts/fork/install.mjs --local`. See FORK.md.';

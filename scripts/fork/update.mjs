@@ -51,6 +51,6 @@ Ready to install fork commit ${head}${sync.merged ? ` (now including upstream ${
   1. Push the branches:   node scripts/fork/push.mjs
   2. Optionally publish:  node scripts/fork/release.mjs
   3. Quit Nimbalyst (including the tray icon).
-  4. From a normal terminal: node scripts/fork/install.mjs`);
+  4. From a normal terminal: node scripts/fork/install.mjs --local`);
   return 0;
 });

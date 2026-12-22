@@ -149,6 +149,6 @@ runMain(async () => {
   info(`SHA-256:   ${sha256}`);
   info(`Size:      ${Math.round(record.sizeBytes / 1024 ** 2)} MB`);
   info(`Version:   ${upstreamVersion}, fork commit ${forkCommit}`);
-  console.log('\nNext: node scripts/fork/smoke-test.mjs, then quit Nimbalyst and run node scripts/fork/install.mjs');
+  console.log('\nNext: node scripts/fork/smoke-test.mjs, then quit Nimbalyst and run node scripts/fork/install.mjs --local');
   return 0;
 });

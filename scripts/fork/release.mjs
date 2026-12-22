@@ -108,7 +108,7 @@ runMain(async () => {
 - Installer: \`${installerName}\` (${platform.displayName}), unsigned, SHA-256 \`${sha256}\`
 - The app never downloads or installs fork releases by itself.
 
-To install: quit Nimbalyst, then from the fork checkout that built it, \`node scripts/fork/install.mjs\` (see FORK.md). On another machine, build there with \`node scripts/fork/update.mjs\`; \`install.mjs\` does not accept a downloaded installer yet. Running the downloaded installer directly also upgrades in place and keeps app data, but takes no backup.
+To install: quit Nimbalyst, then from a checkout of the fork, \`node scripts/fork/install.mjs\` (newest release) or \`node scripts/fork/install.mjs --release ${tag}\` (this one). It downloads and checks the installer, backs up your data, and verifies the install (see FORK.md). Running the downloaded installer directly also upgrades in place and keeps app data, but takes no backup.
 
 ${base ? `First-parent history since ${base}:` : 'History:'}
 ${changes.slice(0, 60).join('\n') || '- (none)'}${changes.length > 60 ? `\n- ... and ${changes.length - 60} more` : ''}

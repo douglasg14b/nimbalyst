@@ -7,12 +7,12 @@
  * (see runnerMetadata.ts). Such a session never falls back to local: every
  * failure before the CLI starts fails the turn.
  *
- * The desktop owns the state, the runner is a cache:
- * - turn start: send the repo history the runner's mirror lacks (git.push),
- *   `session.ensure`, and when the runner rebuilt the session, restore the
- *   conversation folder (kit.import) before the CLI starts;
- * - turn end: copy the conversation folder back (kit.export), fetch the session
- *   branch and checkpoint (git.export), then `session.kitConfirmed`;
+ * The desktop owns the state, the runner is a cache. This service decides when
+ * something moves; transfer/ decides how (packages/runner/docs/TRANSFER.md):
+ * - turn start: send the project's commits, `session.ensure`, and when the
+ *   runner rebuilt the session, restore its conversation before the CLI starts;
+ * - turn end: collect the conversation, the session branch and the checkpoint,
+ *   then `session.kitConfirmed`;
  * - archive/delete: `session.purge`, retried on the next start when it fails.
  *
  * Prebuilt environments (protocol rev 4): every ensure names the session's
@@ -24,15 +24,10 @@
  * Pure apart from the injected deps; `runnerRegistration.ts` supplies the real ones.
  */
 
-import * as fs from 'fs';
-import * as path from 'path';
-import { pipeline } from 'stream/promises';
-import type { Readable } from 'stream';
 import {
   DEFAULT_ENV_ALLOWLIST,
   createRunnerSpawner,
   type ControlClient,
-  type OpenProcessOptions,
   type RunnerProcess,
 } from '@nimbalyst/runner/client';
 import type {
@@ -58,10 +53,12 @@ import {
   type RunnerSyncState,
 } from './runnerMetadata';
 import { runnerRefs, withGithubCredentialHelper, type RunnerGit } from './runnerGit';
-import type { KitReceipt, RunnerKitStore } from './runnerKitStore';
+import type { RunnerKitStore } from './runnerKitStore';
 import { RunnerStartProgress, SETUP_PROGRESS_EVENT } from './runnerStartProgress';
 import { ClaudeConfigSync, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
+import { RunnerTransfer } from './transfer';
+import type { ProjectTarget } from './transfer/project';
 
 export interface RunnerLog {
   info(message: string): void;
@@ -191,9 +188,6 @@ const START_PROGRESS_TIMEOUT_MS = 5000;
 const PREPARE_DEDUPE_MS = 5 * 60_000;
 /** A turn that changed the dev container observes the new environment at most this often per runner and repo. */
 const TURN_ENV_DEDUPE_MS = 60 * 60_000;
-/** Channel loss during a kit/git op: the op is re-run once (README rev 3). Not a clean non-zero exit. */
-const RETRYABLE_OP_CODES = new Set(['output_gap', 'stdin_lost', 'process_gone', 'spawn_interrupted', 'replaced', 'runner_offline', 'disconnected']);
-const DEFAULT_OP_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * What `prepareEnvironment` did. Never an exception: picking a runner must not
@@ -239,10 +233,13 @@ export class RunnerService {
   private readonly observedAt = new Map<string, number>();
   /** env.observe dedupe: key -> the observe in flight. */
   private readonly observing = new Map<string, Promise<RunnerPrepareResult>>();
-  /** The last push queued per runner and repo; never rejects. See pushTips. */
-  private readonly pushQueues = new Map<string, Promise<void>>();
+  /** Everything that moves between this computer and a runner. */
+  private readonly transfer: RunnerTransfer;
 
   constructor(private readonly deps: RunnerServiceDeps) {
+    this.transfer = new RunnerTransfer({
+      git: deps.git, kits: deps.kits, tempDir: deps.tempDir, log: deps.log, timeoutMs: deps.opTimeoutMs,
+    });
     this.claudeConfig = new ClaudeConfigSync({
       source: deps.claudeConfig, settingsEnv: deps.claudeSettingsEnv, log: deps.log,
       rememberNotices: (sessionId, value) => deps.sessions.mergeMetadata(sessionId, value),
@@ -304,7 +301,8 @@ export class RunnerService {
     const repo = await this.prepareRepo(session, repoCwd);
     const envKey = await this.envKeyOrNull(repoCwd, repo.baseSha, sessionId);
 
-    await this.pushMissingHistory(client, runnerId, sessionId, repoCwd, repo);
+    const target: ProjectTarget = { client, runnerId, sessionId, repoCwd, repoId: repo.repoId };
+    await this.transfer.sendProject(target, repo);
 
     // Working in the session again: a purge left over from an earlier archive must not run later.
     if (this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId)) this.setPending(sessionId, null);
@@ -336,9 +334,9 @@ export class RunnerService {
       this.deps.log.info(`[runner] session ${sessionId} was cloned from prebuilt environment ${ensured.session.fromBase} (${envKey}) on runner ${runnerId}`);
     }
     if (ensured.rebuilt) {
-      if (this.deps.kits.has(sessionId)) {
+      if (this.transfer.hasConversation(sessionId)) {
         this.deps.log.info(`[runner] session ${sessionId} was rebuilt on runner ${runnerId}; restoring its conversation`);
-        await this.runOp(client, { runnerId, sessionId, op: 'kit.import' }, { input: () => this.deps.kits.openRead(sessionId) });
+        await this.transfer.restoreConversation(target);
       } else if (ctx.resumesConversation) {
         throw new Error(
           `Runner ${runnerId} no longer had this session and this desktop holds no copy of its conversation, so it cannot be resumed. Start a new session.`,
@@ -346,13 +344,13 @@ export class RunnerService {
       }
     }
 
-    // After kit.import, which replaces the home's projects/ folder (memory included).
+    // After the conversation, which replaces the home's projects/ folder (memory included).
     const { plugins, settingsEnvNames, notices } = await this.claudeConfig.sync({
       runnerId,
       session,
       rebuilt: ensured.rebuilt === true,
       environment: { featuresMissing: ensured.session.featuresMissing, featuresFailed: ensured.session.featuresFailed },
-      runOp: (op, input, consume) => this.runOp(client, { runnerId, sessionId, op }, { input, consume }),
+      send: (copy) => this.transfer.sendConfig(target, copy),
     });
 
     const cwd = ensured.session.workspaceDir;
@@ -381,7 +379,7 @@ export class RunnerService {
       plugins: plugins.map((path) => ({ type: 'local' as const, path })),
       ...(notices.length ? { notices } : {}),
       onQuery: (query) => { this.queries.set(sessionId, query); },
-      onTurnEnd: () => this.scheduleTurnEndSync(client, runnerId, sessionId, repoCwd, repo.repoId, envKey),
+      onTurnEnd: () => this.scheduleTurnEndSync(target, envKey),
       onUsageLimit: (limit) => this.deps.usageGate?.remember(claudeToken, limit),
     };
   }
@@ -448,68 +446,6 @@ export class RunnerService {
     return { repoId, baseSha, branch, sync };
   }
 
-  /**
-   * Send the runner's mirror the history it lacks for the base and, after a
-   * rebuild-worthy eviction, the session branch and checkpoint as last fetched.
-   */
-  private async pushMissingHistory(
-    client: RunnerControlPort, runnerId: string, sessionId: string, repoCwd: string,
-    repo: { repoId: string; baseSha: string; branch: string },
-  ): Promise<void> {
-    const { git } = this.deps;
-    const tips: Array<{ ref: string; sha: string }> = [{ ref: runnerRefs.base(sessionId), sha: repo.baseSha }];
-    for (const ref of [runnerRefs.branch(repo.branch), runnerRefs.checkpoint(sessionId)]) {
-      const sha = await git.resolveRef(repoCwd, ref);
-      if (sha) tips.push({ ref, sha });
-    }
-    await this.pushTips(client, runnerId, sessionId, repoCwd, repo.repoId, tips);
-  }
-
-  /**
-   * Bundle the tips the runner's mirror lacks, minus the history it already
-   * has (`tip ^have`), and send them with git.push. `channelSessionId` only
-   * names the channel; git.push needs no session on the runner.
-   *
-   * Pushes to one runner and repo run one at a time: sessions started together
-   * would otherwise each upload the same history. A later push probes the mirror
-   * after the earlier one finished, so it sends only what is still missing.
-   */
-  private pushTips(
-    client: RunnerControlPort, runnerId: string, channelSessionId: string, repoCwd: string, repoId: string,
-    tips: Array<{ ref: string; sha: string }>,
-  ): Promise<void> {
-    const key = `${runnerId}\n${repoId}`;
-    const run = (this.pushQueues.get(key) ?? Promise.resolve())
-      .then(() => this.pushTipsNow(client, runnerId, channelSessionId, repoCwd, repoId, tips));
-    const tail = run.catch(() => {}); // a failed push must not fail the ones queued behind it
-    this.pushQueues.set(key, tail);
-    void tail.then(() => {
-      if (this.pushQueues.get(key) === tail) this.pushQueues.delete(key);
-    });
-    return run;
-  }
-
-  private async pushTipsNow(
-    client: RunnerControlPort, runnerId: string, channelSessionId: string, repoCwd: string, repoId: string,
-    tips: Array<{ ref: string; sha: string }>,
-  ): Promise<void> {
-    const { git } = this.deps;
-    const probes = [...new Set((await Promise.all(tips.map((tip) => git.probeCommits(repoCwd, tip.sha)))).flat())];
-    const { missing } = await client.rpc(runnerId, 'git.mirrorHas', { repoId, shas: probes });
-    const missingSet = new Set(missing);
-    const send = tips.filter((tip) => missingSet.has(tip.sha));
-    if (send.length === 0) return;
-    const present = probes.filter((sha) => !missingSet.has(sha));
-    const file = this.tempFile(channelSessionId, 'push.bundle');
-    try {
-      if (!await git.createBundle(repoCwd, file, send.map((tip) => tip.ref), present)) return;
-      this.deps.log.info(`[runner] ${channelSessionId}: sending ${send.map((t) => t.ref).join(', ')} to runner ${runnerId}`);
-      await this.runOp(client, { runnerId, sessionId: channelSessionId, op: 'git.push', opArgs: { repoId } }, { input: () => fs.createReadStream(file) });
-    } finally {
-      fs.rmSync(file, { force: true });
-    }
-  }
-
   // ---------------------------------------------------------------- prebuilt environments
 
   /**
@@ -536,11 +472,13 @@ export class RunnerService {
     return this.observeOnce(key, PREPARE_DEDUPE_MS, envKey, async () => {
       // Picking the local runner for a session starts it, so its prebuild can begin.
       const client = await this.clientForConnection(this.connectionOf(runnerId), { start: true });
-      const channel = `prepare-${runnerKey(runnerId)}`;
       const ref = runnerRefs.prepare(runnerKey(runnerId));
       // Git bundles named refs only; this one also keeps HEAD's history alive in the mirror.
       if (await git.resolveRef(workspacePath, ref) !== head) await git.updateRef(workspacePath, ref, head);
-      await this.pushTips(client, runnerId, channel, workspacePath, repoId, [{ ref, sha: head }]);
+      await this.transfer.sendCommit(
+        { client, runnerId, sessionId: `prepare-${runnerKey(runnerId)}`, repoCwd: workspacePath, repoId },
+        { ref, sha: head },
+      );
       const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: head });
       log.info(`[runner] runner ${runnerId} prepared for ${envKey} at ${head.slice(0, 12)}: ${base ? `base ${base.baseId} ${base.state}` : 'no prebuilt environment'}`);
       this.notifyStateSoon();
@@ -555,16 +493,16 @@ export class RunnerService {
    * fast. Logged, never thrown.
    */
   private async observeChangedEnvironment(
-    client: RunnerControlPort, runnerId: string, sessionId: string, repoCwd: string, repoId: string,
-    sessionEnvKey: string | null, branch: string, branchHead: string | undefined,
+    target: ProjectTarget, sessionEnvKey: string | null, sync: RunnerSyncState, branchHead: string | undefined,
   ): Promise<void> {
-    if (!sessionEnvKey || !branchHead) return;
+    const { client, runnerId, sessionId, repoCwd, repoId } = target;
+    if (!sessionEnvKey || !branchHead || !sync.branch) return;
+    const repo = { baseSha: sync.baseSha ?? branchHead, branch: sync.branch };
     const envKey = await this.envKeyOrNull(repoCwd, branchHead, `session ${sessionId}`);
     if (!envKey || envKey === sessionEnvKey) return;
     const key = `turn\n${runnerId}\n${repoId}\n${envKey}`;
     await this.observeOnce(key, TURN_ENV_DEDUPE_MS, envKey, async () => {
-      const sync = readRunnerSyncState((await this.deps.sessions.get(sessionId))?.metadata);
-      await this.pushMissingHistory(client, runnerId, sessionId, repoCwd, { repoId, baseSha: sync.baseSha ?? branchHead, branch });
+      await this.transfer.sendProject(target, repo);
       const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: branchHead });
       this.deps.log.info(`[runner] session ${sessionId} changed its dev container (${sessionEnvKey} -> ${envKey}); observed it on runner ${runnerId}: ${base ? `base ${base.baseId} ${base.state}` : 'no prebuilt environment'}`);
       this.notifyStateSoon();
@@ -595,11 +533,10 @@ export class RunnerService {
     return run;
   }
 
-  private scheduleTurnEndSync(
-    client: RunnerControlPort, runnerId: string, sessionId: string, repoCwd: string, repoId: string, envKey: string | null,
-  ): void {
+  private scheduleTurnEndSync(target: ProjectTarget, envKey: string | null): void {
+    const { runnerId, sessionId } = target;
     // Registered synchronously so the next turn's resolve() cannot slip past it.
-    const run = this.syncAfterTurn(client, runnerId, sessionId, repoCwd, repoId, envKey).catch((error) => {
+    const run = this.syncAfterTurn(target, envKey).catch((error) => {
       this.deps.log.error(`[runner] session ${sessionId}: copying state back from runner ${runnerId} failed; the runner keeps it until the next turn: ${message(error)}`);
     });
     this.pendingSync.set(sessionId, run);
@@ -615,96 +552,24 @@ export class RunnerService {
   }
 
   /**
-   * kit.export -> stored tar, git.export -> fetched branch + checkpoint, then
-   * kitConfirmed. Any failure confirms nothing, so the runner never evicts
-   * state this desktop does not hold.
+   * Collect the turn's state, then kitConfirmed. Any failure confirms nothing,
+   * so the runner never evicts state this desktop does not hold.
    */
-  private async syncAfterTurn(
-    client: RunnerControlPort, runnerId: string, sessionId: string, repoCwd: string, repoId: string, envKey: string | null,
-  ): Promise<void> {
+  private async syncAfterTurn(target: ProjectTarget, envKey: string | null): Promise<void> {
+    const { client, sessionId } = target;
     await this.waitForCliExit(sessionId);
-    const { git, kits } = this.deps;
-
-    const received: { kit?: KitReceipt } = {};
-    try {
-      await this.runOp(client, { runnerId, sessionId, op: 'kit.export' }, {
-        consume: async (stdout) => {
-          received.kit?.discard(); // a re-run replaces an earlier attempt's partial kit
-          received.kit = await kits.receive(sessionId, stdout);
-        },
-      });
-    } catch (error) {
-      received.kit?.discard();
-      throw error;
-    }
-    const receivedKit = received.kit;
-    if (!receivedKit) throw new Error('kit.export produced no kit');
-
-    const session = await this.deps.sessions.get(sessionId);
-    const sync = readRunnerSyncState(session?.metadata);
-    const branch = sync.branch;
-    if (!branch) {
-      receivedKit.discard();
-      throw new Error('no session branch recorded');
-    }
-    const since = [...new Set([sync.baseSha, sync.branchSha, sync.checkpointSha].filter((s): s is string => !!s))];
-    const file = this.tempFile(sessionId, 'export.bundle');
-    let checkpointSha: string | undefined;
-    let branchSha = sync.branchSha;
-    /** The branch head on the runner as fetched, even when git kept the local branch where it was. */
-    let runnerBranchHead = sync.branchSha;
-    let uncommitted = false;
-    try {
-      await this.runOp(client, { runnerId, sessionId, op: 'git.export', opArgs: { repoId, since } }, {
-        consume: (stdout) => pipeline(stdout, fs.createWriteStream(file)),
-      });
-      // The runner sends nothing when this desktop already has everything, and
-      // git may leave out a ref whose tip is in `since`; that tip is the one we hold.
-      const heads = fs.statSync(file).size > 0 ? await git.bundleHeads(repoCwd, file) : [];
-      const checkpointRef = runnerRefs.checkpoint(sessionId);
-      const branchRef = runnerRefs.branch(branch);
-      const checkpoint = heads.find((h) => h.ref === checkpointRef);
-      const branchHead = heads.find((h) => h.ref === branchRef);
-      const checkpointSpec = checkpoint ? [`${checkpointRef}:${checkpointRef}`] : [];
-      let branchMoved = false;
-      if (branchHead) {
-        try {
-          await git.fetchBundle(repoCwd, file, [...checkpointSpec, `${branchRef}:${branchRef}`]);
-          branchMoved = true;
-        } catch (error) {
-          // Git refuses to move a branch checked out locally. The checkpoint's
-          // parent chain still carries the runner's commits, so keep going.
-          this.deps.log.warn(`[runner] session ${sessionId}: ${branch} was not moved (${message(error)}); fetched the checkpoint only`);
-          if (checkpointSpec.length > 0) await git.fetchBundle(repoCwd, file, checkpointSpec);
-        }
-      } else if (checkpointSpec.length > 0) {
-        await git.fetchBundle(repoCwd, file, checkpointSpec);
-      }
-      // Nothing new is "no change": the kit is still confirmed, with the checkpoint we hold (if any).
-      checkpointSha = checkpoint?.sha ?? sync.checkpointSha;
-      if (branchHead && branchMoved) branchSha = branchHead.sha;
-      if (branchHead) runnerBranchHead = branchHead.sha;
-      // The session branch is visible from the first turn, at its base until the agent commits.
-      if (!(await git.resolveRef(repoCwd, branchRef)) && sync.baseSha) await git.updateRef(repoCwd, branchRef, branchSha ?? sync.baseSha);
-      uncommitted = checkpointSha ? await git.checkpointHasChanges(repoCwd, checkpointSha) : false;
-    } catch (error) {
-      receivedKit.discard();
-      throw error;
-    } finally {
-      fs.rmSync(file, { force: true });
-    }
-
-    receivedKit.commit();
+    const sync = readRunnerSyncState((await this.deps.sessions.get(sessionId))?.metadata);
+    const { branchSha, checkpointSha, runnerBranchHead, uncommitted, conversationBytes } = await this.transfer.collect(target, sync);
     const kitSeq = (sync.kitSeq ?? 0) + 1;
     await client.controlRpc('session.kitConfirmed', { sessionId, kitSeq, ...(checkpointSha ? { checkpointSha } : {}) });
     await this.deps.sessions.mergeMetadata(sessionId, {
       [RUNNER_SYNC_METADATA_KEY]: { ...sync, kitSeq, branchSha, checkpointSha, uncommitted },
     });
-    this.deps.log.info(`[runner] session ${sessionId}: kit ${kitSeq} stored (${receivedKit.bytes} bytes), ${branch} at ${branchSha ?? sync.baseSha}, checkpoint ${checkpointSha ?? 'none'}${uncommitted ? ' (uncommitted changes)' : ''}`);
+    this.deps.log.info(`[runner] session ${sessionId}: kit ${kitSeq} stored (${conversationBytes} bytes received), ${sync.branch} at ${branchSha ?? sync.baseSha}, checkpoint ${checkpointSha ?? 'none'}${uncommitted ? ' (uncommitted changes)' : ''}`);
 
     // After the confirm, so a failure here never costs the turn its copy-back.
     try {
-      await this.observeChangedEnvironment(client, runnerId, sessionId, repoCwd, repoId, envKey, branch, runnerBranchHead);
+      await this.observeChangedEnvironment(target, envKey, sync, runnerBranchHead);
     } catch (error) {
       this.deps.log.warn(`[runner] session ${sessionId}: checking its dev container after the turn failed: ${message(error)}`);
     }
@@ -728,67 +593,6 @@ export class RunnerService {
       process.once('exit', done);
       process.once('error', done);
     });
-  }
-
-  /**
-   * Run one non-claude channel op to completion: stdin from `input` (or none),
-   * stdout to `consume` (or drained). Succeeds only on exit code 0.
-   */
-  private async runOp(
-    client: RunnerControlPort,
-    options: Pick<OpenProcessOptions, 'runnerId' | 'sessionId' | 'op' | 'opArgs'>,
-    io: { input?: () => Readable; consume?: (stdout: Readable) => Promise<unknown> },
-  ): Promise<void> {
-    try {
-      await this.runOpOnce(client, options, io);
-    } catch (error) {
-      // A lost channel (detach, gap, process gone) re-runs the op once; a clean non-zero exit does not.
-      if (!RETRYABLE_OP_CODES.has(String((error as { code?: unknown }).code))) throw error;
-      this.deps.log.warn(`[runner] ${message(error)}; running ${options.op} again`);
-      await this.runOpOnce(client, options, io);
-    }
-  }
-
-  private async runOpOnce(
-    client: RunnerControlPort,
-    options: Pick<OpenProcessOptions, 'runnerId' | 'sessionId' | 'op' | 'opArgs'>,
-    io: { input?: () => Readable; consume?: (stdout: Readable) => Promise<unknown> },
-  ): Promise<void> {
-    const label = `${options.op} on runner ${options.runnerId}`;
-    const process = client.openProcess({ ...options, args: [], env: {} });
-    const exited = new Promise<void>((resolve, reject) => {
-      const timeoutMs = this.deps.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
-      const timer = setTimeout(() => {
-        process.kill('SIGKILL');
-        reject(new Error(`${label} did not finish within ${Math.round(timeoutMs / 1000)} s`));
-      }, timeoutMs);
-      process.once('error', (error) => {
-        clearTimeout(timer);
-        reject(Object.assign(new Error(`${label} failed: ${message(error)}`), { code: (error as { code?: unknown }).code }));
-      });
-      process.once('exit', (code, signal) => {
-        clearTimeout(timer);
-        if (code === 0) resolve();
-        else reject(new Error(`${label} failed (exit ${code ?? signal ?? 'unknown'})`));
-      });
-    });
-    const fed = io.input ? pipeline(io.input(), process.stdin) : Promise.resolve(process.stdin.end());
-    const consumed = io.consume ? io.consume(process.stdout) : Promise.resolve(process.stdout.resume());
-    try {
-      await Promise.all([exited, fed, consumed]);
-    } catch (error) {
-      // Release this attempt's streams before a retry reuses the same files.
-      process.stdin.destroy();
-      process.stdout.destroy();
-      await Promise.allSettled([fed, consumed]);
-      throw error;
-    }
-  }
-
-  private tempFile(sessionId: string, name: string): string {
-    const dir = this.deps.tempDir();
-    fs.mkdirSync(dir, { recursive: true });
-    return path.join(dir, `${sessionId}-${Date.now()}-${name}`);
   }
 
   private watchProcess(sessionId: string, process: RunnerProcess): void {

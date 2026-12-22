@@ -3,7 +3,6 @@ import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Readable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { claudeProjectKey, scanClaudeConfig } from '../collect';
 import { environmentNotice } from '../notices';
@@ -121,18 +120,15 @@ describe('Claude config sync: the runner hook check', () => {
       source: async () => ({ configDir, memoryDir: null, pluginDirs: [] }), settingsEnv: async () => ({}), log,
       rememberNotices: async (_id, value) => { Object.assign(metadata, value); },
     });
-    const runOp = vi.fn(async (_op: 'config.import', input: () => Readable, consume: (stdout: Readable) => Promise<unknown>) => {
-      for await (const _chunk of input()) { /* the runner reads the tar */ }
-      await consume(Readable.from([Buffer.from(stdout)]));
-    });
+    const send = vi.fn(async () => stdout);
     const run = (rebuilt = false, environment?: { featuresMissing?: string[]; featuresFailed?: string }) =>
-      sync.sync({ runnerId: 'r-1', session, rebuilt, runOp, ...(environment ? { environment } : {}) });
-    return { log, runOp, run, metadata };
+      sync.sync({ runnerId: 'r-1', session, rebuilt, send, ...(environment ? { environment } : {}) });
+    return { log, send, run, metadata };
   }
 
   it('reports each hook the runner disabled once per copy and returns the results', async () => {
     write(path.join(configDir, 'CLAUDE.md'), 'rules\n');
-    const { log, runOp, run } = syncWith(`${JSON.stringify({ hookCheck: { hooks: [disabled, passing], error: '1 hook(s) were not checked' } })}\n`);
+    const { log, send, run } = syncWith(`${JSON.stringify({ hookCheck: { hooks: [disabled, passing], error: '1 hook(s) were not checked' } })}\n`);
 
     expect((await run()).hooks).toEqual([disabled, passing]);
     const warnings = log.warn.mock.calls.map(([m]) => m as string);
@@ -142,7 +138,7 @@ describe('Claude config sync: the runner hook check', () => {
 
     // Unchanged config: not sent again, same results, no second report.
     expect((await run()).hooks).toEqual([disabled, passing]);
-    expect(runOp).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
     expect(log.warn).toHaveBeenCalledTimes(2);
   });
 
@@ -179,7 +175,7 @@ describe('Claude config sync: the runner hook check', () => {
     // reports the missing Feature without the reason: nothing new to show.
     write(path.join(configDir, 'CLAUDE.md'), 'rules, edited\n');
     const again = await first.run(false, { featuresMissing: [node] });
-    expect(first.runOp).toHaveBeenCalledTimes(2);
+    expect(first.send).toHaveBeenCalledTimes(2);
     expect(again.notices).toEqual([]);
 
     // An app restart (a new sync, so a new copy) reads what was shown from the session's metadata.
@@ -189,7 +185,7 @@ describe('Claude config sync: the runner hook check', () => {
     // A new problem still shows: the copy itself failing.
     write(path.join(configDir, 'CLAUDE.md'), 'rules, edited twice\n');
     const failing = syncWith(line, first.metadata);
-    failing.runOp.mockRejectedValue(new Error('runner_offline: runner r-1 is not connected'));
+    failing.send.mockRejectedValue(new Error('runner_offline: runner r-1 is not connected'));
     expect((await failing.run()).notices).toEqual([
       'Runner: your Claude config could not be copied to this session: runner_offline: runner r-1 is not connected. The CLI runs with the copy it already has.',
     ]);

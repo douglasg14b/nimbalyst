@@ -39,7 +39,13 @@ export interface ClaudeConfigScan {
   plugins: string[];
 }
 
-const SKIPPED_DIRS = new Set(['node_modules', '.git']);
+/** A scanned config, ready to be sent: the settings files in it are rewritten relative to configDir. */
+export interface ConfigCopy {
+  scan: ClaudeConfigScan;
+  configDir: string;
+}
+
+const SKIPPED_DIRS =new Set(['node_modules', '.git']);
 const PLUGINS_ENTRY = 'nimbalyst-plugins';
 
 /** Lists what the tar will hold, without reading file contents. */

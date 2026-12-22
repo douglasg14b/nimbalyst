@@ -1,17 +1,15 @@
 // The one entry point RunnerService calls before a runner session's turn: copies
 // the user's Claude config into the session and names the settings env
 // variables the runner CLI gets. See packages/runner/docs/CLAUDE_CONFIG.md.
-import { Readable } from 'stream';
 import type { HookCheckReport, HookCheckResult, SkillDepsReport, SkillDepsResult } from '@nimbalyst/runner/protocol';
 import type { RunnerLog, RunnerSessionRecord } from '../RunnerService';
-import { scanClaudeConfig, type ClaudeConfigSource } from './collect';
+import { scanClaudeConfig, type ClaudeConfigSource, type ConfigCopy } from './collect';
 import {
   copyNotice, environmentNotice, hookNotice, newNotices, RUNNER_NOTICES_METADATA_KEY, shownNoticeKeys,
   skillDepsErrorNotice, skillDepsNotice, skillDepsPendingNotice,
   type RunnerEnvironmentFacts, type RunnerNotice,
 } from './notices';
 import { forwardsSettingsEnv } from './settings';
-import { buildClaudeConfigTar } from './tar';
 
 /** A Claude config copy larger than this is not sent (it would hold up the turn). */
 const MAX_CLAUDE_CONFIG_BYTES = 200 * 1024 * 1024;
@@ -33,11 +31,8 @@ export interface ClaudeConfigSyncRequest {
   rebuilt: boolean;
   /** What this start's session setup reported about the dev container (session.ensure's session). */
   environment?: RunnerEnvironmentFacts;
-  /**
-   * Runs the op on the session with this stdin (a factory, since a retry reads
-   * it again), handing its stdout to `consume` once per attempt.
-   */
-  runOp: (op: 'config.import', input: () => Readable, consume: (stdout: Readable) => Promise<unknown>) => Promise<void>;
+  /** Puts the copy into the session (transfer/) and resolves with what the runner printed about it. */
+  send: (copy: ConfigCopy) => Promise<string>;
 }
 
 export interface ClaudeConfigSyncResult {
@@ -59,9 +54,6 @@ interface Copy {
   hooks: HookCheckResult[];
   skillDeps: SkillDepsResult[];
 }
-
-/** config.import's stdout is one result line; more than this is not a report. */
-const MAX_REPORT_BYTES = 1024 * 1024;
 
 function message(error: unknown): string {
   return (error as Error)?.message ?? String(error);
@@ -136,7 +128,7 @@ export class ClaudeConfigSync {
    * runs with whatever config the session already has. Returns the plugins'
    * runner paths and the runner's hook check of the copy.
    */
-  private async copy({ runnerId, session, rebuilt, runOp }: ClaudeConfigSyncRequest, problems: RunnerNotice[]): Promise<Omit<Copy, 'fingerprint'>> {
+  private async copy({ runnerId, session, rebuilt, send }: ClaudeConfigSyncRequest, problems: RunnerNotice[]): Promise<Omit<Copy, 'fingerprint'>> {
     const sessionId = session.id;
     const previous = this.copies.get(sessionId);
     try {
@@ -147,18 +139,7 @@ export class ClaudeConfigSync {
       if (scan.bytes > MAX_CLAUDE_CONFIG_BYTES) {
         throw new Error(`it is ${Math.round(scan.bytes / 1024 / 1024)} MB, over the ${MAX_CLAUDE_CONFIG_BYTES / 1024 / 1024} MB limit`);
       }
-      const tar = await buildClaudeConfigTar(scan, source.configDir);
-      let stdout = '';
-      await runOp('config.import', () => Readable.from([tar]), async (out) => {
-        const chunks: Buffer[] = [];
-        let bytes = 0;
-        for await (const chunk of out) {
-          if (bytes < MAX_REPORT_BYTES) chunks.push(Buffer.from(chunk));
-          bytes += chunk.length;
-        }
-        stdout = Buffer.concat(chunks).toString('utf8');
-      });
-      const { hookCheck: report, skillDeps: depsReport } = parseConfigImport(stdout);
+      const { hookCheck: report, skillDeps: depsReport } = parseConfigImport(await send({ scan, configDir: source.configDir }));
       const hooks = report?.hooks ?? [];
       const skillDeps = depsReport?.installs ?? [];
       this.copies.set(sessionId, { fingerprint: scan.fingerprint, plugins: scan.plugins, hooks, skillDeps });
@@ -166,7 +147,7 @@ export class ClaudeConfigSync {
       const failed = skillDeps.filter((d) => d.state === 'failed');
       this.deps.log.info(
         `[runner] session ${sessionId}: copied the Claude config to runner ${runnerId}`
-        + ` (${scan.files} files, ${Math.round(tar.length / 1024)} KB, ${scan.plugins.length} plugins${source.memoryDir ? ', project memory' : ''}`
+        + ` (${scan.files} files, ${Math.round(scan.bytes / 1024)} KB,${scan.plugins.length} plugins${source.memoryDir ? ', project memory' : ''}`
         + `${report ? `, ${hooks.length} hooks checked, ${disabled.length} disabled` : ''}`
         + `${depsReport ? `, skill dependencies: ${skillDeps.map((d) => `${d.dir} ${d.state}`).join(', ') || 'none'}` : ''})`,
       );

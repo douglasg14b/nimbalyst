@@ -598,9 +598,9 @@ describe('DockerOps config.import', () => {
   });
 
   it.skipIf(!anyDocker)('fails with its own exit code when the session VM stopped during the installs, not when an install only failed', async () => {
-    const importWith = async (inspect: { code: number; stdout: string; stderr: string }) => {
+    const importWith = async (...inspects: { code: number; stdout: string; stderr: string }[]) => {
       const run: CommandRunner = async (_cmd, args) => {
-        if (args[0] === 'inspect') return inspect;
+        if (args[0] === 'inspect') return inspects.length > 1 ? inspects.shift()! : inspects[0];
         if (args.includes(SKILL_DEPS_LIST_SCRIPT)) return { code: 0, stdout: `L\t${'a'.repeat(64)}\t-\tskills/s/package-lock.json\n`, stderr: '' };
         // A `docker exec` cut off by its container's end.
         if (args.some((a) => a.includes('NIMDEP_COUNT'))) return { code: 255, stdout: '', stderr: '' };
@@ -617,6 +617,8 @@ describe('DockerOps config.import', () => {
     };
     expect(await importWith({ code: 0, stdout: 'false\n', stderr: '' })).toEqual({ code: SESSION_STOPPED_EXIT, stdout: '' });
     expect((await importWith({ code: 1, stdout: '', stderr: 'Error: No such object: host-1' })).code).toBe(SESSION_STOPPED_EXIT);
+    // Docker may notice the VM's end only after the exec in it returned.
+    expect((await importWith({ code: 0, stdout: 'true\n', stderr: '' }, { code: 0, stdout: 'false\n', stderr: '' })).code).toBe(SESSION_STOPPED_EXIT);
     const alive = await importWith({ code: 0, stdout: 'true\n', stderr: '' });
     expect(alive.code).toBe(0);
     expect(JSON.parse(alive.stdout).skillDeps.error).toMatch(/^1 folder\(s\) were not installed/);

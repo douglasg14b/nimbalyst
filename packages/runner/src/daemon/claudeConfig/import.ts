@@ -2,7 +2,7 @@
 // check its hooks in the dev container, install its skills' dependencies, and
 // report both as one stdout line. See packages/runner/docs/CLAUDE_CONFIG.md.
 import { CLAUDE_CONFIG_ENTRIES, RUNNER_CLAUDE_HOME } from '../../protocol/claudeConfig.ts';
-import { CONFIG_STORED_LINE, SESSION_STOPPED_EXIT } from '../../protocol/transfer.ts';
+import { CONFIG_STORED_LINE, MISSING_BASE_EXIT, SESSION_STOPPED_EXIT } from '../../protocol/transfer.ts';
 import type { CommandRunner } from '../command.ts';
 import { HOST_CLAUDE_HOME } from '../containers.ts';
 import type { ExecHandle, ExecTarget } from '../exec.ts';
@@ -71,13 +71,19 @@ export class ClaudeConfigImport {
 
   /** `code`, or SESSION_STOPPED_EXIT when the step went wrong because the session's VM is gone. */
   private async failed(target: ExecTarget, io: OpIO, code: number): Promise<number> {
-    if (io.signal.aborted || !(await this.stopped(target))) return code;
+    // A runner that lacks the bundle's base says so; that is no sign of a stopped VM.
+    if (code === MISSING_BASE_EXIT || io.signal.aborted || !(await this.stopped(target))) return code;
     io.stderr.write("the session's VM stopped while it was being set up\n");
     return SESSION_STOPPED_EXIT;
   }
 
+  /** Asks for up to 3 s: Docker may notice a VM's end only after the exec in it returned. */
   private async stopped(target: ExecTarget): Promise<boolean> {
-    const r = await this.run(this.docker, ['inspect', '--format', '{{.State.Running}}', target.hostId], { timeoutMs: 30_000 });
-    return r.code === 0 ? r.stdout.trim() === 'false' : /no such/i.test(r.stderr);
+    for (let attempt = 0; attempt < 7; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 500));
+      const r = await this.run(this.docker, ['inspect', '--format', '{{.State.Running}}', target.hostId], { timeoutMs: 30_000 });
+      if (r.code === 0 ? r.stdout.trim() === 'false' : /no such/i.test(r.stderr)) return true;
+    }
+    return false;
   }
 }

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket, type RawData } from 'ws';
 import { decodeDataFrame, encodeDataFrame } from '../../protocol/frames.ts';
 import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT } from '../../protocol/messages.ts';
+import { releaseUploads } from '../cli.ts';
 import { startControlServer, type ControlServerConfig, type ControlServerHandle } from '../server.ts';
 
 const CLIENT_TOKEN = 'client-token';
@@ -512,6 +513,30 @@ describe('control server rev 3: ops, control_rpc, inventory and state', () => {
     expect(stopped.body.map((s: any) => [s.sessionId, s.bytes])).toEqual([['adopted', { ws: 100, home: 20, docker: 300 }]]);
     const events = await getJson(port, '/v1/state/events?limit=1', CLIENT_TOKEN);
     expect(events.body).toHaveLength(1);
+  });
+
+  it('release-uploads ends the input of a stuck upload and leaves a running session alone', async () => {
+    const port = await setup({ tickIntervalMs: 0 });
+    const c = await client(port);
+    const b = await runner(port, [c]);
+    const process = (sessionId: string) => ({ processId: `p-${sessionId}`, sessionId, attached: false, startedAt: '2026-12-21T19:36:30.000Z' });
+    b.send({ type: 'hello', name: 'Runner One', daemonVersion: '0.1.14', processes: [process('up'), process('stuck')] });
+    await c.json('runner_status');
+    b.send({ type: 'inventory', disk: { total: 10_000, free: 4000 }, sessions: [{ sessionId: 'up', hostState: 'running', bytes: { ws: 1, home: 1, docker: 1 }, processes: 1 }] });
+    c.send({ type: 'control_rpc', id: 'r', method: 'state.runners', params: {} }); // sync point: the inventory was handled
+    await c.json('rpc_result');
+
+    const state = await getJson(port, '/v1/state', CLIENT_TOKEN);
+    const released = releaseUploads(`http://127.0.0.1:${port}`, CLIENT_TOKEN, state.body);
+    const open = await b.json('open');
+    expect(open).toMatchObject({ sessionId: 'stuck', attachProcessId: 'p-stuck' });
+    b.send({ type: 'opened', channelId: open.channelId, processId: 'p-stuck', replayFromOffset: 0, replayedBytes: 0, gap: false });
+    expect(await b.json('eof')).toMatchObject({ channelId: open.channelId });
+    b.send({ type: 'exit', channelId: open.channelId, processId: 'p-stuck', code: null, signal: 'SIGKILL' });
+    expect((await released).split('\n').map((line) => line.replace(/ started.*?Z/, ''))).toEqual([
+      'runner-1  session up : left alone, its session is up',
+      'runner-1  session stuck : released',
+    ]);
   });
 
   it('persists state across a control server restart when statePath is set', async () => {

@@ -578,6 +578,8 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         for (const b of lifecycle.stateBases()) basesByState[b.state] = (basesByState[b.state] ?? 0) + 1;
         return json(res, 200, {
           runners: lifecycle.stateRunners(),
+          // Per runner, what was running when it last connected.
+          processes: Object.fromEntries([...registry].map(([runnerId, record]) => [runnerId, record.processes])),
           sessions: { byState, openChannels: channels.size, active: sessions.filter((s) => s.state === 'running' || s.state === 'creating').map((s) => s.sessionId) },
           bases: { byState: basesByState },
           totals: {

@@ -1,4 +1,4 @@
-// Control server introspection from a terminal, over the HTTP state API.
+// Control server introspection from a terminal, over the HTTP state API, and one repair.
 //
 //   node src/control/cli.ts status
 //   node src/control/cli.ts sessions [state]
@@ -7,11 +7,13 @@
 //   node src/control/cli.ts environments
 //   node src/control/cli.ts operations [kind]     (the 50 newest, e.g. kind session.start)
 //   node src/control/cli.ts summary [since]       (per kind and start source; since: ISO time or 24h, 7d)
+//   node src/control/cli.ts release-uploads       (frees repos an interrupted upload blocks on a runner before 0.1.15)
 //
 // CONTROL_URL: the control server (http(s):// or ws(s)://, default http://localhost:8787).
 // The client token comes from CONTROL_TOKEN or the file named by CONTROL_TOKEN_FILE.
 // Add --json for raw output.
 import { readFileSync } from 'node:fs';
+import { ControlClient } from '../client/controlClient.ts';
 import type {
   ControlBaseRecord,
   ControlEnvironmentRecord,
@@ -20,6 +22,7 @@ import type {
   ControlOperationSummaryRow,
   ControlRunnerRecord,
   ControlSessionRecord,
+  ProcessInfo,
 } from '../protocol/messages.ts';
 import { formatBytes } from './policy.ts';
 
@@ -54,9 +57,9 @@ export function formatSessions(sessions: ControlSessionRecord[], now = Date.now(
 export function formatRunners(runners: ControlRunnerRecord[]): string {
   if (runners.length === 0) return '(no runners)';
   return table([
-    ['RUNNER', 'NAME', 'ONLINE', 'SESSIONS DISK', 'BUDGET', 'DISK FREE', 'STORE FREE'],
+    ['RUNNER', 'NAME', 'VERSION', 'ONLINE', 'SESSIONS DISK', 'BUDGET', 'DISK FREE', 'STORE FREE'],
     ...runners.map((r) => [
-      r.runnerId, r.name, r.online ? 'yes' : 'no', formatBytes(r.nimBytes), formatBytes(r.budgetBytes),
+      r.runnerId, r.name, r.daemonVersion ?? '-', r.online ? 'yes' : 'no', formatBytes(r.nimBytes), formatBytes(r.budgetBytes),
       r.disk ? `${formatBytes(r.disk.free)} of ${formatBytes(r.disk.total)}` : '-',
       r.store ? `${formatBytes(r.store.free)} of ${formatBytes(r.store.total)}${r.store.reflink ? '' : ' (no reflink)'}` : '-',
     ]),
@@ -117,6 +120,47 @@ export function formatEvents(events: ControlEvent[]): string {
   ]);
 }
 
+/** Resolves to what became of it. */
+function endInput(client: ControlClient, runnerId: string, { sessionId, processId }: ProcessInfo, timeoutMs: number): Promise<string> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve('still running'), timeoutMs);
+    const done = (text: string): void => {
+      clearTimeout(timer);
+      resolve(text);
+    };
+    const upload = client.openProcess({ runnerId, sessionId, attachProcessId: processId });
+    upload.stdout.resume();
+    upload.stderr.resume();
+    upload.once('exit', () => done('released'));
+    upload.once('error', (error) => done((error as { code?: unknown }).code === 'process_gone' ? 'already gone' : `not released: ${error.message}`));
+    upload.stdin.end();
+  });
+}
+
+/**
+ * A runner before 0.1.15 cannot kill an interrupted upload: it waits for input
+ * forever, blocks its repo, and keeps the runner too busy to update itself. Ending
+ * its input makes it exit. Only a process whose session is not up is touched: the
+ * CLI needs a running session, so such a process is an upload.
+ */
+export async function releaseUploads(url: string, token: string, state: { runners: ControlRunnerRecord[]; processes: Record<string, ProcessInfo[]>; sessions: { active: string[] } }, timeoutMs = 20_000): Promise<string> {
+  const lines: string[] = [];
+  const client = new ControlClient();
+  client.on('error', () => {}); // it retries; the timeout below reports
+  try {
+    await client.connect(url.replace(/^http/, 'ws'), token);
+    for (const { runnerId } of state.runners.filter((r) => r.online)) {
+      for (const process of state.processes[runnerId] ?? []) {
+        const result = state.sessions.active.includes(process.sessionId) ? 'left alone, its session is up' : await endInput(client, runnerId, process, timeoutMs);
+        lines.push(`${runnerId}  session ${process.sessionId}  started ${process.startedAt}: ${result}`);
+      }
+    }
+  } finally {
+    await client.close();
+  }
+  return lines.length ? lines.join('\n') : 'nothing was running on a runner when it last connected';
+}
+
 async function main(argv: string[]): Promise<void> {
   const asJson = argv.includes('--json');
   const all = argv.includes('--all');
@@ -161,8 +205,10 @@ async function main(argv: string[]): Promise<void> {
   } else if (command === 'summary') {
     const summary = await get(`/v1/state/operations/summary${arg ? `?since=${encodeURIComponent(arg)}` : ''}`);
     out = asJson ? JSON.stringify(summary, null, 2) : `since ${summary.since ?? 'the beginning'}\n${formatSummary(summary.rows)}`;
+  } else if (command === 'release-uploads') {
+    out = await releaseUploads(base, token, await get('/v1/state'));
   } else {
-    throw new Error(`unknown command ${command}; use status, sessions [state], events [limit], bases [runnerId] [--all], environments, operations [kind] or summary [since]`);
+    throw new Error(`unknown command ${command}; use status, sessions [state], events [limit], bases [runnerId] [--all], environments, operations [kind], summary [since] or release-uploads`);
   }
   console.log(out);
 }

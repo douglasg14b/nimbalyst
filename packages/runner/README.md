@@ -146,6 +146,11 @@ Shapes: `RunnerRpcMethods`, `ControlRpcMethods`, `Control*Record`, `ChannelOp` a
 - `control_rpc` methods `state.runners`, `state.sessions` and `state.events`.
 - HTTP `GET /v1/state`, `/v1/state/sessions?state=` and `/v1/state/events?limit=`, all with a client bearer token (and `/v1/state/operations`, see "Operations").
 - A CLI: `node src/control/cli.ts status|sessions|events|operations|summary`.
+- `node src/control/cli.ts release-uploads` repairs a runner older than 0.1.15 from the control server. Such a runner cannot kill an interrupted upload, which then blocks its repo and keeps the runner too busy to update itself. The command ends the input of every process whose session is not up, as of the runner's last connect; restart the control server first to make that current. In the Coolify container's terminal:
+
+  ```
+  CONTROL_TOKEN="${CONTROL_CLIENT_TOKENS%%,*}" CONTROL_URL=https://127.0.0.1:8787 NODE_TLS_REJECT_UNAUTHORIZED=0 node src/control/cli.ts release-uploads
+  ```
 
 **Channel ops.** `open.op` selects what the channel runs. A non-`claude` op ends with `exit`: code 0 means success, and a failure is a non-zero code with the reason on stderr. A stdin op finishes only after the client ends stdin. Every op but `claude` and `port.forward` is a transfer: [docs/TRANSFER.md](docs/TRANSFER.md) describes how they work together, and `TRANSFERS` in [transfer.ts](src/protocol/transfer.ts) is the list. `kit.export`, `kit.import` and `config.import` serve peers from before `TRANSFER_VERSION` 1.
 - **`claude`:** as before.

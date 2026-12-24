@@ -39,11 +39,10 @@ import type {
   SessionSetupSpec,
 } from '../protocol/messages.ts';
 import {
-  BASE_BUDGET_IDLE_MS,
   DEFAULT_STORE_FLOOR,
   baseExpiry,
-  baseLastUse,
   builderSessionId,
+  canDeleteBaseForBudget,
   canEvict,
   canIdleStop,
   canPurgeLegacy,
@@ -633,6 +632,8 @@ export class Lifecycle {
         return (await this.ensure(params)) as R;
       case 'session.kitConfirmed':
         return this.kitConfirmed(params) as R;
+      case 'session.setCompleted':
+        return this.setCompleted(params) as R;
       case 'session.purge':
         return (await this.purge(params)) as R;
       case 'env.observe':
@@ -977,6 +978,20 @@ export class Lifecycle {
     return { record };
   }
 
+  private setCompleted(params: Record<string, unknown>): ControlRpcMethods['session.setCompleted']['result'] {
+    const sessionId = requireSessionId(params.sessionId);
+    const { completed } = params;
+    if (typeof completed !== 'boolean') throw new ControlError('bad_request', 'completed must be a boolean');
+    const current = this.store.getSession(sessionId);
+    if (!current) throw new ControlError('not_found', `no session ${sessionId}`);
+    if (current.completed === completed) return { record: current };
+    const record = this.patch(sessionId, (r) => {
+      r.completed = completed;
+    });
+    this.event(completed ? 'session.completed' : 'session.reopened', { runnerId: record.runnerId, sessionId });
+    return { record };
+  }
+
   private async purge(params: Record<string, unknown>): Promise<ControlRpcMethods['session.purge']['result']> {
     const sessionId = requireSessionId(params.sessionId);
     const reason = typeof params.reason === 'string' && params.reason ? params.reason : 'unspecified';
@@ -1085,7 +1100,7 @@ export class Lifecycle {
     const base = facts.find((b) => b.baseId === baseId);
     // Re-verify on fresh facts, synchronously with marking it busy: an ensure may have pinned or used it since the plan.
     const still = !!base && base.runnerId === runnerId && !base.busy && base.state === 'ready' && this.link.isOnline(runnerId) && (
-      action.budget ? this.now() - baseLastUse(base) > BASE_BUDGET_IDLE_MS
+      action.budget ? canDeleteBaseForBudget(base, this.now())
         : baseExpiry(base, this.now(), this.policyConfig(), facts.filter((b) => b.runnerId === runnerId)) !== null);
     if (!still || !base) {
       this.log.info(`skipped deleting base ${baseId}: no longer applies`, { baseId, runnerId });

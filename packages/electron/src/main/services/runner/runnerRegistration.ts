@@ -151,6 +151,14 @@ export function getRunnerService(): RunnerService {
           );
           return new Set(rows.map((row) => row.provider_message_id));
         },
+        // Read every state poll: only the phase, never the whole metadata blob.
+        phases: async (sessionIds) => {
+          const { rows } = await database.query<{ id: string; phase: string | null }>(
+            `SELECT id, metadata->>'phase' AS phase FROM ai_sessions WHERE id = ANY($1::text[])`,
+            [sessionIds],
+          );
+          return new Map(rows.map((row) => [row.id, row.phase]));
+        },
       },
       git: new RunnerGit(),
       kits: new RunnerKitStore(() => path.join(app.getPath('userData'), 'runner-kits')),

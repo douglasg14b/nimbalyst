@@ -76,6 +76,8 @@ class FakeClient extends EventEmitter {
   bases: any[] = [];
   basesError: Error | null = null;
   runners: any[] = [];
+  /** Session records the control server holds (state.sessions). */
+  sessions: any[] = [];
   /** Extra SessionInfo fields session.ensure returns (e.g. featuresMissing). */
   sessionExtra: Record<string, unknown> = {};
   controlRpc = vi.fn(async (method: string, params: any, _options?: { timeoutMs?: number }) => {
@@ -86,7 +88,7 @@ class FakeClient extends EventEmitter {
     if (method === 'session.purge' && this.purgeError) throw this.purgeError;
     if (method === 'env.observe') return { base: { baseId: 'b-000000000001', state: 'building' } };
     if (method === 'state.runners') return this.runners;
-    if (method === 'state.sessions') return [];
+    if (method === 'state.sessions') return this.sessions;
     if (method === 'state.bases') {
       if (this.basesError) throw this.basesError;
       return this.bases;
@@ -174,6 +176,7 @@ function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceD
         sessions.set(id, { ...s, metadata: { ...(s.metadata ?? {}), ...patch } });
       },
       storedMessageIds: async () => new Set(),
+      phases: async (ids) => new Map(ids.filter((id) => sessions.has(id)).map((id) => [id, (sessions.get(id)!.metadata?.phase as string | undefined) ?? null])),
     },
     git: new RunnerGit(),
     kits,
@@ -1065,6 +1068,35 @@ describe('RunnerService prebuilt environments', () => {
     const older = await service.refreshState();
     expect(older.error).toBeUndefined();
     expect(older.bases).toEqual([]);
+  });
+});
+
+describe('RunnerService completed sessions', () => {
+  it('reports each phase that differs from the control server\'s record, and nothing for sessions it cannot speak for', async () => {
+    const runner = { runnerId: 'runner-1' };
+    addSession('newly-complete', { runner, phase: 'complete' });
+    addSession('reopened', { runner, phase: 'implementing' });
+    addSession('already-known', { runner, phase: 'complete' });
+    addSession('no-phase', { runner });
+    addSession('evicted', { runner, phase: 'complete' });
+    addSession('older-server', { runner, phase: 'complete' });
+    client.sessions = [
+      { sessionId: 'newly-complete', state: 'stopped', completed: false },
+      { sessionId: 'reopened', state: 'stopped', completed: true },
+      { sessionId: 'already-known', state: 'slim', completed: true },
+      { sessionId: 'no-phase', state: 'running', completed: false },
+      { sessionId: 'evicted', state: 'evicted', completed: false },
+      { sessionId: 'older-server', state: 'stopped' },
+      { sessionId: 'another-computers', state: 'stopped', completed: true },
+    ];
+
+    await service.refreshState();
+
+    const reported = () => client.controlRpc.mock.calls.filter(([m]) => m === 'session.setCompleted').map(([, p]) => p);
+    await vi.waitFor(() => expect(reported()).toEqual([
+      { sessionId: 'newly-complete', completed: true },
+      { sessionId: 'reopened', completed: false },
+    ]));
   });
 });
 

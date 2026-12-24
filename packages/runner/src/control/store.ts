@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   last_error TEXT,
   kit_import_pending INTEGER NOT NULL DEFAULT 0,
   env_key TEXT,
-  base_id TEXT
+  base_id TEXT,
+  completed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS sessions_runner ON sessions (runner_id, state);
 CREATE TABLE IF NOT EXISTS environments (
@@ -132,6 +133,7 @@ function sessionFromRow(r: Row): ControlSessionRecord {
     lastActiveAt: r.last_active_at as string,
     bytes: { ws: num(r.bytes_ws), home: num(r.bytes_home), docker: num(r.bytes_docker) },
     processes: num(r.processes),
+    completed: num(r.completed) === 1,
   };
   const optional: [keyof ControlSessionRecord, unknown][] = [
     ['repoId', str(r.repo_id)], ['baseSha', str(r.base_sha)], ['branch', str(r.branch)],
@@ -208,6 +210,7 @@ export class ControlStore {
       ['sessions', 'kit_import_pending', 'INTEGER NOT NULL DEFAULT 0'],
       ['sessions', 'env_key', 'TEXT'],
       ['sessions', 'base_id', 'TEXT'],
+      ['sessions', 'completed', 'INTEGER NOT NULL DEFAULT 0'],
       ['runners', 'store_total', 'INTEGER'],
       ['runners', 'store_free', 'INTEGER'],
       ['runners', 'store_used', 'INTEGER'],
@@ -254,17 +257,19 @@ export class ControlStore {
   putSession(s: ControlSessionRecord): void {
     this.db.prepare(`INSERT INTO sessions (session_id, runner_id, state, repo_id, base_sha, branch, created_at, last_active_at,
         stopped_at, slimmed_at, evicted_at, purged_at, kit_seq, kit_confirmed_at, checkpoint_sha, bytes_ws, bytes_home, bytes_docker, processes, last_error,
-        env_key, base_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        env_key, base_id, completed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (session_id) DO UPDATE SET runner_id = excluded.runner_id, state = excluded.state, repo_id = excluded.repo_id,
         base_sha = excluded.base_sha, branch = excluded.branch, created_at = excluded.created_at, last_active_at = excluded.last_active_at,
         stopped_at = excluded.stopped_at, slimmed_at = excluded.slimmed_at, evicted_at = excluded.evicted_at, purged_at = excluded.purged_at,
         kit_seq = excluded.kit_seq, kit_confirmed_at = excluded.kit_confirmed_at, checkpoint_sha = excluded.checkpoint_sha,
         bytes_ws = excluded.bytes_ws, bytes_home = excluded.bytes_home, bytes_docker = excluded.bytes_docker,
-        processes = excluded.processes, last_error = excluded.last_error, env_key = excluded.env_key, base_id = excluded.base_id`).run(
+        processes = excluded.processes, last_error = excluded.last_error, env_key = excluded.env_key, base_id = excluded.base_id,
+        completed = excluded.completed`).run(
       s.sessionId, s.runnerId, s.state, orNull(s.repoId), orNull(s.baseSha), orNull(s.branch), s.createdAt, s.lastActiveAt,
       orNull(s.stoppedAt), orNull(s.slimmedAt), orNull(s.evictedAt), orNull(s.purgedAt), orNull(s.kitSeq), orNull(s.kitConfirmedAt),
       orNull(s.checkpointSha), s.bytes.ws, s.bytes.home, s.bytes.docker, s.processes, orNull(s.lastError), orNull(s.envKey), orNull(s.baseId),
+      s.completed ? 1 : 0,
     );
   }
 

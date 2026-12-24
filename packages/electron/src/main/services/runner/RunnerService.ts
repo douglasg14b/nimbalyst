@@ -93,6 +93,8 @@ export interface RunnerSessionPort {
   mergeMetadata(sessionId: string, patch: Record<string, unknown>): Promise<void>;
   /** The Claude message ids (uuids) already in the session's transcript. */
   storedMessageIds(sessionId: string): Promise<Set<string>>;
+  /** The workflow phase (kanban column) of each of these sessions that is on this computer. */
+  phases(sessionIds: string[]): Promise<Map<string, string | null>>;
 }
 
 export interface PendingPurge {
@@ -818,6 +820,7 @@ export class RunnerService {
       try {
         part = await this.readState(connection);
         this.lastStates.set(connection, part);
+        void this.reportCompleted(connection, part.sessions);
       } catch (error) {
         errors[connection] = message(error);
       }
@@ -849,6 +852,28 @@ export class RunnerService {
       client.controlRpc('state.bases', {}).catch((): ControlBaseRecord[] => []),
     ]);
     return { runners, sessions, bases: (bases ?? []).filter((b) => b.state !== 'deleted') };
+  }
+
+  /**
+   * Tell the control server which of its sessions are marked complete here, so
+   * its disk budget frees those first. Compared on every state read instead of
+   * sent when the phase changes: that also covers a change made while the
+   * control server was away. Never throws; the next read tries again.
+   */
+  private async reportCompleted(connection: RunnerConnection, records: ControlSessionRecord[]): Promise<void> {
+    // Without `completed` the control server predates the method. An evicted or purged session holds nothing to free.
+    const held = records.filter((r) => r.completed !== undefined && r.state !== 'evicted' && r.state !== 'purged');
+    if (held.length === 0) return;
+    try {
+      const phases = await this.deps.sessions.phases(held.map((r) => r.sessionId));
+      // A session missing here belongs to another computer that uses the same control server.
+      const changed = held.filter((r) => phases.has(r.sessionId) && (phases.get(r.sessionId) === 'complete') !== r.completed);
+      if (changed.length === 0) return;
+      const client = await this.clientForConnection(connection, { start: false });
+      for (const { sessionId, completed } of changed) await client.controlRpc('session.setCompleted', { sessionId, completed: !completed });
+    } catch (error) {
+      this.deps.log.warn(`[runner] cannot tell the control server which sessions are complete: ${message(error)}`);
+    }
   }
 
   getLastState(): RunnerStateSnapshot | null {

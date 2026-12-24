@@ -220,6 +220,12 @@ export interface ControlSessionRecord {
   envKey?: string;
   /** Rev 4: the base the session's disks were last cloned from. */
   baseId?: string;
+  /**
+   * The user marked the session complete (session.setCompleted): the disk budget
+   * slims and evicts it before any other. Missing from a control server that
+   * predates the method.
+   */
+  completed?: boolean;
 }
 
 export interface ControlRunnerRecord extends RunnerInfo {
@@ -374,6 +380,8 @@ export interface ControlRpcMethods {
   'state.bases': { params: { runnerId?: string; includeDeleted?: boolean }; result: ControlBaseRecord[] };
   /** The desktop holds the kit for everything up to now; the session becomes evictable. */
   'session.kitConfirmed': { params: { sessionId: string; kitSeq: number; checkpointSha?: string }; result: { record: ControlSessionRecord } };
+  /** The session was marked complete in Nimbalyst, or no longer is. Only orders the disk budget's steps: nothing is freed now. */
+  'session.setCompleted': { params: { sessionId: string; completed: boolean }; result: { record: ControlSessionRecord } };
   /** Archive/delete in Nimbalyst: purge now. */
   'session.purge': { params: { sessionId: string; reason: string }; result: { record: ControlSessionRecord } };
 }

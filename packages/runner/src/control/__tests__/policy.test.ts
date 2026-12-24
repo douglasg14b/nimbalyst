@@ -214,21 +214,41 @@ describe('base purge', () => {
 });
 
 describe('budget with bases and the store floor (rev 4)', () => {
-  it('slims first, then deletes ready bases unused for an hour (LRU), then evicts', () => {
+  it('slims, then evicts, and deletes bases only when that is not enough', () => {
     const sessions = [
       session('stopped', { lastActiveAt: ago(300), bytes: { ws: 1 * GB, home: 0, docker: 1 * GB } }),
       session('confirmed', { state: 'slim', ...confirmed(400, 500), bytes: { ws: 3 * GB, home: 0, docker: 0 } }),
     ];
+    const bases = [base('idle', { useCount: 2, lastUsedAt: ago(5 * HOUR) })];
+    // Target 8.5 GB: slim (1) + evict (3) turns 12 GB into 8, but 14 GB into 10.
+    expect(kinds(planPolicy(NOW, CONFIG, [runner(12 * GB)], sessions, bases))).toEqual(['slim:stopped', 'evict:confirmed']);
+    const actions = planPolicy(NOW, CONFIG, [runner(14 * GB)], sessions, bases);
+    expect(kinds(actions)).toEqual(['slim:stopped', 'evict:confirmed', 'deleteBase:idle']);
+    expect(actions[2]).toMatchObject({ budget: true, expectFreedBytes: 4 * GB });
+  });
+
+  it('deletes superseded bases first, then the least recently used, and none used in the last hour or mostly shared with sessions', () => {
     const bases = [
-      base('lru', { useCount: 2, lastUsedAt: ago(5 * HOUR), exclusiveBytes: 1 * GB }),
-      base('recent', { repoId: 'r2', useCount: 2, lastUsedAt: ago(30), exclusiveBytes: 4 * GB }),
-      base('shared', { repoId: 'r3', useCount: 2, lastUsedAt: ago(6 * HOUR), exclusiveBytes: 0 }),
-      base('mid', { repoId: 'r4', useCount: 2, lastUsedAt: ago(2 * HOUR), exclusiveBytes: 1 * GB }),
+      base('lru', { repoId: 'r2', useCount: 2, lastUsedAt: ago(20 * HOUR) }),
+      base('newer', { envKey: 'dc1:new', readyAt: ago(3 * HOUR), useCount: 2, lastUsedAt: ago(2 * HOUR) }),
+      base('superseded', { envKey: 'dc1:old', readyAt: ago(9 * HOUR), useCount: 2, lastUsedAt: ago(4 * HOUR) }),
+      base('recent', { repoId: 'r3', useCount: 2, lastUsedAt: ago(30) }),
+      base('mostly-shared', { repoId: 'r4', useCount: 2, lastUsedAt: ago(22 * HOUR), exclusiveBytes: 1 * GB }),
     ];
-    // 13 GB over a 10 GB budget; target 8.5 GB: slim (1) + lru (1) + mid (1) = 10 GB, then evict confirmed (3) = 7 GB.
-    const actions = planPolicy(NOW, CONFIG, [runner(13 * GB)], sessions, bases);
-    expect(kinds(actions)).toEqual(['slim:stopped', 'deleteBase:lru', 'deleteBase:mid', 'evict:confirmed']);
-    expect(actions.find((a) => a.kind === 'deleteBase')).toMatchObject({ budget: true, expectFreedBytes: 1 * GB });
+    expect(kinds(planPolicy(NOW, CONFIG, [runner(60 * GB)], [], bases))).toEqual(['deleteBase:superseded', 'deleteBase:lru', 'deleteBase:newer']);
+  });
+
+  it('slims and evicts completed sessions before touching any other, but never an unconfirmed one', () => {
+    const sessions = [
+      session('old', { ...confirmed(800, 900) }),
+      session('done', { completed: true, ...confirmed(20, 30) }),
+      session('done-unconfirmed', { completed: true, lastActiveAt: ago(25) }),
+      session('done-running', { completed: true, state: 'running', processes: 1, ...confirmed(20, 30) }),
+    ];
+    // Each session holds 3.1 GB, 2 of them docker. Target 8.5 GB.
+    expect(kinds(planPolicy(NOW, CONFIG, [runner(10.5 * GB)], sessions))).toEqual(['slim:done']);
+    expect(kinds(planPolicy(NOW, CONFIG, [runner(13.6 * GB)], sessions))).toEqual(['slim:done-unconfirmed', 'evict:done']);
+    expect(kinds(planPolicy(NOW, CONFIG, [runner(15.6 * GB)], sessions))).toEqual(['slim:done-unconfirmed', 'evict:done', 'slim:old']);
   });
 
   it('frees space when the store is below its floor even under budget', () => {

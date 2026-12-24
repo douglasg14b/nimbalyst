@@ -236,6 +236,7 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
         get: async (id) => sessions.get(id) ?? null,
         mergeMetadata: async (id, patch) => { sessions.set(id, { ...sessions.get(id)!, metadata: { ...sessions.get(id)!.metadata, ...patch } }); },
         storedMessageIds: async () => storedIds,
+        phases: async () => new Map(),
       },
       git: new RunnerGit(), kits: new RunnerKitStore(() => path.join(root, 'kits')),
       configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'),

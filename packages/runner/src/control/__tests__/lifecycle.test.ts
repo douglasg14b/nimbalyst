@@ -249,6 +249,32 @@ describe('policy tick', () => {
     expect(r.store.getSession('old')?.state).toBe('stopped');
   });
 
+  it('evicts a session marked complete before one idle for longer, and remembers the mark across a restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nim-control-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, 'state.sqlite');
+    const first = rig({ path });
+    first.hello();
+    first.inventory([inv('older', 'stopped', { ws: 5 })]);
+    first.advance(60 * MIN);
+    first.inventory([inv('older', 'stopped', { ws: 5 }), inv('done', 'stopped', { ws: 6 })]);
+    first.advance(1000);
+    for (const sessionId of ['older', 'done']) await first.lifecycle.controlRpc('session.kitConfirmed', { sessionId, kitSeq: 1 });
+    expect(first.store.getSession('done')?.completed).toBe(false);
+    await first.lifecycle.controlRpc('session.setCompleted', { sessionId: 'done', completed: true });
+    await first.lifecycle.controlRpc('session.setCompleted', { sessionId: 'done', completed: true });
+    expect(first.kinds('done').filter((k) => k === 'session.completed')).toHaveLength(1);
+    await expect(first.lifecycle.controlRpc('session.setCompleted', { sessionId: 'zz', completed: true })).rejects.toMatchObject({ code: 'not_found' });
+    first.store.close();
+
+    const second = rig({ path, startAt: first.now + MIN });
+    second.hello();
+    second.inventory([inv('older', 'stopped', { ws: 5 }), inv('done', 'stopped', { ws: 6 })]);
+    await second.lifecycle.tick();
+    expect(second.calls.map((c) => `${c.method}:${c.params.sessionId}`)).toEqual(['session.purge:done']);
+    second.store.close();
+  });
+
   it('takes no destructive step until an inventory arrives after the runner (re)connected', async () => {
     const r = rig();
     r.hello();

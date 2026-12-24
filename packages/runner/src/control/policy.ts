@@ -9,7 +9,8 @@
 // - budget work stops at lowWater x budget.
 // Rev 4 adds bases: prebuild builder sessions (`pb-*`) are exempt from every
 // session rule; ready bases are deleted when unused, idle or superseded, and
-// under budget pressure after slimming; a building base is never deleted.
+// under budget pressure only after sessions were slimmed and evicted; a
+// building base is never deleted.
 import type { ControlBaseRecord, ControlSessionRecord } from '../protocol/messages.ts';
 
 export interface PolicyConfig {
@@ -29,8 +30,10 @@ export interface PolicyConfig {
 export const DEFAULT_BASE_UNUSED_TTL_MS = 24 * 60 * 60_000;
 export const DEFAULT_BASE_IDLE_TTL_MS = 7 * 24 * 60 * 60_000;
 export const DEFAULT_STORE_FLOOR = 0.1;
-/** Under budget pressure, a ready base not used for this long may be deleted (before any session is evicted). */
-export const BASE_BUDGET_IDLE_MS = 60 * 60_000;
+/** Under budget pressure, a ready base not used for this long may be deleted (after every evictable session). */
+const BASE_BUDGET_IDLE_MS = 60 * 60_000;
+/** ...and only when that frees at least this share of it. The rest is shared with sessions and stays on disk, while the next prebuild costs all of it again. */
+const BASE_BUDGET_MIN_FREED = 0.5;
 
 export interface RunnerFacts {
   runnerId: string;
@@ -77,7 +80,7 @@ export interface BaseAction {
   baseId: string;
   reason: string;
   expectFreedBytes: number;
-  /** Planned for the budget (not a TTL): re-verified as "not used in the last hour". */
+  /** Planned for the budget (not a TTL): re-verified with canDeleteBaseForBudget. */
   budget?: true;
 }
 
@@ -146,6 +149,18 @@ export function baseLastUse(b: Pick<ControlBaseRecord, 'lastUsedAt' | 'readyAt' 
   return ms(b.lastUsedAt ?? b.readyAt ?? b.createdAt);
 }
 
+/** The runner has a newer ready base of the same repo (its dev container changed since). */
+function isSuperseded(b: BaseFacts, bases: BaseFacts[]): boolean {
+  const readyAt = ms(b.readyAt ?? b.createdAt);
+  return bases.some((o) => o.baseId !== b.baseId && o.runnerId === b.runnerId && o.repoId === b.repoId && o.state === 'ready' && ms(o.readyAt ?? o.createdAt) > readyAt);
+}
+
+/** Under budget pressure: ready, nothing about to clone from it, not used in the last hour, and deleting it frees most of it. */
+export function canDeleteBaseForBudget(b: BaseFacts, now: number): boolean {
+  return b.state === 'ready' && !b.busy && now - baseLastUse(b) > BASE_BUDGET_IDLE_MS
+    && b.exclusiveBytes > 0 && b.exclusiveBytes >= BASE_BUDGET_MIN_FREED * b.bytes;
+}
+
 /**
  * Why a base should be deleted now, or null. Only ready bases that nothing is
  * about to clone from:
@@ -160,14 +175,13 @@ export function baseExpiry(b: BaseFacts, now: number, config: Pick<PolicyConfig,
   const readyAt = ms(b.readyAt ?? b.createdAt);
   if (b.useCount === 0 && now - readyAt > unusedTtl) return `unused: never used in ${unusedTtl} ms`;
   if (b.lastUsedAt && now - ms(b.lastUsedAt) > idleTtl) return `idle: not used for ${idleTtl} ms`;
-  const superseded = bases.some((o) => o.baseId !== b.baseId && o.runnerId === b.runnerId && o.repoId === b.repoId && o.state === 'ready' && ms(o.readyAt ?? o.createdAt) > readyAt);
-  if (superseded && now - baseLastUse(b) > unusedTtl) return `superseded: a newer base of the repo exists and this one was not used for ${unusedTtl} ms`;
+  if (isSuperseded(b, bases) && now - baseLastUse(b) > unusedTtl) return `superseded: a newer base of the repo exists and this one was not used for ${unusedTtl} ms`;
   return null;
 }
 
 type BudgetRunner = Pick<RunnerFacts, 'runnerId' | 'budgetBytes' | 'nimBytes' | 'store'>;
 interface BudgetOptions {
-  /** Ready bases may be deleted after slimming and before evicting. */
+  /** Ready bases may be deleted once no session is left to slim or evict. */
   bases?: BaseFacts[];
   now?: number;
   storeFloor?: number;
@@ -178,11 +192,16 @@ function storeFloorBytes(runner: BudgetRunner, storeFloor: number | undefined): 
 }
 
 /**
- * Budget steps for one runner, least recently used first: slim stopped
- * sessions, then delete ready bases not used in the last hour (rev 4), then
- * evict kit-confirmed stopped or slim ones, until usage is at or below lowWater
- * x budget and the disk store is back above its free-space floor. Returns the
- * steps and the usage they would leave.
+ * Budget steps for one runner, until usage is at or below lowWater x budget and
+ * the disk store is back above its free-space floor. Least recently used first
+ * within each step:
+ * 1. sessions marked complete: slim the stopped ones, then evict the
+ *    kit-confirmed stopped or slim ones;
+ * 2. the same for every other session;
+ * 3. ready bases (rev 4, canDeleteBaseForBudget), superseded ones first. They
+ *    come last because an evicted session is rebuilt from its base in seconds,
+ *    while a deleted base has to be built again.
+ * Returns the steps and the usage they would leave.
  */
 export function planBudget(runner: BudgetRunner, sessions: SessionFacts[], lowWater: number, opts: BudgetOptions = {}): { actions: PolicyAction[]; projectedBytes: number } {
   let used = runner.nimBytes;
@@ -194,33 +213,39 @@ export function planBudget(runner: BudgetRunner, sessions: SessionFacts[], lowWa
   const mine = sessions.filter((s) => s.runnerId === runner.runnerId && !isBuilderSession(s.sessionId));
   const lru = (a: SessionFacts, b: SessionFacts) => ms(a.lastActiveAt) - ms(b.lastActiveAt) || a.sessionId.localeCompare(b.sessionId);
   const slimmed = new Map<string, PolicyAction>();
-  for (const s of mine.filter(canSlim).sort(lru)) {
-    if (used <= target) break;
-    const action: PolicyAction = { kind: 'slim', runnerId: runner.runnerId, sessionId: s.sessionId, reason: 'over budget: least recently used stopped session', expectFreedBytes: s.bytes.docker };
-    actions.push(action);
-    slimmed.set(s.sessionId, action);
-    used -= s.bytes.docker;
+  for (const completed of [true, false]) {
+    const group = mine.filter((s) => !!s.completed === completed).sort(lru);
+    const which = completed ? 'completed' : 'least recently used';
+    for (const s of group.filter(canSlim)) {
+      if (used <= target) break;
+      const action: PolicyAction = { kind: 'slim', runnerId: runner.runnerId, sessionId: s.sessionId, reason: `over budget: ${which} stopped session`, expectFreedBytes: s.bytes.docker };
+      actions.push(action);
+      slimmed.set(s.sessionId, action);
+      used -= s.bytes.docker;
+    }
+    for (const s of group.filter(canEvict)) {
+      if (used <= target) break;
+      const slim = slimmed.get(s.sessionId);
+      const rest = slim ? s.bytes.ws + s.bytes.home : totalBytes(s);
+      if (slim) {
+        // Evicting drops every volume; the slim step for it is redundant.
+        actions.splice(actions.indexOf(slim), 1);
+      }
+      actions.push({ kind: 'evict', runnerId: runner.runnerId, sessionId: s.sessionId, reason: `over budget after slimming: ${which} kit-confirmed session`, expectFreedBytes: totalBytes(s) });
+      used -= rest;
+    }
   }
   if (opts.bases && opts.now !== undefined) {
-    const now = opts.now;
-    // A base shared with its sessions frees nothing (exclusive bytes 0); deleting it would only cost the next prebuild.
-    const idle = opts.bases.filter((b) => b.runnerId === runner.runnerId && b.state === 'ready' && !b.busy && b.exclusiveBytes > 0 && now - baseLastUse(b) > BASE_BUDGET_IDLE_MS);
-    for (const b of idle.sort((x, y) => baseLastUse(x) - baseLastUse(y) || x.baseId.localeCompare(y.baseId))) {
+    const { bases, now } = opts;
+    const idle = bases
+      .filter((b) => b.runnerId === runner.runnerId && canDeleteBaseForBudget(b, now))
+      .map((b) => ({ b, superseded: isSuperseded(b, bases) }))
+      .sort((x, y) => Number(y.superseded) - Number(x.superseded) || baseLastUse(x.b) - baseLastUse(y.b) || x.b.baseId.localeCompare(y.b.baseId));
+    for (const { b, superseded } of idle) {
       if (used <= target) break;
-      actions.push({ kind: 'deleteBase', runnerId: runner.runnerId, baseId: b.baseId, reason: 'over budget: least recently used base not used in the last hour', expectFreedBytes: b.exclusiveBytes, budget: true });
+      actions.push({ kind: 'deleteBase', runnerId: runner.runnerId, baseId: b.baseId, reason: `over budget after evicting: ${superseded ? 'superseded' : 'least recently used'} base`, expectFreedBytes: b.exclusiveBytes, budget: true });
       used -= b.exclusiveBytes;
     }
-  }
-  for (const s of mine.filter(canEvict).sort(lru)) {
-    if (used <= target) break;
-    const slim = slimmed.get(s.sessionId);
-    const rest = slim ? s.bytes.ws + s.bytes.home : totalBytes(s);
-    if (slim) {
-      // Evicting drops every volume; the slim step for it is redundant.
-      actions.splice(actions.indexOf(slim), 1);
-    }
-    actions.push({ kind: 'evict', runnerId: runner.runnerId, sessionId: s.sessionId, reason: 'over budget after slimming: least recently used kit-confirmed session', expectFreedBytes: totalBytes(s) });
-    used -= rest;
   }
   return { actions, projectedBytes: used };
 }

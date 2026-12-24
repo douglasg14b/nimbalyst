@@ -2,10 +2,10 @@
  * Archive / unarchive / pin / unpin for `update_session_board` (#1931, #1940).
  *
  * Scoped like `send_prompt`: any session stored under the caller's workspace.
- * Archiving releases the providers of the archived subtree, as the app's own
- * archive does (`sessions:update-metadata`), except the caller's: a session
- * archiving itself or an ancestor keeps its current turn so the tool result
- * can be returned.
+ * Archiving releases the providers of the archived subtree and frees its copies
+ * on a runner, as the app's own archive does (`sessions:update-metadata`),
+ * except the caller's: a session archiving itself or an ancestor keeps its
+ * current turn so the tool result can be returned.
  */
 
 import { sameWorkspaceIdentity } from '../utils/workspaceIdentity';
@@ -16,6 +16,8 @@ export interface SessionArchivePinDeps {
   /** Ids of the session and all its descendants. */
   readSubtreeIds(sessionId: string, workspacePath: string): Promise<string[]>;
   destroyProvider(sessionId: string): void;
+  /** Frees the runner copies of those bound to a runner. Runs on its own and never throws. */
+  purgeRunnerSessions(sessionIds: string[]): void;
   broadcast(sessionId: string, update: Record<string, unknown>): void;
 }
 
@@ -44,17 +46,18 @@ export async function applySessionArchivePin(
   await deps.updateMetadata(sessionId, update);
 
   if (archived === true) {
-    const ids = session.workspacePath
+    const subtree = session.workspacePath
       ? await deps.readSubtreeIds(sessionId, session.workspacePath)
       : [sessionId];
+    const ids = subtree.filter((id) => id !== callerSessionId);
     for (const id of ids) {
-      if (id === callerSessionId) continue;
       try {
         deps.destroyProvider(id);
       } catch (error) {
         console.error(`[update_session_board] Failed to destroy provider for archived session ${id}:`, error);
       }
     }
+    deps.purgeRunnerSessions(ids);
   }
 
   deps.broadcast(sessionId, update);

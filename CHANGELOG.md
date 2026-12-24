@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An agent that starts a remote runner session in a GitHub project must push the commit it starts from first, even when it names no branch; the refusal names the push to run. Sessions you start yourself are not affected.
 - Remote runner sessions can together use nearly all of the runner's memory instead of half of it, so there is room for more of them at once. If a session's virtual machine stops during setup, it is started again and your prompt runs, instead of the prompt being lost behind a warning about skill dependencies. Needs an updated runner.
 - Runner sessions now refuse an Anthropic API key as the Claude token, which would have silently billed your API account. Settings > Runners rejects it and asks for an OAuth token from `claude setup-token`, and a saved key can no longer start a session.
+- Archiving a remote runner session through an agent now frees its space on the runner, as archiving it in the app does.
+- Agents no longer stop using a runner because its disk looks full: the list of runners they get leaves out the cleanup budget figure, which the runner manages by itself.
 
 ### Removed
 <!-- Removed features go here -->

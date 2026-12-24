@@ -1055,6 +1055,7 @@ export async function dispatchSessionContextTool(
       case "update_session_boards": {
         const { BrowserWindow } = await import("electron");
         const { ProviderFactory } = await import("@nimbalyst/runtime/ai/server");
+        const { getRunnerService } = await import("../services/runner/runnerRegistration");
         try {
           const results = await applySessionBoardBatch({
             getSession: (id) => AISessionsRepository.get(id),
@@ -1064,6 +1065,7 @@ export async function dispatchSessionContextTool(
             readSubtreeIds: async (id, workspacePath) =>
               (await readSessionSubtree(database, id, workspacePath)).map((row: { id: string }) => row.id),
             destroyProvider: (id) => ProviderFactory.destroyProvider(id),
+            purgeRunnerSessions: (ids) => { void getRunnerService().purgeSessionIds(ids, "archived"); },
             broadcast: (id, update) => {
               BrowserWindow.getAllWindows().forEach((window) => {
                 if (!window.isDestroyed()) {
@@ -1132,6 +1134,7 @@ export async function dispatchSessionContextTool(
         if (archived !== undefined || pinned !== undefined) {
           const { BrowserWindow } = await import("electron");
           const { ProviderFactory } = await import("@nimbalyst/runtime/ai/server");
+          const { getRunnerService } = await import("../services/runner/runnerRegistration");
           try {
             flagParts.push(...await applySessionArchivePin({
               getSession: (id) => AISessionsRepository.get(id),
@@ -1139,6 +1142,7 @@ export async function dispatchSessionContextTool(
               readSubtreeIds: async (id, workspacePath) =>
                 (await readSessionSubtree(database, id, workspacePath)).map((row: { id: string }) => row.id),
               destroyProvider: (id) => ProviderFactory.destroyProvider(id),
+              purgeRunnerSessions: (ids) => { void getRunnerService().purgeSessionIds(ids, "archived"); },
               broadcast: (id, update) => {
                 BrowserWindow.getAllWindows().forEach((window) => {
                   if (!window.isDestroyed()) {

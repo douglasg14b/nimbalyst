@@ -28,12 +28,12 @@ describe('runner metadata', () => {
     expect(guardRunnerMetadataUpdate({}, { runnerSync: { kitSeq: 99 }, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
   });
 
-  it('tells an agent the runner ids it can pass and where it runs itself', () => {
+  // No disk or budget figure: the budget manages itself, and agents read it as a full disk and stopped using the runner.
+  it('tells an agent the runner ids it can pass and where it runs itself, and nothing about disk use', () => {
     const state = { configured: true, runners: [{ runnerId: 'sim-runner-1', name: 'Sim', online: true, nimBytes: 25, budgetBytes: 100 }] };
-    expect(describeRunnersForAgent(state, { runner: { runnerId: 'sim-runner-1' } })).toMatchObject({
-      youRunOn: 'sim-runner-1',
-      runners: [{ runnerId: 'sim-runner-1', name: 'Sim', online: true, diskUsedPercent: 25 }],
-    });
+    const described = describeRunnersForAgent(state, { runner: { runnerId: 'sim-runner-1' } });
+    expect(described.youRunOn).toBe('sim-runner-1');
+    expect(described.runners).toEqual([{ runnerId: 'sim-runner-1', name: 'Sim', online: true }]);
     expect(describeRunnersForAgent({ configured: false, runners: [] }, null)).toMatchObject({ configured: false, youRunOn: 'local', runners: [] });
   });
 

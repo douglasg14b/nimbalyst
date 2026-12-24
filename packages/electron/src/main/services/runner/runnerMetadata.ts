@@ -111,10 +111,13 @@ export function runnerPatchForProviderChange(currentMetadata: unknown, nextProvi
 
 /**
  * The `list_runners` tool result: runner ids an agent can pass as the `runner`
- * param, and where the caller itself runs.
+ * param, and where the caller itself runs. No disk or budget figure: the budget
+ * is where the runner starts clearing space by itself, going over it is normal,
+ * and agents read it as a full disk. A runner that is really full refuses the
+ * start with its own message.
  */
 export function describeRunnersForAgent(
-  state: { configured: boolean; error?: string; runners: Array<{ runnerId: string; name: string; online: boolean; nimBytes?: number; budgetBytes?: number }> },
+  state: { configured: boolean; error?: string; runners: Array<{ runnerId: string; name: string; online: boolean }> },
   callerMetadata: unknown,
 ): Record<string, unknown> {
   const callerRunnerId = readRunnerIdFromMetadata(callerMetadata) ?? null;
@@ -126,7 +129,6 @@ export function describeRunnersForAgent(
       runnerId: r.runnerId,
       name: r.name,
       online: r.online,
-      ...(r.budgetBytes ? { diskUsedPercent: Math.round(((r.nimBytes ?? 0) / r.budgetBytes) * 100) } : {}),
     })),
     usage: state.configured
       ? 'Pass a runnerId as the runner param of spawn_session or create_session to run that child on the runner; pass "local" to run it on this computer. Omitted, a child runs where you run.'

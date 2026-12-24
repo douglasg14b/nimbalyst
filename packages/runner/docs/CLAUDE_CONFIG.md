@@ -181,7 +181,7 @@ Native add-ons in a repo's `node_modules` are built during setup by Node 26, and
 
 - **What fills it:** about 380 MB is `@anthropic-ai/claude-agent-sdk`, which bundles a native Claude binary per platform. A Linux install fetches only the Linux one.
 - **Node version:** both run `.ts` entry points directly (`node "${CLAUDE_SKILL_DIR}/scripts/bootstrap.ts"`), and `local-review` declares `engines.node >= 24`, so both need Node 24 or newer.
-- **Accounts:** both start Claude through the Agent SDK. Whether the runner session's Claude token reaches the SDK from the agent's shell is untested. `local-review` also calls the Cursor SDK, whose key is in the skill's copied `.env` files.
+- **Accounts:** both start Claude through the Agent SDK. The CLI hides the session's Claude token from the agent's shell, so the SDK reads it from the credentials file the runner writes (README, "Claude access in sessions", with its security risk); a real run in a runner session is untested. `local-review` also calls the Cursor SDK, whose key is in the skill's copied `.env` files.
 
 Step 4 is accepted only when both skills complete a real run in a runner session.
 

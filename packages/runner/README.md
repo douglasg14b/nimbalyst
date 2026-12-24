@@ -258,6 +258,19 @@ A base is a copy-on-write snapshot of a prebuilt session's disks (dev container 
 
 **Runner host.** The installer formats `--store-device` as XFS with reflink and mounts it through fstab, or creates a sparse XFS image (`--store-size`, default 56G) mounted by a systemd mount unit ordered before docker; it installs xfsprogs and e2fsprogs and writes `STORE_DIR`. The runner image (sim and local runner) mounts a sparse XFS file (`STORE_IMAGE`, default `/var/lib/nimbalyst-runner/store.img`; `STORE_BYTES`, its apparent size, default 200G; a larger value grows an existing file and its XFS on start, a smaller one never shrinks it) at `STORE_DIR` before dockerd starts; see `sim/compose.bases.yaml`.
 
+## Claude access in sessions
+
+> **Security risk: everything that runs as the session user can read your Claude token.** That includes the repo's own scripts, its dependencies' install scripts, dev servers, and any command the agent runs. Dev containers have network access, so malicious code in a session could send the token elsewhere and use your Claude account until the token expires or you revoke it. Run only repositories and dependencies you trust with that token. See [SETUP.md](SETUP.md), "Claude token", for how to limit the damage.
+
+The desktop passes the Claude token to the session's CLI as `CLAUDE_CODE_OAUTH_TOKEN`. Claude Code removes that variable from the environment of every command and hook it starts, so on its own a `claude` or Agent SDK script started by the agent (a review skill, for example) says "Not logged in". The runner deliberately undoes that protection:
+
+- **What it does.** At each CLI start the wrapper (`CREDENTIALS_STEP` in [exec.ts](src/daemon/exec.ts)) writes the token to `/dev/shm/nim-claude-credentials.json` in the dev container, mode 0600, and links `~/.claude/.credentials.json` to it. The session's own CLI keeps using its environment variable, which wins over the file.
+- **Where the token is.** In the container's memory, so it is gone when the dev container stops. The session's home volume holds only the link. A changed token in Settings > Runners replaces it at the session's next CLI start.
+- **The exception.** When a session's CLI saves a login or an MCP server's credentials, it replaces the link with a real file on the home volume. That file includes the Claude token and stays until the session is purged. The runner never overwrites a real file, so from then on a changed token does not reach nested sessions there.
+- **Who does not get it.** Processes of another user (root included, unless it reads the file itself), containers started inside the session, and dev container lifecycle commands that run before the first CLI start.
+- **When it cannot be written** (no `/dev/shm`), the session starts as usual and nested sessions have no login.
+- **Unverified.** Checked with a fake token against a fake API: nested CLIs 2.1.354 and 2.1.358 use the file. Not yet run in a real runner session, with a real token, or with the CLI that `versions.env` pins.
+
 ## GitHub access in sessions
 
 Optional, set up in Settings > Runners > GitHub token (a fine-grained personal access token; see [SETUP.md](SETUP.md), "GitHub token"). It lets the agent talk to GitHub, and lets the runner fetch the project's pushed commits itself (`repo.fetch`). The session branch still comes back to the desktop after every turn.
@@ -341,7 +354,7 @@ Every Docker Hub pull in a session goes through the runner's pull-through regist
   - **Rebuilds:** the desktop ends every environment key with a hash of that table and the default image's Dockerfile, so a new pin builds new prebuilt environments.
   - **Unsupported distros:** where the Features cannot build (Alpine, RHEL-family), setup builds once more without them, and the daemon logs one warning that the Node runtime is not available in that environment.
   - **Network:** a cold build fetches from `ghcr.io`, GitHub (nvm, nanolayer), `nodejs.org`, `dl.yarnpkg.com` (apt, Debian and Ubuntu) and the npm registry. The registry mirror does not cover these.
-- **Environment.** It is only what the client sent in `open.env`, plus `PATH` ending in `/opt/nimbalyst/bin`, `DISABLE_AUTOUPDATER=1` and `NIMBALYST_RUNNER=1`. The desktop is responsible for the allowlist and for passing `CLAUDE_CODE_OAUTH_TOKEN` (and, optionally, `GH_TOKEN`, the credential helper and `NIM_GIT_ORIGIN`).
+- **Environment.** It is only what the client sent in `open.env`, plus `PATH` ending in `/opt/nimbalyst/bin`, `DISABLE_AUTOUPDATER=1` and `NIMBALYST_RUNNER=1`. The desktop is responsible for the allowlist and for passing `CLAUDE_CODE_OAUTH_TOKEN` (which the wrapper also writes to a file, see "Claude access in sessions"; and, optionally, `GH_TOKEN`, the credential helper and `NIM_GIT_ORIGIN`).
 
 ## Client
 

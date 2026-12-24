@@ -114,6 +114,20 @@ export const CLI_PATH_PRELUDE = `export PATH="$PATH:${TOOLS_BIN_IN_CONTAINER}"; 
 const ORIGIN_STEP = 'if [ -n "$NIM_GIT_ORIGIN" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1 '
   + '&& ! git remote get-url origin >/dev/null 2>&1; then git remote add origin "$NIM_GIT_ORIGIN" >/dev/null 2>&1 || true; fi; ';
 
+/**
+ * With CLAUDE_CODE_OAUTH_TOKEN: Claude Code removes that variable from the environment of
+ * everything it starts, so a `claude` or Agent SDK script run by the agent would have no login.
+ * It reads the CLI's own credentials file instead. The token itself is only in the container's
+ * memory (/dev/shm), readable by the session user; ~/.claude, a volume, holds a link to it. A
+ * real file there is left alone: the CLI replaced the link to save a login or an MCP server's
+ * credentials. Never fails the CLI start and prints nothing; the token is never on argv
+ * (printf is a shell builtin). The security tradeoff is in README, "Claude access in sessions".
+ */
+export const CREDENTIALS_STEP = '(umask 077; c="$HOME/.claude/.credentials.json"; f=/dev/shm/nim-claude-credentials.json; '
+  + 'if [ -L "$c" ] || [ ! -e "$c" ]; then '
+  + `printf '{"claudeAiOauth":{"accessToken":"%s","refreshToken":null,"expiresAt":null,"scopes":["user:inference"]}}' "$CLAUDE_CODE_OAUTH_TOKEN" > "$f.$$" `
+  + '&& mv -f "$f.$$" "$f" && ln -sfn "$f" "$c"; fi) >/dev/null 2>&1 || true; ';
+
 export function pidFilePath(processId: string): string {
   return `/tmp/nim-claude-${processId}.pid`;
 }
@@ -133,8 +147,8 @@ function assertProcessId(processId: string): void {
  * variable such as DOCKER_HOST or PATH from changing what either docker CLI
  * does, and the CLI sees exactly the client's names. `exec` keeps `$$` as the
  * CLI's PID inside the dev container. Before it, the wrapper runs
- * CLI_PATH_PRELUDE and, when the client sent NIM_GIT_ORIGIN, runs
- * the ORIGIN_STEP.
+ * CLI_PATH_PRELUDE, the ORIGIN_STEP when the client sent NIM_GIT_ORIGIN, and
+ * the CREDENTIALS_STEP when it sent CLAUDE_CODE_OAUTH_TOKEN.
  */
 export function buildDockerExec(spec: ExecSpec, baseEnv: NodeJS.ProcessEnv): { args: string[]; env: NodeJS.ProcessEnv } {
   assertProcessId(spec.processId);
@@ -151,10 +165,11 @@ export function buildDockerExec(spec: ExecSpec, baseEnv: NodeJS.ProcessEnv): { a
 
   const prelude = names.map(n => `export ${n}="$${ENV_PREFIX}${n}"; unset ${ENV_PREFIX}${n}; `).join('');
   const origin = names.includes('NIM_GIT_ORIGIN') ? ORIGIN_STEP : '';
+  const credentials = names.includes('CLAUDE_CODE_OAUTH_TOKEN') ? CREDENTIALS_STEP : '';
   // The CLI is a read-only mount the daemon owns; an update would download a full copy into the container.
   // NIMBALYST_RUNNER=1 tells the agent's tools and scripts they run on a runner (the dev container's
   // lifecycle commands get it from nim-session-setup).
-  const script = `${prelude}${CLI_PATH_PRELUDE}${origin}export DISABLE_AUTOUPDATER=1; export NIMBALYST_RUNNER=1; echo $$ > ${pidFilePath(spec.processId)}; exec claude "$@"`;
+  const script = `${prelude}${CLI_PATH_PRELUDE}${origin}${credentials}export DISABLE_AUTOUPDATER=1; export NIMBALYST_RUNNER=1; echo $$ > ${pidFilePath(spec.processId)}; exec claude "$@"`;
   const envFlags = names.flatMap(n => ['-e', ENV_PREFIX + n]);
   const args = inHost(spec.target.hostId, [
     'exec', '-i',

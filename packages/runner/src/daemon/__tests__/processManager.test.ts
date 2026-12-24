@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { STREAM_STDERR, STREAM_STDOUT } from '../../protocol/messages.ts';
 import { DaemonError } from '../errors.ts';
 import type { CommandRunner } from '../command.ts';
-import { DockerExecBackend, buildDockerExec, parseProcStats } from '../exec.ts';
+import { CREDENTIALS_STEP, DockerExecBackend, buildDockerExec, parseProcStats } from '../exec.ts';
 import { parseDockerSize } from '../inventory.ts';
 import { KIT_IMPORT_SCRIPT, cwdProjectKey } from '../transfer/conversation.ts';
 import { opHandle } from '../transfer/helper.ts';
@@ -262,6 +262,7 @@ describe('docker exec invocation', () => {
       + 'export CLAUDE_CODE_OAUTH_TOKEN="$NIMENV_CLAUDE_CODE_OAUTH_TOKEN"; unset NIMENV_CLAUDE_CODE_OAUTH_TOKEN; '
       // Runner tools go last on PATH, so a dev container's own gh wins.
       + 'export PATH="$PATH:/opt/nimbalyst/bin"; '
+      + CREDENTIALS_STEP
       // The agent's processes know they run on a runner.
       + 'export DISABLE_AUTOUPDATER=1; export NIMBALYST_RUNNER=1; echo $$ > /tmp/nim-claude-p-1.pid; exec claude "$@"',
     );
@@ -286,7 +287,50 @@ describe('docker exec invocation', () => {
     expect(script).toContain('export PATH="$PATH:/opt/nimbalyst/bin";');
 
     const without = buildDockerExec({ target: TARGET, processId: 'p-3', args: [], env: { GH_TOKEN: 'x' }, cwd: '/w' }, {});
-    expect(without.args[without.args.indexOf('-c') + 1]).not.toContain('git ');
+    const plain = without.args[without.args.indexOf('-c') + 1];
+    expect(plain).not.toContain('git ');
+    expect(plain).not.toContain('credentials');
+  });
+
+  // Claude Code removes its token from the environment of what it starts, so a nested `claude` reads this file.
+  it.skipIf(process.platform === 'win32')('leaves the Claude token where a nested claude reads it, and never replaces a file the CLI saved itself', () => {
+    const root = mkdtempSync(join(tmpdir(), 'nim-cred-'));
+    try {
+      const shm = join(root, 'shm');
+      const bin = join(root, 'bin');
+      const file = join(root, '.claude', '.credentials.json');
+      for (const dir of [shm, bin, join(root, '.claude')]) mkdirSync(dir);
+      writeFileSync(join(bin, 'claude'), '#!/bin/sh\necho "started $*"\n', { mode: 0o755 });
+      const start = (token: string) => {
+        const { args, env } = buildDockerExec({ target: TARGET, processId: 'p-4', args: ['-p'], env: { CLAUDE_CODE_OAUTH_TOKEN: token }, cwd: '/w' }, {});
+        const script = args[args.indexOf('-c') + 1].replaceAll('/dev/shm', shm).replaceAll('/tmp/nim-claude-', join(root, 'pid-'));
+        const run = spawnSync('sh', ['-c', script, 'sh', '-p'], { env: { ...env, HOME: root, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
+        expect({ stdout: run.stdout, stderr: run.stderr }).toEqual({ stdout: 'started -p\n', stderr: '' });
+      };
+
+      start('tok-1');
+      expect(JSON.parse(readFileSync(file, 'utf8')).claudeAiOauth.accessToken).toBe('tok-1');
+      // Only a link is on the session's volume; the token is in memory, for this user only.
+      expect(lstatSync(file).isSymbolicLink()).toBe(true);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+
+      start('tok-2');
+      expect(JSON.parse(readFileSync(file, 'utf8')).claudeAiOauth.accessToken).toBe('tok-2');
+
+      // The CLI replaces the link with a real file when it saves a login or an MCP server's credentials.
+      rmSync(file);
+      writeFileSync(file, 'saved by the CLI');
+      start('tok-3');
+      expect(readFileSync(file, 'utf8')).toBe('saved by the CLI');
+
+      // Nowhere to write it: the session still starts.
+      rmSync(file);
+      rmSync(shm, { recursive: true });
+      start('tok-4');
+      expect(existsSync(file)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

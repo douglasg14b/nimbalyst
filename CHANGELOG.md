@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- A `claude` command or Agent SDK script that an agent starts in a remote runner session is now signed in, instead of failing with "Not logged in". This makes the Claude token readable by everything that runs as the session's user, including the repository's scripts and dependencies, so run only repositories you trust on a runner. Needs an updated runner.
 - A new runner session no longer starts without a GitHub token in Settings > Runners: its first turn is refused, and agents can no longer create runner child sessions until the token is added.
 - Extensions that are off by default, such as Memory and Crew, no longer start background processes in every open workspace until you turn them on, and the Memory index and file watcher skip copies of files inside git worktrees, which removes the sustained high CPU use (#2121, #2122).
 - A running session no longer keeps the GPU busy: spinners and pulsing status indicators now animate at about 10 frames a second and pause while the window is in the background (#2191).

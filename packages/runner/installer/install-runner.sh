@@ -874,7 +874,7 @@ EnvironmentFile=${ENV_FILE}
 WorkingDirectory=${CURRENT_LINK}
 # Kata keeps all session VM memory in /dev/shm, which Linux limits to half of the RAM. When it
 # is full, a VM that needs one more page dies. Resizing it leaves running VMs alone.
-ExecStartPre=-/usr/bin/mount -o remount,size=85%% /dev/shm
+ExecStartPre=-/usr/bin/mount -o remount,size=94%% /dev/shm
 ExecStart=/usr/local/bin/node ${CURRENT_LINK}/src/daemon/main.ts
 RuntimeDirectory=nimbalyst-runner
 Restart=always

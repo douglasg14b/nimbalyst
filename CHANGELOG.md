@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A remote runner gets a GitHub project's pushed commits straight from GitHub, so this computer uploads only what was not pushed, and a slow upload is no longer stopped after 10 minutes while it is still moving. Needs an updated control server and runner.
 - Remote runner sessions keep working for up to 24 hours while this computer sleeps or is offline, instead of being stopped after 30 minutes and failing with "process is gone". After a longer absence, or if a session ended meanwhile, the messages you missed are copied into its transcript. Needs an updated control server and runner.
 - An agent that starts a remote runner session in a GitHub project must push the commit it starts from first, even when it names no branch; the refusal names the push to run. Sessions you start yourself are not affected.
+- Remote runner sessions no longer die while starting when several run at once: the runner could give them only half of its memory. If a session's virtual machine still stops during setup, it is started again and your prompt runs, instead of the prompt being lost behind a warning about skill dependencies. Needs an updated runner.
 - Runner sessions now refuse an Anthropic API key as the Claude token, which would have silently billed your API account. Settings > Runners rejects it and asks for an OAuth token from `claude setup-token`, and a saved key can no longer start a session.
 
 ### Removed

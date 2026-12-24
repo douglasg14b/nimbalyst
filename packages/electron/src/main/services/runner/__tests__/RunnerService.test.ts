@@ -12,7 +12,7 @@ import { PassThrough, Writable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunnerService, type PendingPurge, type RunnerServiceDeps, type RunnerSessionRecord } from '../RunnerService';
 import { DEFAULT_ENV_KEY, RUNTIME_KEY, RunnerGit, githubHttpsUrl, runtimeKey } from '../runnerGit';
-import { RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION, withGithubCredentialHelper } from '@nimbalyst/runner/protocol';
+import { RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION, SESSION_STOPPED_EXIT, withGithubCredentialHelper } from '@nimbalyst/runner/protocol';
 import { formatEnvKey } from '../../../../renderer/components/Runners/runnerFormat';
 import { RunnerKitStore } from '../runnerKitStore';
 import { RunnerRepoNames } from '../runnerRepoNames';
@@ -70,6 +70,8 @@ class FakeClient extends EventEmitter {
   afterPush: (() => void) | null = null;
   imported: Buffer[] = [];
   configs: Buffer[] = [];
+  /** How many of the next config copies end because the session's VM stopped. */
+  stopVmDuringCopy = 0;
   opened: Array<{ options: any; process: FakeProcess }> = [];
   /** Control RPCs and channel ops in call order. */
   timeline: string[] = [];
@@ -119,7 +121,14 @@ class FakeClient extends EventEmitter {
         process.finish(this.failOps.has(op) ? 1 : 0);
       }
       if (op === 'kit.import') { this.imported.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
-      if (op === 'config.import') { this.configs.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
+      if (op === 'config.import') {
+        this.configs.push(data);
+        if (this.stopVmDuringCopy > 0) {
+          this.stopVmDuringCopy -= 1;
+          this.rebuilt = false; // the disks survive, so the next ensure only starts the VM
+          process.finish(SESSION_STOPPED_EXIT);
+        } else process.finish(this.failOps.has(op) ? 1 : 0);
+      }
     });
     this.opened.push({ options, process });
     const fail = this.failOps.has(op);
@@ -476,6 +485,30 @@ describe('RunnerService turn start', () => {
       expect.stringMatching(/^Runner: your Claude config could not be copied to this session: /),
     ]);
     expect((await service.resolve(ctx('s-failed-copy')))!.notices).toBeUndefined();
+  });
+
+  it('starts the session again and repeats the config copy when its VM stopped meanwhile, once', async () => {
+    const configDir = path.join(root, 'claude-config');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'CLAUDE.md'), 'rules\n');
+    claudeConfig = { configDir, memoryDir: null, pluginDirs: [] };
+    addSession('s-1');
+    await service.resolve(ctx('s-1'));
+
+    // Rebuilt, so the unchanged config is sent again. The second ensure only starts the VM: the cut-off copy must not count.
+    client.timeline.length = 0;
+    client.rebuilt = true;
+    (await kits.receive('s-1', PassThrough.from([Buffer.from('kit')]) as any)).commit();
+    client.stopVmDuringCopy = 1;
+    const execution = await service.resolve(ctx('s-1'));
+    expect(client.timeline.filter((t) => t === 'session.ensure' || t === 'config.import'))
+      .toEqual(['session.ensure', 'config.import', 'session.ensure', 'config.import']);
+    expect(execution!.notices).toBeUndefined();
+
+    client.stopVmDuringCopy = 2;
+    fs.writeFileSync(path.join(configDir, 'CLAUDE.md'), 'rules, edited\n');
+    await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/VM stopped/);
+    expect(client.opsOf('claude')).toHaveLength(0);
   });
 
   it('gives the CLI the GitHub origin, GH_TOKEN and a credential helper that reads it; a follow-up turn without a token gets no credentials', async () => {

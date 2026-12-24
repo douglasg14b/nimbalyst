@@ -61,7 +61,7 @@ import { runnerRefs, type RunnerGit } from './runnerGit';
 import type { RunnerKitStore } from './runnerKitStore';
 import { missedMessages } from './missedMessages';
 import { RunnerStartProgress, SETUP_PROGRESS_EVENT } from './runnerStartProgress';
-import { ClaudeConfigSync, type ClaudeConfigSource } from './claudeConfig';
+import { ClaudeConfigSync, isSessionStopped, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
 import { RunnerTransfer } from './transfer';
 import type { ProjectTarget } from './transfer/project';
@@ -342,15 +342,24 @@ export class RunnerService {
         ...(envKey ? { envKey } : {}),
       },
     };
-    const ensured = await this.ensureSession(target, ensureParams, ctx.resumesConversation, progress);
-
-    // After the conversation, which replaces the home's projects/ folder (memory included).
-    const { plugins, settingsEnvNames, notices } = await this.claudeConfig.sync({
-      runnerId,
-      session,
-      rebuilt: ensured.rebuilt === true,
-      environment: { featuresMissing: ensured.session.featuresMissing, featuresFailed: ensured.session.featuresFailed },
-      send: (copy) => this.transfer.sendConfig(target, copy),
+    const setUp = async () => {
+      const ensured = await this.ensureSession(target, ensureParams, ctx.resumesConversation, progress);
+      // After the conversation, which replaces the home's projects/ folder (memory included).
+      const config = await this.claudeConfig.sync({
+        runnerId,
+        session,
+        rebuilt: ensured.rebuilt === true,
+        environment: { featuresMissing: ensured.session.featuresMissing, featuresFailed: ensured.session.featuresFailed },
+        send: (copy) => this.transfer.sendConfig(target, copy),
+      });
+      return { ensured, config };
+    };
+    const { ensured, config: { plugins, settingsEnvNames, notices } } = await setUp().catch((error: unknown) => {
+      if (!isSessionStopped(error)) throw error;
+      this.deps.log.warn(`[runner] session ${sessionId}: ${message(error)}; starting it again`);
+      return setUp().catch((again: unknown) => {
+        throw isSessionStopped(again) ? new Error(`Runner ${runnerId} could not start this session: its VM stopped during setup, twice.`) : again;
+      });
     });
 
     const cwd = ensured.session.workspaceDir;

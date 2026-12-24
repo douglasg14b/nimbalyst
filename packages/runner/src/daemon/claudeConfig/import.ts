@@ -2,7 +2,7 @@
 // check its hooks in the dev container, install its skills' dependencies, and
 // report both as one stdout line. See packages/runner/docs/CLAUDE_CONFIG.md.
 import { CLAUDE_CONFIG_ENTRIES, RUNNER_CLAUDE_HOME } from '../../protocol/claudeConfig.ts';
-import { CONFIG_STORED_LINE } from '../../protocol/transfer.ts';
+import { CONFIG_STORED_LINE, SESSION_STOPPED_EXIT } from '../../protocol/transfer.ts';
 import type { CommandRunner } from '../command.ts';
 import { HOST_CLAUDE_HOME } from '../containers.ts';
 import type { ExecHandle, ExecTarget } from '../exec.ts';
@@ -36,7 +36,7 @@ export class ClaudeConfigImport {
   start(target: ExecTarget, sessionId: string): ExecHandle {
     return opHandle((io) => this.imports.run(sessionId, async () => {
       const code = await this.extract(target, io);
-      return code === 0 ? this.prepare(target, io) : code;
+      return code === 0 ? this.prepare(target, io) : this.failed(target, io, code);
     }));
   }
 
@@ -44,7 +44,7 @@ export class ClaudeConfigImport {
   apply(target: ExecTarget, sessionId: string, commit: ConfigCommit): ExecHandle {
     return opHandle((io) => this.imports.run(sessionId, async () => {
       const code = await this.store.unpack(commit, io, (tar) => this.extract(target, { ...io, stdin: tar }));
-      if (code !== 0) return code;
+      if (code !== 0) return this.failed(target, io, code);
       io.stdout.write(`${CONFIG_STORED_LINE}\n`);
       return this.prepare(target, io);
     }));
@@ -61,7 +61,23 @@ export class ClaudeConfigImport {
     // Nobody reads the report of an abandoned import; the next import installs.
     if (io.signal.aborted) return 0;
     const deps = await installSkillDeps(dockerSkillDepsIO({ docker, run, home: HOST_CLAUDE_HOME, containerHome: RUNNER_CLAUDE_HOME, entries: CLAUDE_CONFIG_ENTRIES, target }));
+    if (deps.error) {
+      const code = await this.failed(target, io, 0);
+      if (code !== 0) return code;
+    }
     io.stdout.write(configImportLine(hooks, deps));
     return 0;
+  }
+
+  /** `code`, or SESSION_STOPPED_EXIT when the step went wrong because the session's VM is gone. */
+  private async failed(target: ExecTarget, io: OpIO, code: number): Promise<number> {
+    if (io.signal.aborted || !(await this.stopped(target))) return code;
+    io.stderr.write("the session's VM stopped while it was being set up\n");
+    return SESSION_STOPPED_EXIT;
+  }
+
+  private async stopped(target: ExecTarget): Promise<boolean> {
+    const r = await this.run(this.docker, ['inspect', '--format', '{{.State.Running}}', target.hostId], { timeoutMs: 30_000 });
+    return r.code === 0 ? r.stdout.trim() === 'false' : /no such/i.test(r.stderr);
   }
 }

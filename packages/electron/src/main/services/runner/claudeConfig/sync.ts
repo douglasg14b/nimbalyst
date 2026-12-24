@@ -1,7 +1,7 @@
 // The one entry point RunnerService calls before a runner session's turn: copies
 // the user's Claude config into the session and names the settings env
 // variables the runner CLI gets. See packages/runner/docs/CLAUDE_CONFIG.md.
-import type { HookCheckReport, HookCheckResult, SkillDepsReport, SkillDepsResult } from '@nimbalyst/runner/protocol';
+import { SESSION_STOPPED_EXIT, type HookCheckReport, type HookCheckResult, type SkillDepsReport, type SkillDepsResult } from '@nimbalyst/runner/protocol';
 import type { RunnerLog, RunnerSessionRecord } from '../RunnerService';
 import { scanClaudeConfig, type ClaudeConfigSource, type ConfigCopy } from './collect';
 import {
@@ -89,13 +89,18 @@ function parseConfigImport(stdout: string): { hookCheck: HookCheckReport | null;
   return { hookCheck, skillDeps };
 }
 
+/** The session's VM stopped during the copy, so its CLI cannot start before the session is ensured again. */
+export function isSessionStopped(error: unknown): boolean {
+  return (error as { exitCode?: unknown } | null)?.exitCode === SESSION_STOPPED_EXIT;
+}
+
 export class ClaudeConfigSync {
   /** Session -> the Claude config last copied to it (this app run): its fingerprint, plugin paths and hook check. */
   private readonly copies = new Map<string, Copy>();
 
   constructor(private readonly deps: ClaudeConfigSyncDeps) {}
 
-  /** Never throws: a failure is logged and the turn goes on. */
+  /** A failure is logged and the turn goes on. Throws only when the session's VM stopped (isSessionStopped). */
   async sync(request: ClaudeConfigSyncRequest): Promise<ClaudeConfigSyncResult> {
     const problems: RunnerNotice[] = [];
     const env = environmentNotice(request.environment);
@@ -172,6 +177,10 @@ export class ClaudeConfigSync {
       }
       return { plugins: scan.plugins, hooks, skillDeps };
     } catch (error) {
+      if (isSessionStopped(error)) {
+        this.copies.delete(sessionId); // cut off, so the next copy is sent even when nothing changed
+        throw error;
+      }
       this.deps.log.warn(`[runner] session ${sessionId}: could not copy the Claude config to runner ${runnerId}; the CLI runs with the copy it has: ${message(error)}`);
       problems.push(copyNotice(message(error), rebuilt));
       return rebuilt

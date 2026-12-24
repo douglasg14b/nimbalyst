@@ -77,6 +77,9 @@ export const TRANSFER_VERSION = 1;
 /** A transfer's exit code when the commit its bundle builds on is no longer on the runner: send everything. */
 export const MISSING_BASE_EXIT = 3;
 
+/** config.apply's and config.import's exit code when the session's VM stopped meanwhile: ensure the session and send it again. */
+export const SESSION_STOPPED_EXIT = 75;
+
 /** The one branch in a bundle of a private store (config, conversation). */
 export const NEWEST_REF = 'refs/heads/newest';
 

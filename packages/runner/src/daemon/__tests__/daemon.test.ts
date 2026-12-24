@@ -16,6 +16,7 @@ import { registerRegistryCacheMetrics } from '../metrics.ts';
 import { planEviction, RegistryCache } from '../registryCache.ts';
 import { decodeDataFrame, encodeDataFrame, toBuffer } from '../../protocol/frames.ts';
 import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT, type ControlToRunner, type RunnerToControl } from '../../protocol/messages.ts';
+import { SESSION_STOPPED_EXIT } from '../../protocol/transfer.ts';
 import { ControlConnection } from '../controlConnection.ts';
 import { RunnerDaemon } from '../daemon.ts';
 import { DockerOps } from '../ops.ts';
@@ -594,6 +595,31 @@ describe('DockerOps config.import', () => {
     expect(await second).toEqual({ code: 0, signal: null });
     expect(calls.length).toBeGreaterThan(before);
     expect(calls.filter((c) => c === 'list')).toHaveLength(2);
+  });
+
+  it.skipIf(!anyDocker)('fails with its own exit code when the session VM stopped during the installs, not when an install only failed', async () => {
+    const importWith = async (inspect: { code: number; stdout: string; stderr: string }) => {
+      const run: CommandRunner = async (_cmd, args) => {
+        if (args[0] === 'inspect') return inspect;
+        if (args.includes(SKILL_DEPS_LIST_SCRIPT)) return { code: 0, stdout: `L\t${'a'.repeat(64)}\t-\tskills/s/package-lock.json\n`, stderr: '' };
+        // A `docker exec` cut off by its container's end.
+        if (args.some((a) => a.includes('NIMDEP_COUNT'))) return { code: 255, stdout: '', stderr: '' };
+        return { code: 0, stdout: '', stderr: '' };
+      };
+      const ops = new DockerOps({ run, docker: anyDocker, helperImage: async () => 'host:x' });
+      const target = { hostId: 'host-1', containerId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project' };
+      const handle = ops.start({ op: 'config.import', sessionId: 's1', opArgs: {}, target });
+      handle.stdin.end();
+      let stdout = '';
+      handle.stdout.on('data', (chunk) => { stdout += String(chunk); });
+      handle.stderr.resume();
+      return { code: (await handle.closed).code, stdout };
+    };
+    expect(await importWith({ code: 0, stdout: 'false\n', stderr: '' })).toEqual({ code: SESSION_STOPPED_EXIT, stdout: '' });
+    expect((await importWith({ code: 1, stdout: '', stderr: 'Error: No such object: host-1' })).code).toBe(SESSION_STOPPED_EXIT);
+    const alive = await importWith({ code: 0, stdout: 'true\n', stderr: '' });
+    expect(alive.code).toBe(0);
+    expect(JSON.parse(alive.stdout).skillDeps.error).toMatch(/^1 folder\(s\) were not installed/);
   });
 });
 

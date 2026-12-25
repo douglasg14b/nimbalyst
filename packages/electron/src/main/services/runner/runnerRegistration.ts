@@ -5,6 +5,7 @@ import { app, BrowserWindow, safeStorage } from 'electron';
 import { ControlClient } from '@nimbalyst/runner/client';
 import { AgentMessagesRepository } from '@nimbalyst/runtime/storage/repositories/AgentMessagesRepository';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
+import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
 import type {
   RunnerExecution,
   RunnerExecutionContext,
@@ -104,7 +105,15 @@ async function runnerSessionRecord(sessionId: string): Promise<RunnerSessionReco
     providerSessionId: session.providerSessionId ?? null,
     workspacePath: session.workspacePath ?? '',
     worktreePath: session.worktreePath ?? null,
+    isArchived: session.isArchived ?? false,
   };
+}
+
+let sendPromptFn: ((sessionId: string, prompt: string) => Promise<void>) | null = null;
+
+/** How this service queues a prompt for a session; AIService owns the queue and sets it. */
+export function setRunnerSendPromptFn(fn: typeof sendPromptFn): void {
+  sendPromptFn = fn;
 }
 
 // Lazy: app.getPath('userData') must not be read at import (MAIN_PROCESS_INIT.md).
@@ -172,6 +181,14 @@ export function getRunnerService(): RunnerService {
             createdAt: new Date(),
           });
           broadcastMessageLogged(sessionId, (await runnerSessionRecord(sessionId))?.workspacePath ?? '');
+        },
+        isRunning: (sessionId) => {
+          const state = getSessionStateManager().getSessionState(sessionId);
+          return !!state && (state.status === 'running' || state.isStreaming);
+        },
+        sendPrompt: async (sessionId, prompt) => {
+          if (!sendPromptFn) throw new Error('the prompt queue is not ready yet');
+          await sendPromptFn(sessionId, prompt);
         },
       },
       git: new RunnerGit(),

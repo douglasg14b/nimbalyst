@@ -34,8 +34,8 @@
 //              real .devcontainer (prebuild timed via state.bases), session.ensure with
 //              repo.envKey (timed, must clone from the base), a short claude turn when a
 //              token is present, a second never-used base (repo without a devcontainer), then
-//              the control server is recreated with tiny base TTLs (a restart, so reconciliation
-//              runs too) and the policy must delete the unused base and, once idle, the used one.
+//              the control server is recreated with a tiny idle TTL (a restart, so reconciliation
+//              runs too) and the policy must delete both once nothing used them for that long.
 //              Purges its session and restores the default knobs.
 //
 // Needs a `claude setup-token` token in ~/.nimbalyst-remote-proof/oauth-token for the claude turns.
@@ -1072,16 +1072,14 @@ if (phases.includes('envflow')) {
     const unused = await prebuild('default', plain);
     out.unusedBase = { baseId: unused.base.baseId, seconds: unused.seconds, bytes: unused.base.bytes };
 
-    // Tiny TTLs: the never-used base must go (unused rule), then the used one once idle (idle rule).
-    // The idle TTL is counted from the ensure above, a few minutes back by now.
-    const knobs = { CONTROL_TICK_MS: '3000', CONTROL_BASE_UNUSED_TTL_MS: '30000', CONTROL_BASE_IDLE_TTL_MS: '420000' };
+    // The idle TTL counts from the ensure above for the used base, and from when it was ready for the never-used one.
     const ttlStart = Date.now();
-    await reconfigure(knobs);
-    await until('unused base deleted', async () => ((await baseById(unused.base.baseId, true))?.state === 'deleted' ? true : undefined), 5 * 60_000, 3000);
+    await reconfigure({ CONTROL_TICK_MS: '3000', CONTROL_BASE_IDLE_TTL_MS: '420000' });
+    const deleted = baseId => async () => ((await baseById(baseId, true))?.state === 'deleted' ? true : undefined);
+    await until('used base deleted', deleted(built.base.baseId), 10 * 60_000, 3000);
+    out.usedDeletedAfterSeconds = Math.round((Date.now() - ttlStart) / 1000);
+    await until('never-used base deleted', deleted(unused.base.baseId), 10 * 60_000, 3000);
     out.unusedDeletedAfterSeconds = Math.round((Date.now() - ttlStart) / 1000);
-    out.usedBaseWhenUnusedDeleted = (await baseById(built.base.baseId, true))?.state;
-    await until('idle base deleted', async () => ((await baseById(built.base.baseId, true))?.state === 'deleted' ? true : undefined), 10 * 60_000, 3000);
-    out.idleDeletedAfterSeconds = Math.round((Date.now() - ttlStart) / 1000);
     out.deleteEvents = (await client.controlRpc('state.events', { limit: 200 })).filter(e => e.kind.startsWith('base.delet')).map(e => `${e.kind} ${e.detail?.baseId} ${e.detail?.reason ?? ''}`).reverse();
     out.storeBasesLeft = tryRun('bases', () => runnerExec(`ls ${STORE}/bases`)).split('\n').filter(Boolean);
     out.sessionStillRuns = (await sessionsById()).get(S)?.state;

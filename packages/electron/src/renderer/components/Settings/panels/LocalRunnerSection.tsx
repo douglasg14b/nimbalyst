@@ -201,8 +201,9 @@ export function LocalRunnerSection() {
               data-testid="local-runner-budget"
             />
             <span className={hintClass}>
-              Session workspaces and prebuilt environments may use this much of Docker&apos;s disk; past it, the least recently
-              used idle sessions are slimmed, then evicted (rebuilt from this computer&apos;s copy on their next turn).
+              Session workspaces and prebuilt environments may use this much of Docker&apos;s disk. Past it, idle
+              sessions are freed, completed ones first. Your next message sets a freed session up again, without
+              git-ignored files and Docker data.
             </span>
           </label>
           <label className="flex items-center gap-2">

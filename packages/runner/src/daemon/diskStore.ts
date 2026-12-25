@@ -226,7 +226,7 @@ export class DiskStore {
   async dropImage(sessionId: string, image: DiskImage): Promise<number> {
     const file = posix.join(this.sessionDir(sessionId), image);
     if (!(await exists(file))) return 0;
-    const bytes = await this.exclusiveBytes(file, true);
+    const bytes = await this.exclusiveBytes(file, 0);
     await unlink(file);
     this.sizeCache.delete(file);
     return bytes;
@@ -239,7 +239,7 @@ export class DiskStore {
     let bytes = 0;
     for (const img of IMAGES) {
       const file = posix.join(dir, img);
-      if (await exists(file)) bytes += await this.exclusiveBytes(file, true);
+      if (await exists(file)) bytes += await this.exclusiveBytes(file, 0);
       this.sizeCache.delete(file);
     }
     await rm(dir, { recursive: true, force: true });
@@ -292,7 +292,7 @@ export class DiskStore {
     let bytes = 0;
     for (const img of IMAGES) {
       const file = posix.join(dir, img);
-      if (await exists(file)) bytes += await this.exclusiveBytes(file, true);
+      if (await exists(file)) bytes += await this.exclusiveBytes(file, 0);
       this.sizeCache.delete(file);
     }
     await rm(dir, { recursive: true, force: true });
@@ -309,8 +309,8 @@ export class DiskStore {
   }
 
   /** Exclusive bytes of a session's disks (0 for a missing one). No `home`: its Claude files are not on a disk here. */
-  async sessionBytes(sessionId: string): Promise<DiskBytes> {
-    const size = async (img: DiskImage) => ((await this.hasImage(sessionId, img)) ? this.exclusiveBytes(posix.join(this.sessionDir(sessionId), img)) : undefined);
+  async sessionBytes(sessionId: string, maxAgeMs?: number): Promise<DiskBytes> {
+    const size = async (img: DiskImage) => ((await this.hasImage(sessionId, img)) ? this.exclusiveBytes(posix.join(this.sessionDir(sessionId), img), maxAgeMs) : undefined);
     const home = await size(HOME_IMG);
     return { ws: (await size(WS_IMG)) ?? 0, docker: (await size(DOCKER_IMG)) ?? 0, ...(home !== undefined ? { home } : {}) };
   }
@@ -320,7 +320,7 @@ export class DiskStore {
   }
 
   /** Complete bases with their exclusive bytes. */
-  async bases(): Promise<RunnerBaseInfo[]> {
+  async bases(maxAgeMs?: number): Promise<RunnerBaseInfo[]> {
     const out: RunnerBaseInfo[] = [];
     for (const baseId of await listDir(posix.join(this.opts.dir, 'bases'))) {
       if (baseId.startsWith('.')) continue;
@@ -333,7 +333,7 @@ export class DiskStore {
       }
       let bytes = 0;
       for (const img of IMAGES) {
-        if (await exists(posix.join(dir, img))) bytes += await this.exclusiveBytes(posix.join(dir, img));
+        if (await exists(posix.join(dir, img))) bytes += await this.exclusiveBytes(posix.join(dir, img), maxAgeMs);
       }
       out.push({ baseId, createdAt, bytes });
     }
@@ -362,10 +362,10 @@ export class DiskStore {
     this.trimFailed = r.code !== 0;
   }
 
-  /** Exclusive bytes from filefrag (cached), else allocated bytes. */
-  async exclusiveBytes(file: string, fresh = false): Promise<number> {
+  /** Exclusive bytes from filefrag, or as read up to maxAgeMs ago; else allocated bytes. */
+  async exclusiveBytes(file: string, maxAgeMs = this.opts.sizeCacheMs): Promise<number> {
     const cached = this.sizeCache.get(file);
-    if (!fresh && cached && Date.now() - cached.at < this.opts.sizeCacheMs) return cached.bytes;
+    if (cached && Date.now() - cached.at < maxAgeMs) return cached.bytes;
     const r = await this.opts.run('filefrag', ['-v', '-b1', file], { timeoutMs: 120_000 });
     let bytes = r.code === 0 ? parseFilefragExclusive(r.stdout) : null;
     if (bytes === null) {

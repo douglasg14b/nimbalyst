@@ -223,8 +223,14 @@ let usageGate: RunnerServiceDeps['usageGate'];
 /** Lines added to transcripts. */
 let notices: Array<[string, string]>;
 let storedIds: Set<string>;
+/** Sessions the app has a turn running in. */
+let running: Set<string>;
+/** Prompts queued to continue sessions. */
+let sentPrompts: Array<[string, string]>;
 
 beforeEach(() => {
+  running = new Set();
+  sentPrompts = [];
   notices = [];
   storedIds = new Set();
   claudeSettingsEnv = {};
@@ -262,6 +268,8 @@ function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceD
       },
       storedMessageIds: async () => storedIds,
       addNotice: async (id, text) => { notices.push([id, text]); },
+      isRunning: (id) => running.has(id),
+      sendPrompt: async (id, prompt) => { sentPrompts.push([id, prompt]); },
       phases: async (ids) => new Map(ids.filter((id) => sessions.has(id)).map((id) => [id, (sessions.get(id)!.metadata?.phase as string | undefined) ?? null])),
     },
     git: new RunnerGit(),
@@ -783,6 +791,16 @@ describe('RunnerService turn start', () => {
       expect(lines).toHaveLength(1);
     });
 
+    it('says that the runner restarts first', async () => {
+      add('s-1', 'session.waiting_for_restart');
+      const turn = start();
+      await said('The runner is restarting to update.');
+      add('s-1', 'session.waited_for_restart');
+      release();
+      await turn;
+      expect(lines).toHaveLength(1);
+    });
+
     it('reports the build inside the session when there was no prebuild to use', async () => {
       add('s-1', 'session.waiting_for_base', { baseId: 'b-1' });
       add('s-1', 'session.waited_for_base', { baseId: 'b-1', state: 'failed', seconds: 9 });
@@ -903,8 +921,11 @@ describe('RunnerService turn that lost its CLI', () => {
       const cli = spawnCli(execution);
       if (opened) cli.emit('opened', { processId: 'p-1' });
       fail(cli, code);
-      return execution!.recover!({ claudeSessionId: null });
+      return execution!.recover!({ claudeSessionId: null, progress: 'none' });
     };
+    // Its daemon was about to restart: session.ensure waits for it.
+    expect(await run('restarting')).toEqual({ kind: 'retry' });
+    expect(await run('restarting')).toBeNull();
     expect(await run('not_found')).toEqual({ kind: 'retry' });
     expect(await run('not_found')).toBeNull();
     // The state of the process is unknown: a second CLI could run next to it.
@@ -918,7 +939,9 @@ describe('RunnerService turn that lost its CLI', () => {
     addSession('s-1');
     const execution = await service.resolve(ctx('s-1'));
     spawnCli(execution).emit('opened', { processId: 'p-1' });
-    expect(await execution!.recover!({ claudeSessionId: 'conv' })).toBeNull();
+    client.sessions = [{ ...sessionRecord('s-1'), turn: 2, interruptedTurn: 1 }];
+    expect(await execution!.recover!({ claudeSessionId: 'conv', progress: 'working' })).toBeNull();
+    expect(notices).toEqual([]);
   });
 
   describe('because its VM went down while this computer was away', () => {
@@ -938,7 +961,7 @@ describe('RunnerService turn that lost its CLI', () => {
     it('waits for the save of the turn and gives back the messages that never arrived, without a new start', async () => {
       const execution = await loseCli();
       client.sessions = [{ ...sessionRecord('s-1'), saveError: 'the VM is being repaired' }];
-      const recovery = execution.recover!({ claudeSessionId: 'conv' });
+      const recovery = execution.recover!({ claudeSessionId: 'conv', progress: 'working' });
       await new Promise((resolve) => setTimeout(resolve, 20));
       runnerSaves('s-1', { conversation: earlier + entry('r1', 'user', [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }]) + entry('a2', 'assistant', 'Done.', { stop_reason: 'end_turn' }) });
 
@@ -963,8 +986,186 @@ describe('RunnerService turn that lost its CLI', () => {
 
       const execution = await loseCli();
       client.sessions = [{ ...sessionRecord('s-1', 'failed'), turn: 2, bytes: { ws: 0, home: 0, docker: 0 } }];
-      expect(await execution.recover!({ claudeSessionId: 'conv' })).toBeNull();
+      expect(await execution.recover!({ claudeSessionId: 'conv', progress: 'working' })).toBeNull();
     });
+  });
+});
+
+describe('RunnerService turn cut off by a restart of its runner', () => {
+  const entry = (uuid: string, type: 'user' | 'assistant', text: string, extra: object = {}) =>
+    `${JSON.stringify({ type, uuid, sessionId: 'conv', message: { role: type, content: [{ type: 'text', text }], ...extra } })}\n`;
+  const unfinished = entry('u1', 'user', 'fix it') + entry('a1', 'assistant', 'I look at it.') + entry('a2', 'assistant', 'Now the tests.');
+  const finished = entry('u1', 'user', 'fix it') + entry('a1', 'assistant', 'Done.', { stop_reason: 'end_turn' });
+  const online = { runnerId: 'runner-1', name: 'VM', online: true };
+  const cutOff = () => { client.sessions = client.sessions.map((record) => ({ ...record, interruptedTurn: record.turn })); };
+  /** Everything a state read starts has had time to happen. */
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
+
+  beforeEach(() => {
+    client.runners = [online];
+    addSession('s-1', { runner: { runnerId: 'runner-1' }, runnerSync: { branch: BRANCH, baseSha: git(project, 'rev-parse', 'HEAD') } });
+    sessions.set('s-1', { ...sessions.get('s-1')!, providerSessionId: 'conv' });
+  });
+
+  /** The app has the turn running when the runner ends its CLI, by a signal. */
+  async function runningTurn() {
+    const execution = (await service.resolve(ctx('s-1', true)))!;
+    execution.spawnClaudeCodeProcess({ command: 'claude', args: [], env: {}, signal: new AbortController().signal } as any);
+    const cli = client.opsOf('claude').at(-1)!.process;
+    cli.emit('opened', { processId: 'p-1' });
+    running.add('s-1');
+    client.sessions = [{ ...sessionRecord('s-1'), interruptedTurn: 1 }];
+    cli.finish(143);
+    return execution;
+  }
+
+  it('ends quietly with the messages it missed, then continues once the runner is back', async () => {
+    storedIds.add('a1');
+    const execution = await runningTurn();
+    client.listRunners.mockResolvedValue([{ ...online, restarting: true }]);
+    client.runners = [{ ...online, restarting: true }];
+    const recovery = execution.recover!({ claudeSessionId: 'conv', progress: 'working' });
+    await vi.waitFor(() => expect(notices).toEqual([['s-1', 'The runner restarted to update. This session continues by itself once it is back.']]));
+    runnerSaves('s-1', { conversation: unfinished });
+    cutOff();
+    await settle();
+    expect(client.opsOf('save.fetch')).toEqual([]); // its daemon is going away
+
+    client.listRunners.mockResolvedValue([online]);
+    client.runners = [online];
+    expect(await recovery).toMatchObject({ kind: 'recovered', quiet: true, chunks: [{ uuid: 'a2' }] });
+
+    // The turn is still ending here.
+    await service.refreshState();
+    await settle();
+    expect(sentPrompts).toEqual([]);
+
+    running.clear();
+    execution.onTurnEnd!();
+    await service.refreshState();
+    await vi.waitFor(() => expect(sentPrompts).toHaveLength(1));
+    expect(sentPrompts[0]).toEqual(['s-1', expect.stringMatching(/^Continue\.\n\n<NIMBALYST_SYSTEM_MESSAGE>.*restarted.*<\/NIMBALYST_SYSTEM_MESSAGE>$/s)]);
+    await service.refreshState();
+    await settle();
+    expect(sentPrompts).toHaveLength(1);
+  });
+
+  it('ends quietly also when its work cannot be fetched in time', async () => {
+    const execution = await runningTurn();
+    runnerSaves('s-1', { conversation: unfinished });
+    cutOff();
+    client.noLink.add('s-1');
+    expect(await execution.recover!({ claudeSessionId: 'conv', progress: 'working' })).toEqual({ kind: 'recovered', chunks: [], finished: false, quiet: true });
+  });
+
+  it('runs a turn again that had not begun', async () => {
+    const execution = await runningTurn();
+    expect(await execution.recover!({ claudeSessionId: 'conv', progress: 'none' })).toEqual({ kind: 'retry' });
+    expect(notices).toEqual([]);
+  });
+
+  it('continues a turn that waited here for background work, and not one that had its answer', async () => {
+    for (const [progress, prompts] of [['answered', 0], ['working', 1]] as const) {
+      service = new RunnerService(serviceDeps());
+      const execution = await runningTurn();
+      const { save } = runnerSaves('s-1', { conversation: finished.replace('fix it', `fix it (${progress})`) });
+      cutOff();
+      expect(await execution.recover!({ claudeSessionId: 'conv', progress })).toMatchObject({ quiet: true });
+      expect(notices).toHaveLength(prompts);
+      running.clear();
+      await service.refreshState();
+      await vi.waitFor(() => expect(copiedCalls().some((call) => call.saveId === save.saveId)).toBe(true), { timeout: 3000 });
+      await service.refreshState();
+      // Dealt with: continued, or found to be complete.
+      await vi.waitFor(() => expect(sessions.get('s-1')!.metadata!.runnerContinuedTurn).toBe(1), { timeout: 3000 });
+      expect(sentPrompts).toHaveLength(prompts);
+      sessions.set('s-1', { ...sessions.get('s-1')!, metadata: { ...sessions.get('s-1')!.metadata, runnerContinuedTurn: null } });
+    }
+  });
+
+  it('continues a turn that was cut off while the app was closed, after copying it, and not again after another app start', async () => {
+    runnerSaves('s-1', { conversation: unfinished });
+    cutOff();
+    await service.refreshState();
+    await vi.waitFor(() => expect(sentPrompts).toHaveLength(1), { timeout: 3000 });
+    expect(savedConversation('s-1')).toBe(unfinished.trim());
+
+    service = new RunnerService(serviceDeps());
+    await service.refreshState();
+    await settle();
+    expect(sentPrompts).toHaveLength(1);
+
+    // The continued turn is cut off too.
+    runnerSaves('s-1', { conversation: unfinished + entry('a3', 'assistant', 'Almost.'), turn: 2 });
+    cutOff();
+    await service.refreshState();
+    await vi.waitFor(() => expect(sentPrompts).toHaveLength(2), { timeout: 3000 });
+  });
+
+  it('leaves a turn alone that the user stopped, also after another app start', async () => {
+    const execution = await runningTurn();
+    runnerSaves('s-1', { conversation: unfinished });
+    cutOff();
+    running.clear();
+    execution.onStop!();
+    execution.onTurnEnd!();
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await service.refreshState();
+    await settle();
+    service = new RunnerService(serviceDeps());
+    await service.refreshState();
+    await settle();
+    expect(sentPrompts).toEqual([]);
+  });
+
+  it('waits for a runner that can start the session, and tries again when the prompt could not be queued', async () => {
+    runnerSaves('s-1', { conversation: unfinished });
+    cutOff();
+    for (const away of [{ online: false }, { outdated: true }, { restarting: true }]) {
+      client.runners = [online];
+      running.add('s-1');
+      await service.refreshState();
+      await settle(); // copied by now
+      running.clear();
+      client.runners = [{ ...online, ...away }];
+      await service.refreshState();
+      await settle();
+      expect(sentPrompts).toEqual([]);
+    }
+    const deps = (service as any).deps as RunnerServiceDeps;
+    const send = vi.spyOn(deps.sessions, 'sendPrompt').mockRejectedValueOnce(new Error('database is locked'));
+    client.runners = [online];
+    await service.refreshState();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    await settle();
+    await service.refreshState();
+    await vi.waitFor(() => expect(sentPrompts).toHaveLength(1));
+  });
+
+  it('continues neither an archived session, nor one that moved off the runner or is not here, nor one of the local runner', async () => {
+    const base = sessions.get('s-1')!;
+    sessions.set('archived', { ...base, id: 'archived', isArchived: true });
+    sessions.set('moved', { ...base, id: 'moved', metadata: { ...base.metadata, runner: null } });
+    client.sessions = ['archived', 'moved', 'elsewhere'].map((id) => ({ ...sessionRecord(id), work: 'copied', copiedTurn: 1, interruptedTurn: 1 }));
+    const local = localRunnerService({ running: true });
+    local.client.runners = [{ runnerId: LOCAL_RUNNER_ID, name: 'Local runner', online: true }];
+    sessions.set('local', { ...base, id: 'local', metadata: { runner: { runnerId: LOCAL_RUNNER_ID } } });
+    local.client.sessions = [{ ...sessionRecord('local'), runnerId: LOCAL_RUNNER_ID, work: 'copied', copiedTurn: 1, interruptedTurn: 1 }];
+    vi.spyOn((local.service as any).transfer, 'readConversation').mockResolvedValue(unfinished);
+    await local.service.refreshState();
+    await settle();
+    expect(sentPrompts).toEqual([]);
+  });
+
+  it('holds a new start back until the runner has restarted, before it sends anything there', async () => {
+    client.listRunners.mockResolvedValue([{ ...online, online: false, restarting: true, outdated: true }]);
+    const lines: string[] = [];
+    const start = service.resolve({ ...ctx('s-1', true), onProgress: (text) => { lines.push(text); } });
+    await vi.waitFor(() => expect(client.listRunners.mock.calls.length).toBeGreaterThan(2));
+    expect(client.rpc).not.toHaveBeenCalled();
+    expect(lines).toEqual(['The runner is restarting to update. The session starts once it is back.']);
+    client.listRunners.mockResolvedValue([online]);
+    expect(await start).not.toBeNull();
   });
 });
 
@@ -1558,6 +1759,19 @@ describe('RunnerService local runner', () => {
     expect(client.connect).not.toHaveBeenCalled();
   });
 
+  it('does not promise to continue a turn that the user ended by stopping the local runner', async () => {
+    const local = localRunnerService({ running: true });
+    addSession('s-1', { runner: { runnerId: LOCAL_RUNNER_ID } });
+    const execution = (await local.service.resolve(ctx('s-1')))!;
+    execution.spawnClaudeCodeProcess({ command: 'claude', args: [], env: {}, signal: new AbortController().signal } as any);
+    const cli = local.client.opsOf('claude').at(-1)!.process;
+    cli.emit('opened', { processId: 'p-1' });
+    local.client.sessions = [{ ...sessionRecord('s-1'), runnerId: LOCAL_RUNNER_ID, interruptedTurn: 1 }];
+    cli.finish(143);
+    expect(await execution.recover!({ claudeSessionId: 'conv', progress: 'working' })).toBeNull();
+    expect(notices).toEqual([]);
+  });
+
   it('fails a local runner session that is not set up, saying where to set it up', async () => {
     const local = localRunnerService({ setUp: false });
     addSession('s-1', { runner: { runnerId: LOCAL_RUNNER_ID } });
@@ -1631,6 +1845,14 @@ describe('RunnerService actions on one session of a runner', () => {
     await expect(service.deleteFromRunner('runner-1', 's-1')).rejects.toThrow('runner runner-1 is not connected');
     expect(pending).toEqual([]);
     expect(states).toHaveBeenCalled();
+  });
+
+  it('asks the control server to update a runner, by force or not, and passes on its refusal', async () => {
+    await service.updateRunner('runner-1', false);
+    await service.updateRunner('runner-1', true);
+    expect(calls('runner.update').map(([, params]) => params)).toEqual([{ runnerId: 'runner-1' }, { runnerId: 'runner-1', force: true }]);
+    client.controlRpc.mockRejectedValueOnce(new Error('this runner has no updater'));
+    await expect(service.updateRunner('runner-1', false)).rejects.toThrow('this runner has no updater');
   });
 
   it('reads the largest folders from the runner, and tells "never read" from a failure', async () => {

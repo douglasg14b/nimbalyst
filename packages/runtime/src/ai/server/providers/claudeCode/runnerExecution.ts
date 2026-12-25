@@ -20,13 +20,17 @@ export interface RecoveredChunk {
 
 /** What the host could do about a turn that lost its CLI. */
 export type RunnerRecovery =
-  /** The CLI never started, and can now: run the turn again. */
+  /** The CLI did nothing of the turn yet, and can now: run the turn again. */
   | { kind: 'retry' }
   /**
-   * The CLI ended while nobody was connected. `chunks` is what it did since the last
-   * stored message; `finished` says whether the conversation ends with a completed answer.
+   * The CLI ended before this computer saw the turn's end. `chunks` is what it did since the
+   * last stored message; `finished` says whether the conversation ends with a completed answer.
+   * `quiet`: a restart of the runner ended it. That is no error, and continuing is up to the host.
    */
-  | { kind: 'recovered'; chunks: RecoveredChunk[]; finished: boolean };
+  | { kind: 'recovered'; chunks: RecoveredChunk[]; finished: boolean; quiet?: boolean };
+
+/** How far a turn was when its CLI ended. answered: it had its result, and no background work was left. */
+export type RunnerTurnProgress = 'none' | 'working' | 'answered';
 
 export interface RunnerExecution {
   /** Working directory inside the runner's dev container (e.g. /workspaces/<id>). */
@@ -52,10 +56,13 @@ export interface RunnerExecution {
   /** Called with each query started on this execution, so the host can `reinitialize()` it after a control server gap. */
   onQuery?(query: Query): void;
   /**
-   * Called when a turn on this execution failed, before the error is reported.
-   * Null: nothing to recover, report the error. Must not reject.
+   * Called when a turn on this execution failed, before the error is reported, and
+   * when its CLI ended without an error before the turn was over. Null: nothing to
+   * recover, end the turn as usual. Must not reject.
    */
-  recover?(params: { claudeSessionId: string | null }): Promise<RunnerRecovery | null>;
+  recover?(params: { claudeSessionId: string | null; progress: RunnerTurnProgress }): Promise<RunnerRecovery | null>;
+  /** Called before onTurnEnd when the user stopped the turn, also while it was being recovered. Must not throw. */
+  onStop?(): void;
   /**
    * Called once when a turn that ran on this execution has ended (not for a
    * superseded or retried turn). The host copies the session's state back

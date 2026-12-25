@@ -18,6 +18,8 @@
  *   A session whose disks the runner has freed has its save fetched before that;
  * - a turn whose CLI is gone because its VM went down while this computer was
  *   away: its save is fetched and the messages it missed go to the transcript;
+ * - a turn that a restart of the runner cut off ends the same way, without an
+ *   error, and is continued once the runner is back (interruptedTurns.ts);
  * - archive/delete: `session.purge`, retried on every connection until it works.
  *
  * Prebuilt environments (protocol rev 4): every ensure names the session's
@@ -53,6 +55,7 @@ import type {
   RunnerExecution,
   RunnerExecutionContext,
   RunnerRecovery,
+  RunnerTurnProgress,
 } from '@nimbalyst/runtime/ai/server/providers/claudeCode/runnerExecution';
 import type { BlockingUsageLimit } from '@nimbalyst/runtime/ai/server/providers/claudeCode/usageLimit';
 import { runnerMcpServers } from './runnerMcpProxy';
@@ -67,7 +70,8 @@ import {
 import { runnerRefs, type RunnerGit } from './runnerGit';
 import type { RunnerKitStore } from './runnerKitStore';
 import { missedMessages } from './missedMessages';
-import { RunnerStartProgress, SETUP_PROGRESS_EVENT } from './runnerStartProgress';
+import { InterruptedTurns, RESTARTED_NOTICE, isCutOff } from './interruptedTurns';
+import { RunnerStartProgress, SETUP_PROGRESS_EVENT, WAITING_FOR_RESTART } from './runnerStartProgress';
 import { ClaudeConfigSync, isSessionStopped, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
 import { SaveQueue, type SaveJob, type SaveQueueDeps } from './saveQueue';
@@ -95,6 +99,7 @@ export interface RunnerSessionRecord {
   workspacePath: string;
   /** Set when the session lives in a local worktree; its HEAD is the base then. */
   worktreePath?: string | null;
+  isArchived?: boolean;
 }
 
 export interface RunnerSessionPort {
@@ -107,6 +112,10 @@ export interface RunnerSessionPort {
   phases(sessionIds: string[]): Promise<Map<string, string | null>>;
   /** Adds a line to the session's transcript while its turn runs. */
   addNotice(sessionId: string, text: string): Promise<void>;
+  /** The app has a turn of the session running. */
+  isRunning(sessionId: string): boolean;
+  /** Queues a prompt of Nimbalyst's own for the session. */
+  sendPrompt(sessionId: string, prompt: string): Promise<void>;
 }
 
 export interface PendingPurge {
@@ -213,12 +222,15 @@ export interface RunnerStateSnapshot {
 const DEFAULT_EXIT_WAIT_MS = 15_000;
 /** What git says of a bundle whose base commits are not here. */
 const LACKS_COMMITS = /prerequisite commits/i;
+/** Why a CLI could not start although a new session.ensure can help: its VM had stopped, or the runner is about to restart. */
+const RETRY_CODES = new Set<string | undefined>(['not_found', 'restarting']);
 /** The runner may have to start the session's VM and copy everything it holds. */
 const SAVE_TIMEOUT_MS = 35 * 60_000;
 /**
  * A save takes seconds, or minutes when the runner has to start the session's VM
  * for it. After a turn, the regular state reads take over from there. A turn
- * that lost its CLI has only this wait to get its messages.
+ * that lost its CLI has only this wait to get its messages. A runner that
+ * restarts is given as long to come back.
  */
 const SAVE_WAIT = { pollMs: 500, turnEndMs: 2 * 60_000, recoverMs: 5 * 60_000 };
 const SAVE_POLL_MAX_MS = 10_000;
@@ -292,8 +304,9 @@ export class RunnerService {
   private readonly processes = new Map<string, RunnerProcess>();
   /** How the latest CLI process of a session was lost; none while it runs or after it exited by itself. */
   private readonly lost = new Map<string, { code?: string; opened: boolean }>();
-  /** Sessions whose turn is being retried because their VM had stopped; a CLI that starts clears it. */
+  /** Sessions whose turn is being retried (RETRY_CODES); a CLI that starts clears it. */
   private readonly retried = new Set<string>();
+  private readonly interrupted: InterruptedTurns;
   /** Per session, the end of its last turn until its save was tried to fetch; see whenSynced. */
   private readonly turnEnds = new Map<string, Promise<void>>();
   /** The saves this computer lacks. */
@@ -323,6 +336,9 @@ export class RunnerService {
   constructor(private readonly deps: RunnerServiceDeps) {
     this.transfer = new RunnerTransfer({
       git: deps.git, kits: deps.kits, configDir: deps.configDir, tempDir: deps.tempDir, log: deps.log, pausesMs: deps.resumePausesMs,
+    });
+    this.interrupted = new InterruptedTurns({
+      sessions: deps.sessions, readConversation: (...ids) => this.transfer.readConversation(...ids), log: deps.log,
     });
     this.saves = new SaveQueue({
       fetch: (job) => this.fetchSave(job),
@@ -385,6 +401,8 @@ export class RunnerService {
     }
     // A stopped local runner is started here.
     const client = await this.clientForConnection(this.connectionOf(runnerId), { start: true });
+    // session.ensure waits for a restart too, but the project's commits go to the runner before it.
+    await this.waitForRestart(client, runnerId, ctx.onProgress);
     await this.assertUpToDate(client, runnerId);
     const repoCwd = session.worktreePath || session.workspacePath;
     let repo = await this.prepareRepo(session, repoCwd);
@@ -468,17 +486,24 @@ export class RunnerService {
       plugins: plugins.map((path) => ({ type: 'local' as const, path })),
       ...(notices.length ? { notices } : {}),
       onQuery: (query) => { this.queries.set(sessionId, query); },
-      recover: async ({ claudeSessionId }) => {
+      recover: async ({ claudeSessionId, progress }) => {
         const lost = this.lost.get(sessionId);
         // The VM stopped between session.ensure and the CLI's start (this computer slept): a retry starts it. Once.
         if (lost && !lost.opened) {
-          if (lost.code !== 'not_found' || this.retried.delete(sessionId)) return null;
+          if (!RETRY_CODES.has(lost.code) || this.retried.delete(sessionId)) return null;
           this.retried.add(sessionId);
           return { kind: 'retry' };
         }
+        const record = await this.sessionRecord(client, runnerId, sessionId).catch((error: unknown) => {
+          this.deps.log.warn(`[runner] session ${sessionId}: cannot tell whether a restart of runner ${runnerId} ended its turn: ${message(error)}`);
+          return null;
+        });
+        // Turns of the local runner are not continued (noteState).
+        if (isCutOff(record) && this.connectionOf(runnerId) === 'remote') return this.endCutOffTurn(target, claudeSessionId, record.turn, progress);
         if (lost?.code !== 'process_gone' || !claudeSessionId) return null;
         return this.recoverTurn(target, claudeSessionId);
       },
+      onStop: () => this.interrupted.noteStopped(sessionId),
       onTurnEnd: () => this.turnEnded(client, runnerId, sessionId),
       onUsageLimit: (limit) => this.deps.usageGate?.remember(claudeToken, limit),
     };
@@ -586,7 +611,20 @@ export class RunnerService {
   private async assertUpToDate(client: RunnerControlPort, runnerId: string): Promise<void> {
     const runner = (await client.listRunners()).find((r) => r.runnerId === runnerId);
     if (runner?.outdated) {
-      throw new Error(`Runner ${runner.name || runnerId} runs another version than the control server. It updates itself once it is idle; try again in a few minutes.`);
+      throw new Error(`Runner ${runner.name || runnerId} runs another version than the control server. It updates itself once it is idle, or at once with Force update in Settings > Runners.`);
+    }
+  }
+
+  /** Resolves when the runner is back from a restart, or did not come back in time. */
+  private async waitForRestart(client: RunnerControlPort, runnerId: string, report?: (text: string) => void): Promise<void> {
+    const { pollMs, recoverMs } = this.deps.saveWait ?? SAVE_WAIT;
+    const until = Date.now() + recoverMs;
+    for (let pause = pollMs, told = false; Date.now() < until; pause = Math.min(pause * 1.5, SAVE_POLL_MAX_MS)) {
+      const runner = (await client.listRunners()).find((r) => r.runnerId === runnerId);
+      if (!runner?.restarting) return;
+      if (!told) report?.(WAITING_FOR_RESTART);
+      told = true;
+      await new Promise((resolve) => setTimeout(resolve, pause));
     }
   }
 
@@ -769,16 +807,31 @@ export class RunnerService {
   }
 
   /**
-   * The CLI is gone, not just out of reach: its VM or the runner went down while
-   * this computer was away. Fetches the runner's save of the turn and finds the
-   * messages that never arrived. Null when there is none.
+   * A restart of the runner ended the CLI. That is no error: a state read
+   * continues the turn (InterruptedTurns), also when its messages cannot be had here.
    */
-  private async recoverTurn(target: ProjectTarget, claudeSessionId: string): Promise<RunnerRecovery | null> {
+  private async endCutOffTurn(target: ProjectTarget, claudeSessionId: string | null, turn: number, progress: RunnerTurnProgress): Promise<RunnerRecovery> {
+    const { sessionId } = target;
+    if (progress === 'none' || !claudeSessionId) return { kind: 'retry' };
+    const ended = { kind: 'recovered', chunks: [], finished: progress === 'answered', quiet: true } satisfies RunnerRecovery;
+    if (progress === 'answered') return ended;
+    this.interrupted.noteActive(sessionId, turn);
+    this.addNotice(sessionId, RESTARTED_NOTICE);
+    return { ...ended, ...await this.recoverTurn(target, claudeSessionId) };
+  }
+
+  /**
+   * The CLI is gone, not just out of reach: its VM or the runner went down.
+   * Fetches the runner's save of the turn and finds the messages that never
+   * arrived. Null when there is none.
+   */
+  private async recoverTurn(target: ProjectTarget, claudeSessionId: string): Promise<Extract<RunnerRecovery, { kind: 'recovered' }> | null> {
     const { client, sessionId, runnerId } = target;
     try {
-      this.deps.log.info(`[runner] session ${sessionId}: its CLI on runner ${runnerId} ended while disconnected; fetching what it did`);
+      this.deps.log.info(`[runner] session ${sessionId}: its CLI on runner ${runnerId} ended before the turn did; fetching what it did`);
       const record = await this.waitForSave(client, runnerId, sessionId, 'recoverMs');
       if (record?.work !== 'saved' && record?.work !== 'copied') return null;
+      await this.waitForRestart(client, runnerId);
       await this.copyMissing(target, record);
       const conversation = await this.transfer.readConversation(sessionId, claudeSessionId);
       if (conversation === null) return null;
@@ -884,9 +937,11 @@ export class RunnerService {
     });
   }
 
-  /** What a state read says about the sessions of this computer: saves to fetch, and sessions that are paused. Never throws. */
-  private async noteState(runners: ControlRunnerRecord[], records: ControlSessionRecord[]): Promise<void> {
+  /** What a state read says about the sessions of this computer: saves to fetch, sessions that are paused, and turns to continue. Never throws. */
+  private async noteState(connection: RunnerConnection, runners: ControlRunnerRecord[], records: ControlSessionRecord[]): Promise<void> {
     for (const runner of runners) this.notePaused(runner);
+    // The local runner is stopped by the user, who then does not expect it to go on by itself.
+    if (connection === 'remote') void this.interrupted.resume(runners, records);
     try {
       // The others get their turn when they are back, which brings a new state read.
       const reachable = runners.filter((runner) => runner.online && !runner.outdated).map((runner) => runner.runnerId);
@@ -908,10 +963,14 @@ export class RunnerService {
       if (this.paused.has(sessionId) === !!runner.pausedForSpace) continue;
       if (runner.pausedForSpace) this.paused.add(sessionId);
       else this.paused.delete(sessionId);
-      this.deps.sessions.addNotice(sessionId, runner.pausedForSpace ? PAUSED_NOTICE : CONTINUED_NOTICE).catch((error: unknown) => {
-        this.deps.log.warn(`[runner] session ${sessionId}: cannot add a line to its transcript: ${message(error)}`);
-      });
+      this.addNotice(sessionId, runner.pausedForSpace ? PAUSED_NOTICE : CONTINUED_NOTICE);
     }
+  }
+
+  private addNotice(sessionId: string, text: string): void {
+    this.deps.sessions.addNotice(sessionId, text).catch((error: unknown) => {
+      this.deps.log.warn(`[runner] session ${sessionId}: cannot add a line to its transcript: ${message(error)}`);
+    });
   }
 
   private waitForCliExit(sessionId: string): Promise<void> {
@@ -939,6 +998,7 @@ export class RunnerService {
     this.processes.set(sessionId, process);
     this.lost.delete(sessionId);
     this.paused.delete(sessionId);
+    this.interrupted.noteStarted(sessionId);
     let opened = false;
     process.on('opened', (o) => {
       opened = true;
@@ -1076,7 +1136,7 @@ export class RunnerService {
     this.deps.pendingPurges.save(list);
   }
 
-  // ---------------------------------------------------------------- one session, from Settings > Runners
+  // ---------------------------------------------------------------- a runner and its sessions, from Settings > Runners
 
   /**
    * By runner id, not by the session's metadata: the runner may hold sessions this
@@ -1090,6 +1150,11 @@ export class RunnerService {
     } finally {
       await this.refreshState();
     }
+  }
+
+  /** Start the runner's own updater. It installs a newer version once nothing runs; with `force` it ends the running turns first. */
+  updateRunner(runnerId: string, force: boolean): Promise<void> {
+    return this.onRunner(runnerId, (client) => client.controlRpc('runner.update', { runnerId, ...(force ? { force } : {}) }));
   }
 
   /** Save the session's last turn on the runner without waiting for the runner's next try. */
@@ -1146,7 +1211,7 @@ export class RunnerService {
         part = await this.readState(connection);
         this.lastStates.set(connection, part);
         void this.reportCompleted(connection, part.sessions);
-        void this.noteState(part.runners, part.sessions);
+        void this.noteState(connection, part.runners, part.sessions);
       } catch (error) {
         errors[connection] = message(error);
       }

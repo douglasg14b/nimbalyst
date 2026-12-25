@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
     freeOnRunner: vi.fn(async () => {}),
     deleteFromRunner: vi.fn(async () => {}),
     sessionUsage: vi.fn(async (): Promise<unknown> => null),
+    updateRunner: vi.fn(async (_runnerId: string, _force: boolean) => {}),
     refreshState: vi.fn(async () => ({})),
     retryPendingPurges: vi.fn(async () => {}),
     onState: vi.fn(),
@@ -38,13 +39,35 @@ import { registerRunnerHandlers } from '../RunnerHandlers';
 
 const invoke = async (channel: string, params?: unknown) => mocks.handlers.get(channel)!({}, params);
 
-describe('runner:session:* handlers', () => {
-  beforeAll(() => {
-    vi.useFakeTimers();
-    registerRunnerHandlers();
-    vi.useRealTimers();
-  });
+/** State reads by when they happened: before the first delay, after it, and two polls later. */
+const reads: number[] = [];
 
+beforeAll(async () => {
+  vi.useFakeTimers();
+  registerRunnerHandlers();
+  for (const ms of [0, 10_000, 20_000, 30_000]) {
+    await vi.advanceTimersByTimeAsync(ms);
+    reads.push(mocks.service.refreshState.mock.calls.length);
+  }
+  vi.useRealTimers();
+});
+
+// Sessions marked complete, saves to fetch and cut off turns are all handled at a state read.
+it('reads the runners soon after the start and every 30 s, without Settings open', () => {
+  expect(reads).toEqual([0, 1, 2, 3]);
+});
+
+it('runner:update passes on the runner and force, and answers an error as text', async () => {
+  expect(await invoke('runner:update', { runnerId: 'r1' })).toEqual({ success: true });
+  expect(await invoke('runner:update', { runnerId: 'r1', force: true })).toEqual({ success: true });
+  expect(mocks.service.updateRunner.mock.calls).toEqual([['r1', false], ['r1', true]]);
+
+  mocks.service.updateRunner.mockRejectedValueOnce(new Error('this runner cannot update itself'));
+  expect(await invoke('runner:update', { runnerId: 'r1' })).toEqual({ success: false, error: 'this runner cannot update itself' });
+  await expect(invoke('runner:update', {})).rejects.toThrow('requires runnerId');
+});
+
+describe('runner:session:* handlers', () => {
   it.each([
     ['runner:session:save', mocks.service.saveOnRunner],
     ['runner:session:free', mocks.service.freeOnRunner],

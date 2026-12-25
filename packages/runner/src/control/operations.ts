@@ -16,12 +16,12 @@ export const START_SOURCES: readonly ControlStartSource[] = ['existing', 'stoppe
 
 /**
  * Phase names that may become a metric label. Control server phases: lock_wait,
- * space_wait, base_wait, queue_wait, runner_create, runner_stop, base_snapshot,
+ * restart_wait, space_wait, base_wait, queue_wait, runner_create, runner_stop, base_snapshot,
  * builder_purge. Runner phases (SessionInfo.timings): the rest. Other names a
  * runner reports are stored in SQLite but never exported as a label.
  */
 export const KNOWN_PHASES: ReadonlySet<string> = new Set([
-  'lock_wait', 'space_wait', 'base_wait', 'queue_wait', 'runner_create', 'runner_stop', 'base_snapshot', 'builder_purge',
+  'lock_wait', 'restart_wait', 'space_wait', 'base_wait', 'queue_wait', 'runner_create', 'runner_stop', 'base_snapshot', 'builder_purge',
   'host_image_build', 'disk_create', 'disk_clone', 'host_start', 'setup',
   'setup.clone', 'setup.retarget', 'setup.devcontainer_up', 'setup.default_container', 'setup.prepare', 'claude_config',
 ]);

@@ -13,7 +13,7 @@ import type { ChannelOp, ChannelOpArgs, RunnerToControl, SaveInfo, SaveManifest 
 import { encodeDataFrame } from '../../protocol/frames.ts';
 import { BAD_BLOB_EXIT, MISSING_SAVE_EXIT, NEWEST_REF } from '../../protocol/transfer.ts';
 import { runCommand } from '../command.ts';
-import { RunnerDaemon } from '../daemon.ts';
+import { RunnerDaemon, type RunnerDaemonOptions } from '../daemon.ts';
 import { DiskRepair } from '../diskRepair.ts';
 import { DockerOps } from '../ops.ts';
 import { ProcessManager } from '../processManager.ts';
@@ -46,7 +46,7 @@ const git = (cwd: string, ...args: string[]): string => execFileSync('git', args
 const sha256 = (data: Buffer): string => createHash('sha256').update(data).digest('hex');
 
 /** The daemon on `dir`, without a control server: messages go in and out directly. */
-async function startDaemon(dir: string, store = new FakeStore()) {
+async function startDaemon(dir: string, store = new FakeStore(), options: Partial<RunnerDaemonOptions> = {}) {
   const docker = existsSync(join(dir, 'docker')) ? join(dir, 'docker') : writeLocalDocker(dir);
   const sent: RunnerToControl[] = [];
   const data = new Map<number, Buffer[]>();
@@ -72,7 +72,7 @@ async function startDaemon(dir: string, store = new FakeStore()) {
   const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit) });
   const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (id) => processes.hasClaude(id), repos: ops.repos, send });
   saver.init();
-  const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send, name: 'r', daemonVersion: '1', uploadBytes: () => blobs.bytes() });
+  const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send, name: 'r', daemonVersion: '1', uploadBytes: () => blobs.bytes(), ...options });
 
   let ids = 0;
   async function next<T extends RunnerToControl['type']>(type: T, pred: (m: Extract<RunnerToControl, { type: T }>) => boolean = () => true) {
@@ -116,8 +116,8 @@ async function startDaemon(dir: string, store = new FakeStore()) {
 type Daemon = Awaited<ReturnType<typeof startDaemon>>;
 
 /** A desktop's repository, its commit in the runner's store, and a session cloned from there with a conversation. */
-async function startSession() {
-  const d = await startDaemon(tempDir());
+async function startSession(options: Partial<RunnerDaemonOptions> = {}) {
+  const d = await startDaemon(tempDir(), undefined, options);
   const desktop = join(d.dir, 'desktop');
   mkdirSync(desktop);
   git(desktop, 'init', '-q', '-b', 'main');
@@ -575,6 +575,105 @@ describe('an almost full session storage', () => {
     await gone.check('s1');
     expect(sent).toHaveLength(2);
   });
+});
+
+describe.skipIf(process.platform === 'win32')('a clean stop of the daemon', () => {
+  const inventories = (d: Pick<Daemon, 'sent'>) => d.sent.filter((m) => m.type === 'inventory');
+
+  it('names the turns it cuts off before it ends them, saves them, and remembers them until the next turn', async () => {
+    const s = await startSession();
+    for (const sessionId of ['s2', 's3']) await s.rpc('session.create', { sessionId });
+    const claude = await s.claude('s1', 4);
+    // The desktop has ended the turn of s2, and killed the one of s3.
+    const { channelId } = await s.next('opened', (m) => m.processId === claude);
+    await s.claude('s2', 1);
+    s.daemon.handleMessage({ type: 'eof', channelId: channelId + 1 });
+    s.backend.ignoreTerm = true;
+    await s.rpc('process.kill', { processId: await s.claude('s3', 1) });
+    s.backend.ignoreTerm = false;
+    s.commit('late.txt', 'x\n');
+
+    await s.daemon.stop();
+    const [told] = inventories(s);
+    expect(told).toMatchObject({ restarting: true, sessions: [{ sessionId: 's1', processes: 1, interruptedTurn: 4 }, { sessionId: 's2' }, { sessionId: 's3' }] });
+    expect(told.sessions.map((x) => x.interruptedTurn)).toEqual([4, undefined, undefined]);
+    expect(s.sent.indexOf(told)).toBeLessThan(s.sent.findIndex((m) => m.type === 'exit'));
+    expect(s.processes.running).toBe(0);
+    const { save } = await s.next('save', (m) => m.sessionId === 's1');
+    expect(unpack(s.desktop, await startDaemon(s.dir, s.store).then((d) => d.fetchSave('s1', save!))).show('late.txt')).toBe('x');
+    // Whatever is reported until the exit says so too, and the VMs stay up.
+    expect(await s.daemon.inventory()).toMatchObject({ restarting: true });
+    expect(s.store.lifecycle).toEqual([]);
+
+    const restarted = await startDaemon(s.dir, s.store);
+    const after = await restarted.daemon.inventory();
+    expect(after.sessions[0]).toMatchObject({ sessionId: 's1', save, interruptedTurn: 4 });
+    expect(after.restarting).toBeUndefined();
+    await restarted.rpc('session.purge', { sessionId: 's1', keepSave: true });
+    expect((await restarted.daemon.inventory()).sessions.at(-1)).toMatchObject({ sessionId: 's1', hostState: 'absent', save, interruptedTurn: 4 });
+    await restarted.rpc('session.create', { sessionId: 's1' });
+    await restarted.claude('s1', 5);
+    expect((await restarted.daemon.inventory()).sessions[0].interruptedTurn).toBeUndefined();
+  }, 30_000);
+
+  it('takes no new work meanwhile, but a client may reattach', async () => {
+    const s = await startSession();
+    const claude = await s.claude('s1', 1);
+    s.backend.ignoreTerm = true;
+    const stopped = s.daemon.stop();
+    s.daemon.handleMessage({ type: 'open', channelId: 90, sessionId: 's1', args: [], env: {}, turn: 2 });
+    expect(await s.next('open_failed', (m) => m.channelId === 90)).toMatchObject({ error: { code: 'restarting', message: 'the runner is restarting; try again in a moment' } });
+    s.daemon.handleMessage({ type: 'open', channelId: 91, sessionId: 's1', op: 'save.fetch', opArgs: { saveId: '0'.repeat(64), offset: 0 }, args: [], env: {} });
+    expect(await s.next('open_failed', (m) => m.channelId === 91)).toMatchObject({ error: { code: 'restarting' } });
+    for (const method of ['session.create', 'session.save', 'session.stop', 'session.purge', 'base.snapshot']) {
+      await expect(s.rpc(method, { sessionId: 's1', turn: 1, baseId: 'b' }), method).rejects.toMatchObject({ code: 'restarting' });
+    }
+    expect(await s.rpc('session.get', { sessionId: 's1' })).toMatchObject({ sessionId: 's1' });
+    s.daemon.handleMessage({ type: 'open', channelId: 92, sessionId: 's1', args: [], env: {}, attachProcessId: claude });
+    await s.next('opened', (m) => m.channelId === 92);
+    s.backend.handle(claude).exit(0);
+    await stopped;
+    expect(await s.exit(92)).toMatchObject({ processId: claude });
+  }, 30_000);
+
+  it('resumes a session that is paused for lack of space, and keeps it running until its turn is saved', async () => {
+    const s = await startSession();
+    await s.claude('s1', 1);
+    const watch = new SpaceWatch({ store: s.store, space: async () => ({ total: 60e9, free: 1e9 }), skip: (id) => s.daemon.mustRun(id), send: () => {}, report: () => {} });
+    await watch.tick();
+    expect(s.store.paused()).toEqual(['s1']);
+    let done = false;
+    const stopped = s.daemon.stop().then(() => { done = true; });
+    while (!done) {
+      await watch.tick();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await stopped;
+    expect((await s.next('save')).save).toBeDefined();
+    expect(s.store.lifecycle.slice(0, 2)).toEqual(['pause:s1', 'start:s1']);
+  }, 30_000);
+
+  it('is over at once when nothing runs, and waits neither for an inventory nor for a save for ever', async () => {
+    const idle = await startDaemon(tempDir());
+    await idle.daemon.stop();
+    expect(idle.sent).toEqual([expect.objectContaining({ type: 'inventory', restarting: true, sessions: [] })]);
+
+    const s = await startSession({ stopReportMs: 20, stopEndMs: 50 });
+    await s.claude('s1', 1);
+    s.store.inventory = () => new Promise(() => {});
+    s.saver.settled = () => new Promise(() => {});
+    await s.daemon.stop();
+    expect(inventories(s)).toEqual([]);
+    await waitUntil(() => !s.saver.isSaving('s1'), 15_000);
+  }, 30_000);
+
+  it('a turn whose save did not finish in time is reported as unsaved and as cut off', async () => {
+    const s = await startSession();
+    await s.claude('s1', 1);
+    s.saver.interrupted('s1');
+    const restarted = await startDaemon(s.dir, s.store);
+    expect((await restarted.daemon.inventory()).sessions[0]).toMatchObject({ interruptedTurn: 1, saveError: { turn: 1 } });
+  }, 30_000);
 });
 
 describe.skipIf(spawnSync('sh', ['-c', 'command -v mkfs.ext4 blkid e2fsck']).status !== 0)('the session host\'s disks', () => {

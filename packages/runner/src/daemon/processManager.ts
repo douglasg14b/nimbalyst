@@ -295,7 +295,12 @@ export class ProcessManager {
     return this.inSession(sessionId).some((e) => e.op === 'claude');
   }
 
-  /** Everything that runs, transfers that need no session included: the updater waits for all of it. */
+  /** The sessions whose turn is not over: Claude is alive, its client has not ended its input, and nobody told it to end. */
+  midTurn(): string[] {
+    return this.inSession().filter((e) => e.op === 'claude' && !e.stdinEnded && !e.killRequested).map((e) => e.sessionId);
+  }
+
+  /** Everything that runs, transfers that need no session included: the updater waits for all of it, unless it was asked not to. */
   get running(): number {
     return this.processes.size;
   }

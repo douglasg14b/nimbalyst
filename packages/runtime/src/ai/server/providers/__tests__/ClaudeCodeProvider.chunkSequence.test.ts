@@ -1291,7 +1291,7 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
 
     async function lostTurn(recover: () => Promise<unknown>, onChunk?: (provider: ClaudeCodeProvider) => void) {
       const { provider, stubs } = await makeProvider();
-      const runner = { cwd: '/workspaces/s-1', spawnClaudeCodeProcess: vi.fn() as never, describe: 'runner test', recover: vi.fn(recover), onTurnEnd: vi.fn() };
+      const runner = { cwd: '/workspaces/s-1', spawnClaudeCodeProcess: vi.fn() as never, describe: 'runner test', recover: vi.fn((_params: unknown) => recover()), onStop: vi.fn(), onTurnEnd: vi.fn() };
       ClaudeCodeProvider.setRunnerExecutionLoader(async () => runner as never);
       const nonBlocking = (provider as unknown as { logAgentMessageNonBlocking: ReturnType<typeof vi.fn> }).logAgentMessageNonBlocking;
       try {
@@ -1353,12 +1353,76 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
     it('ends at once when the user stops it while it recovers', async () => {
       queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, gone]));
       let provider: ClaudeCodeProvider;
-      const { chunks, stubs } = await lostTurn(
+      const { chunks, stubs, runner } = await lostTurn(
         () => { setTimeout(() => provider.abort(), 0); return new Promise(() => {}); },
         (p) => { provider = p; },
       );
       expect(chunks.map((c) => c.type)).toEqual(['complete']);
       expect(stubs.logError).not.toHaveBeenCalled();
+      expect(runner.onStop).toHaveBeenCalledTimes(1);
+    });
+
+    describe('because the runner restarted', () => {
+      const terminated = () => { throw new Error('Claude Code process exited with code 143'); };
+      const restarted = async () => ({ kind: 'recovered', finished: false, quiet: true, chunks: [recovered] });
+      const working = { type: 'assistant', session_id: 'sdk-session-1', message: { id: 'msg_1', content: [{ type: 'text', text: 'working' }] } };
+      const background = { type: 'system', subtype: 'task_started', task_id: 'task_1', task_type: 'local_bash', is_backgrounded: true, description: 'npm run dev', tool_use_id: 'toolu_bg' };
+      const result = { type: 'result', subtype: 'success', is_error: false, num_turns: 1 };
+
+      it.each([
+        ['with an error code', [INIT_CHUNK, working, terminated]],
+        ['without one', [INIT_CHUNK, working]],
+      ])('ends the turn without an error when the CLI ended %s', async (_label, script) => {
+        queryMock.mockImplementation(() => scriptQuery(script));
+        const { chunks, stubs, rows, runner } = await lostTurn(restarted);
+        expect(chunks.map((c) => c.type)).toEqual(['text', 'complete']);
+        expect(stubs.logError).not.toHaveBeenCalled();
+        expect(rows.some((c) => c[6] === 'a-2')).toBe(true);
+        expect(runner.recover).toHaveBeenCalledTimes(1);
+        expect(runner.recover.mock.calls[0]).toEqual([expect.objectContaining({ progress: 'working' })]);
+        expect(runner.onStop).not.toHaveBeenCalled();
+        expect(runner.onTurnEnd).toHaveBeenCalledTimes(1);
+      });
+
+      it('leaves continuing a turn that waited for background work to the host', async () => {
+        for (const end of [[terminated], []]) {
+          queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, background, working, result, ...end]));
+          const idleMessages: unknown[] = [];
+          const settled = vi.fn();
+          const { chunks, stubs, runner } = await lostTurn(restarted, (provider) => {
+            provider.on('teammate:messageWhileIdle', (payload) => idleMessages.push(payload));
+            provider.on('subagents:drainSettled', settled);
+          });
+          expect(runner.recover.mock.calls[0]).toEqual([expect.objectContaining({ progress: 'working' })]);
+          expect(chunks.map((c) => c.type)).toEqual(['text', 'complete']);
+          expect(stubs.logError).not.toHaveBeenCalled();
+          expect(idleMessages).toEqual([]);
+          expect(settled).toHaveBeenCalledTimes(1);
+        }
+      });
+
+      it('completes a turn once that had its answer', async () => {
+        for (const end of [[terminated], []]) {
+          queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, working, result, ...end]));
+          const { chunks, stubs } = await lostTurn(restarted);
+          expect(chunks.map((c) => c.type)).toEqual(['text', 'complete']);
+          expect(stubs.logError).not.toHaveBeenCalled();
+        }
+      });
+
+      it('says that nothing of the turn had happened when the CLI had said nothing', async () => {
+        queryMock.mockImplementationOnce(() => scriptQuery([terminated])).mockImplementation(() => scriptQuery([INIT_CHUNK, result]));
+        const { chunks, runner } = await lostTurn(async () => ({ kind: 'retry' }));
+        expect(runner.recover.mock.calls[0]).toEqual([expect.objectContaining({ progress: 'none' })]);
+        expect(chunks.map((c) => c.type)).toEqual(['complete']);
+      });
+
+      it('completes as before when a CLI ended without a result for another reason', async () => {
+        queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, working]));
+        const { chunks, stubs } = await lostTurn(async () => null);
+        expect(chunks.map((c) => c.type)).toEqual(['text', 'complete']);
+        expect(stubs.logError).not.toHaveBeenCalled();
+      });
     });
   });
 

@@ -20,9 +20,10 @@ import { DaemonError, toRpcError } from './errors.ts';
 import type { Inventory } from './inventory.ts';
 import { DATA_OPS, runsInSession, type DataOp, type OpRunner } from './ops.ts';
 import type { ProcessManager } from './processManager.ts';
-import type { SessionSaver } from './sessionSaver.ts';
+import { within, type SessionSaver } from './sessionSaver.ts';
 import type { SaveFiles } from './transfer/saveFiles.ts';
 import { validateRepoId, validateShas } from './transfer/store.ts';
+import type { Updater } from './updater.ts';
 
 export interface RunnerDaemonOptions {
   store: SessionStore;
@@ -37,6 +38,8 @@ export interface RunnerDaemonOptions {
   repair?: (sessionId: string) => Promise<void>;
   /** The running sessions are paused because the storage is almost full. */
   pausedForSpace?: () => boolean;
+  /** The updater beside this daemon; without it runner.update is refused. */
+  updater?: Pick<Updater, 'start' | 'status'>;
   /** Channel ops and the mirror; without it every non-claude op is refused. */
   ops?: OpRunner;
   send: (msg: RunnerToControl) => void;
@@ -47,8 +50,20 @@ export interface RunnerDaemonOptions {
   changed?: () => void;
   /** An RPC started or finished (`activeRpcs` changed). */
   onActivity?: () => void;
+  /** Limits of stop(), see STOP_REPORT_MS and STOP_END_MS. */
+  stopReportMs?: number;
+  stopEndMs?: number;
   logger?: Logger;
 }
+
+/** How long a stop waits for the inventory that names the interrupted turns. */
+const STOP_REPORT_MS = 10_000;
+/** How long a stop then waits for the turns to end and be saved. Together less than TimeoutStopSec in install-runner.sh. */
+const STOP_END_MS = 3 * 60_000;
+/** What is still answered while the daemon stops: it starts nothing that the exit would cut off. */
+const ANSWERED_WHILE_STOPPING: readonly RunnerRpcMethod[] = [
+  'session.get', 'session.list', 'session.usage', 'session.ports', 'session.saveCopied', 'blob.have', 'git.mirrorHas', 'process.kill', 'runner.update',
+];
 
 /** For the skill dependencies of a prebuild: nobody waits for it, and every clone would otherwise install them itself. */
 const PREBUILD_INSTALL_SECONDS = 10 * 60;
@@ -66,17 +81,37 @@ export class RunnerDaemon {
   private readonly opts: RunnerDaemonOptions;
   private readonly log: Logger;
   private inflight = 0;
-  /** Sessions whose VM is about to go; see beforeVmEnds(). */
+  /** Sessions in which everything is being ended; see beforeVmEnds(). */
   private readonly ending = new Set<string>();
+  private stopping = false;
 
   constructor(opts: RunnerDaemonOptions) {
     this.opts = opts;
     this.log = opts.logger ?? noopLogger;
   }
 
-  /** RPCs being handled right now; the updater never restarts the daemon under one. */
+  /** RPCs being handled right now; the updater waits for them, unless it was asked not to. */
   get activeRpcs(): number {
     return this.inflight;
+  }
+
+  /**
+   * Ends the daemon's work before it exits. Nothing new starts from here on. The turns
+   * that run are written down and reported first, so the desktop knows the reason when
+   * they end; then they are ended and saved. The session VMs keep running.
+   */
+  async stop(): Promise<void> {
+    const { processes, saver, stopReportMs = STOP_REPORT_MS, stopEndMs = STOP_END_MS } = this.opts;
+    this.stopping = true;
+    for (const sessionId of processes.midTurn()) saver.interrupted(sessionId);
+    const reported = this.inventory(true).then(this.opts.send).catch((err) => this.log.error(`the last inventory failed: ${errorMessage(err)}`, { err: errorMessage(err) }));
+    if (!(await within(reported, stopReportMs))) this.log.warn('stopping without the last inventory: it takes too long');
+    const sessions = new Set([...processes.list().map((p) => p.sessionId), ...saver.saving]);
+    const ended = Promise.all([...sessions].map((sessionId) => this.beforeVmEnds(sessionId, async () => {
+      await processes.killSession(sessionId);
+      await saver.settled(sessionId);
+    })));
+    if (!(await within(ended, stopEndMs))) this.log.warn(`stopping before every turn was saved: ${saver.saving.join(', ')}`);
   }
 
   hello(): RunnerToControl {
@@ -123,11 +158,15 @@ export class RunnerDaemon {
   /**
    * What the control server is told on connect, every 60 s and after changes.
    * It also finds the VMs that ended by themselves, and ends their processes.
+   * quick: with the sizes as last measured.
    */
-  async inventory(): Promise<Inventory> {
+  async inventory(quick = false): Promise<Inventory> {
     const { processes, saver, saves } = this.opts;
     const asOf = Date.now();
-    const { disk, sessions, store, bases, system } = await this.opts.store.inventory();
+    const { disk, sessions, store, bases, system } = await this.opts.store.inventory(quick);
+    const uploads = (await this.opts.uploadBytes?.()) ?? 0;
+    const update = this.opts.updater?.status();
+    // No await from here on: an inventory that says `restarting` also names the interrupted turns.
     const running = new Set(sessions.filter((s) => s.hostState === 'running').map((s) => s.sessionId));
     processes.endLost((sessionId) => running.has(sessionId), asOf);
     saver.endLost((sessionId) => running.has(sessionId) || this.opts.store.host(sessionId) !== null);
@@ -137,8 +176,10 @@ export class RunnerDaemon {
       sessions: saver.inventory(sessions.map((s) => ({ ...s, processes: processes.list(s.sessionId).length }))),
       ...(store ? { store } : {}),
       ...(bases ? { bases } : {}),
-      ...(system ? { system: { ...system, saves: saves.bytes() + ((await this.opts.uploadBytes?.()) ?? 0) } } : {}),
+      ...(system ? { system: { ...system, saves: saves.bytes() + uploads } } : {}),
       ...(this.opts.pausedForSpace?.() ? { pausedForSpace: true } : {}),
+      ...(update ? { update } : {}),
+      ...(this.stopping ? { restarting: true } : {}),
     };
   }
 
@@ -165,6 +206,7 @@ export class RunnerDaemon {
         this.opts.processes.attach(channelId, msg.attachProcessId, sessionId, msg.resumeFromOffset);
         return;
       }
+      this.assertNotStopping();
       const op = msg.op ?? 'claude';
       if (runsInSession(op) && this.opts.store.paused().includes(sessionId)) {
         throw new DaemonError('runner_full', "the runner's session storage is almost full; its sessions are paused until there is space");
@@ -214,9 +256,13 @@ export class RunnerDaemon {
     }
   }
 
+  private assertNotStopping(): void {
+    if (this.stopping) throw new DaemonError('restarting', 'the runner is restarting; try again in a moment');
+  }
+
   /**
-   * Runs `end`, which stops or removes the session's VM. A paused VM resumes for
-   * it: its processes cannot be told to end, nor its work be saved, while it is frozen.
+   * Runs `end`, which ends everything in the session's VM, and mostly the VM too. A paused
+   * VM resumes for it: its processes cannot be told to end, nor its work be saved, while it is frozen.
    */
   private async beforeVmEnds<T>(sessionId: string, end: () => Promise<T>): Promise<T> {
     const { store, processes } = this.opts;
@@ -267,6 +313,7 @@ export class RunnerDaemon {
   private async dispatch(method: RunnerRpcMethod, params: Record<string, unknown>): Promise<unknown> {
     const { store, processes, saver } = this.opts;
     const changed = this.opts.changed ?? (() => {});
+    if (!ANSWERED_WHILE_STOPPING.includes(method)) this.assertNotStopping();
     switch (method) {
       case 'session.create': {
         const create = params as unknown as SessionCreateParams;
@@ -373,6 +420,10 @@ export class RunnerDaemon {
         if (graceMs !== undefined && (typeof graceMs !== 'number' || !(graceMs >= 0))) throw new DaemonError('bad_request', 'graceMs must be a non-negative number');
         return { killed: processes.kill(processId, signal, graceMs) };
       }
+      case 'runner.update':
+        if (!this.opts.updater) throw new DaemonError('bad_request', 'this runner has no updater');
+        await this.opts.updater.start(params.force === true);
+        return { started: true };
       default:
         throw new DaemonError('bad_request', `unknown method ${String(method)}`);
     }

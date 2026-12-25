@@ -64,6 +64,10 @@ export interface TransferRig {
   /** The session's Claude home on the runner. */
   home(sessionId: string): string;
   workspace(sessionId: string): string;
+  /** The daemon is told to stop, as an update does: it ends and saves the running turns, and is gone. */
+  stopDaemon(): Promise<void>;
+  /** A new daemon takes over what the last one left, and is connected. */
+  startDaemon(): Promise<void>;
   /** Claude ends by itself in the session. Resolves once the turn is saved, or the save failed. */
   endTurn(sessionId: string): Promise<void>;
   /** Ends the session's CLI, waits for its save and stops its VM, as the runner does with a session nobody came back to. */
@@ -86,40 +90,52 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
 
   const control = await startControlServer({ clientTokens: ['c'], runnerTokens: { r: { runnerId: 'runner-1' } }, tickIntervalMs: 0 });
   const link = await meteredLink(control.port);
+  // The session VMs outlive the daemon.
   const store = new CloningStore(dir);
-  let connection: ControlConnection | null = null;
-  const send = (m: RunnerToControl): void => void connection?.send(m);
-  const backend = new FakeBackend();
-  const processes = new ProcessManager({
-    backend,
-    sink: {
-      send,
-      sendData: (ch, stream, payload) => void connection?.sendFrame(encodeDataFrame(ch, stream, payload)),
-      congested: () => connection?.congested ?? false,
-    },
-    replayBufferBytes: 8 * 1024 * 1024,
-    detachedTtlMs: 60_000,
-    onClaudeExit: (sessionId) => saver.ended(sessionId),
-  });
-  const saves = new SaveFiles({ dir: join(dir, 'data', 'saves') });
-  saves.init();
-  const blobs = new BlobStore({ dir: join(dir, 'data', 'blobs') });
-  await blobs.init();
-  const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit) });
-  const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (sessionId) => processes.hasClaude(sessionId), repos: ops.repos, send });
-  const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send, name: 'runner', daemonVersion: '1' });
-  await new Promise<void>((resolve) => {
-    connection = new ControlConnection({
-      url: `ws://127.0.0.1:${control.port}`,
-      token: 'r',
-      hello: () => (options.hello ?? ((h) => h))(daemon.hello()),
-      onMessage: (m) => daemon.handleMessage(m),
-      onBinary: (f) => daemon.handleBinary(f),
-      onDisconnect: () => daemon.handleDisconnect(),
-      onReady: resolve,
+
+  /** A daemon on the runner's folders, connected. */
+  const startDaemon = async () => {
+    let connection: ControlConnection | null = null;
+    const send = (m: RunnerToControl): void => void connection?.send(m);
+    const backend = new FakeBackend();
+    const processes = new ProcessManager({
+      backend,
+      sink: {
+        send,
+        sendData: (ch, stream, payload) => void connection?.sendFrame(encodeDataFrame(ch, stream, payload)),
+        congested: () => connection?.congested ?? false,
+      },
+      replayBufferBytes: 8 * 1024 * 1024,
+      detachedTtlMs: 60_000,
+      onClaudeExit: (sessionId) => saver.ended(sessionId),
     });
-    connection.start();
-  });
+    const saves = new SaveFiles({ dir: join(dir, 'data', 'saves') });
+    saves.init();
+    const blobs = new BlobStore({ dir: join(dir, 'data', 'blobs') });
+    await blobs.init();
+    const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit) });
+    const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (sessionId) => processes.hasClaude(sessionId), repos: ops.repos, send });
+    saver.init();
+    const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send, name: 'runner', daemonVersion: '1' });
+    await new Promise<void>((resolve) => {
+      connection = new ControlConnection({
+        url: `ws://127.0.0.1:${control.port}`,
+        token: 'r',
+        hello: () => (options.hello ?? ((h) => h))(daemon.hello()),
+        onMessage: (m) => daemon.handleMessage(m),
+        onBinary: (f) => daemon.handleBinary(f),
+        onDisconnect: () => daemon.handleDisconnect(),
+        onReady: resolve,
+      });
+      connection.start();
+    });
+    const exit = (): void => {
+      blobs.stop();
+      connection?.stop();
+    };
+    return { backend, processes, saver, daemon, send, exit };
+  };
+  let runner = await startDaemon();
 
   return {
     link,
@@ -128,14 +144,23 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
     runnerId: 'runner-1',
     home: (sessionId) => join(dir, `home-ctr-${sessionId}`),
     workspace: (sessionId) => join(dir, `ws-${sessionId}`),
+    stopDaemon: async () => {
+      await runner.daemon.stop();
+      runner.exit();
+    },
+    startDaemon: async () => {
+      runner = await startDaemon();
+      runner.send(await runner.daemon.inventory());
+    },
     endTurn: async (sessionId) => {
+      const { backend, processes, saver } = runner;
       for (const { processId } of processes.list(sessionId)) backend.handles.find((h) => h.spec.processId === processId)?.exit(0);
       while (processes.hasClaude(sessionId)) await new Promise((resolve) => setTimeout(resolve, 5));
       await saver.settled(sessionId);
     },
     stopSession: async (sessionId) => {
-      await processes.killSession(sessionId);
-      await saver.settled(sessionId);
+      await runner.processes.killSession(sessionId);
+      await runner.saver.settled(sessionId);
       await store.stop(sessionId);
     },
     forgetSession: async (sessionId) => { await store.purge(sessionId); },
@@ -150,8 +175,7 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
       execFileSync('git', ['config', 'uploadpack.allowAnySHA1InWant', 'true'], { cwd: repository });
     },
     close: async () => {
-      blobs.stop();
-      connection?.stop();
+      runner.exit();
       await link.close();
       await control.close();
     },

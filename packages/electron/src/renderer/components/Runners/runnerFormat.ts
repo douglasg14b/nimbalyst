@@ -1,4 +1,4 @@
-import type { SessionUsage } from '@nimbalyst/runner/protocol';
+import { isCompleted, isSuperseded, type SessionUsage } from '@nimbalyst/runner/protocol';
 import type { RunnerBaseRecord, RunnerRecord, RunnerSessionRecord } from '../../store/atoms/runners';
 
 /**
@@ -34,6 +34,25 @@ export const RUNNER_VM_STATE_LABELS: Record<string, string> = {
   purged: 'freed',
   failed: 'failed',
 };
+
+// ---------------------------------------------------------------- runner
+
+/** A runner's state. One that restarts is offline for a part of that time. */
+export function runnerStateLabel(runner: RunnerRecord): string {
+  if (runner.restarting) return 'restarting to update';
+  return runner.online ? 'online' : 'offline';
+}
+
+/** What "Force update" does to the runner's sessions, for its confirmation. */
+export function forceUpdateMessage(sessions: RunnerSessionRecord[]): string {
+  const working = sessions.filter((s) => s.work === 'working').length;
+  const effect = working === 0
+    ? 'No turn is running on it now.'
+    : working === 1
+      ? '1 running turn is stopped and saved, and continues by itself once the runner is back.'
+      : `${working} running turns are stopped and saved, and continue by themselves once the runner is back.`;
+  return `${effect} If there is no newer version, nothing is stopped.`;
+}
 
 // ---------------------------------------------------------------- storage
 
@@ -259,9 +278,11 @@ export function sessionNotes(
         ? { text: `Copying the saved work to this computer failed ${formatRunnerTimeShort(copyError.at)}: ${copyError.message}. It is tried again by itself.`, error: true }
         : { text: 'The work is saved on the runner. This computer copies it by itself.' });
   }
-  if (isFreed(session)) notes.push({ text: 'Its space on the runner is freed.' });
+  if (isFreed(session)) notes.push({ text: 'Its space on the runner is freed. The next message sets it up again, without git-ignored files and Docker data.' });
   if (session.lastError) notes.push({ text: `Last error: ${session.lastError}`, error: true });
-  if (session.completed && !isFreed(session)) notes.push({ text: 'Marked complete, so cleanup frees it before others.' });
+  if (isCompleted(session) && !isFreed(session)) {
+    notes.push({ text: 'Marked complete: once its work is saved, it is stopped and its Docker data deleted. An hour later all its space is freed.' });
+  }
   return notes;
 }
 
@@ -278,11 +299,9 @@ export function sessionsUsingBase(base: RunnerBaseRecord, sessions: RunnerSessio
   return sessions.filter((s) => s.baseId === base.baseId && !isFreed(s)).length;
 }
 
-/** The runner has a newer ready environment of the same repository. */
+/** A ready environment that a newer one has replaced. */
 export function isReplacedBase(base: RunnerBaseRecord, bases: RunnerBaseRecord[]): boolean {
-  const since = (b: RunnerBaseRecord) => b.readyAt ?? b.createdAt;
-  return base.state === 'ready'
-    && bases.some((other) => other.state === 'ready' && other.runnerId === base.runnerId && other.repoId === base.repoId && since(other) > since(base));
+  return base.state === 'ready' && isSuperseded(base, bases);
 }
 
 /** User-facing state of a prebuilt environment. */

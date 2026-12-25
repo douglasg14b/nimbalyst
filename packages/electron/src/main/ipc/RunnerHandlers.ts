@@ -12,6 +12,8 @@
  * - `runner:session:save`, `:free`, `:delete`, `:usage`, each `{ runnerId,
  *   sessionId }`: the actions of Settings > Runners on one session, and its
  *   largest folders (`usage` null: never read).
+ * - `runner:update { runnerId, force? }`: start the runner's updater. How it
+ *   went is in the state (`update` of the runner).
  * - `runner:get-events`: the control servers' recent events.
  * - the local runner (local/localRunner.ts): `runner:local:get-status`,
  *   `runner:local:get-settings` / `runner:local:save-settings`,
@@ -99,6 +101,17 @@ export function registerRunnerHandlers(): void {
   onSession('runner:session:free', (runnerId, sessionId) => getRunnerService().freeOnRunner(runnerId, sessionId));
   onSession('runner:session:delete', (runnerId, sessionId) => getRunnerService().deleteFromRunner(runnerId, sessionId));
   onSession('runner:session:usage', async (runnerId, sessionId) => ({ usage: await getRunnerService().sessionUsage(runnerId, sessionId) }));
+
+  safeHandle('runner:update', async (_event, params: { runnerId?: string; force?: boolean }) => {
+    if (!params?.runnerId) throw new Error('runner:update requires runnerId');
+    try {
+      await getRunnerService().updateRunner(params.runnerId, params.force === true);
+      return { success: true };
+    } catch (error) {
+      logger.aiClaudeCode.warn(`[runner] update of runner ${params.runnerId} failed: ${errorText(error)}`);
+      return { success: false, error: errorText(error) };
+    }
+  });
 
   // ---- The local runner (containers on this machine's Docker engine)
 

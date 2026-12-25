@@ -61,15 +61,15 @@ export interface ControlServerConfig {
   cleanupStart?: number;
   /** ...and stops once no more than this fraction is. Default 0.7. */
   cleanupStop?: number;
-  /** How long session.ensure waits for cleanup to make room for a new session. Default 10 min. */
+  /** How long session.ensure, or a prebuild, waits for cleanup to make room. Default 10 min. */
   spaceWaitMs?: number;
   /** Per-runner disk budget for session volumes. Default 48 GB. */
   defaultBudgetBytes?: number;
   /** session.create issued by session.ensure (and by prebuilds). Default 30 min. */
   createTimeoutMs?: number;
-  /** Rev 4: a ready base never used this long is deleted (also the grace of a superseded one). Default 24 h. */
+  /** Rev 4: a superseded base (a newer one of its repo is ready, and nothing used it since) not used for this long is deleted. Default 24 h. */
   baseUnusedTtlMs?: number;
-  /** Rev 4: a base last used longer ago than this is deleted. Default 7 days. */
+  /** Rev 4: any base not used for this long, or not since it was built, is deleted. Default 7 days. */
   baseIdleTtlMs?: number;
   /** Rev 4: fraction of a runner's disk store kept free (admission and budget). Default 0.1. */
   storeFloor?: number;
@@ -239,6 +239,12 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     onOperation: (op) => controlMetrics?.recordOperation(op),
     onSaved: (session) => {
       for (const client of clients) send(client.ws, { type: 'session_saved', session });
+    },
+    onRestarting: (runnerId, restarting) => {
+      const info = registry.get(runnerId)?.info;
+      if (!info) return;
+      info.restarting = restarting;
+      broadcastRunnerStatus(info);
     },
     ...(config.idleStopMs !== undefined ? { idleStopMs: config.idleStopMs } : {}),
     ...(config.slimAfterMs !== undefined ? { slimAfterMs: config.slimAfterMs } : {}),

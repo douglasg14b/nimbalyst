@@ -8,7 +8,8 @@ import { RunnerBases } from './RunnerBases';
 import { RunnerSessions } from './RunnerSessions';
 import { RunnerStorage, WarningLine } from './RunnerStorage';
 import { buttonClass, headingClass, hintClass, inputClass, labelClass, sectionClass } from './runnersPanelStyles';
-import { formatRunnerTime, formatRunnerTimeShort } from '../../Runners/runnerFormat';
+import { RunnerUpdate } from './RunnerUpdate';
+import { formatRunnerTime, formatRunnerTimeShort, runnerStateLabel } from '../../Runners/runnerFormat';
 
 type TokenSource = 'file' | 'stored' | null;
 
@@ -123,8 +124,9 @@ export function RunnersPanel() {
         <p className="provider-panel-description text-[13px] leading-relaxed text-[var(--nim-text-muted)]">
           A runner session is a Claude Agent session whose Claude Code runs in its own VM on a runner instead of this
           computer. Pick a runner when you start a session; it cannot change after the first message. This computer
-          keeps the transcript, a copy of the conversation and the session branch, so a runner can drop an idle
-          session and rebuild it later.
+          keeps the transcript, a copy of the conversation and the session branch. A runner stops idle sessions and
+          frees them when it needs space, and completed ones after an hour. Your next message sets a freed session up
+          again, without git-ignored files and Docker data.
         </p>
       </div>
 
@@ -232,8 +234,8 @@ export function RunnersPanel() {
               <div key={runner.runnerId} className="runners-panel-runner rounded-md border border-[var(--nim-border)] p-3">
                 <div className="text-[13px] font-medium text-[var(--nim-text)] select-text">
                   {runner.name || runner.runnerId}
-                  <span className={`ml-2 text-[11px] ${runner.online ? 'text-[var(--nim-success)]' : 'text-[var(--nim-text-faint)]'}`}>
-                    {runner.online ? 'online' : 'offline'}
+                  <span className={`ml-2 text-[11px] ${runner.restarting ? 'text-[var(--nim-warning)]' : runner.online ? 'text-[var(--nim-success)]' : 'text-[var(--nim-text-faint)]'}`}>
+                    {runnerStateLabel(runner)}
                   </span>
                   {runner.daemonVersion && (
                     <span className="ml-2 text-[11px] font-normal text-[var(--nim-text-muted)]">runner {runner.daemonVersion}</span>
@@ -246,8 +248,9 @@ export function RunnersPanel() {
                     ...(Date.parse(runner.lastSeenAt) > 0 ? [`Last seen ${formatRunnerTimeShort(runner.lastSeenAt)}`] : []),
                   ].join(' · ')}
                 </div>
+                {runner.runnerId !== LOCAL_RUNNER_ID && <RunnerUpdate runner={runner} sessions={sessions} />}
                 {runner.outdated && (
-                  <WarningLine text="It runs another version than the control server and starts no sessions. It updates itself once no session is running." />
+                  <WarningLine text="It runs another version than the control server and starts no sessions. It updates itself once nothing runs on it, or at once with Force update." />
                 )}
                 {runner.pausedForSpace && (
                   <WarningLine text="Paused: the storage is full. The running sessions continue when there is space. To make some, free or delete a session below." />

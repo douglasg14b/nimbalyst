@@ -8,12 +8,17 @@
 //   inventory predates its last destructive step (its sizes could be stale).
 // Cleanup has three measures: the session storage, the budget, and the system
 // disk. It goes on until each one that was exceeded is back at its stop mark,
-// and only takes steps that help one of those.
+// and only takes steps that help one of those. When what is stopped cannot make
+// the room a new session needs, idle running sessions are stopped early, so that
+// cleanup can go on with them.
+// A session marked complete is stopped and slimmed at once and evicted an hour
+// later, until a new turn starts in it.
 // Rev 4 adds bases: prebuild builder sessions (`pb-*`) are exempt from every
-// session rule; ready bases are deleted when unused, idle or superseded, and
-// for space only after sessions were slimmed and evicted; a building base is
-// never deleted.
+// session rule. A current base goes only when nothing used it for a week; a
+// superseded one after a day, or for space once sessions were slimmed and
+// evicted. A building base is never deleted.
 import type { ControlBaseRecord, ControlSessionRecord, WorkState } from '../protocol/messages.ts';
+import { baseLastUse, isCompleted, isSuperseded } from '../protocol/records.ts';
 
 /** Cleanup marks, as fractions. */
 export interface CleanupConfig {
@@ -31,9 +36,9 @@ export interface PolicyConfig extends CleanupConfig {
   idleStopMs: number;
   /** A stopped session idle this long is slimmed whether or not space is short. 0 or omitted: only to make room. */
   slimAfterMs?: number;
-  /** A ready base never used this long after it became ready is deleted; also the grace of a superseded base. Default 24 h. */
+  /** A superseded base not used for this long is deleted. Default 24 h. */
   baseUnusedTtlMs?: number;
-  /** A base whose last use is older than this is deleted. Default 7 days. */
+  /** Any base not used for this long is deleted, counted from when it became ready if nothing ever used it. Default 7 days. */
   baseIdleTtlMs?: number;
 }
 
@@ -46,7 +51,11 @@ export const DEFAULT_CLEANUP_STOP = 0.7;
 const SYSTEM_FLOOR = 0.1;
 const RETRY_MIN_MS = 60_000;
 const RETRY_MAX_MS = 30 * 60_000;
-/** To make room, a ready base not used for this long may be deleted (after every evictable session). */
+/** A session marked complete is evicted this long after it was marked or last active. */
+export const COMPLETED_EVICT_MS = 60 * 60_000;
+/** When a session cannot start for lack of space, a running one idle for this long is stopped. */
+export const EARLY_STOP_IDLE_MS = 2 * 60_000;
+/** To make room, a superseded base not used for this long may be deleted (after every evictable session). */
 const BASE_SPACE_IDLE_MS = 60 * 60_000;
 /** ...and only when that frees at least this share of it. The rest is shared with sessions and stays on disk, while the next prebuild costs all of it again. */
 const BASE_SPACE_MIN_FREED = 0.5;
@@ -65,12 +74,15 @@ export interface RunnerFacts {
   inventoryFresh: boolean;
   /** What the slims, evictions and base deletions in flight will free: still in the sizes above. */
   freeing?: Space;
+  /** What evicting the sessions being stopped now will free. */
+  stopping?: Space;
   /** Which measures were being cleaned up as of the last inventory. */
   cleaning?: Cleaning;
   /** A session.save is in flight on this runner. */
   saving?: boolean;
   outdated?: boolean;
-  pausedForSpace?: boolean;
+  /** Its daemon is restarting: no step is planned on it. */
+  restarting?: boolean;
 }
 
 /** Bytes by the disk they are on. */
@@ -90,6 +102,8 @@ export interface SessionFacts extends ControlSessionRecord {
   openChannels: number;
   /** A step (ensure, save, stop, slim, evict, purge) is in flight for it. */
   busy: boolean;
+  /** A session.ensure brought it up and Claude was not opened in it since: the desktop is about to do that. */
+  starting?: boolean;
   /** The last inventory did not list the save on record: nothing may be freed on its word. */
   saveMissing?: boolean;
   /** Inventories in a row that had nothing of it. */
@@ -111,6 +125,8 @@ export interface SessionAction {
   reason: string;
   /** Bytes the plan expects this step to free (0 for save and stop). */
   expectFreedBytes: number;
+  /** A stop before idleStopMs: re-verified with canStopEarly. */
+  early?: true;
 }
 
 export interface BaseAction {
@@ -202,38 +218,30 @@ export function canIdleStop(s: SessionFacts, now: number, idleStopMs: number): b
   return s.state === 'running' && quiet(s) && now - ms(s.lastActiveAt) > idleStopMs;
 }
 
-/** When a base was last useful: its last clone, else when it became ready. */
-export function baseLastUse(b: Pick<ControlBaseRecord, 'lastUsedAt' | 'readyAt' | 'createdAt'>): number {
-  return ms(b.lastUsedAt ?? b.readyAt ?? b.createdAt);
+/** A running session that loses nothing when it is freed, and that is complete or idle for EARLY_STOP_IDLE_MS. */
+export function canStopEarly(s: SessionFacts, now: number): boolean {
+  return s.state === 'running' && quiet(s) && canFree(s) && !s.starting && (isCompleted(s) || now - ms(s.lastActiveAt) > EARLY_STOP_IDLE_MS);
 }
 
-/** The runner has a newer ready base of the same repo (its dev container changed since). */
-function isSuperseded(b: BaseFacts, bases: BaseFacts[]): boolean {
-  const readyAt = ms(b.readyAt ?? b.createdAt);
-  return bases.some((o) => o.baseId !== b.baseId && o.runnerId === b.runnerId && o.repoId === b.repoId && o.state === 'ready' && ms(o.readyAt ?? o.createdAt) > readyAt);
-}
-
-/** To make room: ready, nothing about to clone from it, not used in the last hour, and deleting it frees most of it. */
-export function canDeleteBaseForSpace(b: BaseFacts, now: number): boolean {
+/** To make room: ready and superseded, nothing about to clone from it, not used in the last hour, and deleting it frees most of it. */
+export function canDeleteBaseForSpace(b: BaseFacts, now: number, bases: BaseFacts[]): boolean {
   return b.state === 'ready' && !b.busy && now - baseLastUse(b) > BASE_SPACE_IDLE_MS
-    && b.exclusiveBytes > 0 && b.exclusiveBytes >= BASE_SPACE_MIN_FREED * b.bytes;
+    && b.exclusiveBytes > 0 && b.exclusiveBytes >= BASE_SPACE_MIN_FREED * b.bytes && isSuperseded(b, bases);
 }
 
 /**
  * Why a base should be deleted now, or null. Only ready bases that nothing is
  * about to clone from:
- * - never used for baseUnusedTtlMs after it became ready;
- * - last used more than baseIdleTtlMs ago;
- * - superseded (a newer ready base of the same repo on the same runner) and not used for baseUnusedTtlMs.
+ * - not used for baseIdleTtlMs;
+ * - superseded and not used for baseUnusedTtlMs.
  */
 export function baseExpiry(b: BaseFacts, now: number, config: Pick<PolicyConfig, 'baseUnusedTtlMs' | 'baseIdleTtlMs'>, bases: BaseFacts[]): string | null {
   if (b.state !== 'ready' || b.busy) return null;
   const unusedTtl = config.baseUnusedTtlMs ?? DEFAULT_BASE_UNUSED_TTL_MS;
   const idleTtl = config.baseIdleTtlMs ?? DEFAULT_BASE_IDLE_TTL_MS;
-  const readyAt = ms(b.readyAt ?? b.createdAt);
-  if (b.useCount === 0 && now - readyAt > unusedTtl) return `unused: never used in ${unusedTtl} ms`;
-  if (b.lastUsedAt && now - ms(b.lastUsedAt) > idleTtl) return `idle: not used for ${idleTtl} ms`;
-  if (isSuperseded(b, bases) && now - baseLastUse(b) > unusedTtl) return `superseded: a newer base of the repo exists and this one was not used for ${unusedTtl} ms`;
+  const idleMs = now - baseLastUse(b);
+  if (idleMs > idleTtl) return `idle: not used for ${idleTtl} ms`;
+  if (idleMs > unusedTtl && isSuperseded(b, bases)) return `superseded: a newer base of the repo exists and this one was not used for ${unusedTtl} ms`;
   return null;
 }
 
@@ -287,9 +295,9 @@ const isDue = (retryAt: number | undefined, now: number): boolean => retryAt ===
  *    is on the desktop (or that have none), then those whose work is saved on the
  *    runner only;
  * 2. the same for every other session;
- * 3. ready bases (rev 4, canDeleteBaseForSpace), superseded ones first. They
- *    come last because an evicted session is rebuilt from its base in seconds,
- *    while a deleted base has to be built again.
+ * 3. superseded bases (rev 4, canDeleteBaseForSpace). They come last because an
+ *    evicted session is rebuilt from its base in seconds, while a deleted base
+ *    has to be built again. A current base is never deleted for space.
  * Returns the steps and what they would free. The caller leaves out the sessions
  * whose last step failed and is not due again yet.
  */
@@ -318,7 +326,7 @@ export function planCleanup(runner: CleanupRunner, sessions: SessionFacts[], bas
   const mine = sessions.filter((s) => s.runnerId === runnerId && !isBuilderSession(s.sessionId)).sort(lru);
   const slimmed = new Map<string, PolicyAction>();
   for (const completed of [true, false]) {
-    const group = mine.filter((s) => !!s.completed === completed);
+    const group = mine.filter((s) => isCompleted(s) === completed);
     const which = completed ? 'completed' : 'least recently used';
     for (const s of group.filter(canSlim)) {
       const space = sessionSpace('slim', s, !!store);
@@ -339,52 +347,91 @@ export function planCleanup(runner: CleanupRunner, sessions: SessionFacts[], bas
       take(space);
     }
   }
-  const idle = bases
-    .filter((b) => b.runnerId === runnerId && canDeleteBaseForSpace(b, now))
-    .map((b) => ({ b, superseded: isSuperseded(b, bases) }))
-    .sort((x, y) => Number(y.superseded) - Number(x.superseded) || baseLastUse(x.b) - baseLastUse(y.b) || x.b.baseId.localeCompare(y.b.baseId));
-  for (const { b, superseded } of idle) {
+  const superseded = bases
+    .filter((b) => b.runnerId === runnerId && canDeleteBaseForSpace(b, now, bases))
+    .sort((a, b) => baseLastUse(a) - baseLastUse(b) || a.baseId.localeCompare(b.baseId));
+  for (const b of superseded) {
     const space = { store: b.exclusiveBytes, system: 0 };
     if (!helps(space)) continue;
-    actions.push({ kind: 'deleteBase', runnerId, baseId: b.baseId, reason: `to make room after evicting: ${superseded ? 'superseded' : 'least recently used'} base`, expectFreedBytes: b.exclusiveBytes, forSpace: true });
+    actions.push({ kind: 'deleteBase', runnerId, baseId: b.baseId, reason: 'to make room after evicting: superseded base', expectFreedBytes: b.exclusiveBytes, forSpace: true });
     take(space);
   }
   return { actions, freed };
+}
+
+/** The runner once `freed` and the steps in flight are done, and which of the two needs of a new session it then fails. */
+function projected(runner: CleanupRunner, freed: Space, config: CleanupConfig): { usedBytes: number; storeFree?: number; overBudget: boolean; belowFloor: boolean } {
+  const { store, freeing } = runner;
+  const inStore = freed.store + (freeing?.store ?? 0);
+  const usedBytes = runner.nimBytes - inStore - freed.system - (freeing?.system ?? 0);
+  const overBudget = usedBytes > runner.budgetBytes;
+  if (!store) return { usedBytes, overBudget, belowFloor: false };
+  const storeFree = store.free + inStore;
+  return { usedBytes, storeFree, overBudget, belowFloor: storeFree < storeMarks(store.total, config).floorBytes };
+}
+
+/**
+ * Idle running sessions to stop because a new session would still not fit after
+ * cleanup freed `freed`: completed ones first, then the least recently used, and
+ * no more than needed. The next passes slim or evict them. Returns them and
+ * `freed` with what they and the sessions being stopped now will free.
+ */
+function planEarlyStops(runner: CleanupRunner, sessions: SessionFacts[], freed: Space, now: number, config: CleanupConfig): { stops: SessionFacts[]; freed: Space } {
+  const stops: SessionFacts[] = [];
+  const total = { store: freed.store + (runner.stopping?.store ?? 0), system: freed.system + (runner.stopping?.system ?? 0) };
+  const idle = sessions.filter((s) => canStopEarly(s, now)).sort((a, b) => Number(isCompleted(b)) - Number(isCompleted(a)) || lru(a, b));
+  for (const s of idle) {
+    const { overBudget, belowFloor } = projected(runner, total, config);
+    const space = sessionSpace('evict', s, !!runner.store);
+    if (!(belowFloor && space.store > 0) && !(overBudget && space.store + space.system > 0)) continue;
+    stops.push(s);
+    total.store += space.store;
+    total.system += space.system;
+  }
+  return { stops, freed: total };
 }
 
 /** Every step the policy wants now, across runners. */
 export function planPolicy(now: number, config: PolicyConfig, runners: RunnerFacts[], allSessions: SessionFacts[], bases: BaseFacts[] = []): PolicyAction[] {
   const actions: PolicyAction[] = [];
   for (const runner of runners) {
-    if (!runner.online) continue;
+    if (!runner.online || runner.restarting) continue;
     const { runnerId } = runner;
     const sessions = allSessions.filter((s) => s.runnerId === runnerId && !isBuilderSession(s.sessionId));
     const planned = new Set<string>();
-    const plan = (kind: SessionAction['kind'], s: SessionFacts, reason: string, expectFreedBytes = 0): void => {
-      actions.push({ kind, runnerId, sessionId: s.sessionId, reason, expectFreedBytes });
+    const plan = (kind: SessionAction['kind'], s: SessionFacts, reason: string, expectFreedBytes = 0, early?: true): void => {
+      actions.push({ kind, runnerId, sessionId: s.sessionId, reason, expectFreedBytes, ...(early ? { early } : {}) });
       planned.add(s.sessionId);
     };
+    const due = sessions.filter((s) => isDue(s.stepRetryAt, now));
     if (runner.inventoryFresh) {
-      const cleanup = planCleanup(runner, sessions.filter((s) => isDue(s.stepRetryAt, now)), bases, now, config).actions;
-      actions.push(...cleanup);
-      for (const a of cleanup) planned.add(a.kind === 'deleteBase' ? a.baseId : a.sessionId);
-      for (const s of sessions) {
-        if (config.slimAfterMs && !planned.has(s.sessionId) && isDue(s.stepRetryAt, now) && canSlimAfterIdle(s, now, config.slimAfterMs)) {
+      const cleanup = planCleanup(runner, due, bases, now, config);
+      actions.push(...cleanup.actions);
+      for (const a of cleanup.actions) planned.add(a.kind === 'deleteBase' ? a.baseId : a.sessionId);
+      for (const s of due) {
+        if (planned.has(s.sessionId)) continue;
+        if (isCompleted(s) && canFree(s)) {
+          if (canEvict(s) && now - Math.max(ms(s.completedAt), ms(s.lastActiveAt)) > COMPLETED_EVICT_MS) plan('evict', s, `complete for more than ${COMPLETED_EVICT_MS} ms`, totalBytes(s));
+          else if (canSlim(s)) plan('slim', s, 'complete', s.bytes.docker);
+        } else if (config.slimAfterMs && canSlimAfterIdle(s, now, config.slimAfterMs)) {
           plan('slim', s, `stopped and idle for more than ${config.slimAfterMs} ms`, s.bytes.docker);
         }
       }
+      for (const s of planEarlyStops(runner, due, cleanup.freed, now, config).stops) plan('stop', s, `to make room: complete, or idle for more than ${EARLY_STOP_IDLE_MS} ms`, 0, true);
     }
+    for (const s of due) if (!planned.has(s.sessionId) && isCompleted(s) && canStopEarly(s, now)) plan('stop', s, 'complete', 0, true);
     // One at a time: a save may copy a lot, and may have to start the session's VM. Those that
-    // failed come after the rest, the longest due first, so none holds up the others.
-    if (!runner.outdated && !runner.pausedForSpace && !runner.saving) {
+    // failed come after the rest, the longest due first, so none holds up the others. A runner that
+    // paused its sessions for space saves too: that is what makes them freeable.
+    if (!runner.outdated && !runner.saving) {
       const next = sessions
         .filter((s) => !planned.has(s.sessionId) && canSave(s) && isDue(s.saveRetryAt, now))
         .sort((a, b) => (a.saveRetryAt ?? 0) - (b.saveRetryAt ?? 0) || lru(a, b))[0];
       if (next) plan('save', next, 'its last turn is not saved');
     }
     // After the saves: a session about to be saved needs its VM.
-    for (const s of sessions) {
-      if (!planned.has(s.sessionId) && isDue(s.stepRetryAt, now) && canIdleStop(s, now, config.idleStopMs)) plan('stop', s, `idle for more than ${config.idleStopMs} ms`);
+    for (const s of due) {
+      if (!planned.has(s.sessionId) && canIdleStop(s, now, config.idleStopMs)) plan('stop', s, `idle for more than ${config.idleStopMs} ms`);
     }
     // Base TTLs need no fresh sizes: deleting a base never touches a session.
     const mine = bases.filter((b) => b.runnerId === runner.runnerId);
@@ -406,33 +453,33 @@ export type Admission =
  * Whether a new (or rebuilt) session may start on the runner now. It needs the
  * disk store above its free-space floor, and usage that cleanup can bring under
  * the budget. Cleanup counts everything it could still free, also sessions whose
- * last step failed and is waiting to be retried.
+ * last step failed and is waiting to be retried. When that is not enough, a start
+ * waits if stopping idle sessions early makes the room.
  * Restarting an existing session is never refused.
  */
 export function checkAdmission(runner: CleanupRunner, allSessions: SessionFacts[], bases: BaseFacts[], now: number, config: CleanupConfig): Admission {
   const sessions = allSessions.filter((s) => s.runnerId === runner.runnerId && !isBuilderSession(s.sessionId) && holdsVolumes(s.state));
   const { freed } = planCleanup(runner, sessions, bases, now, config);
-  const pending = runner.freeing ?? { store: 0, system: 0 };
-  const projectedBytes = runner.nimBytes - freed.store - freed.system - pending.store - pending.system;
   const { store } = runner;
   const { floorBytes } = storeMarks(store?.total ?? 0, config);
-  const storeFree = store ? store.free + freed.store + pending.store : undefined;
-  const overBudget = projectedBytes > runner.budgetBytes;
-  const refuse = overBudget || (storeFree !== undefined && storeFree < floorBytes);
-  if (!refuse && (!store || store.free >= floorBytes)) return { verdict: 'ok' };
+  const cleaned = projected(runner, freed, config);
+  const enough = !cleaned.overBudget && !cleaned.belowFloor;
+  if (enough && (!store || store.free >= floorBytes)) return { verdict: 'ok' };
+  const after = enough ? cleaned : projected(runner, planEarlyStops(runner, sessions, freed, now, config).freed, config);
   const working = sessions.filter((s) => s.work === 'working').length;
   const unsaved = sessions.filter((s) => s.work === 'unsaved').length;
-  const why = overBudget
-    ? `${formatBytes(runner.nimBytes)} used of a ${formatBytes(runner.budgetBytes)} budget, ${formatBytes(projectedBytes)} even after cleanup`
-    : `its disk store has ${formatBytes(store!.free)} free of ${formatBytes(store!.total)}, ${formatBytes(storeFree!)} after cleanup, and a new session needs ${formatBytes(floorBytes)}`;
+  // Once stopping idle sessions helps, what cleanup alone could not bring down is why it waits.
+  const why = after.overBudget || (cleaned.overBudget && !after.belowFloor)
+    ? `${formatBytes(runner.nimBytes)} used of a ${formatBytes(runner.budgetBytes)} budget, ${formatBytes(after.usedBytes)} even after cleanup`
+    : `its disk store has ${formatBytes(store!.free)} free of ${formatBytes(store!.total)}, ${formatBytes(after.storeFree!)} after cleanup, and a new session needs ${formatBytes(floorBytes)}`;
   return {
-    verdict: refuse ? 'refuse' : 'wait',
+    verdict: after.overBudget || after.belowFloor ? 'refuse' : 'wait',
     usedBytes: runner.nimBytes,
-    projectedBytes,
+    projectedBytes: after.usedBytes,
     budgetBytes: runner.budgetBytes,
     working,
     unsaved,
-    ...(storeFree !== undefined ? { storeFreeBytes: storeFree } : {}),
+    ...(after.storeFree !== undefined ? { storeFreeBytes: after.storeFree } : {}),
     message: `runner ${runner.runnerId} is full: ${why}; ${working} session(s) are working and ${unsaved} are not saved yet`,
   };
 }

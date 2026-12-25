@@ -126,7 +126,7 @@ export function describeRunnersForAgent(
       runnerId: r.runnerId,
       name: r.name,
       online: r.online,
-      ...(r.outdated ? { updating: 'It starts no sessions until it has updated itself, which it does once it is idle.' } : {}),
+      ...(r.outdated ? { updating: 'It starts no sessions until it has updated itself, which it does once nothing runs on it. The user can update it at once with Force update in Settings > Runners.' } : {}),
     })),
     usage: state.configured
       ? 'Pass a runnerId as the runner param of spawn_session or create_session to run that child on the runner; pass "local" to run it on this computer. Omitted, a child runs where you run.'

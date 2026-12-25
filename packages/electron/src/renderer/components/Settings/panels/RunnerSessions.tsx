@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useAtomValue } from 'jotai';
-import type { SessionUsage } from '@nimbalyst/runner/protocol';
+import { isCompleted, type SessionUsage } from '@nimbalyst/runner/protocol';
 import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
 import { requestConfirmation } from '../../../dialogs/requestConfirmation';
 import { runnerSessionTitlesAtom, runnerStateAtom, type RunnerRecord, type RunnerSessionRecord } from '../../../store/atoms/runners';
@@ -111,7 +111,7 @@ function SessionRow({ runner, session }: { runner: RunnerRecord; session: Runner
                 <span className={`block font-mono text-[11px] text-[var(--nim-text-muted)] ${open ? '[overflow-wrap:anywhere]' : 'truncate'}`}>{session.branch}</span>
               )}
               {here === false && <span className="block text-[11px] text-[var(--nim-text-muted)]">Not on this computer</span>}
-              {session.completed && (
+              {isCompleted(session) && (
                 <span className="runner-session-completed flex items-center gap-1 text-[11px] text-[var(--nim-text-muted)]">
                   <MaterialSymbol icon="check_circle" size={12} />
                   Complete

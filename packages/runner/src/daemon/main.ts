@@ -32,9 +32,11 @@
 // Metrics: host health every 30 s to LOG_OTLP_METRICS_URL (OTLP/HTTP metrics; default:
 // LOG_OTLP_URL with /v1/logs replaced by /v1/metrics; `none` turns them off), same auth file.
 // Updates: STATUS_FILE (default /run/nimbalyst-runner/status.json) is where the daemon
-// reports version, connection and running processes for the updater; see status.ts.
+// reports version, connection and running processes for the updater; see status.ts. What
+// the updater says of itself is reported to the control server; see updater.ts.
+// SIGTERM or SIGINT ends the running turns, saves them and then exits; a second one exits at once.
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, watchFile } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { cpus, hostname, totalmem } from 'node:os';
 import { join } from 'node:path';
@@ -63,6 +65,7 @@ import { SpaceWatch } from './spaceWatch.ts';
 import { DEFAULT_STATUS_FILE, readReleaseVersion, StatusFile } from './status.ts';
 import { BlobStore } from './transfer/blobs.ts';
 import { SaveFiles } from './transfer/saveFiles.ts';
+import { Updater } from './updater.ts';
 
 const STORE_TRIM_INTERVAL_MS = 3_600_000;
 
@@ -399,8 +402,12 @@ async function main(): Promise<void> {
       logger,
     })
     : undefined;
+  const updater = new Updater({ run: runCommand });
+  // Whoever asked for an update sees each step, not only what the next regular inventory finds.
+  watchFile(updater.statusFile, { interval: 2000, persistent: false }, () => reporter?.poke());
   const daemon: RunnerDaemon = new RunnerDaemon({
     store: containers,
+    updater,
     processes,
     saver,
     saves,
@@ -456,7 +463,7 @@ async function main(): Promise<void> {
   status = new StatusFile({
     path: process.env.STATUS_FILE || DEFAULT_STATUS_FILE,
     version: releaseVersion,
-    state: () => ({ connected: control?.connected ?? false, runningProcesses: processes.running, activeRpcs: daemon.activeRpcs + saver.active }),
+    state: () => ({ connected: control?.connected ?? false, runningProcesses: processes.running, activeRpcs: daemon.activeRpcs + saver.saving.length }),
     logger,
   });
   status.start();
@@ -475,8 +482,14 @@ async function main(): Promise<void> {
   });
   registryCache?.start();
 
-  const shutdown = (signal: string) => {
-    logger.info(`${signal}: closing control server connection`, { signal });
+  let stopping = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (stopping) process.exit(0);
+    stopping = true;
+    logger.info(`${signal}: ending and saving the running turns`, { signal });
+    // The status file is written until then: a daemon that is stopping is still busy.
+    await daemon.stop().catch((err) => logger.error(`stopping: ${errorMessage(err)}`, { err: errorMessage(err) }));
+    logger.info('closing control server connection');
     metrics?.stop();
     registryCache?.stop();
     spaceWatch.stop();
@@ -487,8 +500,8 @@ async function main(): Promise<void> {
     // At least 500 ms for the socket to close; the log flush has its own 2 s deadline.
     void Promise.all([new Promise(resolve => setTimeout(resolve, 500)), flushLogs()]).finally(() => process.exit(0));
   };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
 main().catch(err => {

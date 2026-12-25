@@ -12,7 +12,7 @@
 # there; /opt/nimbalyst-runner/current points at the version the service runs. The
 # bundle's versions.env pins Node, Kata, the Claude Code binary and the GitHub CLI. `--upgrade` is the
 # updater's mode: no flags needed, everything configured is kept, the store is never
-# touched, and the daemon is not restarted (the updater does that when idle).
+# touched, and the daemon is not restarted (the updater does that).
 # A source checkout (--source DIR, or running this script from packages/runner) installs
 # as version `dev`, without auto-update unless --auto-update is given.
 #
@@ -797,7 +797,7 @@ install_updater() {
   mv -f "$UPDATER_DIR/.update-runner.sh.tmp" "$UPDATER_DIR/update-runner.sh"
   cat > "$UPDATE_UNIT" <<EOF
 [Unit]
-Description=Nimbalyst runner updater (signed releases, applied only when idle)
+Description=Nimbalyst runner updater (signed releases, applied when idle or when asked not to wait)
 Documentation=file://${CURRENT_LINK}/installer/README.md
 After=network-online.target
 Wants=network-online.target
@@ -923,8 +923,11 @@ ExecStart=/usr/local/bin/node ${CURRENT_LINK}/src/daemon/main.ts
 RuntimeDirectory=nimbalyst-runner
 Restart=always
 RestartSec=5
-# Session processes live in containers and survive a daemon restart; only the daemon stops.
+# Session VMs are containers and survive a daemon restart; only the daemon stops.
 KillMode=process
+# A stop ends the running turns and saves them, which the daemon limits to a little over
+# 3 minutes (STOP_REPORT_MS and STOP_END_MS in daemon.ts).
+TimeoutStopSec=240
 
 [Install]
 WantedBy=multi-user.target

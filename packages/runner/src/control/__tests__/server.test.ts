@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket, type RawData } from 'ws';
 import { decodeDataFrame, encodeDataFrame } from '../../protocol/frames.ts';
 import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT } from '../../protocol/messages.ts';
-import { releaseUploads } from '../cli.ts';
+import { releaseUploads, updateRunner } from '../cli.ts';
 import { startControlServer, type ControlServerConfig, type ControlServerHandle } from '../server.ts';
 
 const CLIENT_TOKEN = 'client-token';
@@ -684,6 +684,40 @@ describe('control server rev 3: ops, control_rpc, inventory and state', () => {
     expect(await c.json('rpc_result')).toMatchObject({ ok: false, error: { code: 'bad_request', message: expect.stringContaining('updates itself') } });
     b.send({ type: 'hello', name: 'Runner One', protocolVersion: PROTOCOL_VERSION, daemonVersion: '0.0.2', processes: [] });
     expect((await c.json('runner_status')).runner).not.toHaveProperty('outdated');
+  });
+
+  it('tells clients that a runner restarts until its next hello, and names a cut-off turn with its save', async () => {
+    const port = await setup({ tickIntervalMs: 0 });
+    const c = await client(port);
+    const b = await runner(port, [c]);
+    const session = { sessionId: 's1', hostState: 'running', bytes: { ws: 1, home: 1, docker: 1 }, processes: 1 };
+    const inventory = (item: object, over: object = {}) => b.send({ type: 'inventory', disk: { total: 1, free: 1 }, sessions: [{ ...session, ...item }], ...over });
+    inventory({});
+    inventory({ interruptedTurn: 1 }, { restarting: true });
+    inventory({ interruptedTurn: 1 }, { restarting: true });
+    expect((await c.json('runner_status')).runner).toMatchObject({ online: true, restarting: true });
+    b.send({ type: 'save', sessionId: 's1', turn: 1, save: { saveId: 'a'.repeat(64), turn: 1, bytes: 10, at: '2026-12-25T10:00:00.000Z' } });
+    expect((await c.json('session_saved')).session).toMatchObject({ sessionId: 's1', savedTurn: 1, interruptedTurn: 1 });
+    await b.close();
+    expect((await c.json('runner_status')).runner).toMatchObject({ online: false, restarting: true });
+    await runner(port);
+    expect((await c.json('runner_status')).runner).not.toHaveProperty('restarting');
+  });
+
+  it('the update command has the runner start its updater, and reports a refusal', async () => {
+    const port = await setup({ tickIntervalMs: 0 });
+    const url = `http://127.0.0.1:${port}`;
+    const b = await runner(port);
+    const answer = async (updating: Promise<string>, params: object, reply: object): Promise<string> => {
+      const rpc = await b.json('rpc');
+      expect(rpc).toMatchObject({ method: 'runner.update' });
+      expect(rpc.params).toEqual(params);
+      b.send({ type: 'rpc_result', id: rpc.id, ...reply });
+      return updating;
+    };
+    expect(await answer(updateRunner(url, CLIENT_TOKEN, 'runner-1', false), {}, { ok: true, result: { started: true } })).toContain('checking for a newer version');
+    await expect(answer(updateRunner(url, CLIENT_TOKEN, 'runner-1', true), { force: true }, { ok: false, error: { code: 'bad_request', message: 'unknown method runner.update' } })).rejects.toThrow(/by hand/);
+    await expect(updateRunner(url, CLIENT_TOKEN, 'other', false)).rejects.toThrow(/not connected/);
   });
 
   it('closes while a step on a runner is still going', async () => {

@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How runners work</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f6f6f5;
+    --surface: #ffffff;
+    --soft: #f0f0ee;
+    --text: #191919;
+    --muted: #666666;
+    --line: #d9d9d6;
+    --strong-line: #8b8b88;
+    --base: #257de0;
+    --docker: #f47230;
+    --files: #00b894;
+    --good: #0aac23;
+    --warning: #fbb315;
+    --serious: #f18a59;
+    --critical: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --page: #111111;
+      --surface: #191919;
+      --soft: #242424;
+      --text: #efefef;
+      --muted: #9c9c9c;
+      --line: #353535;
+      --strong-line: #777777;
+      --base: #338ced;
+      --docker: #e76624;
+      --files: #00a888;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #111111;
+    --surface: #191919;
+    --soft: #242424;
+    --text: #efefef;
+    --muted: #9c9c9c;
+    --line: #353535;
+    --strong-line: #777777;
+    --base: #338ced;
+    --docker: #e76624;
+    --files: #00a888;
+  }
+
+  *, ::before, ::after { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--text);
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1080px; margin: 0 auto; padding: 40px 20px 80px; }
+  h1 { font-size: 32px; line-height: 1.2; margin: 0 0 8px; }
+  h2 { font-size: 22px; line-height: 1.3; margin: 56px 0 6px; }
+  h3 { font-size: 16px; margin: 0 0 4px; }
+  p { margin: 0 0 12px; max-width: 76ch; }
+  .muted { color: var(--muted); }
+  a { color: inherit; }
+  code { font: 0.88em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  nav { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 20px 0 0; font-size: 14px; }
+
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin: 16px 0; }
+  .scroll { overflow-x: auto; }
+  .scroll svg { display: block; width: 100%; min-width: 760px; height: auto; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 0 0 14px; padding: 0; list-style: none; font-size: 14px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 7px; vertical-align: -1px; }
+
+  .answers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 24px 0 0; }
+  .answers .panel { margin: 0; }
+  .answers p { margin: 0; font-size: 15px; }
+
+  .states { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .state { border: 1px solid var(--line); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; }
+  .state .vm { font-size: 13px; color: var(--muted); margin: 0 0 10px; }
+  .disks { height: 118px; display: flex; flex-direction: column; justify-content: flex-end; gap: 2px; margin-bottom: 8px; }
+  .disk { border-radius: 4px; border: 2px solid; padding: 2px 8px; font-size: 13px; display: flex; align-items: center; }
+  .disk.docker { height: 66px; border-color: var(--docker); background: color-mix(in srgb, var(--docker) 18%, var(--surface)); }
+  .disk.files { height: 40px; border-color: var(--files); background: color-mix(in srgb, var(--files) 18%, var(--surface)); }
+  .disk.gone { border-style: dashed; border-color: var(--line); background: none; color: var(--muted); }
+  .base { border-radius: 4px; border: 2px solid var(--base); background: color-mix(in srgb, var(--base) 16%, var(--surface)); padding: 10px 14px; margin-top: 14px; font-size: 14px; }
+  .state dl { margin: 6px 0 0; font-size: 14px; }
+  .state dt { color: var(--muted); font-size: 13px; }
+  .state dd { margin: 0 0 8px; }
+
+  ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 0; }
+  ol.steps > li { counter-increment: s; position: relative; padding: 0 0 16px 46px; }
+  ol.steps > li:last-child { padding-bottom: 0; }
+  ol.steps > li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 28px; height: 28px; border: 2px solid var(--strong-line); border-radius: 50%; background: var(--surface); text-align: center; line-height: 24px; font-size: 14px; font-weight: 600; }
+  ol.steps > li:not(:last-child)::after { content: ""; position: absolute; left: 13px; top: 30px; bottom: 2px; width: 2px; background: var(--line); }
+  ol.steps p { margin: 0; font-size: 15px; }
+
+  .two { display: grid; grid-template-columns: 3fr 2fr; gap: 14px; align-items: start; }
+  .two .panel { margin: 0; }
+  ul.plain { padding-left: 18px; margin: 6px 0 0; font-size: 15px; }
+  ul.plain li { margin-bottom: 6px; }
+
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; vertical-align: top; padding: 8px 14px 8px 0; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: 0; }
+
+  svg text { fill: var(--text); font: 14px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  svg .b { font-weight: 600; }
+  svg .s { font-size: 12.5px; fill: var(--muted); }
+  svg .mid { text-anchor: middle; }
+  svg .end { text-anchor: end; }
+  svg .box { fill: var(--surface); stroke: var(--strong-line); stroke-width: 1.5; }
+  svg .inner { fill: var(--soft); stroke: var(--line); }
+  svg .wire { stroke: var(--strong-line); stroke-width: 2; fill: none; }
+  svg .hair { stroke: var(--line); stroke-width: 1; fill: none; }
+  svg .dash { stroke: var(--strong-line); stroke-width: 1.5; stroke-dasharray: 4 4; fill: none; }
+  svg .f-base { fill: color-mix(in srgb, var(--base) 16%, var(--surface)); stroke: var(--base); stroke-width: 2; }
+  svg .f-docker { fill: color-mix(in srgb, var(--docker) 18%, var(--surface)); stroke: var(--docker); stroke-width: 2; }
+  svg .f-files { fill: color-mix(in srgb, var(--files) 18%, var(--surface)); stroke: var(--files); stroke-width: 2; }
+  svg .clone { stroke: var(--base); stroke-width: 2; stroke-dasharray: 5 4; fill: none; }
+  svg .head { fill: var(--strong-line); }
+  svg .head-base { fill: var(--base); }
+
+  @media (max-width: 860px) {
+    .answers, .two { grid-template-columns: 1fr; }
+    .states { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 480px) {
+    .states { grid-template-columns: 1fr; }
+    .disks { height: auto; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<h1>How runners work</h1>
+<p class="muted">Where a session runs, what it costs on disk, and how it gives that space back. Describes protocol version 5. The exact rules are in the <a href="../README.md">README</a>, transfers in <a href="TRANSFER.md">TRANSFER.md</a>.</p>
+
+<div class="answers">
+  <div class="panel"><h3>The prebuilt image stays</h3><p>Freeing a session never touches the image it was cloned from. The image a project uses now is never deleted for space, only after 7 days without use.</p></div>
+  <div class="panel"><h3>Inactive sessions give way</h3><p>A completed session frees most of its space at once and the rest after an hour. Any other gives way when a new session needs the room.</p></div>
+  <div class="panel"><h3>Work is saved first</h3><p>Every turn is saved when it ends. A session with work that is not saved is never wiped for space, and a wiped one is rebuilt when you open it again.</p></div>
+</div>
+
+<nav aria-label="Sections">
+  <a href="#picture">The whole picture</a>
+  <a href="#cost">What a session costs</a>
+  <a href="#turn">A turn</a>
+  <a href="#time">When space comes back</a>
+  <a href="#order">Making room</a>
+  <a href="#image">The prebuilt image</a>
+  <a href="#full">A full disk</a>
+  <a href="#update">Updates</a>
+  <a href="#refusal">Refusals</a>
+  <a href="#numbers">All numbers</a>
+</nav>
+
+<h2 id="picture">The whole picture</h2>
+<p>Nimbalyst keeps every session for good. The control server decides. The runner does the work, and everything on it can be rebuilt once it is saved.</p>
+<div class="panel">
+  <div class="scroll">
+  <svg viewBox="0 0 1000 440" role="img" aria-label="Nimbalyst on your computer talks to the control server, which talks to the runner. The runner has a system disk with saved turns, and a session storage with one prebuilt image and the disks of each session, cloned from it.">
+    <defs>
+      <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0L10 5L0 10z"/></marker>
+      <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-base" d="M0 0L10 5L0 10z"/></marker>
+    </defs>
+
+    <rect class="box" x="10" y="20" width="200" height="150" rx="10"/>
+    <text class="b" x="28" y="48">Nimbalyst</text>
+    <text class="s" x="28" y="68">on your computer</text>
+    <text x="28" y="98">Transcripts</text>
+    <text x="28" y="120">Conversations</text>
+    <text x="28" y="142">Session branches</text>
+
+    <rect class="box" x="10" y="270" width="200" height="150" rx="10"/>
+    <text class="b" x="28" y="298">Control server</text>
+    <text class="s" x="28" y="318">decides, every 30 s</text>
+    <text x="28" y="348">Which session starts</text>
+    <text x="28" y="370">What is freed, and when</text>
+    <text x="28" y="392">Record of every event</text>
+
+    <path class="wire" d="M110 172V266" marker-start="url(#a)" marker-end="url(#a)"/>
+    <text class="s" x="122" y="215">turns, copies</text>
+    <text class="s" x="122" y="232">of saved work</text>
+
+    <path class="wire" d="M212 345H296" marker-start="url(#a)" marker-end="url(#a)"/>
+    <text class="s mid" x="254" y="334">orders</text>
+    <text class="s mid" x="254" y="364">reports</text>
+
+    <rect class="box" x="300" y="20" width="690" height="400" rx="10"/>
+    <text class="b" x="320" y="48">Runner</text>
+    <text class="s" x="376" y="48">one small virtual machine per session, each with its own Docker</text>
+
+    <rect class="inner" x="320" y="66" width="650" height="246" rx="8"/>
+    <text class="b" x="336" y="90">Session storage</text>
+    <text class="s" x="452" y="90">copy-on-write: a clone shares the image's bytes and stores only what it changes</text>
+
+    <rect class="f-base" x="336" y="108" width="190" height="188" rx="6"/>
+    <text class="b" x="352" y="134">Prebuilt image</text>
+    <text class="s" x="352" y="156">Dev container, built</text>
+    <text class="s" x="352" y="175">Docker images, pulled</text>
+    <text class="s" x="352" y="194">Dependencies, installed</text>
+    <text class="s" x="352" y="213">Claude settings, skills</text>
+    <text x="352" y="254">Large, stored once</text>
+    <text class="s" x="352" y="274">one per dev container setup</text>
+
+    <path class="clone" d="M528 200H592" marker-end="url(#ab)"/>
+    <text class="s mid" x="560" y="190">clone</text>
+
+    <g>
+      <text class="b" x="600" y="126">Session A</text>
+      <rect class="f-docker" x="600" y="138" width="108" height="78" rx="4"/>
+      <text class="s" x="610" y="160">Docker disk</text>
+      <rect class="f-files" x="600" y="220" width="108" height="50" rx="4"/>
+      <text class="s" x="610" y="241">Project and</text>
+      <text class="s" x="610" y="257">Claude files</text>
+      <text class="s" x="600" y="290">running</text>
+    </g>
+    <g>
+      <text class="b" x="726" y="126">Session B</text>
+      <rect class="f-docker" x="726" y="138" width="108" height="78" rx="4"/>
+      <text class="s" x="736" y="160">Docker disk</text>
+      <rect class="f-files" x="726" y="220" width="108" height="50" rx="4"/>
+      <text class="s" x="736" y="241">Project and</text>
+      <text class="s" x="736" y="257">Claude files</text>
+      <text class="s" x="726" y="290">stopped</text>
+    </g>
+    <g>
+      <text class="b" x="852" y="126">Session C</text>
+      <rect class="dash" x="852" y="138" width="102" height="78" rx="4"/>
+      <text class="s" x="862" y="160">freed</text>
+      <rect class="f-files" x="852" y="220" width="102" height="50" rx="4"/>
+      <text class="s" x="862" y="241">Project and</text>
+      <text class="s" x="862" y="257">Claude files</text>
+      <text class="s" x="852" y="290">slimmed</text>
+    </g>
+
+    <rect class="inner" x="320" y="326" width="650" height="78" rx="8"/>
+    <text class="b" x="336" y="352">System disk</text>
+    <text class="s" x="336" y="374">Saved turns that wait to be copied, project history, Docker Hub cache.</text>
+    <text class="s" x="336" y="392">Separate from the session storage, so saving still works when that one is full.</text>
+  </svg>
+  </div>
+</div>
+
+<h2 id="cost">What a session costs</h2>
+<p>Only what a session changes takes space of its own. Freeing it goes in steps, and each step loses as little as possible.</p>
+<div class="panel">
+  <ul class="legend">
+    <li><i style="background:var(--base)"></i>Prebuilt image, shared</li>
+    <li><i style="background:var(--docker)"></i>The session's own Docker disk</li>
+    <li><i style="background:var(--files)"></i>The session's own project and Claude files</li>
+  </ul>
+  <div class="states">
+    <div class="state">
+      <h3>Running</h3><p class="vm">Machine on, uses memory</p>
+      <div class="disks"><div class="disk docker">Docker disk</div><div class="disk files">Files</div></div>
+      <dl><dt>Lost</dt><dd>Nothing</dd><dt>Next message</dt><dd>Goes straight in</dd></dl>
+    </div>
+    <div class="state">
+      <h3>Stopped</h3><p class="vm">Machine off, memory free</p>
+      <div class="disks"><div class="disk docker">Docker disk</div><div class="disk files">Files</div></div>
+      <dl><dt>Lost</dt><dd>Running programs</dd><dt>Next message</dt><dd>Starts the machine</dd></dl>
+    </div>
+    <div class="state">
+      <h3>Slimmed</h3><p class="vm">Machine off, most space free</p>
+      <div class="disks"><div class="disk docker gone">freed</div><div class="disk files">Files</div></div>
+      <dl><dt>Lost</dt><dd>Data in the session's containers, tools installed by hand</dd><dt>Next message</dt><dd>Clones the Docker disk again, starts</dd></dl>
+    </div>
+    <div class="state">
+      <h3>Wiped</h3><p class="vm">Machine off, all space free</p>
+      <div class="disks"><div class="disk docker gone">freed</div><div class="disk files gone">freed</div></div>
+      <dl><dt>Lost</dt><dd>Also files that git ignores</dd><dt>Next message</dt><dd>Clones all disks, puts saved work and conversation back</dd></dl>
+    </div>
+  </div>
+  <div class="base"><strong>Prebuilt image.</strong> The same file under all four states. Slimming and wiping never delete it, which is why a slimmed or wiped session starts quickly again.</div>
+</div>
+
+<h2 id="turn">What happens around a turn</h2>
+<p>A session's disks can go only when its work is safe, so saving comes right after each turn and does not need your computer.</p>
+<div class="panel">
+  <ol class="steps">
+    <li><h3>You send a message</h3><p>The session starts if it is not running. When there is no room, it waits up to 10 minutes while room is made.</p></li>
+    <li><h3>Claude works</h3><p>The turn goes on when your computer sleeps or loses its connection. What you missed arrives when you are back.</p></li>
+    <li><h3>The turn ends and the runner saves it</h3><p>Commits, uncommitted files and the conversation go into one file on the system disk. From here on, the session's disks can be freed.</p></li>
+    <li><h3>Nimbalyst copies the save when it can</h3><p>An interrupted copy goes on where it stopped. Once your computer has it, the runner deletes its own. Until then it stays, even when the session is wiped.</p></li>
+  </ol>
+</div>
+
+<h2 id="time">When a session gives its space back</h2>
+<p>The height is the space the session takes. Time runs left to right and is not to scale.</p>
+<div class="panel">
+  <ul class="legend">
+    <li><i style="background:var(--docker)"></i>Docker disk</li>
+    <li><i style="background:var(--files)"></i>Project and Claude files</li>
+  </ul>
+  <div class="scroll">
+  <svg viewBox="0 0 1000 560" role="img" aria-label="Three timelines. A session you leave alone is stopped after 15 minutes, slimmed 24 hours later, and wiped only when space is needed. A completed session is slimmed at once and wiped after one hour. When a new session cannot start, a session idle for 2 minutes is stopped and freed.">
+    <!-- 1: left alone -->
+    <text class="b" x="10" y="24">A session you leave alone</text>
+    <rect class="f-docker" x="10" y="78" width="688" height="54" rx="3"/>
+    <rect class="f-files" x="10" y="136" width="880" height="30" rx="3"/>
+    <path class="hair" d="M10 172H990"/>
+    <path class="dash" d="M220 56V178M400 56V178M700 56V178M892 56V178"/>
+    <text x="20" y="66">Working</text>
+    <text x="230" y="66">Idle, still on</text>
+    <text x="410" y="66">Stopped</text>
+    <text x="710" y="66">Slimmed</text>
+    <text x="902" y="66">Wiped</text>
+    <text class="s mid" x="220" y="194">turn ends</text>
+    <text class="s mid" x="400" y="194">15 minutes idle</text>
+    <text class="s mid" x="700" y="194">24 hours stopped</text>
+    <text class="s mid" x="892" y="194">only when space is needed</text>
+
+    <!-- 2: completed -->
+    <text class="b" x="10" y="244">A session you mark complete</text>
+    <rect class="f-docker" x="10" y="298" width="388" height="54" rx="3"/>
+    <rect class="f-files" x="10" y="356" width="688" height="30" rx="3"/>
+    <path class="hair" d="M10 392H990"/>
+    <path class="dash" d="M220 276V398M400 276V398M700 276V398"/>
+    <text x="20" y="286">Working</text>
+    <text x="230" y="286">Idle, still on</text>
+    <text x="410" y="286">Slimmed</text>
+    <text x="710" y="286">Wiped</text>
+    <text class="s mid" x="220" y="414">turn ends</text>
+    <text class="s mid" x="400" y="414">marked complete</text>
+    <text class="s mid" x="700" y="414">1 hour later, or first when space is needed</text>
+
+    <!-- 3: no room -->
+    <text class="b" x="10" y="464">When a new session has no room</text>
+    <text class="s" x="246" y="464">and freeing stopped sessions is not enough</text>
+    <rect class="inner" x="10" y="482" width="290" height="64" rx="8"/>
+    <text x="26" y="509">Session idle for 2 minutes,</text>
+    <text x="26" y="530">work saved</text>
+    <path class="wire" d="M304 514H356" marker-end="url(#a)"/>
+    <rect class="inner" x="360" y="482" width="290" height="64" rx="8"/>
+    <text x="376" y="509">Stopped early, longest idle first,</text>
+    <text x="376" y="530">only as many as needed</text>
+    <path class="wire" d="M654 514H706" marker-end="url(#a)"/>
+    <rect class="inner" x="710" y="482" width="280" height="64" rx="8"/>
+    <text x="726" y="509">Slimmed, or wiped if that is not</text>
+    <text x="726" y="530">enough. The new session starts</text>
+  </svg>
+  </div>
+  <p class="muted" style="margin:14px 0 0;font-size:14px">A completed session that still runs something, or whose work is not saved yet, is left alone until that is done. A new message in it makes it an ordinary session again.</p>
+</div>
+
+<h2 id="order">Making room</h2>
+<p>Cleanup starts when the session storage is 80% used and goes on to 70%. A budget for all of Nimbalyst on the runner, and the system disk, have marks of their own.</p>
+<div class="two">
+  <div class="panel">
+    <h3 style="margin-bottom:14px">Freed in this order, least recently used first</h3>
+    <ol class="steps">
+      <li><h3>Completed sessions</h3><p>Slimmed, then wiped.</p></li>
+      <li><h3>Other stopped sessions</h3><p>All are slimmed before any is wiped. Those your computer has a copy of are wiped first, then those saved on the runner only.</p></li>
+      <li><h3>Replaced images</h3><p>Only when a newer image of the project has taken over, nothing used the old one for an hour, and deleting it frees at least half its size.</p></li>
+      <li><h3>Idle running sessions</h3><p>Only when a new session cannot start otherwise. Stopped after 2 idle minutes, then freed as above.</p></li>
+    </ol>
+  </div>
+  <div class="panel">
+    <h3>Never freed for space</h3>
+    <ul class="plain">
+      <li>A session that is working</li>
+      <li>A session with work that is not saved</li>
+      <li>The image a project uses now</li>
+      <li>An image that is being built, or that a session is about to clone</li>
+      <li>A saved turn your computer has not copied</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="image">The prebuilt image</h2>
+<p>The image is what makes sessions small and quick to start. These rules keep it from being deleted and built again in a loop, and keep sessions from starting without it.</p>
+<div class="panel">
+  <div class="scroll">
+  <svg viewBox="0 0 1000 330" role="img" aria-label="A new, slimmed or wiped session needs an image. If one is ready it is cloned. If not, the session waits while it is built, then clones it. Only when the build fails does the session build its own dev container. An image in use stays; it is deleted after 7 days unused, or, once a newer one replaced it, after 24 hours, or 1 hour when space is needed.">
+    <text class="b" x="10" y="24">A session starts</text>
+    <rect class="box" x="10" y="42" width="190" height="66" rx="8"/>
+    <text x="26" y="70">New, slimmed or</text>
+    <text x="26" y="90">wiped session</text>
+    <path class="wire" d="M202 75H266" marker-end="url(#a)"/>
+    <rect class="box" x="270" y="42" width="150" height="66" rx="8"/>
+    <text x="286" y="80">Image ready?</text>
+    <path class="wire" d="M422 75H706" marker-end="url(#a)"/>
+    <text class="s" x="434" y="66">yes</text>
+    <rect class="f-base" x="710" y="42" width="280" height="66" rx="8"/>
+    <text x="726" y="70">Clones it</text>
+    <text class="s" x="726" y="90">shares its bytes, starts quickly</text>
+    <path class="wire" d="M345 110V150H426" marker-end="url(#a)"/>
+    <text class="s" x="355" y="140">no</text>
+    <rect class="box" x="430" y="122" width="196" height="56" rx="8"/>
+    <text x="446" y="146">Waits while it is built</text>
+    <text class="s" x="446" y="165">one build at a time</text>
+    <path class="wire" d="M600 120V78" marker-end="url(#a)"/>
+    <text class="s" x="610" y="112">built</text>
+    <path class="wire" d="M628 150H706" marker-end="url(#a)"/>
+    <text class="s mid" x="660" y="142">failed</text>
+    <rect class="box" x="710" y="122" width="280" height="56" rx="8"/>
+    <text x="726" y="146">Builds its own dev container</text>
+    <text class="s" x="726" y="165">slow, and shares nothing</text>
+
+    <path class="hair" d="M10 200H990"/>
+    <text class="b" x="10" y="228">An image goes away</text>
+    <rect class="f-base" x="10" y="244" width="480" height="72" rx="8"/>
+    <text class="b" x="26" y="271">The one a project uses now</text>
+    <text x="26" y="295">After 7 days in which no session was cloned from it</text>
+    <rect class="box" x="510" y="244" width="480" height="72" rx="8"/>
+    <text class="b" x="526" y="271">One that a newer image has replaced</text>
+    <text x="526" y="295">After 24 hours unused, or 1 hour when space is needed</text>
+  </svg>
+  </div>
+  <p class="muted" style="margin:14px 0 0;font-size:14px">An image counts as replaced only when a newer one of the same project is ready and nothing was cloned from the old one since. Two branches with different dev containers each keep theirs.</p>
+</div>
+
+<h2 id="full">When the disk fills up</h2>
+<p>The marks for a session storage of 60 GB. All of them grow with the storage, except the 2 GB at the end.</p>
+<div class="panel">
+  <div class="scroll">
+  <svg viewBox="0 0 1000 164" role="img" aria-label="A bar from 0 to 60 gigabytes. Cleanup stops at 42, starts at 48, no new session starts above 54, and all sessions are paused above 58.">
+    <rect x="20" y="76" width="840" height="28" rx="4" fill="var(--soft)"/>
+    <rect x="692" y="76" width="82" height="28" fill="var(--warning)"/>
+    <rect x="776" y="76" width="54" height="28" fill="var(--serious)"/>
+    <path d="M832 76H856a4 4 0 0 1 4 4V100a4 4 0 0 1 -4 4H832z" fill="var(--critical)"/>
+    <path class="wire" d="M608 28V110M692 28V110M776 70V152M832 70V152"/>
+    <text class="s" x="20" y="124">0</text>
+    <text class="s" x="870" y="95">60 GB</text>
+
+    <text class="b end" x="600" y="38">42 GB, 70%</text>
+    <text class="end" x="600" y="58">Cleanup stops</text>
+    <text class="b" x="700" y="38">48 GB, 80%</text>
+    <text x="700" y="58">Cleanup starts</text>
+    <text class="b end" x="768" y="130">54 GB, 90%</text>
+    <text class="end" x="768" y="150">New sessions wait</text>
+    <text class="b" x="840" y="130">58 GB, 2 GB left</text>
+    <text x="840" y="150">Sessions pause</text>
+  </svg>
+  </div>
+  <p style="margin:14px 0 0;font-size:15px">A pause freezes the sessions before a full disk can damage them. Their work is still saved, one after the other, so they can be freed. They go on by themselves at 6 GB free.</p>
+</div>
+
+<h2 id="update">Updates while sessions run</h2>
+<p>A runner looks for updates by itself and installs one when nothing runs. You can also ask for one in Settings, Runners, and force it. A forced update cuts off the turns that run and continues them afterwards.</p>
+<div class="panel">
+  <div class="scroll">
+  <svg viewBox="0 0 1000 560" role="img" aria-label="Sequence of a forced update between Nimbalyst, the control server and the runner. The turns that run are written down, saved, and continued once the runner is back.">
+    <rect class="box" x="60" y="10" width="180" height="38" rx="8"/><text class="b mid" x="150" y="34">Nimbalyst</text>
+    <rect class="box" x="410" y="10" width="180" height="38" rx="8"/><text class="b mid" x="500" y="34">Control server</text>
+    <rect class="box" x="760" y="10" width="180" height="38" rx="8"/><text class="b mid" x="850" y="34">Runner</text>
+    <path class="hair" d="M150 48V550M500 48V550M850 48V550"/>
+
+    <path class="wire" d="M152 88H494" marker-end="url(#a)"/><text class="mid" x="325" y="80">Update now, do not wait</text>
+    <path class="wire" d="M502 88H844" marker-end="url(#a)"/><text class="mid" x="675" y="80">Start your updater</text>
+
+    <rect class="inner" x="710" y="108" width="280" height="62" rx="8"/>
+    <text x="724" y="133">Downloads and checks the release</text>
+    <text class="s" x="724" y="154">sessions go on; nothing newer: ends here</text>
+
+    <path class="wire" d="M848 200H506" marker-end="url(#a)"/><text class="mid" x="675" y="192">Restarting. These turns run: …</text>
+    <rect class="inner" x="370" y="216" width="260" height="62" rx="8"/>
+    <text x="384" y="241">Notes the turns, holds new starts</text>
+    <text class="s" x="384" y="262">for 5 minutes at most</text>
+
+    <rect class="inner" x="710" y="216" width="280" height="62" rx="8"/>
+    <text x="724" y="241">Ends the turns and saves them</text>
+    <text class="s" x="724" y="262">session machines stay on</text>
+
+    <rect class="inner" x="710" y="298" width="280" height="62" rx="8"/>
+    <text x="724" y="323">Starts the new version</text>
+    <text class="s" x="724" y="344">or the old one again, if that fails</text>
+
+    <path class="wire" d="M848 390H506" marker-end="url(#a)"/><text class="mid" x="675" y="382">Back, with all sessions and saves</text>
+    <path class="wire" d="M498 390H156" marker-end="url(#a)"/><text class="mid" x="325" y="382">Runner is back; held starts go on</text>
+
+    <rect class="inner" x="10" y="410" width="290" height="62" rx="8"/>
+    <text x="24" y="435">Copies each cut-off turn's work,</text>
+    <text x="24" y="456">then asks Claude to carry on, once</text>
+    <path class="wire" d="M152 506H844" marker-end="url(#a)"/>
+    <rect x="412" y="490" width="176" height="30" fill="var(--surface)"/>
+    <text class="mid" x="500" y="511">The turn continues</text>
+  </svg>
+  </div>
+  <p class="muted" style="margin:14px 0 0;font-size:14px">A computer that was off continues its turns when Nimbalyst opens the project again. A turn you stopped yourself, or whose answer was complete, is not continued. Programs Claude had started, such as a dev server, may have to be started again.</p>
+</div>
+
+<h2 id="refusal">When a session can still be refused</h2>
+<p>A start is refused only when nothing is left to free, or when room could not be made within 10 minutes. Starting a session that still has its disks is not refused for space.</p>
+<div class="panel scroll">
+  <table>
+    <thead><tr><th>What fills the runner</th><th>What helps</th></tr></thead>
+    <tbody>
+      <tr><td>Sessions that are all working</td><td>Wait for one to end, or stop one</td></tr>
+      <tr><td>Sessions whose work could not be saved</td><td>Settings, Runners shows the reason for each. Save now, or archive the session</td></tr>
+      <tr><td>Images of many projects, all in use</td><td>More session storage</td></tr>
+      <tr><td>The budget is smaller than the storage</td><td>Raise <code>budgetBytes</code> of the runner on the control server</td></tr>
+      <tr><td>The storage is full and the sessions are paused</td><td>Goes away by itself when saved sessions can be freed; otherwise as above</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="numbers">All numbers</h2>
+<p>A setting is a key of the control server's config file. The README lists the matching environment variables.</p>
+<div class="panel scroll">
+  <table>
+    <thead><tr><th>What</th><th>Default</th><th>Setting</th></tr></thead>
+    <tbody>
+      <tr><td>Idle session is stopped</td><td>15 minutes</td><td><code>idleStopMs</code></td></tr>
+      <tr><td>Idle session is stopped when a new one has no room</td><td>2 minutes</td><td>fixed</td></tr>
+      <tr><td>Stopped session is slimmed</td><td>24 hours</td><td><code>slimAfterMs</code></td></tr>
+      <tr><td>Completed session is slimmed, wiped</td><td>at once, 1 hour</td><td>fixed</td></tr>
+      <tr><td>Cleanup of the session storage starts, stops</td><td>80%, 70% used</td><td><code>cleanupStart</code>, <code>cleanupStop</code></td></tr>
+      <tr><td>Free space a new session needs</td><td>10%</td><td><code>storeFloor</code></td></tr>
+      <tr><td>Budget, and where cleanup of it stops</td><td>48 GB, 85% of it</td><td><code>budgetBytes</code>, <code>lowWater</code></td></tr>
+      <tr><td>System disk kept free</td><td>10%</td><td>fixed</td></tr>
+      <tr><td>Sessions pause, go on</td><td>under 2 GB free, at 10% and at least 3 GB</td><td>fixed</td></tr>
+      <tr><td>Start waits for room</td><td>10 minutes</td><td><code>spaceWaitMs</code></td></tr>
+      <tr><td>Start waits for a restarting runner</td><td>5 minutes</td><td>fixed</td></tr>
+      <tr><td>Current image is deleted when unused</td><td>7 days</td><td><code>baseIdleTtlMs</code></td></tr>
+      <tr><td>Replaced image is deleted when unused</td><td>24 hours, or 1 hour for space</td><td><code>baseUnusedTtlMs</code>, fixed</td></tr>
+      <tr><td>Runner saves turns before it restarts</td><td>3 minutes at most</td><td>fixed</td></tr>
+    </tbody>
+  </table>
+</div>
+
+</main>
+</body>
+</html>

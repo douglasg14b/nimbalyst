@@ -201,7 +201,7 @@ Requirements (Ubuntu Server 26.04, nested virtualization, outbound HTTPS) and ev
 5. **Delete** the secret files: `shred -u runner.token otlp.auth`. The installer copied them into root-only files under `/etc/nimbalyst-runner/`, and upgrades keep them.
 6. **Verify:** `journalctl -u nimbalyst-runner -f` shows `connected to control server as proxmox-1`; then the checks under "Verify after installing" in installer/README.md (Kata isolation first).
 7. **Updates** are automatic: every 15 minutes the runner checks `runner-latest` and applies a newer signed release only while idle (no Claude process, no save and no request running), rolling back if the new daemon does not reconnect within 2 minutes. Update the control server first when the release changes the protocol version (section 9).
-   - Apply one now: `sudo systemctl start nimbalyst-runner-update.service`.
+   - Check now: "Update" in Settings > Runners, or `sudo systemctl start nimbalyst-runner-update.service`. "Force update" does not wait until nothing runs: running turns are stopped, saved, and continued after the update.
    - What it did: `journalctl -u nimbalyst-runner-update`. Installed version: `readlink /opt/nimbalyst-runner/current`.
    - Re-run the install command only to change settings (control URL, token, name, log endpoint) or after rotating the release key (section 2), never just to update.
 
@@ -218,7 +218,7 @@ The same page shows what fills each runner's disks, where each session's work is
 The control server, the runners and the desktop must speak the same protocol version (`PROTOCOL_VERSION` in `src/protocol/messages.ts`). When a new version of the code changes it, update all three, in this order:
 
 1. **Control server.** Redeploy it in Coolify. It marks every runner of another version as outdated and starts nothing on it. Turns that are running there go on.
-2. **Runners.** Mint a release (section 3). Each runner updates itself at its next check with nothing running on it; `sudo systemctl start nimbalyst-runner-update.service` makes it check now.
+2. **Runners.** Mint a release (section 3). Each runner updates itself at its next check with nothing running on it. To have it at once, use "Force update" in Settings > Runners. That needs a desktop of the control server's version, so without one run `node src/control/cli.ts update <runnerId> --force` in the control server's container. A runner of version 0.1.17 or older has to be updated by hand once (installer/README.md, "The updater").
 3. **Desktop.** Install the new Nimbalyst. A desktop of another version does not connect, and says whether the control server has to be redeployed or Nimbalyst updated.
 
 Runner sessions do not work between the first step and the last. Nothing is lost meanwhile: the sessions stay on the runners, and the desktop copies their work once it is updated.

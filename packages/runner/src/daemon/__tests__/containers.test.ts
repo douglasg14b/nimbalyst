@@ -1256,6 +1256,23 @@ describe('inventory', () => {
     expect(inv.system).toEqual({ storeFile: 0, dockerImages: 6_000_000, imageCache: 0, projectHistory: 2_000_000, sessionHomes: 6_000_000 });
   });
 
+  it('measures again after a minute, except for one that has to be quick', async () => {
+    const h = await harness();
+    await h.manager.create({ sessionId: 's1' });
+    await h.makeBase('b1');
+    await h.manager.inventory();
+    const measured = () => h.calls.filter((c) => c[0] === 'filefrag' || c[2] === 'df').length;
+    const before = measured();
+    const later = Date.now() + 3_600_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+    const quick = await h.manager.inventory(true);
+    expect(measured()).toBe(before);
+    expect(quick.sessions.find((s) => s.sessionId === 's1')).toMatchObject({ hostState: 'running', bytes: { ws: 1000, docker: 3000 } });
+    await h.manager.inventory();
+    expect(measured()).toBeGreaterThan(before);
+    clock.mockRestore();
+  });
+
   it('builds sessions from disks, hosts and volumes', () => {
     const sessions = buildSessions({
       volumes: ['nim-home-a', 'nim-disk-a', 'nim-docker-b', 'nim-mirrors'],

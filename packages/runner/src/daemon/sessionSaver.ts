@@ -97,7 +97,13 @@ export class SessionSaver {
       s.unsaved = true;
       s.have.unshift(...have);
       s.error = undefined;
+      s.interruptedTurn = undefined;
     });
+  }
+
+  /** The daemon stops and is about to end the session's running turn. */
+  interrupted(sessionId: string): void {
+    this.files.update(sessionId, (s) => (s.interruptedTurn = s.turn));
   }
 
   /** The desktop gave a rebuilt session its conversation back, so it holds this commit. */
@@ -148,9 +154,9 @@ export class SessionSaver {
     return this.jobs.has(sessionId) || this.waking.has(sessionId);
   }
 
-  /** Saves in progress; the updater waits for them. */
-  get active(): number {
-    return this.jobs.size;
+  /** The sessions with a save in progress; the updater waits for them. */
+  get saving(): string[] {
+    return [...this.jobs.keys()];
   }
 
   /** Waits for the session's save in progress, but not for ever. */
@@ -195,11 +201,12 @@ export class SessionSaver {
     }
   }
 
-  /** Adds saves and save errors to the store's sessions, and the sessions of which only that is left. */
+  /** Adds saves, save errors and interrupted turns to the store's sessions, and the sessions of which only that is left. */
   inventory(sessions: RunnerInventorySession[]): RunnerInventorySession[] {
-    const report = (state: SessionState | undefined): Pick<RunnerInventorySession, 'save' | 'saveError'> => ({
+    const report = (state: SessionState | undefined): Pick<RunnerInventorySession, 'save' | 'saveError' | 'interruptedTurn'> => ({
       ...(state?.save ? { save: saveInfo(state.save) } : {}),
       ...(state?.error ? { saveError: state.error } : {}),
+      ...(state?.interruptedTurn !== undefined ? { interruptedTurn: state.interruptedTurn } : {}),
     });
     const known = new Set(sessions.map((s) => s.sessionId));
     const gone = this.files.all()
@@ -281,7 +288,7 @@ export class SessionSaver {
 }
 
 /** Whether `promise` settled within `ms`. */
-async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
+export async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<false>((resolve) => {
     timer = setTimeout(() => resolve(false), ms);

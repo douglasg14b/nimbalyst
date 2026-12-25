@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
-import type { ChannelOp, ControlOperationRecord, RunnerInventorySession, RunnerRpcMethod, SaveInfo } from '../../protocol/messages.ts';
+import type { ChannelOp, ControlOperationRecord, ControlSessionRecord, RunnerInventorySession, RunnerRpcMethod, RunnerToControl, SaveInfo } from '../../protocol/messages.ts';
 import { ControlError, Lifecycle, type LifecycleOptions, type RunnerLink } from '../lifecycle.ts';
 import { parseSince, sanitizeTimings, startSource, summarizeOperations } from '../operations.ts';
 import { ControlStore } from '../store.ts';
@@ -15,7 +15,7 @@ const SHA = 'a'.repeat(40);
 
 type Call = { runnerId: string; method: RunnerRpcMethod; params: any; eventsAtCall: string[] };
 
-function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?: number } & Pick<LifecycleOptions, 'baseUnusedTtlMs' | 'spaceWaitMs'> = {}) {
+function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?: number } & Pick<LifecycleOptions, 'baseIdleTtlMs' | 'spaceWaitMs' | 'restartHoldMs'> = {}) {
   let now = opts.startAt ?? Date.parse('2026-12-05T12:00:00.000Z');
   const store = new ControlStore(opts.path ?? ':memory:');
   const calls: Call[] = [];
@@ -44,16 +44,23 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
   };
   /** What the metrics hook saw, in order. */
   const ops: ControlOperationRecord[] = [];
+  /** The session_saved records clients would get, and what they would be told of restarts. */
+  const savedRecords: ControlSessionRecord[] = [];
+  const restarts: boolean[] = [];
   const lifecycle = new Lifecycle({
     store, link, now: () => now, defaultBudgetBytes: opts.budget ?? 10 * GB, idleStopMs: 15 * MIN, activityWriteMs: 2000,
-    ...(opts.baseUnusedTtlMs !== undefined ? { baseUnusedTtlMs: opts.baseUnusedTtlMs } : {}),
+    ...(opts.baseIdleTtlMs !== undefined ? { baseIdleTtlMs: opts.baseIdleTtlMs } : {}),
     ...(opts.spaceWaitMs !== undefined ? { spaceWaitMs: opts.spaceWaitMs } : {}),
+    ...(opts.restartHoldMs !== undefined ? { restartHoldMs: opts.restartHoldMs } : {}),
     onOperation: (op) => ops.push(op),
+    onSaved: (session) => savedRecords.push(session),
+    onRestarting: (_runnerId, restarting) => restarts.push(restarting),
   });
+  cleanups.push(() => lifecycle.shutdown());
   lifecycle.start();
   let channelId = 0;
   return {
-    store, lifecycle, calls, online, channels, replies, ops,
+    store, lifecycle, calls, online, channels, replies, ops, savedRecords, restarts,
     /** Calls to the runner as method:id, without the saves unless asked. */
     steps: (all = false) => calls.filter((c) => all || !c.method.startsWith('session.save')).map((c) => `${c.method}:${c.params.sessionId ?? c.params.baseId}`),
     work: async (sessionId: string) => (await lifecycle.controlRpc('state.sessions', {})).find((s) => s.sessionId === sessionId)?.work,
@@ -79,12 +86,23 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
     hello: (outdated = false) => lifecycle.runnerOnline('r1', { name: 'one', outdated }),
     inventory: (sessions: RunnerInventorySession[]) => lifecycle.inventory('r1', { type: 'inventory', disk: { total: 100 * GB, free: 50 * GB }, sessions }),
     /** A rev 4 inventory: a reflink store and its bases. */
-    inventory4: (sessions: RunnerInventorySession[], extra: { bases?: { baseId: string; bytes: number }[]; store?: Partial<{ total: number; free: number; used: number; reflink: boolean }> } = {}) =>
+    inventory4: (sessions: RunnerInventorySession[], { store: size, bases, ...extra }: { bases?: { baseId: string; bytes: number }[]; store?: Partial<{ total: number; free: number; used: number; reflink: boolean }> } & Pick<Extract<RunnerToControl, { type: 'inventory' }>, 'restarting' | 'update' | 'pausedForSpace'> = {}) =>
       lifecycle.inventory('r1', {
         type: 'inventory', disk: { total: 100 * GB, free: 50 * GB }, sessions,
-        store: { total: 100 * GB, free: 98 * GB, used: 2 * GB, reflink: true, ...extra.store },
-        bases: (extra.bases ?? []).map((b) => ({ ...b, createdAt: new Date(now).toISOString() })),
+        store: { total: 100 * GB, free: 98 * GB, used: 2 * GB, reflink: true, ...size },
+        bases: (bases ?? []).map((b) => ({ ...b, createdAt: new Date(now).toISOString() })),
+        ...extra,
       }),
+    /** The runner's connection drops. */
+    drop: () => {
+      online.delete('r1');
+      lifecycle.runnerOffline('r1');
+    },
+    /** ...and it says hello again. Its first inventory is up to the test. */
+    back: () => {
+      online.add('r1');
+      lifecycle.runnerOnline('r1', { name: 'one' });
+    },
     kinds: (sessionId?: string) => store.listEvents({ limit: 1000, ...(sessionId ? { sessionId } : {}) }).map((e) => e.kind).reverse(),
     baseKinds: () => store.listEvents({ limit: 1000 }).filter((e) => e.kind.startsWith('base.')).map((e) => `${e.kind}:${String(e.detail?.baseId)}`).reverse(),
   };
@@ -579,6 +597,17 @@ describe('turns and saves', () => {
     expect(r.store.listOperations({ kind: 'session.save' }).map((o) => o.outcome)).toEqual(['ok', 'failed', 'failed', 'failed']);
   });
 
+  it('saves on a runner that paused its sessions for space, and then frees them', async () => {
+    const r = rig({ budget: 1000 * GB });
+    r.hello();
+    const full = { store: { free: GB, used: 99 * GB }, pausedForSpace: true };
+    r.inventory4([inv('a', 'running', { ws: 12 })], full);
+    r.advance(3 * MIN);
+    await r.lifecycle.tick();
+    await settle();
+    expect(r.steps(true)).toEqual(['session.save:a', 'session.stop:a', 'session.purge:a']);
+  });
+
   it('saves one session at a time, while a start of that session and steps on others go on', async () => {
     const r = rig();
     r.hello();
@@ -655,12 +684,16 @@ describe('a state file from before turns', () => {
     row('was-running', 'running', '2026-12-05T11:00:00.000Z');
     row('evicted', 'evicted', '2026-12-05T10:00:00.000Z');
     row('deleted', 'purged', null);
+    old.exec(`UPDATE sessions SET completed = 1 WHERE session_id = 'evicted'`);
     old.close();
 
     for (let open = 0; open < 2; open++) { // opening it again changes nothing
       const r = rig({ path, budget: GB });
       const sessions = Object.fromEntries((await r.lifecycle.controlRpc('state.sessions', {})).map((s) => [s.sessionId, [s.work, s.turn, s.checkpointSha]]));
       expect(sessions).toEqual({ confirmed: ['copied', 1, SHA], stale: ['unsaved', 1, SHA], never: ['unsaved', 1, SHA], 'was-running': ['unsaved', 1, SHA], evicted: ['copied', 1, SHA], deleted: ['unsaved', 1, SHA] });
+      // One marked complete was so since its last use.
+      expect(r.store.getSession('evicted')).toMatchObject({ completed: true, completedAt: active, completedTurn: 1 });
+      expect(r.store.getSession('confirmed')).not.toHaveProperty('completedAt');
       if (open === 1) {
         r.replies['session.save'] = () => { throw new ControlError('internal', 'no'); };
         r.hello();
@@ -757,6 +790,311 @@ describe('making room for a new session', () => {
     expect(r.calls).toEqual([]);
     await r.copied('new');
     await expect(ensure(r)).resolves.toMatchObject({ rebuilt: true });
+  });
+});
+
+describe('making room with idle sessions', () => {
+  it('stops one that is idle for more than 2 minutes, evicts it, and lets the start go on, also when inventories arrive meanwhile', async () => {
+    const r = rig({ budget: 1000 * GB });
+    r.hello();
+    const sessions = [inv('idle', 'running', { ws: 12 }), inv('busy', 'running', { ws: 12 }, 1)];
+    r.inventory4(sessions);
+    r.saved('idle');
+    const withSave = [{ ...sessions[0], save: save(1, 'idle') }, sessions[1]];
+    const full = { store: { free: 8 * GB, used: 92 * GB } };
+    r.advance(MIN);
+    r.inventory4(withSave, full);
+    const ensure = () => r.lifecycle.controlRpc('session.ensure', { sessionId: 'new', runnerId: 'r1' });
+    await expect(ensure()).rejects.toMatchObject({ code: 'runner_full' });
+    r.advance(1.5 * MIN);
+    const stop = deferred();
+    r.replies['session.stop'] = () => stop.promise;
+    const purge = deferred();
+    r.replies['session.purge'] = () => purge.promise;
+    const starting = ensure();
+    await settle();
+    // While its VM stops nothing seems left to free, inventory after inventory.
+    for (let i = 0; i < 3; i++) {
+      r.inventory4(withSave, full);
+      await settle();
+    }
+    expect(r.steps()).toEqual(['session.stop:idle']);
+    stop.resolve({ stopped: true });
+    await settle();
+    r.inventory4([{ ...withSave[0], hostState: 'stopped' }, sessions[1]], full);
+    await settle();
+    expect(r.steps()).toEqual(['session.stop:idle', 'session.purge:idle']);
+    purge.resolve({ freedBytes: 12 * GB });
+    await settle();
+    r.inventory4([{ ...inv('idle', 'absent'), save: save(1, 'idle') }, sessions[1]], { store: { free: 20 * GB, used: 80 * GB } });
+    await expect(starting).resolves.toMatchObject({ record: { state: 'running' } });
+    expect(r.store.getSession('idle')).toMatchObject({ state: 'evicted', savedTurn: 1 });
+  });
+});
+
+describe('a session marked complete', () => {
+  const complete = (r: ReturnType<typeof rig>, completed = true) => r.lifecycle.controlRpc('session.setCompleted', { sessionId: 'a', completed });
+  const running = inv('a', 'running', { ws: 1, docker: 2 });
+
+  it('is stopped and slimmed at once, and evicted an hour later', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([running]);
+    r.saved('a');
+    const { record } = await complete(r);
+    expect(record).toMatchObject({ completed: true, completedAt: new Date(r.now).toISOString(), completedTurn: 1 });
+    await settle();
+    expect(r.steps()).toEqual(['session.stop:a', 'session.slim:a']);
+    const slim = { ...inv('a', 'absent', { ws: 1 }), save: save(1, 'a') };
+    r.advance(59 * MIN);
+    // Marking it again does not start the hour again.
+    await complete(r);
+    r.inventory([slim]);
+    await r.lifecycle.tick();
+    expect(r.steps()).toHaveLength(2);
+    r.advance(2 * MIN);
+    r.inventory([slim]);
+    await r.lifecycle.tick();
+    expect(r.steps().at(-1)).toBe('session.purge:a');
+    expect(r.store.getSession('a')).toMatchObject({ state: 'evicted', savedTurn: 1 });
+  });
+
+  it('is saved first when its last turn is not saved', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([running]);
+    await complete(r);
+    await settle();
+    expect(r.steps(true)).toEqual(['session.save:a', 'session.stop:a', 'session.slim:a']);
+  });
+
+  it('is left alone when it is used again: from its start, and after a new turn', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'stopped', { ws: 1 })]);
+    await r.copied('a');
+    await complete(r);
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 'a', runnerId: 'r1' });
+    r.calls.length = 0;
+    r.advance(5 * MIN); // the desktop sends the config, and opens Claude after that
+    await r.lifecycle.tick();
+    r.turn('a');
+    r.lifecycle.channelTraffic('a', 'claude');
+    r.saved('a');
+    r.advance(14 * MIN);
+    await r.lifecycle.tick();
+    expect(r.steps(true)).toEqual([]);
+    // Marking it again needs the mark to be taken away first.
+    await complete(r, false);
+    expect(r.store.getSession('a')).not.toHaveProperty('completedAt');
+    await complete(r);
+    await settle();
+    expect(r.steps()).toEqual(['session.stop:a']);
+  });
+
+  it('counts the turn that marks it: the session is freed when that turn is saved', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([running]);
+    r.turn('a');
+    r.channels.set('a', ['claude']);
+    await complete(r);
+    await settle();
+    expect(r.steps(true)).toEqual([]);
+    r.channels.clear();
+    r.saved('a');
+    await settle();
+    expect(r.steps(true)).toEqual(['session.stop:a', 'session.slim:a']);
+  });
+});
+
+describe('a runner that restarts', () => {
+  const repo = { repoId: REPO, baseSha: C1, branch: 'runner/s', envKey: ENV };
+  const ensure = (r: ReturnType<typeof rig>, params: object = {}) => r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', ...params });
+  const waits = (r: ReturnType<typeof rig>, sessionId = 's1') => r.kinds(sessionId).filter((k) => k.endsWith('_for_restart'));
+
+  it('holds a start until the first inventory after its hello, also while it is gone', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([], { restarting: true });
+    expect(r.restarts).toEqual([true]);
+    const early = ensure(r);
+    r.drop();
+    const late = ensure(r, { sessionId: 's2' });
+    await settle();
+    expect((await r.lifecycle.controlRpc('state.runners', {}))[0]).toMatchObject({ online: false, restarting: true });
+    r.back();
+    expect((await r.lifecycle.controlRpc('state.runners', {}))[0]).not.toHaveProperty('restarting');
+    await settle();
+    expect(r.calls).toEqual([]);
+    r.inventory4([]);
+    await Promise.all([early, late]);
+    expect(r.steps()).toEqual(['session.create:s1', 'session.create:s2']);
+    expect(r.kinds('s1')).toEqual(['session.waiting_for_restart', 'session.waited_for_restart', 'session.created']);
+  });
+
+  it('gives up on it after the hold: a start then fails as for any runner that is offline', async () => {
+    const r = rig({ restartHoldMs: 30 });
+    r.hello();
+    r.inventory4([], { restarting: true });
+    r.drop();
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'runner_offline' });
+    expect(r.restarts).toEqual([true, false]);
+    expect((await r.lifecycle.controlRpc('state.runners', {}))[0]).not.toHaveProperty('restarting');
+    expect(r.store.getSession('s1')).toBeNull();
+  });
+
+  it('creates a session again, once, when the restart cut that off', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([]);
+    const create = r.replies['session.create']!;
+    // Refused before the inventory that says why, and cut off in the middle.
+    for (const [sessionId, code] of [['s1', 'restarting'], ['s2', 'runner_offline']] as const) {
+      const cut = deferred();
+      r.replies['session.create'] = () => cut.promise;
+      const starting = ensure(r, { sessionId });
+      await settle();
+      if (code === 'runner_offline') r.inventory4([inv('s1', 'running', { ws: 1 })], { restarting: true });
+      cut.reject(new ControlError(code, 'the runner is restarting'));
+      await settle();
+      expect(r.store.getSession(sessionId)?.state).toBe('creating');
+      r.drop();
+      r.replies['session.create'] = create;
+      r.back();
+      r.inventory4([inv('s1', 'running', { ws: 1 })]);
+      await expect(starting).resolves.toMatchObject({ rebuilt: false, record: { state: 'running' } });
+      expect(r.kinds(sessionId)).not.toContain('session.create_failed');
+    }
+    expect(r.store.listOperations({ kind: 'session.start' }).map((op) => op.outcome)).toEqual(['ok', 'ok']);
+
+    r.replies['session.create'] = () => { throw new ControlError('restarting', 'again'); };
+    const twice = ensure(r, { sessionId: 's3' });
+    twice.catch(() => {});
+    await settle();
+    r.back();
+    r.inventory4([]);
+    await expect(twice).rejects.toMatchObject({ code: 'restarting' });
+    expect(r.store.getSession('s3')?.state).toBe('failed');
+  });
+
+  it('builds a prebuild again that it cut off, for the session waiting for it or for nobody', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([]);
+    const create = r.replies['session.create']!;
+    for (const sessionId of ['s1', undefined]) {
+      const envKey = `dc1:${sessionId ?? 'none'}`;
+      const cut = deferred();
+      r.replies['session.create'] = () => cut.promise;
+      const first = (await observe(r, C1, envKey)).base!;
+      const starting = sessionId && ensure(r, { sessionId, repo: { ...repo, envKey } });
+      await settle();
+      r.inventory4([], { restarting: true });
+      r.drop();
+      cut.reject(new ControlError('runner_offline', 'runner r1 disconnected'));
+      await settle();
+      r.replies['session.create'] = create;
+      r.calls.length = 0;
+      r.back();
+      // What is left of the first builder goes.
+      r.inventory4([inv(`pb-${first.baseId}`, 'stopped', { ws: 1 })]);
+      await settle();
+      const [base] = r.store.listBases({ envKey });
+      expect(base).toMatchObject({ state: 'ready' });
+      expect(base.baseId).not.toBe(first.baseId);
+      expect(r.store.listBases({ envKey })).toHaveLength(1);
+      expect(r.steps()).toContain(`session.purge:pb-${first.baseId}`);
+      expect(r.steps().filter((s) => s.startsWith('session.create:pb-'))).toEqual([`session.create:pb-${base.baseId}`]);
+      if (starting) expect((await starting).record.baseId).toBe(base.baseId);
+    }
+  });
+
+  it('gets no steps meanwhile, and a save it cut off is not a failed one', async () => {
+    const r = rig();
+    r.hello();
+    const a = inv('a', 'running', { ws: 1 });
+    r.inventory4([a]);
+    const cut = deferred();
+    r.replies['session.save'] = () => cut.promise;
+    void r.lifecycle.tick();
+    await settle();
+    r.advance(16 * MIN);
+    r.inventory4([a], { restarting: true, bases: [{ baseId: 'b-0123456789ab', bytes: GB }] });
+    cut.reject(new ControlError('restarting', 'the runner is restarting'));
+    await settle();
+    await r.lifecycle.tick();
+    expect(r.steps(true)).toEqual(['session.save:a']);
+    expect(r.store.getSession('a')?.saveError).toBeUndefined();
+    expect(r.kinds('a')).not.toContain('session.save_failed');
+    r.replies['session.save'] = (p) => ({ save: save(p.turn, p.sessionId) });
+    r.drop();
+    r.back();
+    r.inventory4([a]);
+    await r.lifecycle.tick();
+    expect(await r.work('a')).toBe('saved');
+  });
+
+  it('remembers the turn it cut off until a new one starts, whatever an older inventory says', async () => {
+    const path = statePath();
+    const first = rig({ path });
+    first.hello();
+    first.inventory4([inv('a', 'running', { ws: 1 }, 1)]);
+    const cut = { ...inv('a', 'running', { ws: 1 }, 1), interruptedTurn: 1 };
+    first.inventory4([cut], { restarting: true });
+    first.saved('a');
+    expect(first.savedRecords.at(-1)).toMatchObject({ work: 'working', interruptedTurn: 1 });
+    first.store.close();
+
+    const r = rig({ path, startAt: first.now + MIN });
+    expect((await r.lifecycle.controlRpc('state.sessions', {}))[0]).toMatchObject({ interruptedTurn: 1 });
+    r.hello();
+    r.inventory4([inv('a', 'running', { ws: 1 })]); // says nothing of it
+    expect(r.store.getSession('a')?.interruptedTurn).toBe(1);
+    // A turn that did not start leaves it as it was.
+    r.lifecycle.turnStarting(90, 'r1', 'a');
+    r.lifecycle.turnAnswered('r1', 90, false);
+    expect(r.store.getSession('a')).toMatchObject({ turn: 1, interruptedTurn: 1 });
+    r.turn('a');
+    r.inventory4([cut]);
+    expect(r.store.getSession('a')?.interruptedTurn).toBeUndefined();
+    r.store.close();
+  });
+
+  it('names the cut-off turn with its save when both arrive in one inventory', () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([{ ...inv('a', 'running', { ws: 1 }), save: save(7, 'a'), interruptedTurn: 7 }]);
+    expect(r.savedRecords).toEqual([expect.objectContaining({ turn: 7, savedTurn: 7, interruptedTurn: 7 })]);
+  });
+});
+
+describe('runner.update', () => {
+  const update = (r: ReturnType<typeof rig>, params: object = {}) => r.lifecycle.controlRpc('runner.update', { runnerId: 'r1', ...params } as { runnerId: string });
+
+  it('asks the runner, an outdated one too, and reports what its updater says', async () => {
+    const r = rig();
+    r.hello(true);
+    r.replies['runner.update'] = () => ({ started: true });
+    expect(await update(r)).toEqual({ started: true });
+    await update(r, { force: true });
+    expect(r.calls.map((c) => [c.method, c.params])).toEqual([['runner.update', {}], ['runner.update', { force: true }]]);
+    expect(r.store.listEvents({ limit: 1 })[0]).toMatchObject({ kind: 'runner.update_requested', runnerId: 'r1', detail: { force: true } });
+    const status = { state: 'waiting' as const, message: 'Version 0.2.0 is ready.', at: '2026-12-25T10:00:00.000Z', version: '0.2.0' };
+    r.inventory4([], { update: status });
+    r.hello();
+    expect((await r.lifecycle.controlRpc('state.runners', {}))[0].update).toEqual(status);
+  });
+
+  it('refuses an offline runner, says what to do about one that does not know the method, and passes on any other answer', async () => {
+    const r = rig();
+    r.hello();
+    r.replies['runner.update'] = () => { throw new ControlError('bad_request', 'unknown method runner.update'); };
+    await expect(update(r)).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/by hand.*installer\/README\.md/) });
+    r.replies['runner.update'] = () => { throw new ControlError('bad_request', 'this runner has no updater'); };
+    await expect(update(r)).rejects.toMatchObject({ message: 'this runner has no updater' });
+    r.drop();
+    await expect(update(r)).rejects.toMatchObject({ code: 'runner_offline' });
   });
 });
 
@@ -1058,21 +1396,56 @@ describe('session.ensure with an environment (rev 4)', () => {
     expect(r.store.getSession('s1')).toMatchObject({ state: 'failed', lastError: `session.create: ${reason}` });
   });
 
-  it('gives a slim session restarting its docker disk from the ready base, without waiting when there is none', async () => {
+  it('gives a slim session restarting its docker disk from the base, waits for one when there is none, and goes on without when that fails', async () => {
     const r = rig();
     r.hello();
-    r.inventory4([inv('slim1', 'absent', { ws: 1 })]);
+    r.inventory4([inv('slim1', 'absent', { ws: 1 }), inv('stopped', 'stopped', { ws: 1, docker: 1 })]);
     expect(r.store.getSession('slim1')?.state).toBe('slim');
-    await r.lifecycle.controlRpc('session.ensure', { sessionId: 'slim1', runnerId: 'r1', repo });
-    expect(r.calls.map((c) => c.method)).toEqual(['session.create']);
-    expect(r.calls[0].params.fromBase).toBeUndefined();
+    const ensure = (sessionId: string, envKey = ENV) => r.lifecycle.controlRpc('session.ensure', { sessionId, runnerId: 'r1', repo: { ...repo, envKey } });
+    // One that still has its disks needs nothing of a base.
+    await ensure('stopped');
+    expect(r.steps()).toEqual(['session.create:stopped']);
 
-    const baseId = await readyBase(r);
+    const { record } = await ensure('slim1');
+    expect(r.kinds('slim1').slice(-3, -1)).toEqual(['session.waiting_for_base', 'session.waited_for_base']);
+    expect(r.calls.at(-1)!.params).toMatchObject({ sessionId: 'slim1', fromBase: record.baseId });
+    expect(r.store.getBase(record.baseId!)).toMatchObject({ state: 'ready', useCount: 1 });
+
     r.store.putSession({ ...r.store.getSession('slim1')!, state: 'slim' });
-    const out = await r.lifecycle.controlRpc('session.ensure', { sessionId: 'slim1', runnerId: 'r1', repo });
-    expect(r.calls[0].params.fromBase).toBe(baseId);
-    expect(out.record.baseId).toBe(baseId);
-    expect(r.store.getBase(baseId)?.useCount).toBe(1);
+    r.replies['base.snapshot'] = () => { throw new ControlError('bad_request', 'needs_recovery'); };
+    await ensure('slim1', 'dc1:' + 'f'.repeat(40));
+    expect(r.calls.at(-1)!.params).not.toHaveProperty('fromBase');
+  });
+
+  it('a prebuild waits for space like a session, and without any it does not hold up the next attempt', async () => {
+    const r = rig({ budget: 1000 * GB });
+    r.hello();
+    const full = { store: { free: 8 * GB, used: 92 * GB } };
+    const sessions = [inv('slim1', 'absent', { ws: 1 }), inv('old', 'stopped', { ws: 15 })];
+    r.inventory4(sessions);
+    r.inventory4(sessions, full);
+    // Nothing can be freed: the slim session starts without a base, at once.
+    const ensure = () => r.lifecycle.controlRpc('session.ensure', { sessionId: 'slim1', runnerId: 'r1', repo });
+    r.replies['session.save'] = () => { throw new ControlError('internal', 'no'); };
+    await ensure();
+    expect(r.steps()).toEqual(['session.create:slim1']);
+    const [failed] = r.store.listBases();
+    expect(failed).toMatchObject({ state: 'failed', lastError: expect.stringMatching(/^runner_full: .*is full/) });
+    expect(failed.failedAt).toBeUndefined();
+    expect(r.store.listOperations({ kind: 'base.build' })[0]).toMatchObject({ outcome: 'refused' });
+
+    // Now something can: the build waits for it, and the session waits for the build, itself neither freed nor in the way.
+    await r.copied('old');
+    await r.copied('slim1');
+    r.store.putSession({ ...r.store.getSession('slim1')!, state: 'slim' });
+    r.calls.length = 0;
+    const starting = ensure();
+    await settle();
+    expect(r.steps()).toEqual(['session.purge:old']);
+    expect(r.kinds('slim1').at(-1)).toBe('session.waiting_for_base');
+    r.inventory4(sessions.slice(0, 1), { store: { free: 23 * GB, used: 77 * GB } });
+    const { record } = await starting;
+    expect(r.store.listBases().map((b) => [b.baseId, b.state])).toEqual([[record.baseId, 'ready']]);
   });
 
   it('does not count a use when the runner ignored fromBase (existing host)', async () => {
@@ -1138,7 +1511,7 @@ describe('bases: reconciliation and purge (rev 4)', () => {
   });
 
   it('deletes an unused base in the policy tick, writing base.deleting before the RPC', async () => {
-    const r = rig({ baseUnusedTtlMs: 10 * MIN });
+    const r = rig({ baseIdleTtlMs: 10 * MIN });
     r.hello();
     r.inventory4([]);
     const { base } = await observe(r);
@@ -1155,9 +1528,25 @@ describe('bases: reconciliation and purge (rev 4)', () => {
     expect(r.store.getBase(base!.baseId)).toMatchObject({ state: 'deleted' });
     const deleted = r.store.listEvents({ limit: 1 })[0];
     expect(deleted).toMatchObject({ kind: 'base.deleted', detail: { baseId: base!.baseId, freedBytes: 3 * GB } });
-    expect(String(deleted.detail?.reason)).toMatch(/^unused/);
+    expect(String(deleted.detail?.reason)).toMatch(/^idle/);
     expect(await r.lifecycle.controlRpc('state.bases', {})).toEqual([]);
     expect(await r.lifecycle.controlRpc('state.bases', { includeDeleted: true })).toHaveLength(1);
+  });
+
+  it('for space deletes a superseded base and keeps the current one', async () => {
+    const r = rig({ budget: 1000 * GB });
+    r.hello();
+    r.inventory4([]);
+    const older = (await observe(r)).base!;
+    await settle();
+    r.advance(1000);
+    const current = (await observe(r, C2, 'dc1:' + '2'.repeat(40))).base!;
+    await settle();
+    r.advance(2 * 60 * MIN);
+    r.calls.length = 0;
+    r.inventory4([], { store: { free: 5 * GB, used: 95 * GB }, bases: [older, current].map(({ baseId }) => ({ baseId, bytes: 4 * GB })) });
+    await settle();
+    expect(r.steps()).toEqual([`base.delete:${older.baseId}`]);
   });
 
   it('uses store.used plus the home volumes outside it as nimBytes on a rev 4 runner, and reports the cleanup marks', async () => {
@@ -1324,7 +1713,7 @@ describe('operations record', () => {
   });
 
   it('records a failed base deletion by the policy', async () => {
-    const r = rig({ baseUnusedTtlMs: 10 * MIN });
+    const r = rig({ baseIdleTtlMs: 10 * MIN });
     r.hello();
     r.inventory4([]);
     const { base } = await observe(r);
@@ -1333,11 +1722,11 @@ describe('operations record', () => {
     r.inventory4([], { bases: [{ baseId: base!.baseId, bytes: 4 * GB }] });
     r.replies['base.delete'] = () => { throw new ControlError('internal', 'rm failed'); };
     await r.lifecycle.tick();
-    expect(opsOf(r, 'base.delete')).toEqual([expect.objectContaining({ baseId: base!.baseId, outcome: 'failed', error: 'internal: rm failed', reason: expect.stringMatching(/^unused/) })]);
+    expect(opsOf(r, 'base.delete')).toEqual([expect.objectContaining({ baseId: base!.baseId, outcome: 'failed', error: 'internal: rm failed', reason: expect.stringMatching(/^idle/) })]);
   });
 
   it('records a base deletion by the policy with its reason and freed bytes', async () => {
-    const r = rig({ baseUnusedTtlMs: 10 * MIN });
+    const r = rig({ baseIdleTtlMs: 10 * MIN });
     r.hello();
     r.inventory4([]);
     const { base } = await observe(r);
@@ -1345,7 +1734,7 @@ describe('operations record', () => {
     r.advance(11 * MIN);
     r.inventory4([], { bases: [{ baseId: base!.baseId, bytes: 4 * GB }] });
     await r.lifecycle.tick();
-    expect(opsOf(r, 'base.delete')).toEqual([expect.objectContaining({ baseId: base!.baseId, envKey: ENV, outcome: 'ok', bytes: 3 * GB, reason: expect.stringMatching(/^unused/) })]);
+    expect(opsOf(r, 'base.delete')).toEqual([expect.objectContaining({ baseId: base!.baseId, envKey: ENV, outcome: 'ok', bytes: 3 * GB, reason: expect.stringMatching(/^idle/) })]);
   });
 
   it('keeps operations in the state file across a restart', () => {

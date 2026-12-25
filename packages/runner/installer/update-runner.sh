@@ -19,7 +19,14 @@
 #   6. On failure switch back, `--upgrade` with the old version, restart, and record the
 #      new version in bad-versions so it is never tried again.
 #
-# The control server has no way to start this. Logs go to journald through the unit:
+# The control server can have the daemon start a run now (runner.update), and can ask it
+# not to wait for an idle daemon: the daemon then creates the file `force`, and a run that
+# finds it takes it away and skips the waiting in 4 and 5. The restart ends the running
+# turns, which the daemon saves first (up to TimeoutStopSec in its unit). What is installed
+# is never up to the control server: only a newer release signed with the pinned key.
+#
+# Each step is written to status.json (RunnerUpdateStatus in src/protocol/messages.ts),
+# which the daemon reports. Logs go to journald through the unit:
 #   journalctl -u nimbalyst-runner-update
 #
 # Test-only overrides (never needed on a real runner): NIMBALYST_RUNNER_RELEASE_BASE
@@ -37,6 +44,8 @@ SIGNERS="$CONFIG_DIR/release-signers"
 STATE_DIR="/var/lib/nimbalyst-runner/update"
 BAD_VERSIONS="$STATE_DIR/bad-versions"
 PENDING="$STATE_DIR/pending"
+FORCE_REQUEST="$STATE_DIR/force"
+STATUS="$STATE_DIR/status.json"
 SERVICE="nimbalyst-runner.service"
 NAMESPACE="nimbalyst-runner-release"
 DEFAULT_BASE="https://github.com/douglasg14b/nimbalyst/releases/download"
@@ -51,7 +60,17 @@ STALE_AFTER=90
 SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 
 log() { printf '[update] %s\n' "$*"; }
-die() { printf '[update] ERROR: %s\n' "$*" >&2; exit 1; }
+die() { printf '[update] ERROR: %s\n' "$*" >&2; report failed "The update failed: $*."; exit 1; }
+
+# Writes what this run does or did: a state, one sentence for people, and the version it is
+# about. An update never fails because of it.
+report() {
+  local state="$1" message="$2" version="${3:-}"
+  if jq -n --arg state "$state" --arg message "$message" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg version "$version" \
+    '{state: $state, message: $message, at: $at} + (if $version == "" then {} else {version: $version} end)' > "$STATUS.tmp"; then
+    mv -f "$STATUS.tmp" "$STATUS" || true
+  fi
+}
 
 status_file() {
   local configured=""
@@ -108,6 +127,32 @@ daemon_busy() {
     return 0
   fi
   return 1
+}
+
+# Set once this run was asked not to wait. Taking the request removes it, so it never
+# reaches another update.
+FORCE=0
+take_force() {
+  [ -e "$FORCE_REQUEST" ] || return 0
+  rm -f "$FORCE_REQUEST"
+  FORCE=1
+  log "asked not to wait until nothing runs"
+}
+
+# Exit status 0 when the update has to wait for the daemon.
+must_wait() {
+  take_force
+  [ "$FORCE" -eq 0 ] && daemon_busy
+}
+
+report_waiting() {
+  local busy
+  case "$ST_RUNNING" in
+    0) busy="a session is being prepared or saved" ;;
+    1) busy="1 process is running" ;;
+    *) busy="$ST_RUNNING processes are running" ;;
+  esac
+  report waiting "Version $1 is ready and is installed once nothing runs ($busy)." "$1"
 }
 
 # Waits until the daemon of version $1 reports a control server connection in a status
@@ -187,7 +232,8 @@ record_bad() {
 
 # Undo an update of $1 back to $2. $3 is 1 when the daemon was already restarted on $1.
 rollback() {
-  local new="$1" prev="$2" restarted="$3"
+  local new="$1" prev="$2" restarted="$3" reason="could not be installed"
+  if [ "$restarted" = "1" ]; then reason="did not connect to the control server"; fi
   log "rolling back from $new to $prev"
   # Recorded first, so the old version's --upgrade (which prunes releases) never keeps it.
   record_bad "$new"
@@ -206,12 +252,14 @@ rollback() {
   rm -f "$PENDING"
   prune_releases
   log "rollback to $prev done"
+  report failed "Version $new $reason, so the runner is back on $prev." "$new"
 }
 
-# From an upgraded (not yet restarted) state: wait for idle, restart, verify.
+# From an upgraded (not yet restarted) state: wait for idle unless asked not to, restart, verify.
 restart_and_verify() {
   local new="$1" prev="$2" waited=0
-  while daemon_busy; do
+  while must_wait; do
+    if [ "$waited" -eq 0 ]; then report_waiting "$new"; fi
     if [ "$waited" -ge "$IDLE_WAIT" ]; then
       log "daemon still busy after ${IDLE_WAIT}s; $new stays installed but not running, a later run restarts it when idle"
       exit 0
@@ -219,9 +267,12 @@ restart_and_verify() {
     sleep "$POLL"
     waited=$(( waited + POLL ))
   done
+  report updating "Restarting the runner with version $new." "$new"
   local since
   since="$(date +%s)"
   write_pending "$new" "$prev" restarted "$since"
+  # Returns once the old daemon has saved the turns it ended and the new one was started, so
+  # the time to connect counts from there.
   restart_daemon
   verify_restart "$new" "$prev" "$since"
 }
@@ -232,6 +283,7 @@ verify_restart() {
   if wait_connected "$new" "$since"; then
     rm -f "$PENDING"
     log "updated to $new; the daemon is connected"
+    report updated "Updated to version $new." "$new"
     prune_releases
     return 0
   fi
@@ -249,6 +301,7 @@ resume_pending() {
   case "$stage" in
     upgrading)
       # A run died during --upgrade: re-run it (idempotent), then continue.
+      report updating "Installing version $new." "$new"
       switch_current "$new"
       if ! run_upgrade "$new"; then rollback "$new" "$prev" 0; return 1; fi
       write_pending "$new" "$prev" upgraded
@@ -324,35 +377,39 @@ check_for_update() {
   [ -s "$SIGNERS" ] || die "no pinned release key at $SIGNERS; reinstall with install.sh"
   [[ "$current" =~ $SEMVER_RE || "$current" = dev ]] || die "current release has an unexpected version '$current'"
 
-  local tmp
-  tmp="$(mktemp -d)"
-  # shellcheck disable=SC2064 # expand now
-  trap "rm -rf '$tmp'" EXIT
+  report checking "Looking for a newer version."
+  TMP="$(mktemp -d)"
   local version url sha size min
-  # fetch_manifest runs in a subshell: its own refusal message is the one in the log.
-  IFS=$'\x1f' read -r version url sha size min < <(fetch_manifest "$tmp") || true
+  # fetch_manifest runs in a subshell: its own refusal message is the one in the log and the status.
+  IFS=$'\x1f' read -r version url sha size min < <(fetch_manifest "$TMP") || true
   [ -n "$version" ] || exit 1
 
   if ! newer_than "$version" "$current"; then
     log "up to date: running $current, latest release $version"
+    report current "Version $current is the newest." "$current"
     return 0
   fi
   if is_bad "$version"; then
     log "latest release $version was rolled back on this runner before; not trying it again"
+    report current "Version $version did not work on this runner before, so it stays on $current until there is a newer one." "$version"
     return 0
   fi
   if [ -n "$min" ] && [ "$current" != dev ] && newer_than "$min" "$current"; then
     log "release $version needs at least $min to update itself; reinstall with install.sh"
+    report failed "Version $version cannot be installed over $current, so the runner has to be installed again with install.sh." "$version"
     return 0
   fi
   log "release $version is available (running $current)"
-  ensure_release "$tmp" "$version" "$url" "$sha" "$size"
+  report updating "Downloading version $version." "$version"
+  ensure_release "$TMP" "$version" "$url" "$sha" "$size"
 
-  if daemon_busy; then
+  if must_wait; then
     log "not updating now; the next run retries"
+    report_waiting "$version"
     return 0
   fi
 
+  report updating "Installing version $version." "$version"
   write_pending "$version" "$current" upgrading
   set_previous "$current"
   switch_current "$version"
@@ -366,6 +423,21 @@ check_for_update() {
   restart_and_verify "$version" "$current"
 }
 
+# However the run ends: a failure is never left without a reason, and a request that came in
+# too late for this run gets one of its own.
+TMP=""
+finish() {
+  local code=$?
+  if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
+  if [ "$code" -ne 0 ] && [ "$(jq -r .state "$STATUS" 2>/dev/null)" != failed ]; then
+    report failed "The update stopped unexpectedly; the reason is in the runner's log (journalctl -u nimbalyst-runner-update)."
+  fi
+  if [ -e "$FORCE_REQUEST" ]; then
+    log "asked for an update meanwhile; running again"
+    exec "$0"
+  fi
+}
+
 main() {
   [ "$(id -u)" -eq 0 ] || die "run as root"
   case "$BASE" in https://*|http://127.0.0.1*|http://localhost*) ;; *) die "NIMBALYST_RUNNER_RELEASE_BASE must be an https URL" ;; esac
@@ -377,6 +449,9 @@ main() {
     log "another update run holds the lock; exiting"
     exit 0
   fi
+  # Before the trap: a request that cannot be removed must not start run after run.
+  take_force
+  trap finish EXIT
   if [ -f "$PENDING" ]; then
     resume_pending
   else

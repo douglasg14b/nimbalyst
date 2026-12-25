@@ -27,6 +27,7 @@ import { readReleaseVersion, StatusFile, type DaemonStatus } from '../status.ts'
 import { SessionSaver } from '../sessionSaver.ts';
 import { BlobStore } from '../transfer/blobs.ts';
 import { SaveFiles } from '../transfer/saveFiles.ts';
+import { Updater } from '../updater.ts';
 import { FakeBackend, FakeOps, FakeStore, waitUntil } from './fakes.ts';
 
 type Received = { kind: 'msg'; msg: RunnerToControl } | { kind: 'data'; channelId: number; stream: number; text: string };
@@ -95,7 +96,7 @@ function dataDirs(): { saves: SaveFiles; blobs: BlobStore } {
   return { saves, blobs: new BlobStore({ dir: join(dir, 'blobs') }) };
 }
 
-async function startRig(opts: { readUsage?: RunnerDaemonOptions['readUsage']; processes?: Partial<ProcessManagerOptions> } = {}) {
+async function startRig({ processes: processOptions, ...options }: Pick<RunnerDaemonOptions, 'readUsage' | 'updater'> & { processes?: Partial<ProcessManagerOptions> } = {}) {
   const wss = new WebSocketServer({ port: 0 });
   await new Promise<void>(resolve => wss.once('listening', () => resolve()));
   const peers: RunnerPeer[] = [];
@@ -116,7 +117,7 @@ async function startRig(opts: { readUsage?: RunnerDaemonOptions['readUsage']; pr
     },
     replayBufferBytes: 1024,
     detachedTtlMs: 60_000,
-    ...opts.processes,
+    ...processOptions,
   });
   const ops = new FakeOps();
   let changes = 0;
@@ -125,7 +126,7 @@ async function startRig(opts: { readUsage?: RunnerDaemonOptions['readUsage']; pr
   const saver = new SessionSaver({
     run: async () => ({ code: 0, stdout: '', stderr: '' }), files: saves, store, hasClaude: id => processes.hasClaude(id), send: m => control?.send(m),
   });
-  const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send: m => control?.send(m), name: 'test-runner', daemonVersion: '9.9.9', changed: () => changes++, ...(opts.readUsage ? { readUsage: opts.readUsage } : {}) });
+  const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send: m => control?.send(m), name: 'test-runner', daemonVersion: '9.9.9', changed: () => changes++, ...options });
   control = new ControlConnection({
     url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}`,
     token: 'runner-token',
@@ -586,6 +587,56 @@ describe('status file for the updater', () => {
     writeFileSync(join(dir, 'VERSION'), '0.3.1\n');
     expect(readReleaseVersion(join(dir, 'VERSION'))).toBe('0.3.1');
     expect(readReleaseVersion(join(dir, 'missing'))).toBe('dev');
+  });
+});
+
+describe('the runner\'s updater', () => {
+  /** An updater whose systemctl answers `result`; the calls note whether the request to not wait was there by then. */
+  function updaterRig(result = { code: 0 as number | null, stderr: '' }) {
+    const dir = join(mkdtempSync(join(tmpdir(), 'nim-updater-')), 'update');
+    cleanups.push(() => rmSync(join(dir, '..'), { recursive: true, force: true }));
+    const calls: { argv: string[]; force: boolean }[] = [];
+    const updater = new Updater({ dir, run: async (cmd, args) => (calls.push({ argv: [cmd, ...args], force: existsSync(join(dir, 'force')) }), { stdout: '', ...result }) });
+    return { dir, calls, updater };
+  }
+
+  it('runner.update starts it, with the request to not wait in place first, also while a turn runs', async () => {
+    const { updater, calls } = updaterRig();
+    const { accept } = await startRig({ updater });
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    await peer.next('opened');
+    expect(await peer.rpc('u1', 'runner.update', {})).toMatchObject({ ok: true, result: { started: true } });
+    expect(await peer.rpc('u2', 'runner.update', { force: true })).toMatchObject({ ok: true, result: { started: true } });
+    const argv = ['systemctl', 'start', '--no-block', 'nimbalyst-runner-update.service'];
+    expect(calls).toEqual([{ argv, force: false }, { argv, force: true }]);
+  });
+
+  it('runner.update says so on a runner without one, and leaves no request behind', async () => {
+    const { updater, dir } = updaterRig({ code: 5, stderr: 'Failed to start x.service: Unit x.service not found.\n' });
+    const { accept } = await startRig({ updater });
+    const peer = await accept(0);
+    expect(await peer.rpc('u', 'runner.update', { force: true })).toMatchObject({ ok: false, error: { code: 'bad_request', message: expect.stringMatching(/cannot update itself.*not found/) } });
+    expect(readdirSync(dir)).toEqual([]);
+    const { accept: acceptBare } = await startRig();
+    expect(await (await acceptBare(0)).rpc('u', 'runner.update', {})).toMatchObject({ ok: false, error: { code: 'bad_request', message: expect.stringMatching(/no updater/) } });
+  });
+
+  it('is reported with every inventory as it last described itself, and left out when that cannot be read', async () => {
+    const { updater, dir } = updaterRig();
+    const { daemon } = await startRig({ updater });
+    expect((await daemon.inventory()).update).toBeUndefined();
+    mkdirSync(dir);
+    const status = { state: 'waiting', message: 'Version 0.9.0 is ready.', at: '2026-12-25T00:00:00Z', version: '0.9.0' };
+    writeFileSync(join(dir, 'status.json'), JSON.stringify({ ...status, extra: 1 }));
+    expect((await daemon.inventory()).update).toEqual(status);
+    writeFileSync(join(dir, 'status.json'), JSON.stringify({ ...status, version: 9 }));
+    expect((await daemon.inventory()).update).toEqual({ state: status.state, message: status.message, at: status.at });
+    for (const text of ['{"state":', 'null', JSON.stringify({ ...status, state: 'dancing' }), JSON.stringify({ ...status, message: undefined })]) {
+      writeFileSync(join(dir, 'status.json'), text);
+      expect((await daemon.inventory()).update, text).toBeUndefined();
+    }
   });
 });
 

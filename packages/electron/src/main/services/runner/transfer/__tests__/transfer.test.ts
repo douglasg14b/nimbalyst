@@ -203,6 +203,9 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
   let service: RunnerService;
   let sessions: Map<string, RunnerSessionRecord>;
   let progress: string[];
+  let notices: string[];
+  /** Prompts Nimbalyst sent by itself. */
+  let sent: Array<{ id: string; prompt: string }>;
 
   const commit = (file: string, bytes: number) => {
     write(path.join(project, file), randomBytes(bytes));
@@ -230,6 +233,8 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     rig.serveGithub(GITHUB, github);
     sessions = new Map();
     progress = [];
+    notices = [];
+    sent = [];
     service = new RunnerService({
       settings: { get: () => ({ controlUrl: rig.url, clientToken: rig.clientToken, claudeToken: 'oauth-secret', githubToken: 'github-secret' }) },
       createClient: () => new ControlClient(),
@@ -238,7 +243,9 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
         mergeMetadata: async (id, patch) => { sessions.set(id, { ...sessions.get(id)!, metadata: { ...sessions.get(id)!.metadata, ...patch } }); },
         storedMessageIds: async () => new Set(),
         phases: async (ids) => new Map(ids.filter((id) => sessions.has(id)).map((id) => [id, null])),
-        addNotice: async () => {},
+        addNotice: async (_id, text) => { notices.push(text); },
+        isRunning: () => false,
+        sendPrompt: async (id, prompt) => { sent.push({ id, prompt }); },
       },
       git: new RunnerGit(), kits: new RunnerKitStore(() => path.join(root, 'kits')),
       configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'),
@@ -388,6 +395,72 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     expect(git(ws, 'rev-parse', branch)).toBe(tip);
     expect(read(path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'c.jsonl'))).toBe('conversation\n');
   }, 30_000);
+
+  describe('while the runner restarts to update', () => {
+    /** A turn that has done something and goes on. */
+    async function running(sessionId: string) {
+      const execution = (await start(sessionId))!;
+      const cli = spawnCli(execution);
+      const exited = new Promise<void>((resolve) => { cli.once('exit', () => resolve()); cli.once('error', () => resolve()); });
+      await new Promise((resolve) => cli.once('opened', resolve));
+      write(path.join(rig.workspace(sessionId), 'half.txt'), 'half done\n');
+      write(path.join(rig.home(sessionId), 'projects', `-workspaces-${sessionId}`, 'conv.jsonl'),
+        `${JSON.stringify({ type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'tool_use', id: 't', name: 'Bash', input: {} }] } })}\n`);
+      sessions.set(sessionId, { ...sessions.get(sessionId)!, providerSessionId: 'conv' });
+      return { execution, exited };
+    }
+    const record = async (sessionId: string) => (await client.controlRpc('state.sessions', { sessionId }))[0];
+    const continued = (sessionId: string) => vi.waitFor(async () => {
+      await service.refreshState();
+      expect(sent.map(({ id }) => id)).toEqual([sessionId]);
+    }, { timeout: 15_000, interval: 200 });
+
+    it('are saved, end without an error and are continued once', async () => {
+      const { execution, exited } = await running('s1');
+      await rig.stopDaemon();
+      await exited;
+      expect(await record('s1')).toMatchObject({ turn: 1, interruptedTurn: 1, savedTurn: 1 });
+
+      const recovery = execution.recover!({ claudeSessionId: 'conv', progress: 'working' });
+      await rig.startDaemon();
+      expect(await recovery).toMatchObject({ kind: 'recovered', quiet: true });
+      execution.onTurnEnd!();
+      expect(notices).toEqual([expect.stringContaining('continues by itself')]);
+
+      await continued('s1');
+      const sync = sessions.get('s1')!.metadata!.runnerSync as { checkpointSha: string };
+      expect(git(project, 'show', `${sync.checkpointSha}:half.txt`)).toBe('half done');
+
+      // The turn that continues it takes it off the list.
+      const next = spawnCli(await start('s1'));
+      await new Promise((resolve) => next.once('opened', resolve));
+      const after = await record('s1');
+      expect(after).toMatchObject({ turn: 2, work: 'working' });
+      expect(after.interruptedTurn).toBeUndefined();
+      await service.refreshState();
+      expect(sent).toHaveLength(1);
+    }, 30_000);
+
+    it('are continued by a computer that was off meanwhile', async () => {
+      await running('s1');
+      const wake = rig.link.cut();
+      await rig.stopDaemon();
+      await rig.startDaemon();
+      wake();
+      await continued('s1');
+    }, 30_000);
+
+    it('start once it is back', async () => {
+      await running('s1');
+      await rig.stopDaemon();
+      let started = false;
+      const waiting = start('s2').then((execution) => { started = true; return execution; });
+      await vi.waitFor(() => expect(progress).toContainEqual(expect.stringContaining('The runner is restarting')), { timeout: 5000 });
+      expect(started).toBe(false);
+      await rig.startDaemon();
+      expect(await waiting).not.toBeNull();
+    }, 30_000);
+  });
 
   describe('whose end this computer slept through', () => {
     /** Starts a turn, sleeps while it goes on and the session stops, and wakes up. Resolves with how the CLI ended. */

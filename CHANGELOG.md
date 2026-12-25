@@ -12,11 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- New features go here -->
 - A runner session that waits for its dev container to be built says so in the transcript, with the current build step and how long the build took. The steps need an updated runner; an older one shows only that a build is running and when it is done.
 - Settings > Runners shows what fills a runner's disks and each session's size, largest folders and whether its work is saved, and lets you save a session, free its space or delete it from the runner.
+- Settings > Runners can update a runner now, and Force update does it even while sessions are running: their turns are stopped, saved and continued by themselves after the update. A runner of version 0.1.17 or older has to be updated by hand once.
 
 ### Changed
 <!-- Changes to existing functionality go here -->
 - Settings > Runners shows the name of the repository each prebuilt environment and runner session belongs to, instead of an ID, for projects you have opened on this computer.
-- A runner over its disk budget now clears sessions you marked complete first, then other idle sessions, and deletes prebuilt environments only when that is not enough. Before, it deleted environments still in regular use, and each rebuild took more disk space. Needs an updated control server.
+- A runner frees the space of inactive sessions sooner: a session you mark complete is stopped at once and removed from the runner's disk after an hour, and when a new session needs space, idle ones make room. Your next message sets such a session up again, without git-ignored files and Docker data. The prebuilt environment of a project stays for 7 days after its last use and is no longer deleted for space. Needs an updated control server.
 - Runner sessions save their work on the runner as soon as a turn ends, and this computer copies it when it can; copies and uploads continue where a dropped connection stopped them. This version works only with a control server and runners of the same version: redeploy the control server first, then update the runners.
 - New runner sessions take less disk space, because Claude files and skill dependencies are shared with the prebuilt environment instead of installed again in every session.
 

@@ -33,6 +33,8 @@ export interface RunnerInfo {
   outdated?: boolean;
   /** The session storage is almost full: the running sessions are paused until there is space. */
   pausedForSpace?: boolean;
+  /** Its daemon is ending its work to restart (an update), or has not come back from that yet. Starts wait for it. */
+  restarting?: boolean;
 }
 
 /** A session's work in one file on the runner's system disk (docs/TRANSFER.md). At most one per session. */
@@ -232,6 +234,15 @@ export interface RunnerRpcMethods {
   'process.kill': { params: { processId: string; signal?: 'SIGTERM' | 'SIGKILL'; graceMs?: number }; result: { killed: boolean } };
   /** TCP ports listening in the session's dev container (README "Ports"). `not_found` unless the session's VM is running. */
   'session.ports': { params: { sessionId: string }; result: { ports: ListeningPort[] } };
+  /**
+   * Start the runner's own updater now. It installs only a newer release signed with
+   * the key pinned on the runner, and by default waits until nothing runs. force: do
+   * not wait; the turns that run are ended, saved and reported as interruptedTurn.
+   * Answers once the updater was asked; how it went is in the inventory (update).
+   * bad_request when this runner has no updater. Later protocol versions must keep
+   * this method as it is: it is how an outdated runner is brought up to date.
+   */
+  'runner.update': { params: { force?: boolean }; result: { started: true } };
 }
 
 /** A LISTEN socket in a session's dev container. */
@@ -312,12 +323,28 @@ export interface ControlSessionRecord {
   envKey?: string;
   /** Rev 4: the base the session's disks were last cloned from. */
   baseId?: string;
-  /**
-   * The user marked the session complete (session.setCompleted): the disk budget
-   * slims and evicts it before any other. Missing from a control server that
-   * predates the method.
-   */
+  /** The user marked the session complete (session.setCompleted): its space is freed soon, and before any other. */
   completed?: boolean;
+  /** When it was marked, and its turn then. A later turn means the session is in use again. */
+  completedAt?: string;
+  completedTurn?: number;
+  /**
+   * Equal to turn when the last turn was cut off. A restart of the runner's daemon (an update) ended this turn before Claude had
+   * finished. The desktop that has the session continues it. A new turn clears it.
+   */
+  interruptedTurn?: number;
+}
+
+/** What the runner's updater did last, or is doing. */
+export interface RunnerUpdateStatus {
+  /** waiting: a newer version is ready and is applied once the runner is idle. current: nothing newer to install. */
+  state: 'checking' | 'waiting' | 'updating' | 'updated' | 'current' | 'failed';
+  /** One sentence for people. */
+  message: string;
+  /** ISO time. */
+  at: string;
+  /** The version it is about, when known. */
+  version?: string;
 }
 
 export interface ControlRunnerRecord extends RunnerInfo {
@@ -330,6 +357,8 @@ export interface ControlRunnerRecord extends RunnerInfo {
   system?: SystemUsage;
   /** Used bytes of the session storage at which cleanup starts, and where it stops. */
   cleanup?: { startBytes: number; stopBytes: number };
+  /** Absent when the runner has no updater (the local runner, a source install) or it never ran. */
+  update?: RunnerUpdateStatus;
 }
 
 /** Rev 4: an environment the control server knows: a repo and its dev-container config. */
@@ -364,7 +393,11 @@ export interface ControlBaseRecord {
   /** Bytes only the base holds (from the runner's inventory): what deleting it frees. Near 0 while sessions share it. */
   exclusiveBytes: number;
   lastError?: string;
-  /** When the build failed; a failed environment is retried for a new commit, or an hour after this. */
+  /**
+   * When the build failed; a failed environment is retried for a new commit, or an hour
+   * after this. Absent when it had no space or a restart of the runner cut it off: then
+   * it is retried at once.
+   */
   failedAt?: string;
   deletedAt?: string;
 }
@@ -457,9 +490,10 @@ export interface ControlRpcMethods {
    * Bring a session's VM up on runnerId: creates it (admission applies), restarts a
    * stopped/slim one, and reports `rebuilt: true` when the session was evicted or
    * purged and came back with fresh volumes (the desktop must then send conversation.restore).
+   * While the runner restarts it waits for it to be back.
    * Rev 4: with `repo.envKey`, a new session is cloned from the runner's ready base
-   * for that environment (waiting for a prebuild in progress, or starting one), and
-   * a slim one gets its docker disk from it. `image` becomes `setup.defaultImage`.
+   * for that environment, and a slim one gets its docker disk from it. Both wait for a
+   * prebuild in progress, or start one. `image` becomes `setup.defaultImage`.
    * Session ids starting with `pb-` are reserved for prebuilds.
    */
   'session.ensure': {
@@ -470,7 +504,7 @@ export interface ControlRpcMethods {
    * Rev 4: the desktop saw this dev-container config (e.g. a runner was picked
    * for a new session). Registers the environment and starts a prebuild on the
    * runner when it has no building or ready base for it (a failed one is retried
-   * for another commit, or an hour after it failed), if the runner is online and
+   * for another commit, or an hour after its failedAt), if the runner is online and
    * its store has reflink. Returns the base in effect, or null. The mirror must
    * already hold `commit`.
    */
@@ -489,7 +523,12 @@ export interface ControlRpcMethods {
   'session.save': { params: { sessionId: string; full?: boolean }; result: { record: ControlSessionRecord } };
   /** Settings "Free its space": evict now. bad_request unless its work state is none, saved or copied. */
   'session.free': { params: { sessionId: string }; result: { record: ControlSessionRecord } };
-  /** The session was marked complete in Nimbalyst, or no longer is. Only orders the disk budget's steps: nothing is freed now. */
+  /** runner.update on the runner, also on an outdated one. */
+  'runner.update': { params: { runnerId: string; force?: boolean }; result: { started: true } };
+  /**
+   * The session was marked complete in Nimbalyst, or no longer is. A completed one is
+   * stopped and slimmed at once when Claude is not working, and evicted an hour later.
+   */
   'session.setCompleted': { params: { sessionId: string; completed: boolean }; result: { record: ControlSessionRecord } };
   /**
    * Archive in Nimbalyst: unsaved work is saved on the runner first, the session's
@@ -504,8 +543,9 @@ export interface RpcError {
   /**
    * runner_full: admission refused; the message names what is used and which sessions hold it.
    * save_pending: rebuilding the session would replace a save the desktop has not fetched.
+   * restarting: the runner's daemon is about to restart and starts nothing new. Try again: session.ensure waits for it to be back.
    */
-  code: 'not_found' | 'runner_offline' | 'runner_full' | 'save_pending' | 'unauthorized' | 'bad_request' | 'timeout' | 'internal';
+  code: 'not_found' | 'runner_offline' | 'runner_full' | 'restarting' | 'save_pending' | 'unauthorized' | 'bad_request' | 'timeout' | 'internal';
   message: string;
 }
 
@@ -609,6 +649,8 @@ export interface RunnerInventorySession {
   /** The session's save file, if one is waiting to be fetched. Also reported for a session that is otherwise gone. */
   save?: SaveInfo;
   saveError?: { turn: number; message: string };
+  /** See ControlSessionRecord.interruptedTurn. */
+  interruptedTurn?: number;
 }
 
 export type RunnerToControl =
@@ -622,6 +664,13 @@ export type RunnerToControl =
       bases?: RunnerBaseInfo[];
       system?: SystemUsage;
       pausedForSpace?: boolean;
+      update?: RunnerUpdateStatus;
+      /**
+       * The daemon was told to stop. The first inventory with it is sent before any turn is
+       * ended and names every interruptedTurn, so the turns' ends arrive after the reason
+       * for them. It stays set until the daemon exits.
+       */
+      restarting?: true;
     }
   /** At once when a turn's save was written or failed; the inventory repeats it. */
   | { type: 'save'; sessionId: string; turn: number; save?: SaveInfo; error?: string }

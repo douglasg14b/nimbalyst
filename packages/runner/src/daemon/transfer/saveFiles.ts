@@ -39,6 +39,8 @@ export interface SessionState {
   save?: StoredSave;
   /** Why the last attempt to save `turn` failed. */
   error?: { turn: number; message: string };
+  /** The turn that a restart of the daemon cut off, until the next one starts. */
+  interruptedTurn?: number;
   /** Commits the desktop holds, newest first. A save leaves them out. */
   have: string[];
   usage?: SessionUsage;

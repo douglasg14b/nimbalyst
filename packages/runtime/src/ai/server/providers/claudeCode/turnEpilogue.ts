@@ -177,7 +177,8 @@ export interface TurnErrorOutcome {
  * Three outcomes: a user abort (silent, just `complete`), a retryable native
  * subprocess crash or runner start (nothing emitted — the caller replays the
  * turn), or a real error (`error` + `complete`). A runner turn that finished
- * while this computer was disconnected ends like the first, with its messages.
+ * while this computer was disconnected ends like the first, with its messages, and
+ * so does one that a restart of the runner cut off.
  */
 export async function* handleTurnError(
   host: HandleTurnErrorHost,
@@ -197,7 +198,7 @@ export async function* handleTurnError(
   if (recovery && recovery !== 'stopped') {
     if (sessionId) for (const chunk of recovery.chunks) host.storeRecoveredChunk(sessionId, chunk);
     // Without any output of this turn, the finished answer is an earlier turn's.
-    if (recovery.finished && (recovery.chunks.length > 0 || state.sawAssistantOutputThisTurn)) endsQuietly = true;
+    if (recovery.quiet || recovery.finished && (recovery.chunks.length > 0 || state.sawAssistantOutputThisTurn)) endsQuietly = true;
     else error = new Error(RUNNER_TURN_CUT_OFF, { cause: error });
   }
 

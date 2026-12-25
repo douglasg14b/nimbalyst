@@ -4,10 +4,12 @@ import type { RunnerBaseRecord, RunnerRecord, RunnerSessionRecord } from '../../
 import {
   cleanupView,
   deleteFromRunnerWarning,
+  forceUpdateMessage,
   formatRunnerBytes,
   isReplacedBase,
   listedSessions,
   onlyOnRunnerText,
+  runnerStateLabel,
   sessionRefusals,
   sessionNotes,
   sessionWork,
@@ -49,6 +51,19 @@ const sum = (segments: DiskSegment[] | null) => segments!.reduce((n, s) => n + s
 it('formats sizes in the units of the budget and the control server', () => {
   expect([80 * GB, 60.13 * GB, 2 * GB, 163.4 * GB, 0.9 * GB, 48e6, 512, 0, -5, undefined].map(formatRunnerBytes))
     .toEqual(['80 GB', '60.1 GB', '2.0 GB', '163 GB', '0.9 GB', '48 MB', '512 B', '0 B', '0 B', '0 B']);
+});
+
+it('shows a restart for an update instead of offline', () => {
+  expect([{}, { online: false }, { restarting: true }, { restarting: true, online: false }].map((over) => runnerStateLabel(runner(over))))
+    .toEqual(['online', 'offline', 'restarting to update', 'restarting to update']);
+});
+
+it('counts the running turns a forced update stops', () => {
+  const idle = session('idle', { processes: 1 });
+  const working = (id: string) => session(id, { work: 'working', processes: 1 });
+  expect(forceUpdateMessage([idle])).toMatch(/^No turn is running/);
+  expect(forceUpdateMessage([idle, working('a')])).toMatch(/^1 running turn is stopped/);
+  expect(forceUpdateMessage([idle, working('a'), working('b')])).toMatch(/^2 running turns are stopped/);
 });
 
 describe('disk bars', () => {
@@ -161,6 +176,13 @@ describe('sessions', () => {
     expect(sessionNotes(saved, false)).toEqual([{ text: expect.stringContaining('not on this computer') }]);
   });
 
+  it('says that a completed session is freed soon only until it is used again', () => {
+    const notes = (over: Partial<RunnerSessionRecord>) => sessionNotes(session('s', { completed: true, completedTurn: 3, ...over }), true);
+    expect(notes({})).toEqual([{ text: expect.stringContaining('Marked complete') }]);
+    expect(notes({ turn: 4 })).toEqual([]);
+    expect(notes({ state: 'evicted' })).toEqual([{ text: expect.stringContaining('is freed') }]);
+  });
+
   it('allows an action only when the control server would accept it', () => {
     const can = (over: Partial<RunnerSessionRecord>, of: Partial<RunnerRecord> = {}) => {
       const refused = sessionRefusals(session('s', over), runner(of));
@@ -185,5 +207,8 @@ it('tells which environment a newer one replaced, and how many sessions still us
   const building = base('building', { state: 'building', readyAt: undefined, createdAt: '2026-12-24T00:00:00.000Z' });
   const all = [old, current, other, building];
   expect(all.filter((b) => isReplacedBase(b, all)).map((b) => b.baseId)).toEqual(['old']);
+  // Two dev containers in use side by side.
+  const inUse = base('old', { lastUsedAt: '2026-12-23T00:00:00.000Z' });
+  expect(isReplacedBase(inUse, [inUse, current])).toBe(false);
   expect(sessionsUsingBase(old, [session('a', { baseId: 'old' }), session('b', { baseId: 'new' }), session('c', { baseId: 'old', state: 'evicted' })])).toBe(1);
 });

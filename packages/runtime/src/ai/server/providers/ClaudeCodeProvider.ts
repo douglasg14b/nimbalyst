@@ -110,7 +110,7 @@ import {
   type ToolPermissionOptions,
 } from './claudeCode/toolAuthorization';
 import { ClaudeCodeDeps, type HistoryManagerPort, type LateAnswerLoader } from './claudeCode/dependencyInjection';
-import type { RunnerExecution, RunnerExecutionLoader } from './claudeCode/runnerExecution';
+import type { RunnerExecution, RunnerExecutionLoader, RunnerRecovery } from './claudeCode/runnerExecution';
 import type { Query as SdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import {
   buildSdkOptions,
@@ -978,6 +978,25 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
     let turnRetried = false;
     // Set once this turn's CLI is placed on a runner; the finally tells it the turn ended.
     let turnRunnerExecution: RunnerExecution | null = null;
+    // Asked at most once: when the runner CLI ended without an error, or else by the error handling.
+    let runnerRecovery: Promise<RunnerRecovery | 'stopped' | null> | null = null;
+    const recoverRunnerTurn = () => (runnerRecovery ??= (async () => {
+      const recover = turnRunnerExecution?.recover;
+      if (!recover) return null;
+      // The host compares the runner's conversation with what is stored here.
+      await this.flushPendingWrites();
+      const { signal } = turnController;
+      const stopped = new Promise<'stopped'>((resolve) => {
+        if (signal.aborted) resolve('stopped');
+        else signal.addEventListener('abort', () => resolve('stopped'), { once: true });
+      });
+      const claudeSessionId = (sessionId && this.sessions.getSessionId(sessionId)) || null;
+      const progress = state.completeEmitted && !this.drainingBackgroundTasks ? 'answered' : state.chunkCount > 0 ? 'working' : 'none';
+      const recovery = await Promise.race([stopped, recover({ claudeSessionId, progress })]);
+      // Like a stop: no continuation of the provider's own about background work that was lost.
+      if (recovery && recovery !== 'stopped' && recovery.kind === 'recovered' && recovery.quiet) this.drainExitCause = 'aborted';
+      return recovery;
+    })());
 
     // Clear edited files tracker for new turn
     this.toolHooksService.clearEditedFiles();
@@ -2222,6 +2241,11 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
         throw iterError;
       }
 
+      // A runner that restarts ends its CLIs, and one of them may end without an error code.
+      if (turnRunnerExecution && (this.drainExitCause as DrainExitCause) === 'iterator-done' && await recoverRunnerTurn()) {
+        throw new Error('Claude Code ended before the turn did.');
+      }
+
       // ── Process queued teammate messages via streamInput ──────────────
       // A turn that handed its query to a follow-up has nothing left to deliver.
       // Cast: handOffIfRequested() assigns 'handoff' out of the narrower's sight.
@@ -2250,19 +2274,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
           getAbnormalExitRetryCount: () => this.abnormalExitRetryCount,
           maxAbnormalExitRetries: ClaudeCodeProvider.MAX_ABNORMAL_EXIT_RETRIES,
           consumeAbnormalExitRetry: () => { this.abnormalExitRetryCount++; },
-          recoverRunnerTurn: async () => {
-            const recover = turnRunnerExecution?.recover;
-            if (!recover) return null;
-            // The host compares the runner's conversation with what is stored here.
-            await this.flushPendingWrites();
-            const { signal } = turnController;
-            const stopped = new Promise<'stopped'>((resolve) => {
-              if (signal.aborted) resolve('stopped');
-              else signal.addEventListener('abort', () => resolve('stopped'), { once: true });
-            });
-            const claudeSessionId = (sessionId && this.sessions.getSessionId(sessionId)) || null;
-            return Promise.race([stopped, recover({ claudeSessionId })]);
-          },
+          recoverRunnerTurn,
           storeRecoveredChunk: (sid, chunk) => this.logAgentMessageNonBlocking(
             sid, 'claude-code', 'output', JSON.stringify(capClaudeCodeChunkForStorage(slimClaudeCodeChunkForStorage(chunk))),
             undefined, state.hideMessages, chunk.uuid, isSearchableAssistantChunk(chunk),
@@ -2327,6 +2339,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
         // A retried turn's own finally already reported its end.
         if (turnRunnerExecution && !turnRetried) {
           try {
+            if (turnController.signal.aborted) turnRunnerExecution.onStop?.();
             turnRunnerExecution.onTurnEnd?.();
           } catch (error) {
             console.error('[CLAUDE-CODE] Runner turn-end hook failed:', error);

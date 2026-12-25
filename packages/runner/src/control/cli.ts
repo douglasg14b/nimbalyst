@@ -1,4 +1,4 @@
-// Control server introspection from a terminal, over the HTTP state API, and one repair.
+// Control server introspection from a terminal, over the HTTP state API, runner updates and one repair.
 //
 //   node src/control/cli.ts status
 //   node src/control/cli.ts sessions [state]
@@ -7,7 +7,9 @@
 //   node src/control/cli.ts environments
 //   node src/control/cli.ts operations [kind]     (the 50 newest, e.g. kind session.start)
 //   node src/control/cli.ts summary [since]       (per kind and start source; since: ISO time or 24h, 7d)
-//   node src/control/cli.ts release-uploads       (frees repos an interrupted upload blocks on a runner before 0.1.15)
+//   node src/control/cli.ts update <runnerId> [--force]   (the runner checks for a newer version now and applies it once
+//                                                 nothing runs; --force: at once, the running turns are saved and continued after)
+//   node src/control/cli.ts release-uploads      (frees repos an interrupted upload blocks on a runner before 0.1.15)
 //
 // CONTROL_URL: the control server (http(s):// or ws(s)://, default http://localhost:8787).
 // The client token comes from CONTROL_TOKEN or the file named by CONTROL_TOKEN_FILE.
@@ -54,14 +56,15 @@ export function formatSessions(sessions: ControlSessionRecord[], now = Date.now(
   ]);
 }
 
-export function formatRunners(runners: ControlRunnerRecord[]): string {
+export function formatRunners(runners: ControlRunnerRecord[], now = Date.now()): string {
   if (runners.length === 0) return '(no runners)';
   return table([
-    ['RUNNER', 'NAME', 'VERSION', 'ONLINE', 'SESSIONS DISK', 'BUDGET', 'DISK FREE', 'STORE FREE'],
+    ['RUNNER', 'NAME', 'VERSION', 'ONLINE', 'SESSIONS DISK', 'BUDGET', 'DISK FREE', 'STORE FREE', 'UPDATE'],
     ...runners.map((r) => [
-      r.runnerId, r.name, r.daemonVersion ?? '-', `${r.online ? 'yes' : 'no'}${r.outdated ? ', outdated' : ''}${r.pausedForSpace ? ', paused: full' : ''}`, formatBytes(r.nimBytes), formatBytes(r.budgetBytes),
+      r.runnerId, r.name, r.daemonVersion ?? '-', `${r.online ? 'yes' : 'no'}${r.outdated ? ', outdated' : ''}${r.pausedForSpace ? ', paused: full' : ''}${r.restarting ? ', restarting' : ''}`, formatBytes(r.nimBytes), formatBytes(r.budgetBytes),
       r.disk ? `${formatBytes(r.disk.free)} of ${formatBytes(r.disk.total)}` : '-',
       r.store ? `${formatBytes(r.store.free)} of ${formatBytes(r.store.total)}${r.store.reflink ? '' : ' (no reflink)'}` : '-',
+      r.update ? `${r.update.state} ${ago(r.update.at, now)} ago: ${r.update.message}` : '-',
     ]),
   ]);
 }
@@ -161,10 +164,23 @@ export async function releaseUploads(url: string, token: string, state: { runner
   return lines.length ? lines.join('\n') : 'nothing was running on a runner when it last connected';
 }
 
+/** Has the runner start its updater. What comes of it is in `status`. */
+export async function updateRunner(url: string, token: string, runnerId: string, force: boolean): Promise<string> {
+  const client = new ControlClient();
+  client.on('error', () => {}); // the call below reports
+  try {
+    await client.connect(url.replace(/^http/, 'ws'), token);
+    await client.controlRpc('runner.update', { runnerId, ...(force ? { force } : {}) });
+  } finally {
+    await client.close();
+  }
+  return `${runnerId} is checking for a newer version. See \`status\` for how it goes`;
+}
+
 async function main(argv: string[]): Promise<void> {
   const asJson = argv.includes('--json');
   const all = argv.includes('--all');
-  const [command = 'status', arg] = argv.filter((a) => a !== '--json' && a !== '--all');
+  const [command = 'status', arg] = argv.filter((a) => !['--json', '--all', '--force'].includes(a));
   const token = process.env.CONTROL_TOKEN || (process.env.CONTROL_TOKEN_FILE ? readFileSync(process.env.CONTROL_TOKEN_FILE, 'utf8').trim() : '');
   if (!token) throw new Error('set CONTROL_TOKEN or CONTROL_TOKEN_FILE to a client token');
   const base = httpBase(process.env.CONTROL_URL || 'http://localhost:8787');
@@ -205,10 +221,14 @@ async function main(argv: string[]): Promise<void> {
   } else if (command === 'summary') {
     const summary = await get(`/v1/state/operations/summary${arg ? `?since=${encodeURIComponent(arg)}` : ''}`);
     out = asJson ? JSON.stringify(summary, null, 2) : `since ${summary.since ?? 'the beginning'}\n${formatSummary(summary.rows)}`;
+  } else if (command === 'update') {
+    if (!arg) throw new Error('update needs a runner id; see status');
+    await get('/v1/state'); // fails when the control server cannot be reached; the client would keep trying
+    out = await updateRunner(base, token, arg, argv.includes('--force'));
   } else if (command === 'release-uploads') {
     out = await releaseUploads(base, token, await get('/v1/state'));
   } else {
-    throw new Error(`unknown command ${command}; use status, sessions [state], events [limit], bases [runnerId] [--all], environments, operations [kind], summary [since] or release-uploads`);
+    throw new Error(`unknown command ${command}; use status, sessions [state], events [limit], bases [runnerId] [--all], environments, operations [kind], summary [since], update <runnerId> [--force] or release-uploads`);
   }
   console.log(out);
 }

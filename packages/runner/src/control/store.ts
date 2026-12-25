@@ -71,7 +71,10 @@ CREATE TABLE IF NOT EXISTS sessions (
   kit_import_pending INTEGER NOT NULL DEFAULT 0,
   env_key TEXT,
   base_id TEXT,
-  completed INTEGER NOT NULL DEFAULT 0
+  completed INTEGER NOT NULL DEFAULT 0,
+  completed_at TEXT,
+  completed_turn INTEGER,
+  interrupted_turn INTEGER
 );
 CREATE INDEX IF NOT EXISTS sessions_runner ON sessions (runner_id, state);
 CREATE TABLE IF NOT EXISTS environments (
@@ -155,6 +158,7 @@ function sessionFromRow(r: Row): StoredSession {
     ['savedTurn', optNum(r.saved_turn)], ['save', typeof r.save_json === 'string' ? JSON.parse(r.save_json) as SaveInfo : undefined], ['saveError', str(r.save_error)],
     ['copiedTurn', optNum(r.copied_turn)], ['copiedSaveId', str(r.copied_save_id)], ['checkpointSha', str(r.checkpoint_sha)],
     ['lastError', str(r.last_error)], ['envKey', str(r.env_key)], ['baseId', str(r.base_id)],
+    ['completedAt', str(r.completed_at)], ['completedTurn', optNum(r.completed_turn)], ['interruptedTurn', optNum(r.interrupted_turn)],
   ];
   for (const [key, value] of optional) if (value !== undefined) (rec as unknown as Record<string, unknown>)[key] = value;
   return rec;
@@ -241,6 +245,9 @@ export class ControlStore {
       ['sessions', 'copied_turn', 'INTEGER'],
       ['sessions', 'copied_save_id', 'TEXT'],
       ['sessions', 'home_in_store', 'INTEGER NOT NULL DEFAULT 0'],
+      ['sessions', 'completed_at', 'TEXT'],
+      ['sessions', 'completed_turn', 'INTEGER'],
+      ['sessions', 'interrupted_turn', 'INTEGER'],
     ];
     const columnsOf = (table: string): Set<string> => new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name as string));
     const columns: Record<string, Set<string>> = { sessions: columnsOf('sessions'), runners: columnsOf('runners') };
@@ -253,6 +260,10 @@ export class ControlStore {
       // last activity, and not while its VM may be up: Claude may have worked on while no control server ran.
       if (!columns.sessions.has('turn')) {
         this.db.exec(`UPDATE sessions SET copied_turn = 1 WHERE kit_confirmed_at >= last_active_at AND state NOT IN ('running', 'creating')`);
+      }
+      // For a session marked complete before this was recorded, its last use stands for the time of the mark.
+      if (!columns.sessions.has('completed_at')) {
+        this.db.exec('UPDATE sessions SET completed_at = last_active_at, completed_turn = turn WHERE completed = 1');
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -295,8 +306,8 @@ export class ControlStore {
   putSession(s: StoredSession): void {
     this.db.prepare(`INSERT INTO sessions (session_id, runner_id, state, repo_id, base_sha, branch, created_at, last_active_at,
         stopped_at, slimmed_at, evicted_at, purged_at, turn, saved_turn, save_json, save_error, copied_turn, copied_save_id, checkpoint_sha,
-        bytes_ws, bytes_home, bytes_docker, home_in_store, processes, last_error, env_key, base_id, completed)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        bytes_ws, bytes_home, bytes_docker, home_in_store, processes, last_error, env_key, base_id, completed, completed_at, completed_turn, interrupted_turn)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (session_id) DO UPDATE SET runner_id = excluded.runner_id, state = excluded.state, repo_id = excluded.repo_id,
         base_sha = excluded.base_sha, branch = excluded.branch, created_at = excluded.created_at, last_active_at = excluded.last_active_at,
         stopped_at = excluded.stopped_at, slimmed_at = excluded.slimmed_at, evicted_at = excluded.evicted_at, purged_at = excluded.purged_at,
@@ -304,12 +315,13 @@ export class ControlStore {
         copied_turn = excluded.copied_turn, copied_save_id = excluded.copied_save_id, checkpoint_sha = excluded.checkpoint_sha,
         bytes_ws = excluded.bytes_ws, bytes_home = excluded.bytes_home, bytes_docker = excluded.bytes_docker, home_in_store = excluded.home_in_store,
         processes = excluded.processes, last_error = excluded.last_error, env_key = excluded.env_key, base_id = excluded.base_id,
-        completed = excluded.completed`).run(
+        completed = excluded.completed, completed_at = excluded.completed_at, completed_turn = excluded.completed_turn,
+        interrupted_turn = excluded.interrupted_turn`).run(
       s.sessionId, s.runnerId, s.state, orNull(s.repoId), orNull(s.baseSha), orNull(s.branch), s.createdAt, s.lastActiveAt,
       orNull(s.stoppedAt), orNull(s.slimmedAt), orNull(s.evictedAt), orNull(s.purgedAt),
       s.turn, orNull(s.savedTurn), s.save ? JSON.stringify(s.save) : null, orNull(s.saveError), orNull(s.copiedTurn), orNull(s.copiedSaveId), orNull(s.checkpointSha),
       s.bytes.ws, s.bytes.home, s.bytes.docker, s.homeInStore ? 1 : 0, s.processes, orNull(s.lastError), orNull(s.envKey), orNull(s.baseId),
-      s.completed ? 1 : 0,
+      s.completed ? 1 : 0, orNull(s.completedAt), orNull(s.completedTurn), orNull(s.interruptedTurn),
     );
   }
 

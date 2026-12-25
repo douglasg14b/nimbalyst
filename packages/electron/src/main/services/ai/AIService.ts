@@ -70,7 +70,7 @@ import {
 import { MessageStreamingHandler } from './MessageStreamingHandler';
 import { shouldForceIdleOnCancel } from './sessionSettlePolicy';
 import { HooklessAgentFileWatcher } from './HooklessAgentFileWatcher';
-import { runnerExecutionLoader } from '../runner/runnerRegistration';
+import { runnerExecutionLoader, setRunnerSendPromptFn } from '../runner/runnerRegistration';
 import { setRunnerGitEnv } from '../runner/runnerGit';
 import { getGitSubprocessEnv } from '../gitEnv';
 import { MobileSyncHandler } from './MobileSyncHandler';
@@ -284,6 +284,7 @@ export class AIService {
 
     // Runner sessions: the CLI runs on the runner named in the session's metadata; other sessions stay local.
     ClaudeCodeProvider.setRunnerExecutionLoader(runnerExecutionLoader);
+    setRunnerSendPromptFn((sessionId, prompt) => this.continueRunnerSession(sessionId, prompt));
     setRunnerGitEnv(getGitSubprocessEnv);
 
     // Read fresh each query so the Agent Features toggle applies on the next turn.
@@ -386,6 +387,16 @@ export class AIService {
       promptProvenance: { actor: 'system', origin: 'automation' },
     });
     return { id: queued.id, superseded };
+  }
+
+  /** Queue the prompt that continues a runner session's turn, and send it when the session is free and its project is open. */
+  private async continueRunnerSession(sessionId: string, prompt: string): Promise<void> {
+    const session = await AISessionsRepository.get(sessionId);
+    // The project's, also for a session in a worktree: the driver waits for that window when it is not open.
+    const workspacePath = session?.workspacePath;
+    if (!workspacePath) throw new Error(`Session ${sessionId} has no project`);
+    await this.queuePromptForSession(sessionId, prompt, undefined, { promptProvenance: { actor: 'system', origin: 'automation' } });
+    this.requestQueueDrive(sessionId, workspacePath, 'restart-continuation');
   }
 
   /**

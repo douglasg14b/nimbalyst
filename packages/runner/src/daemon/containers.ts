@@ -171,8 +171,8 @@ export interface SessionStore {
   snapshot(sessionId: string, baseId: string): Promise<{ bytes: number }>;
   /** Removes a base; returns its exclusive bytes. */
   deleteBase(baseId: string): Promise<number>;
-  /** Disk totals and per-session state and sizes. */
-  inventory(): Promise<StoreInventory>;
+  /** Disk totals and per-session state and sizes. quick: measures nothing again, however old the sizes are. */
+  inventory(quick?: boolean): Promise<StoreInventory>;
   /** Cached exec target for a running session, without a docker round trip. */
   execTarget(sessionId: string): ExecTarget | null;
   /** The session host while it can run commands, i.e. not paused, stopping or starting. Cached like execTarget. */
@@ -720,9 +720,10 @@ export class ContainerManager implements SessionStore {
     return this.baseLocks.run(baseId, () => this.gate.change(fn));
   }
 
-  async inventory(): Promise<StoreInventory> {
+  async inventory(quick = false): Promise<StoreInventory> {
+    const maxAgeMs = quick ? Infinity : this.opts.sizeCacheMs;
     // Slow, so before the gate. A volume removed since then is not in the list read inside it.
-    const usage = await this.dockerUsage();
+    const usage = await this.dockerUsage(maxAgeMs);
     return this.gate.read(async () => {
       await this.refresh();
       const listed = ensureOk(await this.docker(['volume', 'ls', '-q', '--filter', 'name=nim-']), 'docker volume ls');
@@ -731,7 +732,7 @@ export class ContainerManager implements SessionStore {
       const hosts = new Map<string, 'running' | 'stopped'>();
       for (const rec of this.records.values()) hosts.set(rec.sessionId, rec.state === 'stopped' ? 'stopped' : 'running');
       const disks = new Map<string, DiskBytes>();
-      for (const sessionId of await this.disks.sessionIds()) disks.set(sessionId, await this.disks.sessionBytes(sessionId));
+      for (const sessionId of await this.disks.sessionIds()) disks.set(sessionId, await this.disks.sessionBytes(sessionId, maxAgeMs));
       let disk = { total: 0, free: 0 };
       try {
         const s = await statfs(this.opts.diskPath);
@@ -743,7 +744,7 @@ export class ContainerManager implements SessionStore {
         disk,
         sessions: buildSessions({ volumes, volumeSizes: sizes, disks, hosts, legacyHosts: new Set(this.legacyHosts.keys()) }),
         store: await this.disks.totals(),
-        bases: await this.disks.bases(),
+        bases: await this.disks.bases(maxAgeMs),
         system: await this.systemUsage(usage),
       };
     });
@@ -763,8 +764,8 @@ export class ContainerManager implements SessionStore {
   }
 
   /** `docker system df -v`, cached; removed volumes are dropped from it at once. */
-  private async dockerUsage(): Promise<DockerUsage> {
-    if (this.usageCache && Date.now() - this.usageCache.at < this.opts.sizeCacheMs) return this.usageCache.usage;
+  private async dockerUsage(maxAgeMs = this.opts.sizeCacheMs): Promise<DockerUsage> {
+    if (this.usageCache && Date.now() - this.usageCache.at < maxAgeMs) return this.usageCache.usage;
     const r = await this.docker(['system', 'df', '-v', '--format', '{{json .}}'], 5 * 60_000);
     if (r.code !== 0) {
       this.opts.logger.warn(`docker system df failed: ${r.stderr.trim()}`, { code: r.code, err: r.stderr.trim() });

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { canArchive, canFree, checkAdmission, cleaningNow, planPolicy, retryPauseMs, workState, type BaseFacts, type PolicyAction, type PolicyConfig, type RunnerFacts, type SessionFacts } from '../policy.ts';
+import { isCompleted } from '../../protocol/records.ts';
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z');
 const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -27,6 +28,8 @@ function session(id: string, over: Partial<SessionFacts> = {}): SessionFacts {
 }
 const COPIED = { copiedTurn: 3 };
 const SAVED = { savedTurn: 3 };
+/** Marked complete half an hour ago, at the turn it is at. */
+const DONE = { completed: true, completedAt: ago(30), completedTurn: 3 };
 const ws = (gb: number) => ({ bytes: { ws: gb * GB, home: 0, docker: 0 } });
 
 function runner(nimBytes: number, over: Partial<RunnerFacts> = {}): RunnerFacts {
@@ -134,9 +137,9 @@ describe('saves', () => {
     expect(kinds(planPolicy(NOW, CONFIG, [runner(0), runner(0, { runnerId: 'r2' })], sessions))).toEqual(['save:older', 'stop:newer', 'save:elsewhere']);
   });
 
-  it('waits while another save runs, while the storage is full, and until an outdated runner updated itself', () => {
+  it('waits while another save runs, while the runner restarts, and until an outdated runner updated itself', () => {
     const sessions = [session('a')];
-    for (const over of [{ saving: true }, { pausedForSpace: true }, { outdated: true }, { online: false }]) {
+    for (const over of [{ saving: true }, { restarting: true }, { outdated: true }, { online: false }]) {
       expect(planPolicy(NOW, CONFIG, [runner(0, over)], sessions)).toEqual([]);
     }
     expect(kinds(planPolicy(NOW, CONFIG, [runner(0)], [session('a', { saveRetryAt: NOW })]))).toEqual(['save:a']);
@@ -184,7 +187,7 @@ describe('budget', () => {
       session('saved', { ...slim, ...SAVED, lastActiveAt: ago(900) }),
       session('never-ran', { ...slim, turn: 0, lastActiveAt: ago(800) }),
       session('copied', { ...slim, ...COPIED, lastActiveAt: ago(100) }),
-      session('completed-saved', { ...slim, ...SAVED, completed: true, lastActiveAt: ago(50) }),
+      session('completed-saved', { ...slim, ...SAVED, ...DONE, lastActiveAt: ago(50) }),
     ];
     expect(kinds(plan([runner(60 * GB)], sessions))).toEqual(['evict:completed-saved', 'evict:never-ran', 'evict:copied', 'evict:saved']);
   });
@@ -258,8 +261,8 @@ describe('cleanup by the size of the storage and the system disk', () => {
     const disk = { total: 100 * GB, free: 7 * GB }; // 3 GB short of 10%
     const inStore = session('home-in-store', { state: 'slim', ...COPIED, homeInStore: true, lastActiveAt: ago(999), bytes: { ws: 5 * GB, home: 2 * GB, docker: 0 } });
     const slimmable = session('docker-only', { lastActiveAt: ago(998), bytes: { ws: GB, home: GB, docker: 9 * GB } });
-    const idleBase = base('idle', { useCount: 2, lastUsedAt: ago(5 * HOUR) });
-    expect(kinds(plan([storeRunner(50, { disk })], [inStore, slimmable, ...sessions], [idleBase]))).toEqual(['evict:a', 'evict:b']);
+    const bases = [base('superseded', { readyAt: ago(5 * HOUR) }), base('current')];
+    expect(kinds(plan([storeRunner(50, { disk })], [inStore, slimmable, ...sessions], bases))).toEqual(['evict:a', 'evict:b']);
     expect(plan([storeRunner(50, { disk: { total: 100 * GB, free: 10 * GB } })], sessions)).toEqual([]);
   });
 
@@ -292,6 +295,77 @@ describe('timed slim', () => {
   });
 });
 
+describe('completed sessions', () => {
+  const running = { ...DONE, state: 'running' as const, lastActiveAt: ago(1) };
+
+  it('stops one at once when its work may be freed, saves it first otherwise, and leaves one that is about to start a turn', () => {
+    const sessions = [
+      session('saved', { ...running, ...SAVED }),
+      session('unsaved', running),
+      session('working', { ...running, processes: 1 }),
+      session('starting', { ...running, ...COPIED, starting: true }),
+      session('not-due', { ...running, ...COPIED, stepRetryAt: NOW + 1 }),
+    ];
+    expect(kinds(planPolicy(NOW, CONFIG, [runner(0)], sessions))).toEqual(['stop:saved', 'save:unsaved']);
+  });
+
+  it('slims a stopped one at once and evicts it an hour after it was marked or last used', () => {
+    const over = (completedAt: string, lastActiveAt: string) => ({ ...DONE, completedAt, lastActiveAt });
+    const sessions = [
+      session('fresh', { ...over(ago(1), ago(300)), ...SAVED }),
+      session('used-since', { ...over(ago(300), ago(59)), ...COPIED }),
+      session('unsaved', over(ago(300), ago(300))),
+      session('slim', { ...over(ago(59), ago(300)), ...COPIED, state: 'slim', ...ws(1) }),
+      session('slim-hour', { ...over(ago(61), ago(61)), ...SAVED, state: 'slim', ...ws(1) }),
+      session('hour', { ...over(ago(61), ago(300)), ...COPIED }),
+    ];
+    expect(kinds(plan([runner(0)], sessions))).toEqual(['slim:fresh', 'slim:used-since', 'evict:slim-hour', 'evict:hour']);
+  });
+
+  it('counts the turn that marked it, and treats it like any other once a later turn started', () => {
+    const again = { ...DONE, completedTurn: 2, ...COPIED };
+    expect(isCompleted(session('s', DONE))).toBe(true);
+    expect(isCompleted(session('s', again))).toBe(false);
+    expect(isCompleted(session('s', { ...DONE, completed: false }))).toBe(false);
+    expect(plan([runner(0)], [session('a', { ...again, state: 'running', lastActiveAt: ago(14) }), session('b', again)])).toEqual([]);
+    // Nor does cleanup take it first.
+    const slim = { state: 'slim' as const, ...ws(3), ...COPIED };
+    expect(kinds(plan([runner(11 * GB)], [session('again', { ...slim, ...again }), session('older', { ...slim, lastActiveAt: ago(90) })]))).toEqual(['evict:older']);
+  });
+});
+
+describe('early stops', () => {
+  const idle = (id: string, minutes: number, over: Partial<SessionFacts> = {}) => session(id, { state: 'running', ...COPIED, lastActiveAt: ago(minutes), ...ws(3), ...over });
+
+  it('stops idle running sessions when cleanup cannot get back above the floor or under the budget, least recently used first and no more than needed', () => {
+    const sessions = [idle('b', 5), idle('a', 9), idle('recent', 1), idle('unsaved', 14, { copiedTurn: 2 }), idle('starting', 14, { starting: true }), idle('port', 14, { openChannels: 1 })];
+    // 8 GB free of 100, and 10 are needed: one session of 3 GB.
+    expect(kinds(plan([storeRunner(92)], sessions))).toEqual(['stop:a']);
+    expect(kinds(plan([storeRunner(95)], sessions))).toEqual(['stop:a', 'stop:b']);
+    expect(kinds(plan([runner(12 * GB)], sessions))).toEqual(['stop:a']);
+    // What a stopped session, a step in flight or a stop in flight frees counts first.
+    expect(kinds(plan([storeRunner(92)], [...sessions, session('stopped', { ...COPIED, state: 'slim', ...ws(3) })]))).toEqual(['evict:stopped']);
+    expect(plan([storeRunner(92, { freeing: { store: 3 * GB, system: 0 } })], sessions)).toEqual([]);
+    expect(plan([storeRunner(92, { stopping: { store: 3 * GB, system: 0 } })], sessions)).toEqual([]);
+    expect(plan([storeRunner(92, { inventoryFresh: false })], sessions)).toEqual([]);
+  });
+
+  it('does not stop anything early just because the cleanup mark is passed, nor a session that frees nothing of what is short', () => {
+    expect(plan([storeRunner(85)], [idle('a', 9)])).toEqual([]);
+    expect(plan([storeRunner(92)], [idle('a', 9, { bytes: { ws: 0, home: 5 * GB, docker: 0 } })])).toEqual([]);
+  });
+
+  it('lets a start wait for them instead of refusing it', () => {
+    const admit = (r: RunnerFacts, ...sessions: SessionFacts[]) => checkAdmission(r, sessions, [], NOW, CONFIG).verdict;
+    expect(admit(storeRunner(92), idle('a', 5))).toBe('wait');
+    expect(admit(runner(12 * GB), idle('a', 5))).toBe('wait');
+    expect(admit(storeRunner(92), idle('a', 1))).toBe('refuse');
+    expect(admit(storeRunner(92), idle('a', 5, { copiedTurn: 2 }))).toBe('refuse');
+    // Being stopped, it is busy, and still about to be freed.
+    expect(admit(storeRunner(92, { stopping: { store: 3 * GB, system: 0 } }), idle('a', 5, { busy: true }))).toBe('wait');
+  });
+});
+
 describe('prebuild builder sessions', () => {
   it('are exempt from saves, idle stop, timed slim, budget slim and eviction', () => {
     const TIMED: PolicyConfig = { ...CONFIG, slimAfterMs: 60_000 };
@@ -311,33 +385,38 @@ describe('prebuild builder sessions', () => {
 describe('base purge', () => {
   const TTL: PolicyConfig = { ...CONFIG, baseUnusedTtlMs: 24 * HOUR * 60_000, baseIdleTtlMs: 7 * 24 * HOUR * 60_000 };
 
-  it('deletes a ready base never used for baseUnusedTtlMs, but not a younger or used one', () => {
+  it('deletes a current base only when nothing used it for baseIdleTtlMs, counted from when it was ready if nothing ever did', () => {
     const bases = [
-      base('old-unused', { readyAt: ago(25 * HOUR) }),
-      base('young-unused', { readyAt: ago(23 * HOUR) }),
-      base('old-used', { readyAt: ago(25 * HOUR), useCount: 1, lastUsedAt: ago(25 * HOUR), repoId: 'other' }),
+      base('idle', { useCount: 3, readyAt: ago(30 * 24 * HOUR), lastUsedAt: ago(8 * 24 * HOUR) }),
+      base('recent', { repoId: 'r2', useCount: 3, readyAt: ago(30 * 24 * HOUR), lastUsedAt: ago(6 * 24 * HOUR) }),
+      base('never-used', { repoId: 'r3', readyAt: ago(8 * 24 * HOUR) }),
+      base('never-used-younger', { repoId: 'r4', readyAt: ago(6 * 24 * HOUR) }),
     ];
     const actions = planPolicy(NOW, TTL, [runner(0)], [], bases);
-    expect(kinds(actions)).toEqual(['deleteBase:old-unused']);
-    expect(actions[0].reason).toMatch(/^unused/);
+    expect(kinds(actions)).toEqual(['deleteBase:idle', 'deleteBase:never-used']);
+    expect(actions[0].reason).toMatch(/^idle/);
   });
 
-  it('deletes a base last used more than baseIdleTtlMs ago', () => {
-    const bases = [base('idle', { useCount: 3, readyAt: ago(30 * 24 * HOUR), lastUsedAt: ago(8 * 24 * HOUR) }), base('recent', { repoId: 'r2', useCount: 3, readyAt: ago(30 * 24 * HOUR), lastUsedAt: ago(6 * 24 * HOUR) })];
-    const actions = planPolicy(NOW, TTL, [runner(0)], [], bases);
-    expect(kinds(actions)).toEqual(['deleteBase:idle']);
-    expect(actions[0].reason).toMatch(/^idle/);
+  it('keeps both bases of a repo when sessions of two dev containers alternate', () => {
+    const bases = [
+      base('first', { envKey: 'dc1:a', readyAt: ago(5 * 24 * HOUR), useCount: 2, lastUsedAt: ago(2 * 24 * HOUR) }),
+      base('second', { envKey: 'dc1:b', readyAt: ago(4 * 24 * HOUR), useCount: 2, lastUsedAt: ago(3 * 24 * HOUR) }),
+    ];
+    expect(planPolicy(NOW, TTL, [runner(60 * GB)], [], bases)).toEqual([]);
+    bases[0].lastUsedAt = ago(4.5 * 24 * HOUR); // not since the second was ready
+    expect(kinds(planPolicy(NOW, TTL, [runner(0)], [], bases))).toEqual(['deleteBase:first']);
   });
 
   it('deletes a superseded base of the same repo on the same runner once it is unused for baseUnusedTtlMs', () => {
     const bases = [
       base('newer', { envKey: 'dc1:new', readyAt: ago(2 * HOUR), useCount: 1, lastUsedAt: ago(1 * HOUR) }),
       base('older-stale', { envKey: 'dc1:old', readyAt: ago(30 * 24 * HOUR), useCount: 5, lastUsedAt: ago(25 * HOUR) }),
-      base('older-fresh', { envKey: 'dc1:mid', readyAt: ago(3 * HOUR), useCount: 1, lastUsedAt: ago(2 * HOUR) }),
+      base('older-unused', { envKey: 'dc1:older', readyAt: ago(26 * HOUR) }),
+      base('older-fresh', { envKey: 'dc1:mid', readyAt: ago(4 * HOUR), useCount: 1, lastUsedAt: ago(3 * HOUR) }),
       base('other-runner', { runnerId: 'r2', envKey: 'dc1:old', readyAt: ago(30 * 24 * HOUR), useCount: 5, lastUsedAt: ago(25 * HOUR) }),
     ];
     const actions = planPolicy(NOW, TTL, [runner(0), runner(0, { runnerId: 'r2' })], [], bases);
-    expect(kinds(actions)).toEqual(['deleteBase:older-stale']);
+    expect(kinds(actions)).toEqual(['deleteBase:older-stale', 'deleteBase:older-unused']);
     expect(actions[0].reason).toMatch(/^superseded/);
   });
 
@@ -359,31 +438,35 @@ describe('budget with bases (rev 4)', () => {
       session('stopped', { lastActiveAt: ago(300), bytes: { ws: 1 * GB, home: 0, docker: 1 * GB } }),
       session('copied', { state: 'slim', lastActiveAt: ago(500), ...COPIED, ...ws(3) }),
     ];
-    const bases = [base('idle', { useCount: 2, lastUsedAt: ago(5 * HOUR) })];
+    const bases = [base('superseded', { readyAt: ago(5 * HOUR) }), base('current')];
     // Target 8.5 GB: slim (1) + evict (3) turns 12 GB into 8, but 14 GB into 10.
     expect(kinds(plan([runner(12 * GB)], sessions, bases))).toEqual(['slim:stopped', 'evict:copied']);
     const actions = plan([runner(14 * GB)], sessions, bases);
-    expect(kinds(actions)).toEqual(['slim:stopped', 'evict:copied', 'deleteBase:idle']);
+    expect(kinds(actions)).toEqual(['slim:stopped', 'evict:copied', 'deleteBase:superseded']);
     expect(actions[2]).toMatchObject({ forSpace: true, expectFreedBytes: 4 * GB });
   });
 
-  it('deletes superseded bases first, then the least recently used, and none used in the last hour or mostly shared with sessions', () => {
+  it('deletes only superseded bases for space, least recently used first, and none used in the last hour or mostly shared with sessions', () => {
+    const newer = (repoId: string, readyAt = ago(2 * HOUR)) => base(`current-${repoId}`, { repoId, envKey: 'dc1:new', readyAt });
+    const old = { envKey: 'dc1:old', readyAt: ago(30 * HOUR), useCount: 2 };
     const bases = [
-      base('lru', { repoId: 'r2', useCount: 2, lastUsedAt: ago(20 * HOUR) }),
-      base('newer', { envKey: 'dc1:new', readyAt: ago(3 * HOUR), useCount: 2, lastUsedAt: ago(2 * HOUR) }),
-      base('superseded', { envKey: 'dc1:old', readyAt: ago(9 * HOUR), useCount: 2, lastUsedAt: ago(4 * HOUR) }),
-      base('recent', { repoId: 'r3', useCount: 2, lastUsedAt: ago(30) }),
-      base('mostly-shared', { repoId: 'r4', useCount: 2, lastUsedAt: ago(22 * HOUR), exclusiveBytes: 1 * GB }),
+      newer('r1'), base('older', { ...old, repoId: 'r1', lastUsedAt: ago(4 * HOUR) }),
+      newer('r2'), base('oldest', { ...old, repoId: 'r2', lastUsedAt: ago(20 * HOUR) }),
+      newer('r3', ago(20)), base('recent', { ...old, repoId: 'r3', lastUsedAt: ago(30) }),
+      newer('r4'), base('mostly-shared', { ...old, repoId: 'r4', lastUsedAt: ago(22 * HOUR), exclusiveBytes: 1 * GB }),
+      base('alone', { repoId: 'r5', readyAt: ago(30 * HOUR), useCount: 2, lastUsedAt: ago(29 * HOUR) }),
     ];
-    expect(kinds(plan([runner(60 * GB)], [], bases))).toEqual(['deleteBase:superseded', 'deleteBase:lru', 'deleteBase:newer']);
+    expect(kinds(plan([runner(60 * GB)], [], bases))).toEqual(['deleteBase:oldest', 'deleteBase:older']);
+    // A start does not wait for a current base to go.
+    expect(checkAdmission(storeRunner(92), [], [base('current', { readyAt: ago(30 * HOUR) })], NOW, CONFIG)).toMatchObject({ verdict: 'refuse' });
   });
 
   it('slims and evicts completed sessions before touching any other, but never an unsaved one', () => {
     const sessions = [
       session('old', { ...COPIED, lastActiveAt: ago(900) }),
-      session('done', { completed: true, ...COPIED, lastActiveAt: ago(30) }),
-      session('done-unsaved', { completed: true, lastActiveAt: ago(25) }),
-      session('done-running', { completed: true, state: 'running', processes: 1, lastActiveAt: ago(30) }),
+      session('done', { ...DONE, ...COPIED, lastActiveAt: ago(30) }),
+      session('done-unsaved', { ...DONE, lastActiveAt: ago(25) }),
+      session('done-running', { ...DONE, state: 'running', processes: 1, lastActiveAt: ago(30) }),
     ];
     // Each session holds 3.1 GB, 2 of them docker. Target 8.5 GB.
     expect(kinds(plan([runner(10.5 * GB)], sessions))).toEqual(['slim:done']);

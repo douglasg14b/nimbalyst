@@ -1,9 +1,12 @@
-// The runner's disk store (README "Revision 4"): each session's two raw disks
-// and the bases cloned from them, as sparse files on a reflink-capable
-// filesystem (XFS with reflink=1, or btrfs).
+// The runner's disk store (README "Revision 4"): each session's raw disks and
+// the bases cloned from them, as sparse files on a reflink-capable filesystem
+// (XFS with reflink=1, or btrfs).
 //
-//   <STORE_DIR>/sessions/<sessionId>/docker.img, ws.img   ext4 inside, formatted by the session host
-//   <STORE_DIR>/bases/<baseId>/docker.img, ws.img, meta.json
+//   <STORE_DIR>/sessions/<sessionId>/docker.img, ws.img, home.img   ext4 inside, formatted by the session host
+//   <STORE_DIR>/bases/<baseId>/docker.img, ws.img, home.img, meta.json
+//
+// home.img holds the Claude files. Older sessions have them in a Docker volume
+// instead, and older bases have none: both are without a home.img.
 //
 // Clones are FICLONE copies and never fall back to a byte copy: a 64 GiB sparse
 // file would be materialized. Without reflink the store still holds session
@@ -19,7 +22,9 @@ import { DaemonError } from './errors.ts';
 
 export const DOCKER_IMG = 'docker.img';
 export const WS_IMG = 'ws.img';
-export type DiskImage = typeof DOCKER_IMG | typeof WS_IMG;
+export const HOME_IMG = 'home.img';
+const IMAGES = [DOCKER_IMG, WS_IMG, HOME_IMG] as const;
+export type DiskImage = (typeof IMAGES)[number];
 /** Present while a workspace cloned from a base has not been retargeted to its session yet. */
 const RETARGET_MARKER = 'retarget';
 const META = 'meta.json';
@@ -78,6 +83,7 @@ export interface DiskStoreOptions {
   dir: string;
   dockerDiskBytes: number;
   wsDiskBytes: number;
+  homeDiskBytes: number;
   run: CommandRunner;
   /** Reflink copy; tests substitute a plain copy. */
   clone?: (src: string, dst: string) => Promise<void>;
@@ -95,6 +101,12 @@ export interface PreparedDisks {
   retarget: boolean;
 }
 
+export interface DiskBytes {
+  ws: number;
+  docker: number;
+  home?: number;
+}
+
 export interface StoreTotals {
   total: number;
   free: number;
@@ -105,6 +117,7 @@ export interface StoreTotals {
 export class DiskStore {
   private readonly opts: Required<DiskStoreOptions>;
   private reflinkOk = false;
+  private trimFailed = false;
   private readonly sizeCache = new Map<string, { at: number; bytes: number }>();
 
   constructor(opts: DiskStoreOptions) {
@@ -158,14 +171,16 @@ export class DiskStore {
   }
 
   /**
-   * Makes sure both disks exist before the session host starts: missing ones
+   * Makes sure the disks exist before the session host starts: missing ones
    * are cloned from `fromBase` when given, else created empty (sparse). A
    * complete session ignores `fromBase` and is never validated against it.
+   * homeVolume: the session's Claude files are in a volume, so it gets no home.img.
    */
-  async prepareSession(sessionId: string, fromBase?: string): Promise<PreparedDisks> {
+  async prepareSession(sessionId: string, fromBase: string | undefined, homeVolume: boolean): Promise<PreparedDisks> {
     const dir = this.sessionDir(sessionId);
     const ws = posix.join(dir, WS_IMG);
     const docker = posix.join(dir, DOCKER_IMG);
+    const home = posix.join(dir, HOME_IMG);
     const hasWs = await exists(ws);
     const hasDocker = await exists(docker);
     if (fromBase && (!hasWs || !hasDocker)) await this.assertBaseUsable(fromBase);
@@ -189,8 +204,12 @@ export class DiskStore {
         await createSparse(docker, this.opts.dockerDiskBytes);
       }
     }
-    this.sizeCache.delete(ws);
-    this.sizeCache.delete(docker);
+    if (!homeVolume && !(await exists(home))) {
+      const baseHome = fromBase && posix.join(this.baseDir(fromBase), HOME_IMG);
+      if (baseHome && (await exists(baseHome))) await this.opts.clone(baseHome, home);
+      else await createSparse(home, this.opts.homeDiskBytes);
+    }
+    for (const file of [ws, docker, home]) this.sizeCache.delete(file);
     return { freshWorkspace: !hasWs, ...(clonedFrom ? { clonedFrom } : {}), retarget: await exists(posix.join(dir, RETARGET_MARKER)) };
   }
 
@@ -218,7 +237,7 @@ export class DiskStore {
     const dir = this.sessionDir(sessionId);
     if (!(await exists(dir))) return 0;
     let bytes = 0;
-    for (const img of [DOCKER_IMG, WS_IMG]) {
+    for (const img of IMAGES) {
       const file = posix.join(dir, img);
       if (await exists(file)) bytes += await this.exclusiveBytes(file, true);
       this.sizeCache.delete(file);
@@ -230,26 +249,28 @@ export class DiskStore {
 
   /**
    * Reflinks a stopped session's disks into bases/<baseId>. Refuses unless the
-   * store has reflink, both disks exist, neither is attached to a loop device
-   * (matched by inode: losetup shows the path as seen inside the session host)
-   * and neither ext4 journal needs recovery. Built in a temp dir and renamed, so
-   * a base is either complete or absent.
+   * store has reflink, the docker and workspace disks exist, no disk is attached
+   * to a loop device (matched by inode: losetup shows the path as seen inside the
+   * session host) and no ext4 journal needs recovery. Claude files in a volume are
+   * left out. Built in a temp dir and renamed, so a base is either complete or absent.
    */
   async snapshot(sessionId: string, baseId: string): Promise<{ bytes: number }> {
     if (!this.reflinkOk) throw new DaemonError('bad_request', 'this runner\'s disk store has no reflink support; bases are unavailable');
     const target = this.baseDir(baseId);
     if (await exists(target)) throw new DaemonError('bad_request', `base ${baseId} already exists`);
     const dir = this.sessionDir(sessionId);
-    const files = [DOCKER_IMG, WS_IMG].map((img) => posix.join(dir, img));
-    for (const file of files) {
-      if (!(await exists(file))) throw new DaemonError('bad_request', `session ${sessionId} has no ${posix.basename(file)}; nothing to snapshot`);
+    const images: DiskImage[] = [];
+    for (const img of IMAGES) {
+      if (await this.hasImage(sessionId, img)) images.push(img);
+      else if (img !== HOME_IMG) throw new DaemonError('bad_request', `session ${sessionId} has no ${img}; nothing to snapshot`);
     }
+    const files = images.map((img) => posix.join(dir, img));
     await this.assertDetached(files);
     for (const file of files) await this.assertClean(file);
     const tmp = posix.join(this.opts.dir, 'bases', `${TMP_PREFIX}${baseId}-${process.pid}-${Date.now()}`);
     await mkdir(tmp, { recursive: true });
     try {
-      for (const img of [DOCKER_IMG, WS_IMG]) await this.opts.clone(posix.join(dir, img), posix.join(tmp, img));
+      for (const img of images) await this.opts.clone(posix.join(dir, img), posix.join(tmp, img));
       await writeFile(posix.join(tmp, META), `${JSON.stringify({ baseId, createdAt: new Date().toISOString(), fromSessionId: sessionId })}\n`);
       await rename(tmp, target);
     } catch (err) {
@@ -257,7 +278,7 @@ export class DiskStore {
       throw err;
     }
     let bytes = 0;
-    for (const img of [DOCKER_IMG, WS_IMG]) bytes += await allocatedBytes(posix.join(target, img));
+    for (const img of images) bytes += await allocatedBytes(posix.join(target, img));
     // The session's disks now share their extents with the base.
     for (const file of files) this.sizeCache.delete(file);
     this.opts.logger.info(`snapshot of session ${sessionId} as base ${baseId}: ${bytes} bytes allocated`, { sessionId, baseId, bytes });
@@ -269,7 +290,7 @@ export class DiskStore {
     const dir = this.baseDir(baseId);
     if (!(await exists(dir))) return 0;
     let bytes = 0;
-    for (const img of [DOCKER_IMG, WS_IMG]) {
+    for (const img of IMAGES) {
       const file = posix.join(dir, img);
       if (await exists(file)) bytes += await this.exclusiveBytes(file, true);
       this.sizeCache.delete(file);
@@ -287,11 +308,11 @@ export class DiskStore {
     return (await listDir(posix.join(this.opts.dir, 'sessions'))).filter((n) => !n.startsWith('.'));
   }
 
-  /** Exclusive bytes of a session's two disks (0 for a missing one). */
-  async sessionBytes(sessionId: string): Promise<{ ws: number; docker: number }> {
-    const dir = this.sessionDir(sessionId);
-    const size = async (img: DiskImage) => ((await exists(posix.join(dir, img))) ? this.exclusiveBytes(posix.join(dir, img)) : 0);
-    return { ws: await size(WS_IMG), docker: await size(DOCKER_IMG) };
+  /** Exclusive bytes of a session's disks (0 for a missing one). No `home`: its Claude files are not on a disk here. */
+  async sessionBytes(sessionId: string): Promise<DiskBytes> {
+    const size = async (img: DiskImage) => ((await this.hasImage(sessionId, img)) ? this.exclusiveBytes(posix.join(this.sessionDir(sessionId), img)) : undefined);
+    const home = await size(HOME_IMG);
+    return { ws: (await size(WS_IMG)) ?? 0, docker: (await size(DOCKER_IMG)) ?? 0, ...(home !== undefined ? { home } : {}) };
   }
 
   async hasImage(sessionId: string, image: DiskImage): Promise<boolean> {
@@ -311,7 +332,7 @@ export class DiskStore {
         continue; // not a base this daemon made
       }
       let bytes = 0;
-      for (const img of [DOCKER_IMG, WS_IMG]) {
+      for (const img of IMAGES) {
         if (await exists(posix.join(dir, img))) bytes += await this.exclusiveBytes(posix.join(dir, img));
       }
       out.push({ baseId, createdAt, bytes });
@@ -327,6 +348,18 @@ export class DiskStore {
       this.opts.logger.warn(`statfs ${this.opts.dir}: ${errorMessage(err)}`, { path: this.opts.dir, err: errorMessage(err) });
       return { total: 0, free: 0, used: 0, reflink: this.reflinkOk };
     }
+  }
+
+  /**
+   * Gives the space freed in the store back to the system disk: the store's image
+   * file otherwise keeps every block it ever used. Not the `discard` mount option,
+   * which needs a remount and which xfs(5) advises against for its cost.
+   */
+  async trim(): Promise<void> {
+    const r = await this.opts.run('fstrim', [this.opts.dir], { timeoutMs: 30 * 60_000 });
+    // Once: a device that cannot discard fails every time.
+    if (r.code !== 0 && !this.trimFailed) this.opts.logger.warn(`fstrim ${this.opts.dir}: ${r.stderr.trim()}`, { dir: this.opts.dir, code: r.code, err: r.stderr.trim() });
+    this.trimFailed = r.code !== 0;
   }
 
   /** Exclusive bytes from filefrag (cached), else allocated bytes. */

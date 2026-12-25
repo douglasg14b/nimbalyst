@@ -21,6 +21,8 @@ export interface RunnerStateSnapshot {
   error?: string;
   /** The same errors per connection: the control server in Settings > Runners, and the local runner. */
   connectionErrors?: { remote?: string; local?: string };
+  /** Session -> why the last try to copy its save to this computer failed. */
+  copyErrors?: Record<string, { message: string; at: string }>;
   at: string;
 }
 
@@ -29,6 +31,9 @@ export const runnerStateAtom = atom<RunnerStateSnapshot | null>(null);
 
 /** Repository names by repo id (root commit), for the repos opened on this computer. */
 export const runnerRepoNamesAtom = atom<Record<string, string>>({});
+
+/** Titles of the runners' sessions that are on this computer, from every project; one that is missing is not here. Null until read. */
+export const runnerSessionTitlesAtom = atom<Record<string, string> | null>(null);
 
 /** The local runner's runner id; mirrors LOCAL_RUNNER_ID in main's services/runner/runnerMetadata.ts. */
 export const LOCAL_RUNNER_ID = 'local-runner';
@@ -74,11 +79,6 @@ export const runnerListAtom = atom((get) => get(runnerStateAtom)?.runners ?? [])
 /** The control server's record of one session (VM state, disk, activity), if any. */
 export const runnerSessionRecordAtom = atomFamily((sessionId: string) =>
   atom((get) => get(runnerStateAtom)?.sessions.find((s) => s.sessionId === sessionId) ?? null)
-);
-
-/** One runner's prebuilt environments (building, ready, failed), newest first. */
-export const runnerBasesAtom = atomFamily((runnerId: string) =>
-  atom((get) => (get(runnerStateAtom)?.bases ?? []).filter((b) => b.runnerId === runnerId && b.state !== 'deleted'))
 );
 
 function runnerIdFromMetadata(metadata: unknown): string | null {

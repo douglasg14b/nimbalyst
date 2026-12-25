@@ -46,6 +46,7 @@ import {
   type ControlRunnerRecord,
   type ControlSessionRecord,
   type RunnerInfo,
+  type SessionUsage,
 } from '@nimbalyst/runner/protocol';
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type {
@@ -187,6 +188,12 @@ function usageLimitWording(limit: BlockingUsageLimit): string {
   return `${name} limit${reset}`;
 }
 
+export interface CopyError {
+  message: string;
+  /** ISO time of the failed try. */
+  at: string;
+}
+
 export interface RunnerStateSnapshot {
   configured: boolean;
   runners: ControlRunnerRecord[];
@@ -197,6 +204,8 @@ export interface RunnerStateSnapshot {
   error?: string;
   /** The same errors per connection, for Settings > Runners. */
   connectionErrors?: Partial<Record<RunnerConnection, string>>;
+  /** Session -> why the last try to copy its save to this computer failed. It is tried again. */
+  copyErrors?: Record<string, CopyError>;
   /** ISO time of this snapshot. */
   at: string;
 }
@@ -205,7 +214,7 @@ const DEFAULT_EXIT_WAIT_MS = 15_000;
 /** What git says of a bundle whose base commits are not here. */
 const LACKS_COMMITS = /prerequisite commits/i;
 /** The runner may have to start the session's VM and copy everything it holds. */
-const FULL_SAVE_TIMEOUT_MS = 35 * 60_000;
+const SAVE_TIMEOUT_MS = 35 * 60_000;
 /**
  * A save takes seconds, or minutes when the runner has to start the session's VM
  * for it. After a turn, the regular state reads take over from there. A turn
@@ -294,6 +303,8 @@ export class RunnerService {
   private readonly copies = new KeyedQueue();
   /** Session -> the save last copied. A state read from before that must not fetch it again. */
   private readonly copied = new Map<string, string>();
+  /** Session -> the last failed copy, of the save it names. */
+  private readonly copyErrors = new Map<string, CopyError & { saveId: string }>();
   /** Sessions whose transcript says they are paused. */
   private readonly paused = new Set<string>();
   /** Purges in flight, by session. */
@@ -313,9 +324,12 @@ export class RunnerService {
     });
     this.saves = new SaveQueue({
       fetch: (job) => this.fetchSave(job),
-      onError: ({ sessionId, runnerId, save }, error, retryInMs) => deps.log.warn(
-        `[runner] session ${sessionId}: turn ${save.turn} could not be copied from runner ${runnerId}, which keeps it; next try in ${Math.round(retryInMs / 1000)} s: ${message(error)}`,
-      ),
+      onError: ({ sessionId, runnerId, save }, error, retryInMs) => {
+        this.copyErrors.set(sessionId, { saveId: save.saveId, message: message(error), at: new Date().toISOString() });
+        deps.log.warn(
+          `[runner] session ${sessionId}: turn ${save.turn} could not be copied from runner ${runnerId}, which keeps it; next try in ${Math.round(retryInMs / 1000)} s: ${message(error)}`,
+        );
+      },
       pauseMs: deps.retryPauseMs,
     });
     this.claudeConfig = new ClaudeConfigSync({
@@ -838,7 +852,7 @@ export class RunnerService {
   private async askForFullSave(client: RunnerControlPort, sessionId: string, saveId: string): Promise<void> {
     if (this.fullSaveAsked.get(sessionId) === saveId) return;
     this.deps.log.warn(`[runner] session ${sessionId}: this computer lacks commits its save builds on; asking the runner for a complete one`);
-    await client.controlRpc('session.save', { sessionId, full: true }, { timeoutMs: FULL_SAVE_TIMEOUT_MS });
+    await client.controlRpc('session.save', { sessionId, full: true }, { timeoutMs: SAVE_TIMEOUT_MS });
     this.fullSaveAsked.set(sessionId, saveId);
   }
 
@@ -987,7 +1001,7 @@ export class RunnerService {
     }
   }
 
-  /** Called when a runner session is being archived or deleted, before its purge (port forwards end there). */
+  /** Called when a runner session is archived, deleted, or removed from its runner (port forwards end there). */
   onPurge(listener: (sessionId: string) => void): () => void {
     this.purgeListeners.add(listener);
     return () => { this.purgeListeners.delete(listener); };
@@ -1011,7 +1025,7 @@ export class RunnerService {
     return purge;
   }
 
-  private async purgeNow(sessionId: string, reason: string, runnerId?: string): Promise<void> {
+  private tellPurgeListeners(sessionId: string): void {
     for (const listener of this.purgeListeners) {
       try {
         listener(sessionId);
@@ -1019,6 +1033,10 @@ export class RunnerService {
         this.deps.log.warn(`[runner] session ${sessionId}: purge listener failed: ${message(error)}`);
       }
     }
+  }
+
+  private async purgeNow(sessionId: string, reason: string, runnerId?: string): Promise<void> {
+    this.tellPurgeListeners(sessionId);
     // Recorded first, so quitting mid-purge still retries it on the next start.
     this.setPending(sessionId, reason, runnerId);
     if (reason === DELETED) this.transfer.dropSave(sessionId);
@@ -1052,6 +1070,53 @@ export class RunnerService {
     const list = this.deps.pendingPurges.load().filter((entry) => entry.sessionId !== sessionId);
     if (reason) list.push({ sessionId, reason, ...(runnerId ? { runnerId } : {}) });
     this.deps.pendingPurges.save(list);
+  }
+
+  // ---------------------------------------------------------------- one session, from Settings > Runners
+
+  /**
+   * By runner id, not by the session's metadata: the runner may hold sessions this
+   * computer does not know. Unlike the purges above these reject, since someone is
+   * waiting for the answer, and each one ends with a state read.
+   */
+  private async onRunner(runnerId: string, action: (client: RunnerControlPort) => Promise<unknown>): Promise<void> {
+    const client = await this.connectedClient(runnerId);
+    try {
+      await action(client);
+    } finally {
+      await this.refreshState();
+    }
+  }
+
+  /** Save the session's last turn on the runner without waiting for the runner's next try. */
+  saveOnRunner(runnerId: string, sessionId: string): Promise<void> {
+    return this.onRunner(runnerId, (client) => client.controlRpc('session.save', { sessionId }, { timeoutMs: SAVE_TIMEOUT_MS }));
+  }
+
+  /** Free the session's disks. A save this computer lacks stays on the runner. */
+  freeOnRunner(runnerId: string, sessionId: string): Promise<void> {
+    return this.onRunner(runnerId, (client) => client.controlRpc('session.free', { sessionId }, { timeoutMs: PURGE_TIMEOUT_MS }));
+  }
+
+  /** Remove all of the session from the runner, its save and what was fetched of that too. Work already copied to this computer stays. */
+  deleteFromRunner(runnerId: string, sessionId: string): Promise<void> {
+    return this.onRunner(runnerId, async (client) => {
+      await client.controlRpc('session.purge', { sessionId, reason: 'deleted from the runner in Settings', force: true }, { timeoutMs: PURGE_TIMEOUT_MS });
+      this.tellPurgeListeners(sessionId);
+      this.setPending(sessionId, null);
+      this.transfer.dropSave(sessionId);
+    });
+  }
+
+  /** The session's largest folders; null when the runner never read them. */
+  async sessionUsage(runnerId: string, sessionId: string): Promise<SessionUsage | null> {
+    const client = await this.connectedClient(runnerId);
+    try {
+      return await client.rpc(runnerId, 'session.usage', { sessionId });
+    } catch (error) {
+      if ((error as { code?: string }).code === 'not_found') return null;
+      throw error;
+    }
   }
 
   // ---------------------------------------------------------------- state
@@ -1088,6 +1153,11 @@ export class RunnerService {
     if (errors.remote || errors.local) {
       snapshot.connectionErrors = errors;
       snapshot.error = [errors.remote, errors.local && `Local runner: ${errors.local}`].filter(Boolean).join('; ');
+    }
+    for (const record of snapshot.sessions) {
+      const failed = this.copyErrors.get(record.sessionId);
+      if (!failed || missingSave(record)?.saveId !== failed.saveId) continue;
+      (snapshot.copyErrors ??= {})[record.sessionId] = { message: failed.message, at: failed.at };
     }
     this.lastState = snapshot;
     for (const listener of this.stateListeners) listener(snapshot);

@@ -19,9 +19,10 @@
 // DISK_PATH has less than 10% free), REGISTRY_CACHE_INTERVAL_MS (between checks, 1 h).
 // INVENTORY_INTERVAL_MS (60 s), SIZE_CACHE_MS (`docker system df -v` and filefrag cache, 60 s).
 // Revision 4: STORE_DIR (disk store on a reflink filesystem, default
-// /var/lib/nimbalyst-runner/store), DOCKER_DISK_BYTES (64 GiB) and WS_DISK_BYTES
-// (32 GiB), the apparent sizes of each session's sparse disks. STORE_IMAGE (default
-// <DATA_DIR>/store.img) is the store's file, for its size in the inventory.
+// /var/lib/nimbalyst-runner/store), DOCKER_DISK_BYTES (64 GiB), WS_DISK_BYTES
+// (32 GiB) and HOME_DISK_BYTES (32 GiB), the apparent sizes of each session's sparse
+// disks. STORE_IMAGE (default <DATA_DIR>/store.img) is the store's file, for its size
+// in the inventory; what is freed in the store is given back to its disk every hour.
 // DATA_DIR (/var/lib/nimbalyst-runner), on the system disk: saves/ holds the sessions'
 // save files and state, blobs/ what desktops upload. Neither may be in the store.
 // Logging: readable lines on stdout (journald, `docker logs`). LOG_LEVEL (debug, info
@@ -62,6 +63,8 @@ import { SpaceWatch } from './spaceWatch.ts';
 import { DEFAULT_STATUS_FILE, readReleaseVersion, StatusFile } from './status.ts';
 import { BlobStore } from './transfer/blobs.ts';
 import { SaveFiles } from './transfer/saveFiles.ts';
+
+const STORE_TRIM_INTERVAL_MS = 3_600_000;
 
 /** The release this daemon belongs to (the bundle's VERSION file), or `dev` for a source checkout. */
 const releaseVersion = readReleaseVersion(new URL('../../VERSION', import.meta.url));
@@ -280,6 +283,7 @@ async function main(): Promise<void> {
     dir: process.env.STORE_DIR || join(dataDir, 'store'),
     dockerDiskBytes: positiveInt('DOCKER_DISK_BYTES', 64 * 1024 ** 3),
     wsDiskBytes: positiveInt('WS_DISK_BYTES', 32 * 1024 ** 3),
+    homeDiskBytes: positiveInt('HOME_DISK_BYTES', 32 * 1024 ** 3),
     run: runCommand,
     sizeCacheMs,
     logger,
@@ -428,6 +432,8 @@ async function main(): Promise<void> {
     logger.error(`container rediscovery failed: ${errorMessage(err)}`, { err: errorMessage(err) });
   }
   spaceWatch.start();
+  void disks.trim();
+  setInterval(() => void disks.trim(), STORE_TRIM_INTERVAL_MS).unref();
   // Build the session host image now so the first session.create does not wait for it.
   containers.ensureSessionHostImage().catch(err => logger.error(`session host image: ${errorMessage(err)}`, { image: sessionHostImage, err: errorMessage(err) }));
 

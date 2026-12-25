@@ -2,7 +2,7 @@
 // starts a transfer by name. The names and their properties are in
 // protocol/transfer.ts.
 import { noopLogger, type Logger } from '../../log/logger.ts';
-import type { ChannelOpArgs } from '../../protocol/messages.ts';
+import type { ChannelOpArgs, PrebuildConfig } from '../../protocol/messages.ts';
 import type { TransferOp } from '../../protocol/transfer.ts';
 import { ClaudeConfigImport } from '../claudeConfig/import.ts';
 import type { CommandRunner } from '../command.ts';
@@ -75,6 +75,11 @@ export class Transfers {
         });
       }
     }
+  }
+
+  /** Puts a config the runner already has into a prebuild's builder (ClaudeConfigImport.prebuild). */
+  async prebuildConfig(target: ExecTarget, config: PrebuildConfig, installSeconds: number): Promise<string[]> {
+    return this.config.prebuild(target, validateConfigCommit(config), installSeconds);
   }
 
   /** Runs `body` with the uploaded file as its input, or with none. The file goes once it succeeded: until then a retry needs it. */

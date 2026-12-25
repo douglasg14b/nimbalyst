@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 import { noopLogger, type Logger } from '../../log/logger.ts';
@@ -461,6 +461,26 @@ describe('daemon rev 4: bases', () => {
     const create = store.create.bind(store);
     store.create = async (params) => ({ ...(await create(params)), freshWorkspace: true, fromBase: params.fromBase });
     expect(await peer.rpc('c', 'session.create', { sessionId: 's1', fromBase: 'b-1', setup: {} })).toMatchObject({ ok: true, result: { fromBase: 'b-1', freshWorkspace: true } });
+  });
+
+  it('a prebuild gets ten minutes for its skill dependencies, or what the control server\'s limit for the call leaves', async () => {
+    const { daemon, ops, store } = await startRig();
+    let elapsed = 0;
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + elapsed);
+    cleanups.push(() => void vi.restoreAllMocks());
+    const config = { storeId: 'desk', commit: 'a'.repeat(40) };
+    const create = store.create.bind(store);
+    for (const [minutes, seconds] of [[1, 600], [20, 300], [40, 0]]) {
+      store.create = async (params) => ((elapsed += minutes * 60_000), create(params));
+      const count = ops.prebuilt.length;
+      daemon.handleMessage({ type: 'rpc', id: `c${minutes}`, method: 'session.create', params: { sessionId: `pb-${minutes}`, config } });
+      await vi.waitFor(() => expect(ops.prebuilt).toHaveLength(count + 1));
+      const { installSeconds, ...rest } = ops.prebuilt.at(-1)!;
+      expect(rest).toMatchObject({ target: { hostId: `ctr-pb-${minutes}` }, config });
+      expect(installSeconds).toBeGreaterThan(seconds - 5);
+      expect(installSeconds).toBeLessThanOrEqual(seconds);
+    }
   });
 
   it('session.create returns the phase timings of the call and the Features its dev container lacks', async () => {

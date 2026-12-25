@@ -5,9 +5,11 @@
 //   runtime chosen by ISOLATION (Kata in production, so it is a microVM) and
 //   --privileged, running its own dockerd. It mounts only daemon-owned named
 //   volumes: nim-disk-<id> (a bind of the session's directory in the disk
-//   store) at /nim/disks, nim-home-<id> at HOST_CLAUDE_HOME and nim-mirrors
-//   read-only at /mirrors. Its entrypoint loop-mounts the two raw disks
-//   (docker.img at /var/lib/docker, ws.img at /workspaces). It carries the labels
+//   store) at /nim/disks and nim-mirrors read-only at /mirrors. Its entrypoint
+//   loop-mounts the raw disks (docker.img at /var/lib/docker, ws.img at
+//   /workspaces, home.img at HOST_CLAUDE_HOME). An older session has its Claude
+//   files in the volume nim-home-<id>, which it keeps: it is mounted at
+//   HOST_CLAUDE_HOME, and the session never gets a home.img. It carries the labels
 //   nimbalyst.session=<id>, nimbalyst.managed=1 and nimbalyst.layout=disk1 so a
 //   restarted daemon rediscovers it.
 // - The clone, `devcontainer up` (or `docker run` of the default image) and the
@@ -40,7 +42,7 @@ import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { RUNNER_CLAUDE_HOME, RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES } from '../protocol/claudeConfig.ts';
 import type { RunnerBaseInfo, SessionCreateParams, SessionInfo, SessionRepoSpec, SessionSetupSpec, SystemUsage } from '../protocol/messages.ts';
 import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
-import { DOCKER_IMG, type DiskStore, type StoreTotals } from './diskStore.ts';
+import { DOCKER_IMG, HOME_IMG, type DiskBytes, type DiskStore, type StoreTotals } from './diskStore.ts';
 import { DaemonError } from './errors.ts';
 import { inHost, TOOLS_BIN_IN_CONTAINER, type ExecTarget } from './exec.ts';
 import { parseHostRequirements, type SessionResources } from './hostRequirements.ts';
@@ -185,7 +187,7 @@ export interface SessionStore {
 
 export interface ContainerManagerOptions {
   run: CommandRunner;
-  /** The disk store holding every session's docker.img and ws.img, and the bases. */
+  /** The disk store holding every session's disks, and the bases. */
   disks: DiskStore;
   /** Dev container image when the spec names none and the workspace has no .devcontainer definition. */
   defaultImage: string;
@@ -233,6 +235,7 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 export const COMMIT_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const MAX_SETUP_BYTES = 64 * 1024;
 
+/** home: only older sessions have it, see the top of this file. */
 export function sessionVolumes(sessionId: string): { disk: string; home: string } {
   return { disk: `nim-disk-${sessionId}`, home: `nim-home-${sessionId}` };
 }
@@ -334,9 +337,10 @@ export const KATA_MEMORY_ANNOTATION = 'io.katacontainers.config.hypervisor.defau
  * default VM size (1 vCPU and 2048 MiB in Kata 3.x). Under runc the session host
  * is a container on the runner itself, so a size applies only with `runcLimits`
  * (SESSION_LIMITS_RUNC=1), as the cgroup limits `--cpus` and `--memory`.
+ * `homeVolume`: the session's Claude files are in a volume, not on a disk.
  */
 export function sessionHostRunArgs(opts: {
-  sessionId: string; image: string; isolation: Isolation; kataRuntime: string; registryMirror?: string; size?: { cpus: number; memoryMb: number }; runcLimits?: boolean;
+  sessionId: string; image: string; isolation: Isolation; kataRuntime: string; homeVolume: boolean; registryMirror?: string; size?: { cpus: number; memoryMb: number }; runcLimits?: boolean;
 }): string[] {
   const vols = sessionVolumes(opts.sessionId);
   const size = !opts.size ? []
@@ -351,10 +355,10 @@ export function sessionHostRunArgs(opts: {
     '--label', `${LABEL_SESSION}=${opts.sessionId}`,
     '--label', `${LABEL_MANAGED}=1`,
     '--label', `${LABEL_LAYOUT}=${LAYOUT}`,
-    // The entrypoint stops containers, dockerd and both mounts on TERM.
+    // The entrypoint stops containers, dockerd and the mounts on TERM.
     '--stop-timeout', '30',
     '--mount', `type=volume,src=${vols.disk},dst=${HOST_DISKS}`,
-    '-v', `${vols.home}:${HOST_CLAUDE_HOME}`,
+    ...(opts.homeVolume ? ['-v', `${vols.home}:${HOST_CLAUDE_HOME}`] : []),
     '--mount', `type=volume,src=${MIRRORS_VOLUME},dst=${HOST_MIRRORS},readonly`,
     ...(opts.registryMirror ? ['-e', `NIM_REGISTRY_MIRROR=${opts.registryMirror}`] : []),
     opts.image,
@@ -627,7 +631,7 @@ export class ContainerManager implements SessionStore {
     this.switching.add(rec.sessionId);
     try {
       await this.unpause(rec);
-      // 30 s: the entrypoint stops the dev container and dockerd and unmounts both disks.
+      // 30 s: the entrypoint stops the dev container and dockerd and unmounts the disks.
       ensureOk(await this.docker(['stop', '-t', '30', rec.containerId], 90_000), 'docker stop (session host)');
       this.setState(rec, 'stopped');
     } finally {
@@ -727,7 +731,7 @@ export class ContainerManager implements SessionStore {
       const sizes = usage.volumes;
       const hosts = new Map<string, 'running' | 'stopped'>();
       for (const rec of this.records.values()) hosts.set(rec.sessionId, rec.state === 'stopped' ? 'stopped' : 'running');
-      const disks = new Map<string, { ws: number; docker: number }>();
+      const disks = new Map<string, DiskBytes>();
       for (const sessionId of await this.disks.sessionIds()) disks.set(sessionId, await this.disks.sessionBytes(sessionId));
       let disk = { total: 0, free: 0 };
       try {
@@ -796,6 +800,29 @@ export class ContainerManager implements SessionStore {
       await new Promise((resolve) => setTimeout(resolve, this.opts.retryDelayMs));
     }
     throw new DaemonError('internal', `volume ${volume} could not be removed: ${last}`);
+  }
+
+  /**
+   * Whether the session's Claude files are in a volume. Asked with a listing, which
+   * fails when Docker cannot say: taking that for "no" would put an empty disk in
+   * front of a volume that holds a conversation. With a home.img the answer is no:
+   * only an older daemon can have made a volume for such a session, later on.
+   */
+  private async hasHomeVolume(sessionId: string): Promise<boolean> {
+    if (await this.disks.hasImage(sessionId, HOME_IMG)) return false;
+    const { home } = sessionVolumes(sessionId);
+    const listed = ensureOk(await this.docker(['volume', 'ls', '-q', '--filter', `name=${home}`]), 'docker volume ls (home)');
+    return listed.stdout.split('\n').some((name) => name.trim() === home);
+  }
+
+  /**
+   * An image whose entrypoint does not know home.img would leave the Claude files
+   * in the container, to be lost with it. The image named by content always knows
+   * it; SESSION_HOST_IMAGE may name another.
+   */
+  private async assertHomeMounted(host: string): Promise<void> {
+    const r = await this.docker(['exec', host, 'grep', '-q', ` ${HOST_CLAUDE_HOME} `, '/proc/mounts']);
+    if (r.code !== 0) throw new DaemonError('internal', `session host image ${this.opts.sessionHostImage} did not mount the disk for the Claude files`);
   }
 
   private async volumeExists(volume: string): Promise<boolean> {
@@ -867,13 +894,13 @@ export class ContainerManager implements SessionStore {
     let features: SetupFeatures = {};
     try {
       const diskStart = Date.now();
-      const prepare = () => this.disks.prepareSession(sessionId, fromBase);
+      const homeVolume = await this.hasHomeVolume(sessionId);
+      const prepare = () => this.disks.prepareSession(sessionId, fromBase, homeVolume);
       const prepared = await (fromBase ? this.changeBase(fromBase, prepare) : this.gate.change(prepare));
       timings[prepared.clonedFrom ? 'disk_clone' : 'disk_create'] = Date.now() - diskStart;
       const vols = sessionVolumes(sessionId);
       const labels = ['--label', `${LABEL_SESSION}=${sessionId}`, '--label', `${LABEL_MANAGED}=1`];
       ensureOk(await this.docker(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${this.disks.sessionDir(sessionId)}`, ...labels, vols.disk]), 'docker volume create (disks)');
-      ensureOk(await this.docker(['volume', 'create', ...labels, vols.home]), 'docker volume create (home)');
       ensureOk(await this.docker(['volume', 'create', '--label', `${LABEL_MANAGED}=1`, MIRRORS_VOLUME]), 'docker volume create (mirrors)');
       // A leftover without labels, or a rev 3 host of this session, would block the name. Rev 3 volumes stay until purge.
       await this.docker(['rm', '-f', '-v', `nim-host-${sessionId}`]);
@@ -882,7 +909,7 @@ export class ContainerManager implements SessionStore {
       const size = this.opts.isolation === 'kata' || this.opts.runcLimits ? await this.vmSize(sessionId, setup.repo) : undefined;
       const hostStart = Date.now();
       rec.containerId = ensureOk(await this.docker(sessionHostRunArgs({
-        sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime,
+        sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime, homeVolume,
         ...(size ? { size, runcLimits: this.opts.runcLimits } : {}),
         ...(this.opts.registryMirror ? { registryMirror: this.opts.registryMirror } : {}),
       }), 5 * 60_000), 'docker run (session host)').stdout.trim();
@@ -890,6 +917,7 @@ export class ContainerManager implements SessionStore {
         // Until the session host's dockerd answers: under Kata, the microVM's boot.
         await this.waitForHostDocker(rec.containerId);
         timings.host_start = Date.now() - hostStart;
+        await this.assertHomeMounted(rec.containerId);
         const ran = await this.runSetup(rec, setup, prepared.retarget);
         Object.assign(timings, ran.timings);
         features = ran.features;

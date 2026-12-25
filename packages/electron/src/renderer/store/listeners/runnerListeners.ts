@@ -9,6 +9,7 @@ import {
   localRunnerStatusAtom,
   runnerPortsAtom,
   runnerRepoNamesAtom,
+  runnerSessionTitlesAtom,
   runnerStateAtom,
   type LocalRunnerStatus,
   type RunnerPortsSnapshot,
@@ -32,6 +33,17 @@ function apply(state: RunnerStateSnapshot | null | undefined): void {
   if (!state || typeof state !== 'object') return;
   store.set(runnerStateAtom, state);
   void refreshRepoNames(state);
+  void refreshSessionTitles(state);
+}
+
+async function refreshSessionTitles(state: RunnerStateSnapshot): Promise<void> {
+  const sessionIds = state.sessions.map((record) => record.sessionId);
+  if (sessionIds.length === 0) return;
+  try {
+    store.set(runnerSessionTitlesAtom, await window.electronAPI.invoke('runner:session-titles', { sessionIds }));
+  } catch (error) {
+    console.error('[RunnerListeners] Failed to read session titles:', error);
+  }
 }
 
 /** Separate from the state itself: finding a name may read the history of several projects. */

@@ -226,6 +226,15 @@ export function getRunnerRepoNames(): RunnerRepoNames {
   return repoNames;
 }
 
+/** Titles of these sessions, archived ones too; a session that is not on this computer is left out. */
+export async function getRunnerSessionTitles(sessionIds: string[]): Promise<Record<string, string>> {
+  const { rows } = await database.query<{ id: string; title: string | null }>(
+    'SELECT id, title FROM ai_sessions WHERE id = ANY($1::text[])',
+    [sessionIds],
+  );
+  return Object.fromEntries(rows.map((row) => [row.id, row.title ?? '']));
+}
+
 /** Port forwards for runner sessions. They end when a session is archived or deleted, and when the runner settings change. */
 export function getRunnerPorts(): RunnerPorts {
   if (!ports) {

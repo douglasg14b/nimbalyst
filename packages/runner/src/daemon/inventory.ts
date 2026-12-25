@@ -4,6 +4,7 @@
 // Sending happens on connect, every 60 s and shortly after any change.
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import type { RunnerInventorySession, RunnerToControl } from '../protocol/messages.ts';
+import type { DiskBytes } from './diskStore.ts';
 
 export type Inventory = Extract<RunnerToControl, { type: 'inventory' }>;
 
@@ -55,8 +56,8 @@ export interface SessionFacts {
   /** Names of the runner's nim-* volumes. */
   volumes: string[];
   volumeSizes: ReadonlyMap<string, number>;
-  /** Sessions with a directory in the disk store: exclusive bytes of ws.img and docker.img. */
-  disks: ReadonlyMap<string, { ws: number; docker: number }>;
+  /** Sessions with a directory in the disk store: the exclusive bytes of their disks. */
+  disks: ReadonlyMap<string, DiskBytes>;
   /** Rev 4 session hosts. */
   hosts: ReadonlyMap<string, 'running' | 'stopped'>;
   /** Sessions with a rev 3 host (no layout label). */
@@ -64,11 +65,12 @@ export interface SessionFacts {
 }
 
 /** A session as the disks and Docker show it; the daemon adds what it knows of its processes and saves. */
-export type SessionSizes = Pick<RunnerInventorySession, 'sessionId' | 'hostState' | 'bytes'>;
+export type SessionSizes = Pick<RunnerInventorySession, 'sessionId' | 'hostState' | 'bytes' | 'homeInStore'>;
 
 /**
- * Per-session inventory (rev 4). ws and docker are the exclusive bytes of the
- * session's disks, home the size of its nim-home volume. A rev 3 session (a host
+ * Per-session inventory (rev 4). The bytes are the exclusive bytes of the session's
+ * disks; for a session without a home disk, home is the size of its nim-home
+ * volume and homeInStore false. A rev 3 session (a host
  * without the layout label, or nim-ws/nim-docker volumes, and no disks) is
  * reported absent with zero bytes: it is not migrated, and the control server
  * treats it as evicted.
@@ -90,11 +92,11 @@ export function buildSessions(facts: SessionFacts): SessionSizes[] {
     const current = disks.has(sessionId) || hosts.has(sessionId);
     const d = disks.get(sessionId);
     const bytes = current
-      ? { ws: d?.ws ?? 0, home: home.get(sessionId) ?? 0, docker: d?.docker ?? 0 }
+      ? { ws: d?.ws ?? 0, home: d?.home ?? home.get(sessionId) ?? 0, docker: d?.docker ?? 0 }
       : legacy.has(sessionId)
         ? { ws: 0, home: 0, docker: 0 }
         : { ws: 0, home: home.get(sessionId) ?? 0, docker: 0 };
-    sessions.push({ sessionId, hostState: hosts.get(sessionId) ?? 'absent', bytes });
+    sessions.push({ sessionId, hostState: hosts.get(sessionId) ?? 'absent', bytes, homeInStore: d?.home !== undefined });
   }
   return sessions.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
 }

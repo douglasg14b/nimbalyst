@@ -1,21 +1,14 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import type { ControlEvent } from '@nimbalyst/runner/protocol';
-import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
-import { LOCAL_RUNNER_ID, runnerBasesAtom, runnerRepoNamesAtom, runnerStateAtom, type RunnerRecord } from '../../../store/atoms/runners';
+import { LOCAL_RUNNER_ID, runnerStateAtom } from '../../../store/atoms/runners';
 import { refreshRunnerState } from '../../../store/listeners/runnerListeners';
 import { LocalRunnerSection } from './LocalRunnerSection';
-import { buttonClass, cellClass, headingClass, hintClass, inputClass, labelClass, sectionClass } from './runnersPanelStyles';
-import {
-  RUNNER_BASE_STATE_LABELS,
-  RUNNER_VM_STATE_LABELS,
-  RUNNER_WORK_LABELS,
-  formatEnvKey,
-  formatRunnerBytes,
-  formatRunnerTime,
-  sessionDiskBytes,
-  shortSha,
-} from '../../Runners/runnerFormat';
+import { RunnerBases } from './RunnerBases';
+import { RunnerSessions } from './RunnerSessions';
+import { RunnerStorage, WarningLine } from './RunnerStorage';
+import { buttonClass, headingClass, hintClass, inputClass, labelClass, sectionClass } from './runnersPanelStyles';
+import { formatRunnerTime, formatRunnerTimeShort } from '../../Runners/runnerFormat';
 
 type TokenSource = 'file' | 'stored' | null;
 
@@ -122,16 +115,6 @@ export function RunnersPanel() {
         : state?.configured
           ? { tone: 'ok', text: `Connected. ${onlineRunners} of ${remoteRunners.length} runner(s) online.` }
           : { tone: 'muted', text: 'Saved. Connecting...' };
-
-  const sessionsByRunner = useMemo(() => {
-    const map = new Map<string, NonNullable<typeof state>['sessions']>();
-    for (const session of state?.sessions ?? []) {
-      const list = map.get(session.runnerId) ?? [];
-      list.push(session);
-      map.set(session.runnerId, list);
-    }
-    return map;
-  }, [state]);
 
   return (
     <div className="runners-panel provider-panel flex flex-col" data-testid="runners-panel">
@@ -243,60 +226,35 @@ export function RunnersPanel() {
         )}
         <div className="flex flex-col gap-4">
           {state?.runners.map((runner) => {
-            const sessions = sessionsByRunner.get(runner.runnerId) ?? [];
+            const sessions = state.sessions.filter((session) => session.runnerId === runner.runnerId);
+            const bases = state.bases.filter((base) => base.runnerId === runner.runnerId);
             return (
               <div key={runner.runnerId} className="runners-panel-runner rounded-md border border-[var(--nim-border)] p-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-[var(--nim-text)] select-text">
-                      {runner.name || runner.runnerId}
-                      <span className={`ml-2 text-[11px] ${runner.online ? 'text-[var(--nim-success)]' : 'text-[var(--nim-text-faint)]'}`}>
-                        {runner.online ? 'online' : 'offline'}
-                      </span>
-                    </div>
-                    <div className={`${hintClass} select-text`}>
-                      {runner.runnerId} · sessions use {formatRunnerBytes(runner.nimBytes)} of {formatRunnerBytes(runner.budgetBytes)}
-                      {runner.disk ? ` · disk free ${formatRunnerBytes(runner.disk.free)} of ${formatRunnerBytes(runner.disk.total)}` : ''}
-                      {' · last seen '}{formatRunnerTime(runner.lastSeenAt)}
-                    </div>
-                    {runner.store && (
-                      <div className={`${hintClass} select-text`} data-testid="runners-store-usage">
-                        Session storage: {formatRunnerBytes(runner.store.used)} used of {formatRunnerBytes(runner.store.total)} ·{' '}
-                        {formatRunnerBytes(runner.store.free)} free
-                      </div>
-                    )}
-                  </div>
+                <div className="text-[13px] font-medium text-[var(--nim-text)] select-text">
+                  {runner.name || runner.runnerId}
+                  <span className={`ml-2 text-[11px] ${runner.online ? 'text-[var(--nim-success)]' : 'text-[var(--nim-text-faint)]'}`}>
+                    {runner.online ? 'online' : 'offline'}
+                  </span>
+                  {runner.daemonVersion && (
+                    <span className="ml-2 text-[11px] font-normal text-[var(--nim-text-muted)]">runner {runner.daemonVersion}</span>
+                  )}
                 </div>
-                <RunnerBasesList runnerId={runner.runnerId} store={runner.store} />
-                {sessions.length > 0 && (
-                  <div className="runners-panel-sessions mt-3">
-                    <div className="text-[12px] font-medium text-[var(--nim-text)]">Sessions</div>
-                    <table className="w-full mt-1 text-[12px] text-[var(--nim-text)] select-text">
-                      <thead className="text-[var(--nim-text-muted)]">
-                        <tr>
-                          <th className={cellClass}>Session</th>
-                          <th className={cellClass}>Repository</th>
-                          <th className={cellClass}>VM</th>
-                          <th className={cellClass}>Disk</th>
-                          <th className={cellClass}>Last active</th>
-                          <th className={cellClass}>Work</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {sessions.map((session) => (
-                          <tr key={session.sessionId} className="border-t border-[var(--nim-border)]" title={session.saveError ?? session.lastError ?? undefined}>
-                            <td className={`${cellClass} font-mono`}>{session.branch ?? session.sessionId}</td>
-                            <td className={cellClass}><RepoName repoId={session.repoId} /></td>
-                            <td className={cellClass}>{RUNNER_VM_STATE_LABELS[session.state] ?? session.state}</td>
-                            <td className={cellClass}>{formatRunnerBytes(sessionDiskBytes(session))}</td>
-                            <td className={cellClass}>{formatRunnerTime(session.lastActiveAt)}</td>
-                            <td className={cellClass}>{RUNNER_WORK_LABELS[session.work] ?? session.work}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                <div className={`${hintClass} select-text`}>
+                  {[
+                    ...(runner.name && runner.name !== runner.runnerId ? [runner.runnerId] : []),
+                    // A stopped local runner reports none (main sends the epoch).
+                    ...(Date.parse(runner.lastSeenAt) > 0 ? [`Last seen ${formatRunnerTimeShort(runner.lastSeenAt)}`] : []),
+                  ].join(' · ')}
+                </div>
+                {runner.outdated && (
+                  <WarningLine text="It runs another version than the control server and starts no sessions. It updates itself once no session is running." />
                 )}
+                {runner.pausedForSpace && (
+                  <WarningLine text="Paused: the storage is full. The running sessions continue when there is space. To make some, free or delete a session below." />
+                )}
+                <RunnerStorage runner={runner} sessions={sessions} bases={bases} />
+                <RunnerSessions runner={runner} sessions={sessions} />
+                <RunnerBases store={runner.store} sessions={sessions} bases={bases} />
               </div>
             );
           })}
@@ -324,80 +282,6 @@ export function RunnersPanel() {
             </ul>
           )}
         </section>
-      )}
-    </div>
-  );
-}
-
-/** A repository's name; the start of its id when it was never opened on this computer. */
-function RepoName({ repoId }: { repoId: string | undefined }) {
-  const name = useAtomValue(runnerRepoNamesAtom)[repoId ?? ''];
-  return name ? <span className="runners-panel-repo">{name}</span> : <span className="runners-panel-repo font-mono">{shortSha(repoId)}</span>;
-}
-
-/**
- * One runner's prebuilt environments: a built dev container per project config,
- * which new sessions on this runner start from as copy-on-write clones. The
- * control server builds and purges them; this list only shows them.
- */
-function RunnerBasesList(props: { runnerId: string; store: RunnerRecord['store'] }) {
-  const bases = useAtomValue(runnerBasesAtom(props.runnerId));
-  // A runner before rev 4 has no store and no bases: nothing to say.
-  if (!props.store && bases.length === 0) return null;
-  const stateClass = (state: string) =>
-    state === 'ready' ? 'text-[var(--nim-success)]' : state === 'failed' ? 'text-[var(--nim-error)]' : 'text-[var(--nim-text-muted)]';
-
-  return (
-    <div className="runners-panel-bases mt-3" data-testid="runners-bases">
-      <div className="text-[12px] font-medium text-[var(--nim-text)]">Prebuilt environments</div>
-      {props.store && !props.store.reflink ? (
-        <p className={`${hintClass} mt-1`}>
-          This runner&apos;s storage does not support copy-on-write clones, so sessions start without prebuilt environments.
-        </p>
-      ) : bases.length === 0 ? (
-        <p className={`${hintClass} mt-1`}>
-          None yet. Picking this runner for a new session prepares the project&apos;s environment here, so later sessions
-          start in seconds.
-        </p>
-      ) : null}
-      {bases.length > 0 && (
-        <table className="w-full mt-1 text-[12px] text-[var(--nim-text)] select-text">
-          <thead className="text-[var(--nim-text-muted)]">
-            <tr>
-              <th className={cellClass}>Environment</th>
-              <th className={cellClass}>Repository</th>
-              <th className={cellClass}>State</th>
-              <th className={cellClass}>Size</th>
-              <th className={cellClass}>Built</th>
-              <th className={cellClass}>Last used</th>
-              <th className={cellClass}>Sessions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {bases.map((base) => (
-              <tr key={base.baseId} className="border-t border-[var(--nim-border)]">
-                <td className={cellClass} title={base.envKey}>{formatEnvKey(base.envKey)}</td>
-                <td className={cellClass} title={`Root commit ${base.repoId}, built from commit ${base.commit}`}>
-                  <RepoName repoId={base.repoId} />
-                </td>
-                <td className={`${cellClass} ${stateClass(base.state)}`} title={base.state === 'failed' ? base.lastError : undefined}>
-                  <span className="inline-flex items-center gap-1">
-                    {RUNNER_BASE_STATE_LABELS[base.state] ?? base.state}
-                    {base.state === 'failed' && base.lastError && <MaterialSymbol icon="info" size={12} />}
-                  </span>
-                </td>
-                <td className={cellClass}>{base.state === 'building' ? '-' : formatRunnerBytes(base.bytes)}</td>
-                <td className={cellClass}>
-                  {base.state === 'building'
-                    ? `started ${formatRunnerTime(base.createdAt)}`
-                    : formatRunnerTime(base.readyAt ?? base.failedAt)}
-                </td>
-                <td className={cellClass}>{base.lastUsedAt ? formatRunnerTime(base.lastUsedAt) : 'not yet'}</td>
-                <td className={cellClass}>{base.useCount}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
       )}
     </div>
   );

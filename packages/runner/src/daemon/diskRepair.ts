@@ -6,7 +6,7 @@
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import type { RunnerToControl } from '../protocol/messages.ts';
 import type { CommandRunner } from './command.ts';
-import type { SessionStore } from './containers.ts';
+import { HOST_CLAUDE_HOME, type SessionStore } from './containers.ts';
 
 export interface DiskRepairOptions {
   run: CommandRunner;
@@ -25,7 +25,7 @@ export const READ_ONLY_SCRIPT = `for d in "$@"; do
   case "$e" in *[Rr]ead-only*|*"I/O error"*) echo "$d" ;; esac
 done
 `;
-const HOST_DISK_MOUNTS = ['/workspaces', '/var/lib/docker'];
+const HOST_DISK_MOUNTS = ['/workspaces', '/var/lib/docker', HOST_CLAUDE_HOME];
 
 export class DiskRepair {
   private readonly opts: DiskRepairOptions;

@@ -11,7 +11,7 @@ import { PassThrough, type Readable } from 'node:stream';
 import { errorMessage, noopLogger, type Logger } from '../../log/logger.ts';
 import { GITHUB_REPO_URL, withGithubCredentialHelper } from '../../protocol/github.ts';
 import type { ChannelOpArgs, SessionRepoSpec } from '../../protocol/messages.ts';
-import { MISSING_BASE_EXIT } from '../../protocol/transfer.ts';
+import { MISSING_BASE_EXIT, NEWEST_REF } from '../../protocol/transfer.ts';
 import type { CommandRunner } from '../command.ts';
 import { COMMIT_SHA, CONFIG_VOLUME, HOST_CONFIG, HOST_MIRRORS, LABEL_MANAGED, MIRRORS_VOLUME } from '../containers.ts';
 import { DaemonError } from '../errors.ts';
@@ -233,6 +233,16 @@ fi
 g -c tar.umask=0022 archive --format=tar "$t"
 `;
 
+/**
+ * Prints the config of "$2" as such a tar, or of the store's newest commit when
+ * another copy has replaced that one since. Changes nothing; never has memory/.
+ */
+export const CONFIG_READ_SCRIPT = `store="${HOST_CONFIG}/$1.git"
+${GIT_STORE_FUNCTIONS}
+t="$(g rev-parse -q --verify "$2:config" 2>/dev/null || g rev-parse -q --verify "${NEWEST_REF}:config" 2>/dev/null)" || { echo "the runner's store has no such config" >&2; exit 1; }
+g -c tar.umask=0022 archive --format=tar "$t"
+`;
+
 export interface ConfigCommit {
   storeId: string;
   commit: string;
@@ -264,14 +274,21 @@ export class ConfigStore {
    * commit, so it waits until these files are out.
    */
   unpack({ storeId, commit, memoryKey = '' }: ConfigCommit, io: ChildIO, extract: (tar: Readable) => Promise<number>): Promise<number> {
+    return this.stream(storeId, false, [CONFIG_UNPACK_SCRIPT, 'sh', storeId, commit, memoryKey], io, extract);
+  }
+
+  /** Hands the files of a commit the store already has, or of the one that replaced it, to `extract`. */
+  read({ storeId, commit }: ConfigCommit, io: ChildIO, extract: (tar: Readable) => Promise<number>): Promise<number> {
+    return this.stream(storeId, true, [CONFIG_READ_SCRIPT, 'sh', storeId, commit], io, extract);
+  }
+
+  private stream(storeId: string, readOnly: boolean, script: string[], io: ChildIO, extract: (tar: Readable) => Promise<number>): Promise<number> {
     return this.uses.run(storeId, async () => {
       const { docker, run } = this.opts;
       const image = await this.opts.helperImage();
       await run(docker, ['volume', 'create', '--label', `${LABEL_MANAGED}=1`, CONFIG_VOLUME]);
       const tar = new PassThrough();
-      const unpacked = runHelper(docker, run, {
-        image, volume: CONFIG_VOLUME, target: HOST_CONFIG, readOnly: false, entrypoint: 'sh', args: ['-c', CONFIG_UNPACK_SCRIPT, 'sh', storeId, commit, memoryKey],
-      }, { ...io, stdout: tar });
+      const unpacked = runHelper(docker, run, { image, volume: CONFIG_VOLUME, target: HOST_CONFIG, readOnly, entrypoint: 'sh', args: ['-c', ...script] }, { ...io, stdout: tar });
       void unpacked.finally(() => tar.end());
       // No tar when the commit could not be received: an empty one must not replace the session's config.
       const hasTar = new Promise<boolean>((resolve) => tar.once('readable', () => resolve(tar.readableLength > 0)));

@@ -1,16 +1,16 @@
 #!/bin/sh
-# Session host: mount the session's two raw disks, start its own dockerd (unix
+# Session host: mount the session's raw disks, start its own dockerd (unix
 # socket only) and stay up. The runner daemon waits for `docker info` inside
 # this container before using it.
 #
 # Disks (revision 4): /nim/disks is the session's directory in the runner's
-# disk store. docker.img is mounted at /var/lib/docker and ws.img at /workspaces,
-# each formatted ext4 on first use. A loop-mounted ext4 also gives the inner
-# dockerd a real overlay filesystem under Kata (virtio-fs cannot be an overlay
-# upper layer).
+# disk store. docker.img is mounted at /var/lib/docker, ws.img at /workspaces and
+# home.img at /nim/claude-home, each formatted ext4 on first use. A loop-mounted
+# ext4 also gives the inner dockerd a real overlay filesystem under Kata (virtio-fs
+# cannot be an overlay upper layer).
 #
 # On TERM (docker stop) it shuts down cleanly so the disks can be snapshotted:
-# stop the inner containers, stop dockerd and wait for it, sync, unmount both.
+# stop the inner containers, stop dockerd and wait for it, sync, unmount them.
 #
 # NIM_REGISTRY_MIRROR (set by the daemon from REGISTRY_MIRROR) points image pulls
 # at the runner's pull-through mirror; an http:// mirror is also marked insecure.
@@ -49,9 +49,15 @@ mount_disk() {
   fi
   mkdir -p "$dir"
   mount -o loop,discard "$img" "$dir"
+  mounted="$dir ${mounted:-}"
 }
 mount_disk docker.img /var/lib/docker
 mount_disk ws.img /workspaces
+# An older session has its Claude files in a volume, which Docker mounted there already.
+# Not `mountpoint`: BusyBox's does not see a mount from the same file system.
+if ! grep -q ' /nim/claude-home ' /proc/mounts; then
+  mount_disk home.img /nim/claude-home
+fi
 
 set -- dockerd --host=unix:///var/run/docker.sock
 if [ -n "${NIM_REGISTRY_MIRROR:-}" ]; then
@@ -81,8 +87,7 @@ shutdown() {
   i=0
   while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 75 ]; do sleep 0.2; i=$((i + 1)); done
   sync
-  umount /workspaces || umount -l /workspaces
-  umount /var/lib/docker || umount -l /var/lib/docker
+  for dir in $mounted; do umount "$dir" || umount -l "$dir"; done
   exit 0
 }
 trap shutdown TERM INT

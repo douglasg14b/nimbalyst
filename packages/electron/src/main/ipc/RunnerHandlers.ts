@@ -7,6 +7,11 @@
  *   (the remote one and the local runner's).
  * - `runner:repo-names { repoIds }`: names for the repo ids in that state, from
  *   the projects opened on this computer; ids it does not know are left out.
+ * - `runner:session-titles { sessionIds }`: titles of the sessions in that state;
+ *   one that is not on this computer is left out.
+ * - `runner:session:save`, `:free`, `:delete`, `:usage`, each `{ runnerId,
+ *   sessionId }`: the actions of Settings > Runners on one session, and its
+ *   largest folders (`usage` null: never read).
  * - `runner:get-events`: the control servers' recent events.
  * - the local runner (local/localRunner.ts): `runner:local:get-status`,
  *   `runner:local:get-settings` / `runner:local:save-settings`,
@@ -29,7 +34,7 @@
 
 import { BrowserWindow } from 'electron';
 import { safeHandle } from '../utils/ipcRegistry';
-import { getLocalRunner, getRunnerPorts, getRunnerRepoNames, getRunnerService, getRunnerSettingsStore, localRunnerSettingsStore } from '../services/runner/runnerRegistration';
+import { getLocalRunner, getRunnerPorts, getRunnerRepoNames, getRunnerService, getRunnerSessionTitles, getRunnerSettingsStore, localRunnerSettingsStore } from '../services/runner/runnerRegistration';
 import { localRunnerSettingsView, updateLocalRunnerSettings, type LocalRunnerSettingsUpdate } from '../services/runner/local/localRunnerSettings';
 import { logger } from '../utils/logger';
 import type { RunnerSettingsUpdate } from '../services/runner/runnerSettings';
@@ -70,6 +75,30 @@ export function registerRunnerHandlers(): void {
     if (!Array.isArray(params?.repoIds)) throw new Error('runner:repo-names requires repoIds');
     return getRunnerRepoNames().resolve(params.repoIds);
   });
+
+  safeHandle('runner:session-titles', (_event, params: { sessionIds?: string[] }) => {
+    if (!Array.isArray(params?.sessionIds)) throw new Error('runner:session-titles requires sessionIds');
+    return getRunnerSessionTitles(params.sessionIds);
+  });
+
+  // ---- One session on a runner, from Settings > Runners
+
+  const onSession = (channel: string, action: (runnerId: string, sessionId: string) => Promise<object | void>) => {
+    safeHandle(channel, async (_event, params: { runnerId?: string; sessionId?: string }) => {
+      if (!params?.runnerId) throw new Error(`${channel} requires runnerId`);
+      if (!params.sessionId) throw new Error(`${channel} requires sessionId`);
+      try {
+        return { success: true, ...(await action(params.runnerId, params.sessionId)) };
+      } catch (error) {
+        logger.aiClaudeCode.warn(`[runner] ${channel} for session ${params.sessionId} on runner ${params.runnerId} failed: ${errorText(error)}`);
+        return { success: false, error: errorText(error) };
+      }
+    });
+  };
+  onSession('runner:session:save', (runnerId, sessionId) => getRunnerService().saveOnRunner(runnerId, sessionId));
+  onSession('runner:session:free', (runnerId, sessionId) => getRunnerService().freeOnRunner(runnerId, sessionId));
+  onSession('runner:session:delete', (runnerId, sessionId) => getRunnerService().deleteFromRunner(runnerId, sessionId));
+  onSession('runner:session:usage', async (runnerId, sessionId) => ({ usage: await getRunnerService().sessionUsage(runnerId, sessionId) }));
 
   // ---- The local runner (containers on this machine's Docker engine)
 

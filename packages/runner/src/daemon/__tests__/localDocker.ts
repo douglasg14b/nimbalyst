@@ -3,7 +3,8 @@
 import { chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { HOST_CLAUDE_HOME, HOST_MIRRORS, MIRRORS_VOLUME } from '../containers.ts';
+import { RUNNER_CLAUDE_HOME } from '../../protocol/claudeConfig.ts';
+import { HOST_CLAUDE_HOME,HOST_MIRRORS, MIRRORS_VOLUME } from '../containers.ts';
 import { HOST_CONVERSATION_STORE } from '../transfer/conversation.ts';
 
 /**
@@ -33,6 +34,8 @@ fs.appendFileSync(path.join(__dirname, 'docker.log'), JSON.stringify({ args, env
 const env = { PATH: __dirname + path.delimiter + process.env.PATH, HOME: __dirname, ...declared };
 if (args[0] === 'exec') {
   folders['${HOST_CLAUDE_HOME}'] = path.join(__dirname, 'home-' + name);
+  // A command for the dev container goes through its session host, whose Claude files it has mounted.
+  if (args[i] === 'docker') folders['${RUNNER_CLAUDE_HOME}'] = folders['${HOST_CLAUDE_HOME}'];
   folders['/workspaces/'] = path.join(__dirname, 'ws-');
   folders['${HOST_MIRRORS}'] = path.join(__dirname, '${MIRRORS_VOLUME}');
   folders['${HOST_CONVERSATION_STORE}'] = path.join(__dirname, 'host-' + name, 'conversation.git');

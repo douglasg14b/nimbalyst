@@ -42,7 +42,8 @@ GH_VERSION="" GH_SHA256=""
 NODE_MAJOR="24"
 STORE_DIR="/var/lib/nimbalyst-runner/store"
 STORE_DEVICE=""
-STORE_SIZE="56G"
+STORE_SIZE=""
+DEFAULT_STORE_SIZE="56G"
 STORE_IMAGE="/var/lib/nimbalyst-runner/store.img"
 LOG_OTLP_URL=""
 LOG_OTLP_AUTH_SRC=""
@@ -97,8 +98,10 @@ Usage: install-runner.sh [options]
   --no-auto-update      disable the update timer (default for --source installs)
   --store-device DEV    block device for the disk store; formatted XFS (reflink) and mounted at
                         /var/lib/nimbalyst-runner/store. ERASES the device unless it already holds XFS
-  --store-size SIZE     without --store-device: apparent size of the sparse XFS image file that holds
-                        the disk store instead (default 56G)
+  --store-size SIZE     without --store-device: how large the XFS image file that holds the disk store
+                        instead can get (default 56G; it takes only the space it uses). Given again
+                        with a larger SIZE it enlarges the image, also while sessions run; it never
+                        shrinks it, and refuses a SIZE that could leave the disk less than 15G free
   --log-otlp-url URL    also ship the daemon's logs to this OTLP/HTTP logs endpoint, e.g.
                         https://logs.example.com/api/default/v1/logs (OpenObserve); "none" turns it off
   --log-otlp-auth-file PATH
@@ -288,7 +291,8 @@ install_base() {
 # Session disks and bases are sparse files cloned with reflink, so the store must
 # be XFS with reflink=1. A dedicated device is mounted through fstab; otherwise a
 # sparse XFS image file is loop-mounted by a systemd mount unit. Either way the
-# mount is ordered before docker, whose session hosts bind store directories.
+# mount is ordered before docker, whose session hosts bind store directories. The
+# space freed in the image goes back to the system disk through the daemon's fstrim.
 install_store() {
   mkdir -p "$STORE_DIR"
   local unit
@@ -301,7 +305,8 @@ install_store() {
       mount "$STORE_DIR" 2>/dev/null || systemctl start "$unit" 2>/dev/null || true
     fi
     if mountpoint -q "$STORE_DIR"; then
-      log "disk store mounted at $STORE_DIR (left as it is)"
+      log "disk store mounted at $STORE_DIR"
+      if [ "$UPGRADE" -eq 0 ] && [ -n "$STORE_SIZE" ]; then grow_store; fi
     else
       log "warning: the disk store is not mounted at $STORE_DIR; the daemon cannot start sessions until it is"
     fi
@@ -323,8 +328,8 @@ install_store() {
     mountpoint -q "$STORE_DIR" || mount "$STORE_DIR"
   else
     if [ ! -f "$STORE_IMAGE" ]; then
-      log "creating the disk store image $STORE_IMAGE ($STORE_SIZE sparse, XFS with reflink)"
-      truncate -s "$STORE_SIZE" "$STORE_IMAGE"
+      log "creating the disk store image $STORE_IMAGE (${STORE_SIZE:-$DEFAULT_STORE_SIZE} sparse, XFS with reflink)"
+      truncate -s "${STORE_SIZE:-$DEFAULT_STORE_SIZE}" "$STORE_IMAGE"
       mkfs.xfs -q -f -m reflink=1 "$STORE_IMAGE"
     fi
     cat > "/etc/systemd/system/$unit" <<EOF
@@ -346,6 +351,7 @@ EOF
   fi
   mountpoint -q "$STORE_DIR" || die "the disk store is not mounted at $STORE_DIR"
   [ "$(stat -f -c %T "$STORE_DIR")" = "xfs" ] || die "$STORE_DIR is not XFS"
+  if [ -n "$STORE_SIZE" ]; then grow_store; fi
   local probe="$STORE_DIR/.install-reflink-probe"
   echo probe > "$probe"
   if cp --reflink=always "$probe" "$probe.clone" 2>/dev/null; then
@@ -355,6 +361,44 @@ EOF
   fi
   rm -f "$probe" "$probe.clone"
   log "disk store mounted at $STORE_DIR ($(df -h --output=size "$STORE_DIR" | tail -n1 | tr -d ' '))"
+}
+
+# Enlarges the mounted store image to --store-size, then the loop device and the XFS
+# in it, which also completes a run that was interrupted in between. The image takes
+# space as sessions use it, so the disk must have room for all of it: running out there
+# would stop the whole machine, not only the sessions.
+grow_store() {
+  local loop image probe want current allocated free
+  local gib=$((1024 * 1024 * 1024)) reserve=$((15 * 1024 * 1024 * 1024))
+  loop="$(findmnt -n -o SOURCE --mountpoint "$STORE_DIR")"
+  image="$(losetup -n -O BACK-FILE "$loop" 2>/dev/null || true)"
+  if ! [ "$image" -ef "$STORE_IMAGE" ]; then
+    log "warning: --store-size has no effect: the disk store is on $loop, not in the image $STORE_IMAGE"
+    return 0
+  fi
+  # truncate reads the size, as when it makes the image; a leading sign would mean "change by".
+  [[ "$STORE_SIZE" =~ ^[0-9] ]] || die "--store-size must be a size such as 90G"
+  probe="$(mktemp)"
+  truncate -s "$STORE_SIZE" "$probe" || die "--store-size must be a size such as 90G"
+  want="$(stat -c %s "$probe")"
+  rm -f "$probe"
+  current="$(stat -c %s "$STORE_IMAGE")"
+  if [ "$want" -lt "$current" ]; then
+    log "the disk store image stays at $((current / gib))G: it is never made smaller"
+  elif [ "$want" -gt "$current" ]; then
+    allocated=$(($(stat -c '%b * %B' "$STORE_IMAGE")))
+    free="$(df -B1 --output=avail "$STORE_IMAGE" | tail -n1 | tr -d ' ')"
+    local fits=$((allocated + free - reserve))
+    if [ "$want" -gt "$fits" ]; then
+      local advice="no larger size fits on this disk"
+      if [ "$((fits / gib))" -gt "$((current / gib))" ]; then advice="the largest size that fits is $((fits / gib))G"; fi
+      die "a disk store of $((want / gib))G could fill the disk it is on: the image takes $((allocated / gib))G now and could take $(((want - allocated) / gib))G more, the disk has $((free / gib))G free, and $((reserve / gib))G of that must stay free; $advice"
+    fi
+    log "enlarging the disk store image from $((current / gib))G to $((want / gib))G"
+    truncate -s ">$want" "$STORE_IMAGE"
+  fi
+  losetup -c "$loop"
+  xfs_growfs "$STORE_DIR" >/dev/null
 }
 
 # The exact NODE_VERSION from versions.env (the official tarball, checked against the

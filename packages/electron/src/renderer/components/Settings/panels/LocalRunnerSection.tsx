@@ -6,7 +6,6 @@ import {
   type LocalRunnerSettingsView,
 } from '../../../store/atoms/runners';
 import { refreshLocalRunnerStatus, refreshRunnerState } from '../../../store/listeners/runnerListeners';
-import { formatRunnerBytes } from '../../Runners/runnerFormat';
 import { buttonClass, dangerButtonClass, headingClass, hintClass, inputClass, labelClass, sectionClass } from './runnersPanelStyles';
 
 const ACTIVITY_LABELS: Record<LocalRunnerAction, string> = {
@@ -109,7 +108,7 @@ export function LocalRunnerSection() {
           {!status
             ? 'Looking for Docker...'
             : engine?.reachable && engine.facts
-              ? `Docker ${engine.facts.version} (${engine.facts.operatingSystem}, ${engine.facts.arch}, ${engine.facts.cpus} CPUs, ${formatRunnerBytes(engine.facts.memoryBytes)} memory)`
+              ? `Docker ${engine.facts.version} (${engine.facts.operatingSystem}, ${engine.facts.arch}, ${engine.facts.cpus} CPUs, ${Math.round(engine.facts.memoryBytes / 2 ** 30)} GB memory)`
               : `Docker is not reachable${engine?.error ? `: ${engine.error}` : ''}. Install or start Docker Desktop, Rancher Desktop or Docker Engine, then refresh.`}
         </div>
         {status?.engine.reachable && (

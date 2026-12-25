@@ -4,7 +4,7 @@
 // real files behind a stand-in docker (localDocker.ts).
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -505,7 +505,8 @@ describe('an almost full session storage', () => {
     const sent: RunnerToControl[] = [];
     const now = { readOnly: true, space: false, idle: true };
     const repair = new DiskRepair({
-      run: async () => ({ code: 0, stdout: now.readOnly ? '/workspaces\n' : '', stderr: '' }),
+      // The disk with the Claude files is one of those looked at.
+      run: async (_cmd, args) => ({ code: 0, stdout: now.readOnly && args.includes('/nim/claude-home') ? '/nim/claude-home\n' : '', stderr: '' }),
       store: { host: (id) => store.host(id), restart: async (id) => (now.readOnly = false, store.restart(id)) },
       hasSpace: () => now.space, isIdle: () => now.idle, send: (m) => void sent.push(m),
     });
@@ -552,6 +553,180 @@ describe.skipIf(spawnSync('sh', ['-c', 'command -v mkfs.ext4 blkid e2fsck']).sta
     expect(mountDisk(dir)).toMatchObject({ status: 1, stderr: expect.stringMatching(/left as it is/) });
     expect(readFileSync(img).equals(Buffer.alloc(8192, 'data'))).toBe(true);
   });
+
+  it('are three, except where Docker mounted a volume with the Claude files; a missing one stops the start; all are unmounted at the end', () => {
+    const script = readFileSync(new URL('../../../docker/session-host-entrypoint.sh', import.meta.url), 'utf8');
+    const mountAll = script.slice(script.indexOf('mount_disk() {'), script.indexOf('set -- dockerd'));
+    const unmountAll = script.split('\n').find((line) => line.includes('umount'))!;
+    const start = (images: string[], mounts: string) => {
+      const dir = tempDir();
+      for (const image of images) {
+        writeFileSync(join(dir, image), '');
+        truncateSync(join(dir, image), 2 * 1024 ** 3);
+      }
+      writeFileSync(join(dir, 'mounts'), mounts);
+      const local = mountAll.replaceAll('/nim/disks', dir).replaceAll('/proc/mounts', join(dir, 'mounts'));
+      return spawnSync('sh', ['-c', `set -eu\nmkdir() { :; }\nmount() { echo "mount \${3##*/} $4"; }\numount() { echo "umount $1"; }\n${local}\n${unmountAll}`], { encoding: 'utf8' });
+    };
+    const steps = (r: { stdout: string }) => r.stdout.split('\n').filter((line) => /^u?mount /.test(line));
+    const root = 'overlay / overlay rw 0 0\n';
+
+    expect(steps(start(['docker.img', 'ws.img', 'home.img'], root))).toEqual([
+      'mount docker.img /var/lib/docker', 'mount ws.img /workspaces', 'mount home.img /nim/claude-home',
+      'umount /nim/claude-home', 'umount /workspaces', 'umount /var/lib/docker',
+    ]);
+    expect(start(['docker.img', 'ws.img'], root)).toMatchObject({ status: 1, stderr: expect.stringMatching(/home\.img is missing/) });
+    const volume = start(['docker.img', 'ws.img'], `${root}/dev/sda2 /nim/claude-home ext4 rw,relatime 0 0\n`);
+    expect(volume.status).toBe(0);
+    expect(steps(volume)).toEqual(['mount docker.img /var/lib/docker', 'mount ws.img /workspaces', 'umount /workspaces', 'umount /var/lib/docker']);
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('install-runner.sh --store-size', () => {
+  const GIB = 1024 ** 3;
+  const script = readFileSync(new URL('../../../installer/install-runner.sh', import.meta.url), 'utf8');
+  const functions = ['log', 'die'].map((name) => script.split('\n').find((line) => line.startsWith(`${name}() {`))).join('\n')
+    + script.slice(script.indexOf('\ngrow_store() {'), script.indexOf('\n}\n', script.indexOf('\ngrow_store() {')) + 3);
+
+  /** grow_store on a sparse image that is said to be mounted, to take `allocated` bytes and to have `free` bytes around it. */
+  function grow(size: string, { from = 56, allocated = 56 * GIB, free = 47.7e9, onDevice = false } = {}) {
+    const dir = tempDir();
+    const image = join(dir, 'store.img');
+    writeFileSync(image, '');
+    truncateSync(image, from * GIB);
+    const r = spawnSync('bash', ['-c', `set -euo pipefail
+      findmnt() { echo /dev/loop7; }
+      losetup() { case "$1" in -c) echo "losetup $*" ;; *) echo "${onDevice ? '' : image}" ;; esac; }
+      xfs_growfs() { echo "xfs_growfs $*" >&2; }
+      df() { printf 'Avail\\n%s\\n' ${free}; }
+      stat() { case "$*" in *%b*) echo "${allocated} * 1" ;; *) command stat "$@" ;; esac; }
+      STORE_DIR=/store STORE_IMAGE="${image}" STORE_SIZE="${size}"
+      ${functions}
+      grow_store`], { encoding: 'utf8' });
+    return { status: r.status, out: r.stdout + r.stderr, gib: statSync(image).size / GIB };
+  }
+  const resized = (r: { out: string }) => r.out.includes('losetup -c /dev/loop7') && r.out.includes('xfs_growfs /store');
+
+  it('refuses a size that could leave the disk less than 15G, and says which one fits', () => {
+    const refused = grow('90G');
+    expect(refused).toMatchObject({ status: 1, gib: 56 });
+    expect(refused.out).toContain('a disk store of 90G could fill the disk it is on: the image takes 56G now and could take 34G more, the disk has 44G free, and 15G of that must stay free; the largest size that fits is 85G');
+    expect(resized(refused)).toBe(false);
+    expect(grow('86G').status).toBe(1);
+    expect(grow('60G', { free: 10 * GIB }).out).toContain('no larger size fits on this disk');
+    // What the sparse image does not take yet counts too.
+    expect(grow('85G', { allocated: 20 * GIB }).status).toBe(1);
+  });
+
+  it('enlarges the image, its loop device and its file system, and completes an interrupted run', () => {
+    const grown = grow('85G');
+    expect(grown).toMatchObject({ status: 0, gib: 85 });
+    expect(resized(grown)).toBe(true);
+    const again = grow('85G', { from: 85 });
+    expect(again).toMatchObject({ status: 0, gib: 85 });
+    expect(resized(again)).toBe(true);
+  });
+
+  it('never shrinks, takes no relative size, and leaves a store on its own device alone', () => {
+    expect(grow('40G')).toMatchObject({ status: 0, gib: 56, out: expect.stringContaining('stays at 56G') });
+    for (const size of ['+10G', '-10G', 'big']) expect(grow(size)).toMatchObject({ status: 1, gib: 56 });
+    const device = grow('60G', { onDevice: true });
+    expect(device).toMatchObject({ status: 0, gib: 56, out: expect.stringContaining('--store-size has no effect') });
+    expect(resized(device)).toBe(false);
+  });
+
+  it('is what resizes: a run without it leaves a mounted store as it is', () => {
+    const install = script.slice(script.indexOf('\ninstall_store() {'), script.indexOf('\n}\n', script.indexOf('\ninstall_store() {')) + 3);
+    const run = (size: string, upgrade: number) => spawnSync('bash', ['-c', `set -euo pipefail
+      mountpoint() { :; }; systemd-escape() { echo store.mount; }; log() { :; }; grow_store() { echo grown; }
+      STORE_DIR="${tempDir()}" STORE_DEVICE="" UPGRADE=${upgrade} STORE_SIZE="${size}"
+      ${install}
+      install_store`], { encoding: 'utf8' });
+    expect(run('90G', 0)).toMatchObject({ status: 0, stdout: 'grown\n' });
+    expect(run('', 0)).toMatchObject({ status: 0, stdout: '' });
+    expect(run('90G', 1)).toMatchObject({ status: 0, stdout: '' });
+  });
+});
+
+describe('a prebuild with the Claude config', () => {
+  /** A desktop's config store on the runner, and an `npm` that logs its installs and fails where it finds `fail-me`. */
+  async function configured() {
+    const d = await startDaemon(tempDir());
+    const calls = join(d.dir, 'npm.log');
+    writeFileSync(join(d.dir, 'npm'), `#!/bin/sh\necho "\${PWD##*/}" >> "${calls}"\n[ ! -f fail-me ] || { echo "npm error" >&2; exit 1; }\nmkdir -p node_modules/dep\n`, { mode: 0o755 });
+    const desktop = join(d.dir, 'desktop-config');
+    git(d.dir, 'init', '-q', '-b', 'main', desktop);
+    const store = join(d.dir, 'nim-config', 'desk.git');
+    git(d.dir, 'init', '-q', '--bare', store);
+    /** Commits these files, replacing all others, and sends them to the runner. */
+    const send = (files: Record<string, string>): string => {
+      for (const name of ['config', 'memory']) rmSync(join(desktop, name), { recursive: true, force: true });
+      for (const [path, text] of Object.entries(files)) {
+        mkdirSync(join(desktop, path, '..'), { recursive: true });
+        writeFileSync(join(desktop, path), text);
+      }
+      git(desktop, 'add', '-A');
+      git(desktop, 'commit', '-q', '-m', 'config');
+      git(store, 'fetch', '-q', desktop, `+HEAD:${NEWEST_REF}`);
+      return git(desktop, 'rev-parse', 'HEAD');
+    };
+    const home = (sessionId: string) => join(d.dir, `home-ctr-${sessionId}`);
+    const apply = async (sessionId: string, commit: string) => {
+      const channelId = d.open('config.apply', sessionId, { storeId: 'desk', commit });
+      expect(await d.exit(channelId)).toMatchObject({ code: 0 });
+      const report = JSON.parse(d.received(channelId).toString('utf8').trim().split('\n').at(-1)!);
+      return Object.fromEntries(report.skillDeps.installs.map((i: { dir: string; state: string }) => [i.dir, i.state]));
+    };
+    const installs = () => (existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : []);
+    return { ...d, store, send, home, apply, installs };
+  }
+  const v1 = {
+    'config/CLAUDE.md': 'one\n',
+    'config/settings.json': JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'no-such-program' }, { type: 'command', command: 'true' }] }] } }),
+    'config/skills/good/package-lock.json': '{"v":1}\n',
+    'config/skills/kept/package-lock.json': '{"v":1}\n',
+    'config/skills/broken/package-lock.json': '{"v":1}\n',
+    'config/skills/broken/fail-me': '',
+    'memory/project/MEMORY.md': 'of one project\n',
+  };
+
+  it('gives its clones the installed skill dependencies and nothing of a session; a clone\'s own config still replaces it', async () => {
+    const c = await configured();
+    const first = c.send(v1);
+    const created = await c.rpc('session.create', { sessionId: 'pb-b1', config: { storeId: 'desk', commit: first } });
+    expect(created).toMatchObject({ state: 'running', timings: { claude_config: expect.any(Number) } });
+    expect(c.installs().sort()).toEqual(['broken', 'good', 'kept']);
+    expect(readdirSync(c.home('pb-b1')).sort()).toEqual(['CLAUDE.md', 'settings.json', 'skills']);
+    // The hook that cannot start there is out.
+    expect(JSON.parse(readFileSync(join(c.home('pb-b1'), 'settings.json'), 'utf8'))).toEqual({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }] } });
+
+    // Cloned from the base: the same config finds its installs there, and tries the failed one again.
+    cpSync(c.home('pb-b1'), c.home('s1'), { recursive: true });
+    await c.rpc('session.create', { sessionId: 's1' });
+    expect(await c.apply('s1', first)).toEqual({ 'skills/broken': 'failed', 'skills/good': 'kept', 'skills/kept': 'kept' });
+    expect(c.installs()).toHaveLength(4);
+
+    // A newer config: what it changed is replaced, what it dropped is gone, the rest is kept.
+    const second = c.send({ 'config/CLAUDE.md': 'two\n', 'config/skills/good/package-lock.json': '{"v":2}\n', 'config/skills/kept/package-lock.json': '{"v":1}\n' });
+    expect(await c.apply('s1', second)).toEqual({ 'skills/good': 'installed', 'skills/kept': 'kept' });
+    expect(readFileSync(join(c.home('s1'), 'CLAUDE.md'), 'utf8')).toBe('two\n');
+    expect(readdirSync(join(c.home('s1'), 'skills')).sort()).toEqual(['good', 'kept']);
+
+    // The store keeps only the newest config, which a prebuild named an older one gets.
+    expect(() => git(c.store, 'cat-file', '-e', `${first}^{tree}`)).toThrow();
+    await c.rpc('session.create', { sessionId: 'pb-b2', config: { storeId: 'desk', commit: first } });
+    expect(readFileSync(join(c.home('pb-b2'), 'CLAUDE.md'), 'utf8')).toBe('two\n');
+  }, 60_000);
+
+  it('is made without it when the runner does not have the config, or cannot copy it', async () => {
+    const c = await configured();
+    const commit = c.send(v1);
+    expect(await c.rpc('session.create', { sessionId: 'pb-b1', config: { storeId: 'other', commit } })).toMatchObject({ state: 'running' });
+    writeFileSync(join(c.dir, 'chown'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    expect(await c.rpc('session.create', { sessionId: 'pb-b2', config: { storeId: 'desk', commit } })).toMatchObject({ state: 'running' });
+    for (const id of ['pb-b1', 'pb-b2']) expect(readdirSync(c.home(id))).toEqual([]);
+    expect(c.installs()).toEqual([]);
+  }, 60_000);
 });
 
 describe('session.usage', () => {

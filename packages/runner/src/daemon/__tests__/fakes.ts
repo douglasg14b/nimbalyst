@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 
-import type { ListeningPort, SessionCreateParams } from '../../protocol/messages.ts';
+import type { ListeningPort, PrebuildConfig, SessionCreateParams } from '../../protocol/messages.ts';
 import type { SessionRecord, SessionStore } from '../containers.ts';
 import { DaemonError } from '../errors.ts';
 import { buildDockerExec, handleFromChild, type ExecBackend, type ExecHandle, type ExecSpec, type ExecTarget, type ExitStatus, type KillSignal } from '../exec.ts';
@@ -309,6 +309,13 @@ export class FakeOps implements OpRunner {
   async listPorts(target: ExecTarget): Promise<ListeningPort[]> {
     this.portTargets.push(target);
     return this.ports;
+  }
+
+  /** The configs put into builders. */
+  readonly prebuilt: { target: ExecTarget; config: PrebuildConfig; installSeconds: number }[] = [];
+  async prebuildConfig(target: ExecTarget, config: PrebuildConfig, installSeconds: number): Promise<string[]> {
+    this.prebuilt.push({ target, config, installSeconds });
+    return [];
   }
 }
 

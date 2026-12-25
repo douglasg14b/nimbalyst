@@ -7,6 +7,7 @@ import {
   PROTOCOL_VERSION,
   STREAM_STDIN,
   type ControlToRunner,
+  type PrebuildConfig,
   type RunnerRpcMethod,
   type RunnerToControl,
   type SessionCreateParams,
@@ -49,7 +50,12 @@ export interface RunnerDaemonOptions {
   logger?: Logger;
 }
 
-type OpenMessage = Extract<ControlToRunner, { type: 'open' }>;
+/** For the skill dependencies of a prebuild: nobody waits for it, and every clone would otherwise install them itself. */
+const PREBUILD_INSTALL_SECONDS = 10 * 60;
+/** When a prebuild's session.create stops installing: the control server gives the whole call 30 minutes. */
+const PREBUILD_CREATE_MS = 25 * 60_000;
+
+type OpenMessage =Extract<ControlToRunner, { type: 'open' }>;
 
 /** A channel id that fits the u32 of a binary data frame. */
 export function isChannelId(value: unknown): value is number {
@@ -240,21 +246,42 @@ export class RunnerDaemon {
     return saves.get(sessionId)?.usage;
   }
 
+  /**
+   * Puts the Claude config into a prebuild's builder; resolves with the milliseconds
+   * it took. A base is worth having without it, so a failure is only logged.
+   */
+  private async prebuildConfig(sessionId: string, config: PrebuildConfig, createStarted: number): Promise<number> {
+    const started = Date.now();
+    try {
+      const target = this.opts.store.execTarget(sessionId);
+      if (!target || !this.opts.ops) throw new Error('the session is not running');
+      const left = Math.floor((createStarted + PREBUILD_CREATE_MS - started) / 1000);
+      const problems = await this.opts.ops.prebuildConfig(target, config, Math.min(PREBUILD_INSTALL_SECONDS, Math.max(0, left)));
+      if (problems.length > 0) this.log.warn(`prebuild ${sessionId}: parts of the Claude config are left to its clones: ${problems.join('; ')}`, { sessionId });
+    } catch (err) {
+      this.log.warn(`prebuild ${sessionId} goes on without the Claude config: ${errorMessage(err)}`, { sessionId, err: errorMessage(err) });
+    }
+    return Date.now() - started;
+  }
+
   private async dispatch(method: RunnerRpcMethod, params: Record<string, unknown>): Promise<unknown> {
     const { store, processes, saver } = this.opts;
     const changed = this.opts.changed ?? (() => {});
     switch (method) {
       case 'session.create': {
         const create = params as unknown as SessionCreateParams;
+        const started = Date.now();
         await this.opts.repair?.(validateSessionId(create.sessionId));
         const rec = await store.create(create);
         saver.created(rec.sessionId, create.setup?.repo);
+        const timings = { ...rec.timings };
+        if (create.config) timings.claude_config = await this.prebuildConfig(rec.sessionId, create.config, started);
         changed();
         return {
           ...this.info(rec),
           ...(rec.freshWorkspace !== undefined ? { freshWorkspace: rec.freshWorkspace } : {}),
           ...(rec.fromBase ? { fromBase: rec.fromBase } : {}),
-          ...(rec.timings && Object.keys(rec.timings).length ? { timings: rec.timings } : {}),
+          ...(Object.keys(timings).length ? { timings } : {}),
           ...(rec.featuresMissing?.length ? { featuresMissing: rec.featuresMissing } : {}),
           ...(rec.featuresFailed ? { featuresFailed: rec.featuresFailed } : {}),
         };

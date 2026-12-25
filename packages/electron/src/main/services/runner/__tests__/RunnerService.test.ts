@@ -1589,6 +1589,71 @@ describe('RunnerService local runner', () => {
   });
 });
 
+describe('RunnerService actions on one session of a runner', () => {
+  const calls = (method: string) => client.controlRpc.mock.calls.filter(([m]) => m === method);
+
+  it('saves, frees and deletes a session this computer does not have, with time to finish, and reads the runners again', async () => {
+    const states = vi.fn();
+    service.onState(states);
+    const ended: string[] = [];
+    service.onPurge((id) => ended.push(id));
+    pending = [{ sessionId: 'left-over', reason: 'archived', runnerId: 'runner-1' }];
+
+    await service.saveOnRunner('runner-1', 'left-over');
+    expect(calls('session.save')).toEqual([['session.save', { sessionId: 'left-over' }, { timeoutMs: 35 * 60_000 }]]);
+    await service.freeOnRunner('runner-1', 'left-over');
+    expect(calls('session.free')).toEqual([['session.free', { sessionId: 'left-over' }, { timeoutMs: 10 * 60_000 }]]);
+    expect(ended).toEqual([]);
+
+    const partial = path.join(kits.dir('left-over'), `${'a'.repeat(64)}.save`);
+    fs.mkdirSync(kits.dir('left-over'), { recursive: true });
+    fs.writeFileSync(partial, 'half');
+    pending = [{ sessionId: 'left-over', reason: 'archived', runnerId: 'runner-1' }];
+    await service.deleteFromRunner('runner-1', 'left-over');
+    expect(calls('session.purge').at(-1)![1]).toMatchObject({ sessionId: 'left-over', force: true });
+    expect(ended).toContain('left-over');
+    expect(pending).toEqual([]);
+    expect(fs.existsSync(partial)).toBe(false);
+    expect(states.mock.calls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('rejects with the control server\'s reason, keeping nothing for a retry, and still reads the runners again', async () => {
+    client.purgeError = new Error('runner runner-1 is not connected');
+    const states = vi.fn();
+    service.onState(states);
+    await expect(service.deleteFromRunner('runner-1', 's-1')).rejects.toThrow('runner runner-1 is not connected');
+    expect(pending).toEqual([]);
+    expect(states).toHaveBeenCalled();
+  });
+
+  it('reads the largest folders from the runner, and tells "never read" from a failure', async () => {
+    const usage = { at: '2026-12-24T16:00:00.000Z', folders: [{ part: 'ws', path: 'node_modules', bytes: 1 }] };
+    client.rpc.mockResolvedValueOnce(usage as any);
+    expect(await service.sessionUsage('runner-1', 's-1')).toEqual(usage);
+    expect(client.rpc).toHaveBeenLastCalledWith('runner-1', 'session.usage', { sessionId: 's-1' });
+
+    client.rpc.mockRejectedValueOnce(Object.assign(new Error('never read'), { code: 'not_found' }));
+    expect(await service.sessionUsage('runner-1', 's-1')).toBeNull();
+    client.rpc.mockRejectedValueOnce(Object.assign(new Error('runner runner-1 is not connected'), { code: 'runner_offline' }));
+    await expect(service.sessionUsage('runner-1', 's-1')).rejects.toThrow('not connected');
+  });
+
+  it('says in the state why a save could not be copied, until it is', async () => {
+    client.runners = [{ runnerId: 'runner-1', online: true }];
+    addSession('s-1', { runner: { runnerId: 'runner-1' }, runnerSync: { branch: BRANCH, baseSha: git(project, 'rev-parse', 'HEAD') } });
+    runnerSaves('s-1', { conversation: 'hello\n' });
+    client.noLink.add('s-1');
+    await service.refreshState();
+    await vi.waitFor(async () => {
+      expect((await service.refreshState()).copyErrors).toEqual({ 's-1': { message: expect.stringContaining('interrupted'), at: expect.any(String) } });
+    });
+
+    client.noLink.clear();
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    expect((await service.refreshState()).copyErrors).toBeUndefined();
+  });
+});
+
 describe('RunnerService purge', () => {
   it('purges only runner sessions, keeps failures for a retry, and clears them once the retry succeeds', async () => {
     client.purgeError = new Error('control server unreachable');

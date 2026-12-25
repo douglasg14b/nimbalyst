@@ -1,9 +1,11 @@
 // config.apply: unpack the user's Claude config into a session,
 // check its hooks in the dev container, install its skills' dependencies, and
 // report both as one stdout line. See packages/runner/docs/CLAUDE_CONFIG.md.
-import { CLAUDE_CONFIG_ENTRIES, RUNNER_CLAUDE_HOME } from '../../protocol/claudeConfig.ts';
+import { PassThrough, Writable } from 'node:stream';
+
+import { CLAUDE_CONFIG_ENTRIES, RUNNER_CLAUDE_HOME, type HookCheckReport, type SkillDepsReport } from '../../protocol/claudeConfig.ts';
 import { CONFIG_STORED_LINE, MISSING_BASE_EXIT, SESSION_STOPPED_EXIT } from '../../protocol/transfer.ts';
-import type { CommandRunner } from '../command.ts';
+import { ensureOk, type CommandRunner } from '../command.ts';
 import { HOST_CLAUDE_HOME } from '../containers.ts';
 import type { ExecTarget } from '../exec.ts';
 import { KeyedMutex } from '../inventory.ts';
@@ -12,7 +14,10 @@ import { pipeChild, type BlobIO } from '../transfer/helper.ts';
 import { ConfigStore, type ConfigCommit, type StoreOptions } from '../transfer/store.ts';
 import { checkHooks, dockerHookCheckIO } from './hookCheck.ts';
 import { CONFIG_IMPORT_SCRIPT, configImportLine } from './importScript.ts';
-import { dockerSkillDepsIO, installSkillDeps } from './skillDeps.ts';
+import { dockerSkillDepsIO, installSkillDeps, SKILL_DEPS_FAILED_FILE } from './skillDeps.ts';
+
+/** For copying a config the runner already has into a prebuild's builder. */
+const PREBUILD_COPY_TIMEOUT_MS = 2 * 60_000;
 
 export class ClaudeConfigImport {
   private readonly docker: string;
@@ -42,17 +47,51 @@ export class ClaudeConfigImport {
     });
   }
 
+  /**
+   * Puts a config the store has into a prebuild's builder, the way apply() does, so
+   * that the sessions cloned from it start with its skill dependencies installed.
+   * A clone's own apply() replaces the config and keeps the installs that still
+   * match. Resolves with what could not be checked or installed. Throws when the
+   * config could not be copied, and then leaves nothing of it behind.
+   */
+  async prebuild(target: ExecTarget, config: ConfigCommit, installSeconds: number): Promise<string[]> {
+    const { docker, run } = this;
+    let said = '';
+    const stderr = new Writable({ write: (chunk, _encoding, done) => { said += String(chunk); done(); } });
+    const io: BlobIO = { stdout: new PassThrough().resume(), stderr, signal: AbortSignal.timeout(PREBUILD_COPY_TIMEOUT_MS) };
+    const remove = (...names: string[]) => run(docker, ['exec', target.hostId, 'sh', '-c', 'cd "$1" && shift && rm -rf "$@" .config-import.*', 'sh', HOST_CLAUDE_HOME, ...names], { timeoutMs: 60_000 });
+    const code = await this.store.read(config, io, (tar) => this.extract(target, { ...io, stdin: tar }));
+    if (code !== 0) {
+      await remove(...CLAUDE_CONFIG_ENTRIES);
+      throw new Error(`the Claude config was not copied (exit ${code}): ${said.trim()}`);
+    }
+    const hooks = await this.checkHooks(target);
+    const deps = await this.installDeps(target, installSeconds);
+    // An install that failed here is tried again in each clone.
+    ensureOk(await remove(SKILL_DEPS_FAILED_FILE), 'dropping the failed installs');
+    return [hooks.error, deps.error, ...deps.installs.map((i) => (i.state === 'installed' || i.state === 'kept' ? undefined : `${i.dir}: ${i.reason}`))].filter((e) => e !== undefined);
+  }
+
+  private checkHooks(target: ExecTarget): Promise<HookCheckReport> {
+    const { docker, run } = this;
+    return checkHooks(dockerHookCheckIO({ docker, run, home: HOST_CLAUDE_HOME, target }));
+  }
+
+  private installDeps(target: ExecTarget, seconds?: number): Promise<SkillDepsReport> {
+    const { docker, run } = this;
+    return installSkillDeps(dockerSkillDepsIO({ docker, run, home: HOST_CLAUDE_HOME, containerHome: RUNNER_CLAUDE_HOME, entries: CLAUDE_CONFIG_ENTRIES, target }), seconds);
+  }
+
   private extract(target: ExecTarget, io: BlobIO): Promise<number> {
     return pipeChild(this.docker, ['exec', '-i', target.hostId, 'sh', '-c', CONFIG_IMPORT_SCRIPT, 'sh', HOST_CLAUDE_HOME, cwdProjectKey(target.workspaceDir), ...CLAUDE_CONFIG_ENTRIES], io);
   }
 
   /** The hook check and the skill dependency installs, reported as one stdout line. */
   private async prepare(target: ExecTarget, io: BlobIO): Promise<number> {
-    const { docker, run } = this;
-    const hooks = await checkHooks(dockerHookCheckIO({ docker, run, home: HOST_CLAUDE_HOME, target }));
+    const hooks = await this.checkHooks(target);
     // Nobody reads the report of an abandoned import; the next import installs.
     if (io.signal.aborted) return 0;
-    const deps = await installSkillDeps(dockerSkillDepsIO({ docker, run, home: HOST_CLAUDE_HOME, containerHome: RUNNER_CLAUDE_HOME, entries: CLAUDE_CONFIG_ENTRIES, target }));
+    const deps = await this.installDeps(target);
     if (deps.error) {
       const code = await this.failed(target, io, 0);
       if (code !== 0) return code;

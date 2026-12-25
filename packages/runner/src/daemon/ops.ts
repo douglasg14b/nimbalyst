@@ -3,7 +3,7 @@
 // process manager streams, buffers, detaches and reports `exit` for it the same way;
 // exit code 0 is success.
 import type { Logger } from '../log/logger.ts';
-import { CHANNEL_OPS, type ChannelOp, type ChannelOpArgs, type ListeningPort, type SessionRepoSpec } from '../protocol/messages.ts';
+import { CHANNEL_OPS, type ChannelOp, type ChannelOpArgs, type ListeningPort, type PrebuildConfig, type SessionRepoSpec } from '../protocol/messages.ts';
 import { TRANSFERS, isTransferOp } from '../protocol/transfer.ts';
 import type { CommandRunner } from './command.ts';
 import { DaemonError } from './errors.ts';
@@ -51,6 +51,12 @@ export interface OpRunner {
   blobHas(blobId: unknown): Promise<number>;
   /** The TCP ports listening in a running session's dev container. */
   listPorts(target: ExecTarget): Promise<ListeningPort[]>;
+  /**
+   * Puts a Claude config the runner already has into a prebuild's builder and spends
+   * up to `installSeconds` on its skill dependencies. Resolves with what did not work;
+   * rejects when the config could not be copied.
+   */
+  prebuildConfig(target: ExecTarget, config: PrebuildConfig, installSeconds: number): Promise<string[]>;
 }
 
 export interface DockerOpsOptions {
@@ -105,5 +111,9 @@ export class DockerOps implements OpRunner {
 
   listPorts(target: ExecTarget): Promise<ListeningPort[]> {
     return listListeningPorts(this.run, target, this.docker);
+  }
+
+  prebuildConfig(target: ExecTarget, config: PrebuildConfig, installSeconds: number): Promise<string[]> {
+    return this.transfers.prebuildConfig(target, config, installSeconds);
   }
 }

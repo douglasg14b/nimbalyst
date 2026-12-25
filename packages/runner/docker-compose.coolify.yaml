@@ -29,9 +29,14 @@ services:
       CONTROL_STATE_PATH: /var/lib/nimbalyst-control/state.sqlite
       # Lifecycle: stop a session after this long idle (default 15 min).
       CONTROL_IDLE_STOP_MS: ${CONTROL_IDLE_STOP_MS:-900000}
-      # Free a stopped session's image storage after this long idle (default 24 h; 0 = only when the budget is full).
+      # Free a stopped session's Docker images after this long idle (default 24 h; 0 = only to make room).
       CONTROL_SLIM_AFTER_MS: ${CONTROL_SLIM_AFTER_MS:-86400000}
-      # Disk budget for session volumes per runner, in bytes (default 48 GB).
+      # Cleanup frees sessions whose work is saved when more than this share of a runner's
+      # session storage is used, until no more than the second share is (defaults 0.8 and 0.7).
+      CONTROL_CLEANUP_START: ${CONTROL_CLEANUP_START:-0.8}
+      CONTROL_CLEANUP_STOP: ${CONTROL_CLEANUP_STOP:-0.7}
+      # Cleanup also starts above this many bytes of Nimbalyst's per runner, whatever the size of
+      # its storage, and no new session starts above it (default 48 GB).
       CONTROL_BUDGET_BYTES: ${CONTROL_BUDGET_BYTES:-48000000000}
       # Prebuilt environments (bases): delete one never used this long after it was built (default 24 h)...
       CONTROL_BASE_UNUSED_TTL_MS: ${CONTROL_BASE_UNUSED_TTL_MS:-86400000}

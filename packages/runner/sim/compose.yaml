@@ -16,6 +16,10 @@ services:
       CONTROL_IDLE_STOP_MS: ${CONTROL_IDLE_STOP_MS:-900000}
       CONTROL_TICK_MS: ${CONTROL_TICK_MS:-30000}
       CONTROL_BUDGET_BYTES: ${CONTROL_BUDGET_BYTES:-48000000000}
+      CONTROL_LOW_WATER: ${CONTROL_LOW_WATER:-0.85}
+      # Fractions of the runner's session storage: its image is sparse, so the budget above is what limits it here.
+      CONTROL_CLEANUP_START: ${CONTROL_CLEANUP_START:-0.8}
+      CONTROL_CLEANUP_STOP: ${CONTROL_CLEANUP_STOP:-0.7}
     volumes:
       - ./.secrets/control.json:/config/control.json:ro
       - control-state:/var/lib/nimbalyst-control
@@ -38,12 +42,15 @@ services:
     env_file:
       - ./.secrets/runner.env
     volumes:
-      # Nested images, containers and session volumes survive runner restarts.
+      # Nested images, containers and the repositories' store survive runner restarts,
       - runner-docker:/var/lib/docker
+      # and so do the session storage's image, the saves and the uploads.
+      - runner-store:/var/lib/nimbalyst-runner
     depends_on:
       - control
     restart: unless-stopped
 
 volumes:
   runner-docker:
+  runner-store:
   control-state:

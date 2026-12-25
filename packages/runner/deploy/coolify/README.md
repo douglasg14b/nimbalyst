@@ -14,7 +14,7 @@ It is served at `nimbalyst-runners.moochermedia.co` through an external Caddy pr
 3. Set the environment variables:
    - `CONTROL_CLIENT_TOKENS`: the desktop tokens, comma-separated.
    - `CONTROL_RUNNER_TOKENS`: `runnerId=token` pairs, comma-separated, for example `proxmox-1=<token>`. The runner id is what sessions and agents use to pick the runner; the installer's `--name` is only the label.
-   - Optional: `CONTROL_HOST_PORT` (host port for Caddy, default 8787), `CONTROL_IDLE_STOP_MS` (default 15 minutes), `CONTROL_SLIM_AFTER_MS` (default 24 hours), `CONTROL_BUDGET_BYTES` (default 48 GB per runner), and for prebuilt environments `CONTROL_BASE_UNUSED_TTL_MS` (delete a base never used this long, default 24 hours) and `CONTROL_BASE_IDLE_TTL_MS` (delete a base last used longer ago than this, default 7 days).
+   - Optional: `CONTROL_HOST_PORT` (host port for Caddy, default 8787), `CONTROL_IDLE_STOP_MS` (default 15 minutes), `CONTROL_SLIM_AFTER_MS` (default 24 hours), `CONTROL_BUDGET_BYTES` (default 48 GB per runner), `CONTROL_CLEANUP_START` and `CONTROL_CLEANUP_STOP` (the shares of a runner's session storage at which cleanup starts and stops, default 0.8 and 0.7), and for prebuilt environments `CONTROL_BASE_UNUSED_TTL_MS` (delete a base never used this long, default 24 hours) and `CONTROL_BASE_IDLE_TTL_MS` (delete a base last used longer ago than this, default 7 days).
 4. Deploy, then check `curl -k https://<coolify host>:8787/healthz` returns `ok`.
 5. Add the site block from `../caddy/Caddyfile` to Caddy, with `COOLIFY_HOST` replaced by the Coolify host's address, and reload Caddy. Check `https://nimbalyst-runners.moochermedia.co/healthz` returns `ok`.
 

@@ -12,7 +12,7 @@
 // it starts as before. A postCreateCommand runs exactly once in A and D, also across a
 // stop and restart. At the end everything is purged and the sim project is taken down.
 import { execFile, execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { promisify } from 'node:util';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -112,7 +112,10 @@ async function makeRepo(label, devcontainer) {
   const repoId = git(dir, 'rev-list', '--max-parents=0', 'HEAD');
   git(dir, 'update-ref', `refs/nimbalyst/bases/${label}`, commit);
   git(dir, 'bundle', 'create', '-q', 'push.bundle', `refs/nimbalyst/bases/${label}`);
-  await runOp(`e2e-cache-${label}`, 'git.push', { repoId }, readFileSync(join(dir, 'push.bundle')));
+  const bundle = readFileSync(join(dir, 'push.bundle'));
+  const blobId = createHash('sha256').update(bundle).digest('hex');
+  await runOp(`e2e-cache-${label}`, 'blob.put', { blobId, offset: 0, size: bundle.length }, bundle);
+  await runOp(`e2e-cache-${label}`, 'git.push', { repoId, blobId }, Buffer.alloc(0));
   return { repoId, commit };
 }
 async function create(sid, repo, branch) {

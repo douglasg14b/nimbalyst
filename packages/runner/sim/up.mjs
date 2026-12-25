@@ -1,7 +1,7 @@
 // Generates local-only tokens for the simulation (once) and starts it.
 //   node sim/up.mjs            build + start (compose.yaml, project nim-runner-sim, port 8787)
 //   node sim/up.mjs --no-build start only
-//   node sim/up.mjs --bases    the revision 4 sim (compose.bases.yaml, project nim-runner-bases,
+//   node sim/up.mjs --bases    the sim for prebuilt environments (compose.bases.yaml, project nim-runner-bases,
 //                              port 8788, secrets in sim/.secrets-bases/)
 //   node sim/up.mjs --ports    a third copy of it for sim/e2e-ports.mjs (project nim-runner-ports,
 //                              port 8789, secrets in sim/.secrets-ports/)

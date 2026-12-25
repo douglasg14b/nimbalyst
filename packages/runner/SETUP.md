@@ -71,7 +71,7 @@ gh workflow run runner-release.yml -f version=0.1.0 --repo douglasg14b/nimbalyst
 - Merging upstream into the fork changes nothing on runners until you mint a release.
 - Pinned versions (Node, Kata, Claude Code, the GitHub CLI) are in [versions.env](versions.env); see installer/README.md, "Releases and auto-update", for bumping them.
 - The Node.js that runner sessions run (the LTS, with nvm and Corepack) is pinned in `src/protocol/claudeConfig.ts` (`RUNNER_NODE_VERSION`, `RUNNER_COREPACK_VERSION`, `RUNNER_DEV_CONTAINER_FEATURES`, and the default image's `RUNNER_DEFAULT_DEV_DOCKERFILE`), not in `versions.env`. It reaches a repo's dev container through the node and Corepack Dev Container Features, and the default image installs the same versions itself; see [docs/CLAUDE_CONFIG.md](docs/CLAUDE_CONFIG.md), "Bumping the pin".
-  - Update the runner before the desktop: a new pin changes every environment key the desktop sends.
+  - Follow the order in "Upgrading" (section 9): a new pin changes every environment key the desktop sends, and a runner with the old pin would build old environments under the new keys.
   - Runner hosts need outbound access to `ghcr.io`, GitHub, `nodejs.org` and the npm registry for cold environment builds. Without it, sessions build without the Node runtime and the runner log says so once per environment.
 
 ## 4. Tokens
@@ -99,7 +99,7 @@ Runner sessions sign in to Claude with an OAuth token from `claude setup-token` 
 
 ### GitHub token
 
-A new runner session does not start without a GitHub token: the session's first turn is refused, and an agent's `spawn_session` or `create_session` onto a runner is refused. With it, the agent in a runner session can `git fetch` and `git push` to the project's GitHub remote and use the GitHub CLI (`gh`: pull requests, issues, workflow runs). The session branch still comes back to your computer at the end of every turn. Removing the token later does not stop sessions already running; their next turns run without GitHub access. It needs runner 0.1.2 or later (which mounts `gh` into every dev container) and a desktop build from `fork/main`.
+A new runner session does not start without a GitHub token: the session's first turn is refused, and an agent's `spawn_session` or `create_session` onto a runner is refused. With it, the agent in a runner session can `git fetch` and `git push` to the project's GitHub remote and use the GitHub CLI (`gh`: pull requests, issues, workflow runs). The session branch comes back to your computer after every turn as well. Removing the token later does not stop sessions already running; their next turns run without GitHub access.
 
 Create it on github.com, signed in as the account that should push:
 
@@ -120,8 +120,6 @@ What a runaway agent could do with it: anything the token allows on the selected
 - Protect `main` with a branch ruleset: the repository's Settings > Rules > Rulesets > New branch ruleset, enforcement "Active", target the default branch, enable "Restrict deletions", "Block force pushes" and "Require a pull request before merging". The token then cannot push to, rewrite or delete `main`. It can still open a pull request and merge it itself, because it has Pull requests write. Setting "Required approvals" to 1 stops that (the token's account cannot approve its own pull request), but it applies to you too: a token acts as your account, so on a repository where you are the only collaborator a ruleset cannot tell your merges from the agent's. In that case, leave approvals at 0 and rely on reviewing what sessions push.
 - Revoke it on the same Fine-grained tokens page if a session misbehaves; Clear it in Settings > Runners to stop handing it to new sessions.
 
-Update the runner before the desktop. Prebuilt environments made by an older runner have no `gh` in their dev containers, so the desktop keys environments by a new layout (`dc2:`, `dcj2:`, `default2`), and the control server builds fresh ones; a base built for that key by a runner older than 0.1.2 would still lack `gh`. Sessions that already exist keep their dev container and get `gh` only once the runner rebuilds them (after a slim, an eviction, or archiving and starting a new session); git with the token works in them right away.
-
 ## 5. Control server (Coolify behind Caddy)
 
 Full reference: [deploy/coolify/README.md](deploy/coolify/README.md).
@@ -130,13 +128,13 @@ Full reference: [deploy/coolify/README.md](deploy/coolify/README.md).
 2. **Variables in Coolify:**
    - `CONTROL_CLIENT_TOKENS`: the client tokens, comma-separated.
    - `CONTROL_RUNNER_TOKENS`: `runnerId=token` pairs, comma-separated, e.g. `proxmox-1=<token>`. The runner id is what sessions and agents use to pick the runner.
-   - Optional: `CONTROL_HOST_PORT` (default 8787), `LOG_LEVEL` (default info), and the lifecycle knobs listed in the compose file.
+   - Optional: `CONTROL_HOST_PORT` (default 8787), `LOG_LEVEL` (default info), and the lifecycle knobs listed in the compose file. For the runner's storage: `CONTROL_CLEANUP_START` (0.8) and `CONTROL_CLEANUP_STOP` (0.7), the shares of a runner's session storage at which cleanup starts and stops, and `CONTROL_BUDGET_BYTES` (48 GB), a budget that also starts it. Cleanup reads the real size of the storage, so the budget only matters to keep Nimbalyst below that; Settings > Runners says when it is larger than the storage and so does nothing.
    - Optional, for metrics (section 6): `CONTROL_OTLP_METRICS_URL`, the OpenObserve metrics endpoint `https://logs.moochermedia.co/api/<organization>/v1/metrics`, and `CONTROL_OTLP_AUTH`, the whole `Authorization` value (`Basic ...`, the same kind of value as the runner's `otlp.auth`). Leave the URL empty for no metrics. The value is never logged. `CONTROL_OTLP_AUTH_FILE` (a file in the container holding the value) and `CONTROL_OTLP_METRICS_INTERVAL_MS` (default 60000) also work but are not in the compose file.
    - Coolify's deploy logs print the whole environment in plain text; do not paste them anywhere.
 3. **Deploy**, then on the Coolify host: `curl -k https://127.0.0.1:8787/healthz` prints `ok`. The port serves TLS with a self-signed certificate the container makes at each start.
 4. **Firewall on the Coolify host:** allow port 8787 only from the Caddy machine.
 5. **Caddy** (`/etc/caddy/Caddyfile` on the Caddy machine; see the homelab's `servers/caddyproxy.md`): add the block from [deploy/caddy/Caddyfile](deploy/caddy/Caddyfile), with `COOLIFY_HOST` replaced by the Coolify host's address and the runner VM's subnet in `remote_ip` if it is not `192.168.2.0/24` or `192.168.30.0/24`. Then `sudo systemctl restart caddy` and check `https://nimbalyst-runners.moochermedia.co/healthz` prints `ok`.
-6. **State** is one SQLite file in the `control-state` volume: runners, sessions, prebuilt environments, the event log and the operations record (how long every session start, stop, slim, eviction, purge and prebuild took, and how it ended). Back up that volume. Each session's conversation and branch stay on the desktop regardless, but without this file the control server no longer knows what is on each runner.
+6. **State** is one SQLite file in the `control-state` volume: runners, sessions, prebuilt environments, the event log and the operations record (how long every session start, save, stop, slim, eviction, purge and prebuild took, and how it ended). Back up that volume. Without this file the control server relearns from each runner's report which sessions are there, but not which work the desktop has already copied, so it counts them as not saved and has the runners save them again.
 7. **Logs** are one JSON object per line on stdout (`time`, `level`, `service`, `msg`, fields), collected by Coolify's log drain into OpenObserve.
 
 ## 6. OpenObserve (runner logs and metrics)
@@ -177,7 +175,7 @@ Requirements (Ubuntu Server 26.04, nested virtualization, outbound HTTPS) and ev
    - On the Proxmox node: `cat /sys/module/kvm_intel/parameters/nested` (or `kvm_amd`) must print `Y` or `1`. If not: `echo "options kvm-intel nested=Y" > /etc/modprobe.d/kvm-intel.conf` (AMD: `echo "options kvm-amd nested=1" > /etc/modprobe.d/kvm-amd.conf`), then reboot the node.
    - The VM's CPU type: `host` (Hardware > Processors > Type, or `qm set <vmid> --cpu host`).
    - Stop and start the VM from Proxmox after changing either; a reboot from inside the guest keeps the old CPU.
-   - Disk: the session store is a 56 GB sparse image file on the root disk unless you add `--store-device /dev/sdX` (a dedicated virtual disk, erased and formatted XFS) to the install command.
+   - Disk: the session storage is a sparse image file on the root disk, at most 56 GB, unless you add `--store-size` (another maximum) or `--store-device /dev/sdX` (a dedicated virtual disk, erased and formatted XFS) to the install command. The root disk also holds Docker's images, the project history and the sessions' saves, so leave it room beside the storage. To enlarge the storage later, see section 9.
 2. **Check in the VM:** `ls /dev/kvm` must exist and `grep -cE 'vmx|svm' /proc/cpuinfo` must print more than 0. If the flag is there but `/dev/kvm` is not: `sudo modprobe kvm_intel` (or `kvm_amd`); if the module is missing, `sudo apt install linux-modules-extra-$(uname -r)` and reboot.
 3. **Secret files**, created without the values landing in shell history:
    - `nano runner.token`: only the runner token, one line.
@@ -202,7 +200,7 @@ Requirements (Ubuntu Server 26.04, nested virtualization, outbound HTTPS) and ev
    If it stops partway (it ends with `[install] ERROR: ...`), fix the cause and run the same command again: finished steps are skipped. Until a run completes, the daemon, its configuration and the update timer are not installed, so nothing updates by itself.
 5. **Delete** the secret files: `shred -u runner.token otlp.auth`. The installer copied them into root-only files under `/etc/nimbalyst-runner/`, and upgrades keep them.
 6. **Verify:** `journalctl -u nimbalyst-runner -f` shows `connected to control server as proxmox-1`; then the checks under "Verify after installing" in installer/README.md (Kata isolation first).
-7. **Updates** are automatic: every 15 minutes the runner checks `runner-latest` and applies a newer signed release only while idle, rolling back if the new daemon does not reconnect within 2 minutes.
+7. **Updates** are automatic: every 15 minutes the runner checks `runner-latest` and applies a newer signed release only while idle (no Claude process, no save and no request running), rolling back if the new daemon does not reconnect within 2 minutes. Update the control server first when the release changes the protocol version (section 9).
    - Apply one now: `sudo systemctl start nimbalyst-runner-update.service`.
    - What it did: `journalctl -u nimbalyst-runner-update`. Installed version: `readlink /opt/nimbalyst-runner/current`.
    - Re-run the install command only to change settings (control URL, token, name, log endpoint) or after rotating the release key (section 2), never just to update.
@@ -212,6 +210,26 @@ Requirements (Ubuntu Server 26.04, nested virtualization, outbound HTTPS) and ev
 Settings > Runners: control server URL `wss://nimbalyst-runners.moochermedia.co/v1/connect` and a client token. The runner then appears in the composer's runner picker and in `list_runners` for agents.
 
 Settings > Runners > GitHub token, required before a runner session starts; agents in runner sessions use it to push to GitHub and use `gh` (section 4, "GitHub token").
+
+The same page shows what fills each runner's disks, where each session's work is, and lets you save a session, free its space or delete it from the runner.
+
+## 9. Upgrading
+
+The control server, the runners and the desktop must speak the same protocol version (`PROTOCOL_VERSION` in `src/protocol/messages.ts`). When a new version of the code changes it, update all three, in this order:
+
+1. **Control server.** Redeploy it in Coolify. It marks every runner of another version as outdated and starts nothing on it. Turns that are running there go on.
+2. **Runners.** Mint a release (section 3). Each runner updates itself at its next check with nothing running on it; `sudo systemctl start nimbalyst-runner-update.service` makes it check now.
+3. **Desktop.** Install the new Nimbalyst. A desktop of another version does not connect, and says whether the control server has to be redeployed or Nimbalyst updated.
+
+Runner sessions do not work between the first step and the last. Nothing is lost meanwhile: the sessions stay on the runners, and the desktop copies their work once it is updated.
+
+Do not mint the release before the control server is redeployed: the runners would update themselves, and an older control server cannot drive them.
+
+- **Session records without a turn count** become turn 1. Their work counts as copied when the desktop had confirmed its last copy after the session's last activity, and otherwise as not saved. The runner then saves it by itself and the desktop fetches it.
+- **Sessions with a `nim-home` volume** keep it. Their Claude files stay on the system disk until the session is deleted. New sessions have theirs in the session storage.
+- **The local runner** is updated by Nimbalyst itself.
+
+**A larger session storage.** Run the install command again with `--store-size`, for example `--store-size 90G`. It also works while sessions run. It only ever enlarges the image, and it refuses a size that could leave the root disk with less than 15 GB free, naming the largest one that fits. It has no effect with `--store-device`.
 
 ## What to keep in a password manager
 

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 const track = vi.hoisted(() => vi.fn());
@@ -146,6 +146,9 @@ describe('StartPage as a developer first-run preview', () => {
 });
 
 describe('the empty window shell', () => {
+  // Its first import loads most of the renderer, which can take longer than a test may.
+  beforeAll(async () => { await import('../EmptyWindowApp'); }, 120_000);
+
   async function renderShell() {
     const { Provider } = await import('jotai');
     const { store } = await import('@nimbalyst/runtime/store');

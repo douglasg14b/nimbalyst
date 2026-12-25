@@ -137,7 +137,12 @@ export class SaveFiles {
       const state = this.states.get(sessionId) ?? { sessionId, turn, have: [] };
       // A turn that started meanwhile is still to be saved.
       const next: SessionState = { ...state, save, ...(state.turn === turn ? { unsaved: false, error: undefined } : {}) };
-      this.write(next); // must succeed before the old file goes
+      try {
+        this.write(next); // must succeed before the old file goes
+      } catch (err) {
+        if (old?.saveId !== save.saveId) rmSync(this.path(sessionId, save.saveId), { force: true });
+        throw err;
+      }
       this.states.set(sessionId, next);
       if (old && old.saveId !== save.saveId) rmSync(this.path(sessionId, old.saveId), { force: true });
       return save;

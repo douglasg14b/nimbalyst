@@ -10,8 +10,6 @@ export interface TransferSpec {
   readonly resumes: boolean;
   /** Its bytes are git bundles: compressing them again only costs time. */
   readonly packed: boolean;
-  /** It reads a file that blob.put uploaded (opArgs.blobId), and deletes it once it succeeded. */
-  readonly blob?: true;
   /** It gives a rebuilt session its conversation back. */
   readonly restoresConversation?: true;
   /** The channel's env reaches it. It carries a credential; every other transfer gets none. */
@@ -22,11 +20,12 @@ export const TRANSFERS: Readonly<Record<TransferOp, TransferSpec>> = {
   'save.fetch': { resumes: true, packed: true },
   'blob.put': { resumes: true, packed: true },
   'repo.fetch': { resumes: false, packed: false, env: true },
-  'git.push': { resumes: false, packed: false, blob: true },
-  'config.apply': { resumes: false, packed: false, blob: true },
-  'conversation.restore': { resumes: false, packed: false, blob: true, restoresConversation: true },
+  'git.push': { resumes: false, packed: false },
+  'config.apply': { resumes: false, packed: false },
+  'conversation.restore': { resumes: false, packed: false, restoresConversation: true },
 };
 
+/** "The blob" is the file opArgs.blobId, which blob.put uploaded. It is deleted once the transfer succeeded. */
 export type TransferOp =
   /** stdout is the save file opArgs.saveId from opArgs.offset. MISSING_SAVE_EXIT when the runner no longer has that one. Needs no session. */
   | 'save.fetch'

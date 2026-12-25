@@ -233,6 +233,28 @@ describe.skipIf(process.platform === 'win32')('saves', () => {
     expect(readdirSync(join(s.dir, 'data', 'saves', 's1'))).toHaveLength(2);
   }, 30_000);
 
+  it('writes a complete save when asked for one, also while a normal one is being written', async () => {
+    const s = await startSession();
+    writeFileSync(join(s.ws, 'loose.txt'), randomBytes(50_000));
+    const { save } = await s.endTurn(await s.claude('s1', 1), 1);
+    await s.rpc('session.saveCopied', { sessionId: 's1', saveId: save!.saveId });
+    const claude = await s.claude('s1', 2);
+    s.backend.handle(claude).exit(0);
+    await s.next('exit', (m) => m.processId === claude);
+    expect(s.saver.isSaving('s1')).toBe(true);
+    const { save: whole } = await s.rpc<{ save: SaveInfo }>('session.save', { sessionId: 's1', turn: 2, full: true });
+    expect(whole.bytes).toBeGreaterThan(50_000);
+  }, 30_000);
+
+  it('leaves no save file behind that its state could not name', async () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, 's1', 'state.json'), { recursive: true }); // cannot be replaced by a file
+    const manifest = { turn: 1, workspaceBytes: 0, conversationBytes: 0 } as SaveManifest;
+    const nothing = async function* (): AsyncGenerator<Buffer> {};
+    await expect(new SaveFiles({ dir }).store('s1', { manifest, bundles: [nothing(), nothing()] })).rejects.toThrow();
+    expect(readdirSync(join(dir, 's1')).filter((name) => name.endsWith('.save'))).toEqual([]);
+  });
+
   it('keeps the previous save when a later one fails, says why, and saves when asked again', async () => {
     const s = await startSession();
     const first = (await s.endTurn(await s.claude('s1', 1), 1)).save!;
@@ -473,6 +495,27 @@ describe('an almost full session storage', () => {
     expect(w.events).toEqual(['storage.paused', 'inventory', 'storage.resumed', 'inventory']);
   });
 
+  it('reports the pause once it worked, and tries again to resume a session that stayed paused', async () => {
+    const w = await watched();
+    const { pauseRunning, resumePaused } = w.store;
+    w.space.free = 1e9;
+    w.store.pauseRunning = async () => { throw new Error('docker ps failed'); };
+    await w.watch.tick();
+    expect(w.events).toEqual([]);
+    w.store.pauseRunning = pauseRunning;
+    await w.watch.tick();
+    expect(w.events).toEqual(['storage.paused', 'inventory']);
+
+    w.space.free = 20e9;
+    w.store.resumePaused = async () => void (w.store.records.get('s1')!.paused = false);
+    await w.watch.tick();
+    expect(w.store.paused()).toEqual(['s2']);
+    w.store.resumePaused = resumePaused;
+    await w.watch.tick();
+    expect(w.store.paused()).toEqual([]);
+    expect(w.events.filter((kind) => kind === 'storage.resumed')).toHaveLength(1);
+  });
+
   it('a restarted daemon resumes what the last one paused', async () => {
     const w = await watched();
     w.space.free = 1e9;
@@ -526,6 +569,11 @@ describe('an almost full session storage', () => {
     await stuck.check('s1');
     await stuck.repairWaiting();
     expect(sent.slice(1)).toEqual([{ type: 'event', sessionId: 's1', kind: 'session.repair_failed', detail: { error: expect.stringMatching(/still read-only/) } }]);
+
+    // Its VM stopped before the restart: nothing was repaired, so nothing is reported.
+    const gone = new DiskRepair({ run: async () => ({ code: 0, stdout: '/workspaces\n', stderr: '' }), store: { host: (id) => store.host(id), restart: async () => false }, hasSpace: () => true, isIdle: () => true, send: (m) => void sent.push(m) });
+    await gone.check('s1');
+    expect(sent).toHaveLength(2);
   });
 });
 

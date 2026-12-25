@@ -264,8 +264,7 @@ export function cleaningNow(runner: CleanupRunner, config: CleanupConfig): Clean
 
 const systemDeficit = ({ disk }: CleanupRunner): number => (disk ? Math.max(0, SYSTEM_FLOOR * disk.total - disk.free) : 0);
 
-export function needsCleanup(runner: CleanupRunner, config: CleanupConfig): boolean {
-  const cleaning = cleaningNow(runner, config);
+export function needsCleanup(runner: CleanupRunner, cleaning: Cleaning): boolean {
   return cleaning.store || cleaning.budget || systemDeficit(runner) > 0;
 }
 
@@ -291,7 +290,8 @@ const isDue = (retryAt: number | undefined, now: number): boolean => retryAt ===
  * 3. ready bases (rev 4, canDeleteBaseForSpace), superseded ones first. They
  *    come last because an evicted session is rebuilt from its base in seconds,
  *    while a deleted base has to be built again.
- * Returns the steps and what they would free.
+ * Returns the steps and what they would free. The caller leaves out the sessions
+ * whose last step failed and is not due again yet.
  */
 export function planCleanup(runner: CleanupRunner, sessions: SessionFacts[], bases: BaseFacts[], now: number, config: CleanupConfig): { actions: PolicyAction[]; freed: Space } {
   const actions: PolicyAction[] = [];
@@ -315,7 +315,7 @@ export function planCleanup(runner: CleanupRunner, sessions: SessionFacts[], bas
   };
 
   const { runnerId } = runner;
-  const mine = sessions.filter((s) => s.runnerId === runnerId && !isBuilderSession(s.sessionId) && isDue(s.stepRetryAt, now)).sort(lru);
+  const mine = sessions.filter((s) => s.runnerId === runnerId && !isBuilderSession(s.sessionId)).sort(lru);
   const slimmed = new Map<string, PolicyAction>();
   for (const completed of [true, false]) {
     const group = mine.filter((s) => !!s.completed === completed);
@@ -365,7 +365,7 @@ export function planPolicy(now: number, config: PolicyConfig, runners: RunnerFac
       planned.add(s.sessionId);
     };
     if (runner.inventoryFresh) {
-      const cleanup = planCleanup(runner, sessions, bases, now, config).actions;
+      const cleanup = planCleanup(runner, sessions.filter((s) => isDue(s.stepRetryAt, now)), bases, now, config).actions;
       actions.push(...cleanup);
       for (const a of cleanup) planned.add(a.kind === 'deleteBase' ? a.baseId : a.sessionId);
       for (const s of sessions) {
@@ -411,7 +411,7 @@ export type Admission =
  */
 export function checkAdmission(runner: CleanupRunner, allSessions: SessionFacts[], bases: BaseFacts[], now: number, config: CleanupConfig): Admission {
   const sessions = allSessions.filter((s) => s.runnerId === runner.runnerId && !isBuilderSession(s.sessionId) && holdsVolumes(s.state));
-  const { freed } = planCleanup(runner, sessions.map(({ stepRetryAt: _paused, ...s }) => s), bases, now, config);
+  const { freed } = planCleanup(runner, sessions, bases, now, config);
   const pending = runner.freeing ?? { store: 0, system: 0 };
   const projectedBytes = runner.nimBytes - freed.store - freed.system - pending.store - pending.system;
   const { store } = runner;

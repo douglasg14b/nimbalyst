@@ -8,7 +8,7 @@ import {
   isReplacedBase,
   listedSessions,
   onlyOnRunnerText,
-  sessionActions,
+  sessionRefusals,
   sessionNotes,
   sessionWork,
   sessionsUsingBase,
@@ -134,6 +134,8 @@ describe('sessions', () => {
     expect(sessionWork(session('s'), false).label).toBe('Copied');
     expect(deleteFromRunnerWarning(session('s'), true)).toMatch(/^Nothing is lost/);
     expect(deleteFromRunnerWarning(session('s'), false)).toContain('not on this computer');
+    // The titles were not read yet: nothing is claimed.
+    expect(deleteFromRunnerWarning(session('s'), undefined)).toContain('not known yet');
   });
 
   it('counts the sessions whose work is only on the runner, and those that could not be saved', () => {
@@ -161,7 +163,7 @@ describe('sessions', () => {
 
   it('allows an action only when the control server would accept it', () => {
     const can = (over: Partial<RunnerSessionRecord>, of: Partial<RunnerRecord> = {}) => {
-      const refused = sessionActions(session('s', over), runner(of));
+      const refused = sessionRefusals(session('s', over), runner(of));
       return (['save', 'free', 'remove'] as const).filter((action) => refused[action] === null);
     };
     expect(can({ work: 'working', processes: 1 })).toEqual(['remove']);

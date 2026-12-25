@@ -2,10 +2,10 @@
 // inside it (README "Isolation: one microVM per session").
 //
 // - The session host is a container on the runner's engine, started with the
-//   runtime chosen by ISOLATION (Kata in production, so it is a microVM) and
-//   --privileged, running its own dockerd. It mounts only daemon-owned named
-//   volumes: nim-disk-<id> (a bind of the session's directory in the disk
-//   store) at /nim/disks and nim-mirrors read-only at /mirrors. Its entrypoint
+//   runtime chosen by ISOLATION (Kata in production, so it is a microVM, with
+//   KATA_HOST_PRIVILEGES; runc gets --privileged), running its own dockerd. It
+//   mounts only daemon-owned named volumes: nim-disk-<id> (a bind of the
+//   session's directory in the disk store) at /nim/disks and nim-mirrors read-only at /mirrors. Its entrypoint
 //   loop-mounts the raw disks (docker.img at /var/lib/docker, ws.img at
 //   /workspaces, home.img at HOST_CLAUDE_HOME). An older session has its Claude
 //   files in the volume nim-home-<id>, which it keeps: it is mounted at
@@ -621,8 +621,7 @@ export class ContainerManager implements SessionStore {
   /** Docker runs nothing in a paused container, and older versions do not stop or remove one. */
   private async unpause(rec: SessionRecord): Promise<void> {
     if (!rec.paused) return;
-    const r = await this.docker(['unpause', rec.containerId], 30_000);
-    if (r.code !== 0) this.opts.logger.warn(`docker unpause of session ${rec.sessionId}: ${r.stderr.trim()}`, { sessionId: rec.sessionId, code: r.code, err: r.stderr.trim() });
+    ensureOk(await this.docker(['unpause', rec.containerId], 30_000), 'docker unpause (session host)');
     this.setState(rec, rec.state, false);
   }
 
@@ -687,7 +686,7 @@ export class ContainerManager implements SessionStore {
       // nim-disk is a bind of the session's store directory: its bytes are the disks', counted below.
       let freed = volumes.filter((v) => v !== sessionVolumes(sessionId).disk).reduce((n, v) => n + (sizes.get(v) ?? 0), 0);
       if (rec) await this.removeHost(rec);
-      if (legacyHost) await this.removeHost({ containerId: legacyHost });
+      if (legacyHost) await this.removeContainer(legacyHost);
       this.legacyHosts.delete(sessionId);
       freed += await this.gate.change(async () => {
         for (const volume of volumes) await this.removeVolume(volume);
@@ -775,11 +774,16 @@ export class ContainerManager implements SessionStore {
     return this.usageCache.usage;
   }
 
-  /** Removes a session host and its anonymous volumes (docker:dind declares one for /var/lib/docker). */
-  private async removeHost(host: SessionRecord | { containerId: string }): Promise<void> {
-    if ('sessionId' in host) await this.unpause(host);
-    ensureOk(await this.docker(['rm', '-f', '-v', host.containerId]), 'docker rm (session host)');
-    if ('sessionId' in host) this.forget(host.sessionId);
+  private async removeHost(rec: SessionRecord): Promise<void> {
+    // Whether it can be removed anyway is for `docker rm` to say.
+    await this.unpause(rec).catch((err) => this.opts.logger.warn(errorMessage(err), { sessionId: rec.sessionId }));
+    await this.removeContainer(rec.containerId);
+    this.forget(rec.sessionId);
+  }
+
+  /** Removes a session host's container and its anonymous volumes (docker:dind declares one for /var/lib/docker). */
+  private async removeContainer(containerId: string): Promise<void> {
+    ensureOk(await this.docker(['rm', '-f', '-v', containerId]), 'docker rm (session host)');
   }
 
   private forget(sessionId: string): void {

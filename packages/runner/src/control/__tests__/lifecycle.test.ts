@@ -608,6 +608,10 @@ describe('turns and saves', () => {
     expect(r.steps(true)).toHaveLength(2);
     await r.lifecycle.controlRpc('session.save', { sessionId: 's1', full: true }); // the desktop cannot use that one
     expect(r.calls.at(-1)).toMatchObject({ method: 'session.save', params: { full: true } });
+    // A normal save in progress is not taken for the complete one.
+    r.turn('s1');
+    await Promise.all([{}, { full: true }].map((extra) => r.lifecycle.controlRpc('session.save', { sessionId: 's1', ...extra })));
+    expect(r.calls.slice(-2).map((c) => (c.params as { full?: boolean }).full)).toEqual([undefined, true]);
     r.channels.set('s1', ['claude']);
     await expect(r.lifecycle.controlRpc('session.save', { sessionId: 's1' })).rejects.toMatchObject({ code: 'bad_request' });
   });
@@ -823,6 +827,7 @@ describe('session.purge', () => {
     r.inventory([inv('a', 'running', { ws: 1 })]);
     r.replies['session.save'] = () => { throw new ControlError('internal', 'no space left'); };
     await expect(purge(r)).rejects.toMatchObject({ message: 'no space left' });
+    expect(r.store.listOperations({ outcome: 'failed' }).map((op) => op.kind)).toEqual(['session.save']);
     expect(r.steps()).toEqual([]);
     expect(r.store.getSession('a')?.state).toBe('running');
     r.replies['session.save'] = (p) => ({ save: save(p.turn, p.sessionId) });

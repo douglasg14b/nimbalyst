@@ -1084,6 +1084,22 @@ describe('paused session hosts', () => {
     expect(h.manager.execTarget('s1')).toMatchObject({ containerId: 'dev-1' });
   });
 
+  it('stay paused when Docker does not resume them, and are resumed the next time', async () => {
+    let broken = true;
+    const h = await harness({
+      hosts: { s1: { state: 'running' } }, devContainers: 'dev-1\trunning',
+      answer: (args) => (broken && args[0] === 'unpause' ? { code: 1, stdout: '', stderr: 'timeout' } : undefined),
+    });
+    await h.manager.pauseRunning(() => false);
+    await h.manager.resumePaused();
+    expect(h.manager.paused()).toEqual(['s1']);
+    expect(h.manager.host('s1')).toBeNull();
+    await expect(h.manager.start('s1')).rejects.toThrow(/unpause/);
+    broken = false;
+    await h.manager.resumePaused();
+    expect(h.manager.host('s1')).toMatchObject({ sessionId: 's1' });
+  });
+
   it('can be stopped, purged and started', async () => {
     const h = await harness({ hosts: { s1: { state: 'running' }, s2: { state: 'running' }, s3: { state: 'running' } }, devContainers: 'dev-1\trunning' });
     await h.manager.pauseRunning(() => false);

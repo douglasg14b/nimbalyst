@@ -5,7 +5,7 @@ import { PassThrough, Writable } from 'node:stream';
 
 import { CLAUDE_CONFIG_ENTRIES, RUNNER_CLAUDE_HOME, type HookCheckReport, type SkillDepsReport } from '../../protocol/claudeConfig.ts';
 import { CONFIG_STORED_LINE, MISSING_BASE_EXIT, SESSION_STOPPED_EXIT } from '../../protocol/transfer.ts';
-import { ensureOk, type CommandRunner } from '../command.ts';
+import type { CommandRunner } from '../command.ts';
 import { HOST_CLAUDE_HOME } from '../containers.ts';
 import type { ExecTarget } from '../exec.ts';
 import { KeyedMutex } from '../inventory.ts';
@@ -68,8 +68,9 @@ export class ClaudeConfigImport {
     const hooks = await this.checkHooks(target);
     const deps = await this.installDeps(target, installSeconds);
     // An install that failed here is tried again in each clone.
-    ensureOk(await remove(SKILL_DEPS_FAILED_FILE), 'dropping the failed installs');
-    return [hooks.error, deps.error, ...deps.installs.map((i) => (i.state === 'installed' || i.state === 'kept' ? undefined : `${i.dir}: ${i.reason}`))].filter((e) => e !== undefined);
+    const dropped = await remove(SKILL_DEPS_FAILED_FILE);
+    const kept = dropped.code === 0 ? undefined : `the failed installs are not tried again: ${dropped.stderr.trim()}`;
+    return [hooks.error, deps.error, kept, ...deps.installs.map((i) => (i.state === 'installed' || i.state === 'kept' ? undefined : `${i.dir}: ${i.reason}`))].filter((e) => e !== undefined);
   }
 
   private checkHooks(target: ExecTarget): Promise<HookCheckReport> {

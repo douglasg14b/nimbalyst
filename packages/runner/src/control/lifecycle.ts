@@ -487,7 +487,7 @@ export class Lifecycle {
     if (inv.system && typeof inv.system === 'object') rt.system = inv.system;
     const facts = this.runnerFacts(runnerId);
     rt.cleaning = cleaningNow(facts, this.policy);
-    if (needsCleanup(facts, this.policy)) this.requestTick();
+    if (needsCleanup(facts, rt.cleaning)) this.requestTick();
     for (const waiter of this.spaceWaiters.values()) if (waiter.runnerId === runnerId) waiter.wake();
   }
 
@@ -1173,7 +1173,8 @@ export class Lifecycle {
    */
   private save(sessionId: string, reason: string, full = false): Promise<void> {
     const inFlight = this.saves.get(sessionId);
-    if (inFlight) return inFlight.done;
+    // A save in progress may leave out what a full one has to contain.
+    if (inFlight) return full ? inFlight.done.catch(() => {}).then(() => this.save(sessionId, reason, full)) : inFlight.done;
     const rec = this.store.getSession(sessionId)!;
     // Not a failed save: no pause, and nothing to tell the user about the session.
     this.requireOnline(rec.runnerId);
@@ -1296,41 +1297,41 @@ export class Lifecycle {
    * force removes everything.
    */
   private async purge(params: Record<string, unknown>): Promise<ControlRpcMethods['session.purge']['result']> {
-    const existing = this.requireSession(params.sessionId);
-    const { sessionId, runnerId } = existing;
+    const { sessionId } = this.requireSession(params.sessionId);
     const reason = typeof params.reason === 'string' && params.reason ? params.reason : 'unspecified';
     const force = params.force === true;
     const startedAtMs = this.now();
-    const checked = async <T>(check: () => T | Promise<T>): Promise<T> => {
-      try {
-        return await check();
-      } catch (err) {
-        const error = toControlError(err);
-        this.recordOperation({ kind: 'session.purge', runnerId, sessionId, startedAtMs, reason, outcome: outcomeOf(error.code), error, ...(existing.envKey ? { envKey: existing.envKey } : {}) });
-        throw error;
-      }
-    };
-    // Archiving ends the turn; the runner then saves it like any other.
-    if (!force && this.view(existing).work === 'working') {
-      await checked(() => this.withLock(sessionId, async () => {
-        this.requireOnline(runnerId);
-        const facts = this.facts(this.store.getSession(sessionId)!, true);
-        if (facts.work === 'working') await this.step('stop', facts, 'archived while Claude was running');
-      }));
-    }
-    // Outside the lock: a save may take long, and the user may come back to the session meanwhile.
-    const before = this.facts(this.store.getSession(sessionId)!);
-    if (!force && before.work === 'unsaved' && !isGone(before)) await checked(() => this.save(sessionId, 'before archiving'));
+    if (!force) await this.endAndSave(sessionId);
     return this.withLock(sessionId, async () => {
       const rec = this.store.getSession(sessionId)!;
       if (rec.state === 'purged' && !(force && rec.save)) return { record: this.view(rec) };
-      const facts = await checked(() => {
+      let facts: SessionFacts;
+      try {
         // Force also removes the save file, which only the runner can do.
         if (holdsVolumes(rec.state) || (force && rec.save)) this.requireOnline(rec.runnerId);
-        return this.requireFreeable(rec, force ? () => true : canArchive);
-      });
+        facts = force ? this.facts(rec, true) : this.requireFreeable(rec, canArchive);
+      } catch (err) {
+        const error = toControlError(err);
+        this.recordOperation({ kind: 'session.purge', runnerId: rec.runnerId, sessionId, startedAtMs, reason, outcome: outcomeOf(error.code), error, ...(rec.envKey ? { envKey: rec.envKey } : {}) });
+        throw error;
+      }
       return { record: this.view(await this.step('purge', facts, reason, { force, startedAtMs })) };
     });
+  }
+
+  /** Before archiving: ends a running turn and saves what is not saved. The stop and the save record their own failures. */
+  private async endAndSave(sessionId: string): Promise<void> {
+    const facts = () => this.facts(this.store.getSession(sessionId)!, true);
+    if (facts().work === 'working') {
+      await this.withLock(sessionId, async () => {
+        const now = facts();
+        this.requireOnline(now.runnerId);
+        if (now.work === 'working') await this.step('stop', now, 'archived while Claude was running');
+      });
+    }
+    // Outside the lock: a save may take long, and the user may come back to the session meanwhile.
+    const ended = facts();
+    if (ended.work === 'unsaved' && !isGone(ended)) await this.save(sessionId, 'before archiving');
   }
 
   // ---------- policy tick ----------

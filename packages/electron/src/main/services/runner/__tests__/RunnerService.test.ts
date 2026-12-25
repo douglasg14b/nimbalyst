@@ -1215,13 +1215,20 @@ describe('RunnerService saves', () => {
       if (save.saveId === partial.save.saveId) throw new Error('error: Repository lacks these prerequisite commits:\nerror: 1234');
       return real(target, sync, save);
     });
+    const rpc = client.controlRpc.getMockImplementation()!;
+    client.controlRpc.mockImplementation((...call) => (call[0] === 'session.save' ? new Promise(() => {}) : rpc(...call)));
     await service.refreshState();
     const asked = () => client.controlRpc.mock.calls.filter(([m]) => m === 'session.save').map(([, p]) => p);
     await vi.waitFor(() => expect(asked()).toEqual([{ sessionId: 's-1', full: true }]));
+    // The runner may need long for it. The other saves do not wait.
+    addSession('s-2', branches('s-2'));
+    runnerSaves('s-2', { conversation: 'two\n' });
     await service.refreshState();
+    await copied(1);
+    expect(savedConversation('s-2')).toBe('two');
     runnerSaves('s-1', { conversation: 'one, whole\n' });
     client.emit('session_saved', client.sessions.find((s) => s.sessionId === 's-1')!);
-    await copied(1);
+    await copied(2);
     expect(savedConversation('s-1')).toBe('one, whole');
     expect(asked()).toHaveLength(1);
   });

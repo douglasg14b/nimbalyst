@@ -13,9 +13,9 @@ import {
   isOnlyOnRunner,
   listedSessions,
   onlyOnRunnerText,
-  sessionActions,
   sessionDiskBytes,
   sessionNotes,
+  sessionRefusals,
   sessionStateLabel,
   sessionTotalBytes,
   sessionWork,
@@ -90,8 +90,8 @@ function SessionRow({ runner, session }: { runner: RunnerRecord; session: Runner
   const titles = useAtomValue(runnerSessionTitlesAtom);
   const [open, setOpen] = useState(false);
   const title = titles?.[session.sessionId];
-  const here = title !== undefined;
-  const work = sessionWork(session, here);
+  const here = titles ? title !== undefined : undefined;
+  const work = sessionWork(session, !!here);
   const name = title || session.branch || session.sessionId;
   return (
     <>
@@ -110,7 +110,7 @@ function SessionRow({ runner, session }: { runner: RunnerRecord; session: Runner
               {title && session.branch && (
                 <span className={`block font-mono text-[11px] text-[var(--nim-text-muted)] ${open ? '[overflow-wrap:anywhere]' : 'truncate'}`}>{session.branch}</span>
               )}
-              {titles && !here && <span className="block text-[11px] text-[var(--nim-text-muted)]">Not on this computer</span>}
+              {here === false && <span className="block text-[11px] text-[var(--nim-text-muted)]">Not on this computer</span>}
               {session.completed && (
                 <span className="runner-session-completed flex items-center gap-1 text-[11px] text-[var(--nim-text-muted)]">
                   <MaterialSymbol icon="check_circle" size={12} />
@@ -146,13 +146,13 @@ function SessionRow({ runner, session }: { runner: RunnerRecord; session: Runner
 
 type Action = 'save' | 'free' | 'delete';
 
-function SessionDetails({ runner, session, here, name }: { runner: RunnerRecord; session: RunnerSessionRecord; here: boolean; name: string }) {
+function SessionDetails({ runner, session, here, name }: { runner: RunnerRecord; session: RunnerSessionRecord; here: boolean | undefined; name: string }) {
   const copyError = useAtomValue(runnerStateAtom)?.copyErrors?.[session.sessionId];
   const [busy, setBusy] = useState<Action | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const refused = sessionActions(session, runner);
+  const refused = sessionRefusals(session, runner);
   const hasDisks = sessionDiskBytes(session) > 0;
-  const homeOnSystemDisk =!!runner.store && !session.homeInStore && session.bytes.home > 0;
+  const homeOnSystemDisk = !!runner.store && !session.homeInStore && session.bytes.home > 0;
 
   // Main reads the runners again before it answers, so the list is up to date by then.
   const act = async (action: Action) => {

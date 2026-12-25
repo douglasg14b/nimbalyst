@@ -11,14 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 <!-- New features go here -->
 - A runner session that waits for its dev container to be built says so in the transcript, with the current build step and how long the build took. The steps need an updated runner; an older one shows only that a build is running and when it is done.
+- Settings > Runners shows what fills a runner's disks and each session's size, largest folders and whether its work is saved, and lets you save a session, free its space or delete it from the runner.
 
 ### Changed
 <!-- Changes to existing functionality go here -->
 - Settings > Runners shows the name of the repository each prebuilt environment and runner session belongs to, instead of an ID, for projects you have opened on this computer.
 - A runner over its disk budget now clears sessions you marked complete first, then other idle sessions, and deletes prebuilt environments only when that is not enough. Before, it deleted environments still in regular use, and each rebuild took more disk space. Needs an updated control server.
+- Runner sessions save their work on the runner as soon as a turn ends, and this computer copies it when it can; copies and uploads continue where a dropped connection stopped them. This version works only with a control server and runners of the same version: redeploy the control server first, then update the runners.
+- New runner sessions take less disk space, because Claude files and skill dependencies are shared with the prebuilt environment instead of installed again in every session.
 
 ### Fixed
 <!-- Bug fixes go here -->
+- A runner whose storage fills up no longer damages running sessions or gets stuck refusing new ones: it cleans up earlier, a new session waits for the space it needs, and running sessions pause until there is space.
 - A `claude` command or Agent SDK script that an agent starts in a remote runner session is now signed in, instead of failing with "Not logged in". This makes the Claude token readable by everything that runs as the session's user, including the repository's scripts and dependencies, so run only repositories you trust on a runner. Needs an updated runner.
 - A new runner session no longer starts without a GitHub token in Settings > Runners: its first turn is refused, and agents can no longer create runner child sessions until the token is added.
 - Extensions that are off by default, such as Memory and Crew, no longer start background processes in every open workspace until you turn them on, and the Memory index and file watcher skip copies of files inside git worktrees, which removes the sustained high CPU use (#2121, #2122).

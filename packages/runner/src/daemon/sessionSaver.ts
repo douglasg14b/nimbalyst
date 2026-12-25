@@ -133,7 +133,7 @@ export class SessionSaver {
       s.unsaved = true;
       s.have = full ? have : [...have, ...s.have];
     });
-    return saveInfo(await this.start(sessionId, state.turn));
+    return saveInfo(await this.start(sessionId, state.turn, full));
   }
 
   /** session.saveCopied: the desktop holds the save. False for one that a newer save replaced, whose file stays. */
@@ -212,9 +212,10 @@ export class SessionSaver {
     if (this.opts.hasClaude(sessionId)) throw new DaemonError('bad_request', `Claude is running in session ${sessionId}`);
   }
 
-  private start(sessionId: string, turn: number): Promise<StoredSave> {
+  private start(sessionId: string, turn: number, full = false): Promise<StoredSave> {
     const before = this.jobs.get(sessionId);
-    if (before?.turn === turn) return before.promise;
+    // A save in progress may leave out what a full one has to contain.
+    if (before?.turn === turn && !full) return before.promise;
     const abort = new AbortController();
     const promise = (async () => {
       await before?.promise.catch(() => undefined);

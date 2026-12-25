@@ -63,7 +63,7 @@ export class DiskRepair {
     this.waiting.delete(sessionId);
     try {
       this.log.warn(`session ${sessionId}: a disk is read-only; restarting its VM to repair it`, { sessionId });
-      await store.restart(sessionId);
+      if (!(await store.restart(sessionId))) return; // stopped meanwhile
       const still = await this.readOnly(sessionId);
       if (still.length > 0) throw new Error(`still read-only after a restart: ${still.join(', ')}`);
       send({ type: 'event', sessionId, kind: 'session.repaired' });

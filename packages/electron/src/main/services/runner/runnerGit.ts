@@ -58,7 +58,8 @@ export const execGit: GitExec = (cwd, args, options) =>
       if (error) {
         const timedOut = timeoutMs > 0 && (error as { killed?: boolean }).killed;
         const detail = timedOut ? `no answer within ${Math.round(timeoutMs / 1000)} s` : (stderr || error.message || '').toString().trim();
-        reject(Object.assign(new Error(`git ${args[args[0] === '-c' ? 2 : 0]} failed: ${detail}`), { stderr: String(stderr ?? ''), code: (error as { code?: unknown }).code }));
+        const command = args.find((arg, i) => arg !== '-c' && args[i - 1] !== '-c');
+        reject(Object.assign(new Error(`git ${command} failed: ${detail}`), { stderr: String(stderr ?? ''), code: (error as { code?: unknown }).code }));
         return;
       }
       resolve(String(stdout));

@@ -224,8 +224,8 @@ const SAVE_WAIT = { pollMs: 500, turnEndMs: 2 * 60_000, recoverMs: 5 * 60_000 };
 const SAVE_POLL_MAX_MS = 10_000;
 /** The purge reason of a deleted session (purgeSessions): nothing of it is kept, on either side. */
 const DELETED = 'deleted';
-/** An archive waits for the runner to save the session first. */
-const PURGE_TIMEOUT_MS = 10 * 60_000;
+/** Archiving, freeing or deleting a session. An archive waits for the runner to save it first. */
+const REMOVE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 /**
  * session.ensure on a new environment may wait up to 30 minutes for its prebuild,
@@ -259,9 +259,11 @@ function runnerKey(runnerId: string): string {
   return runnerId.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 50) || 'runner';
 }
 
-/** The save the runner holds and this computer lacks, if any. */
-function missingSave(record: ControlSessionRecord | null | undefined): ControlSessionRecord['save'] {
-  return record?.save && (record.copiedTurn ?? 0) < record.save.turn ? record.save : undefined;
+type RecordWithSave = ControlSessionRecord & Required<Pick<ControlSessionRecord, 'save'>>;
+
+/** The runner holds a save of the session that this computer lacks. */
+function lacksSave(record: ControlSessionRecord | null | undefined): record is RecordWithSave {
+  return !!record?.save && (record.copiedTurn ?? 0) < record.save.turn;
 }
 
 /** The runner holds nothing of the session but perhaps its save. A failed one without bytes was lost. */
@@ -269,7 +271,7 @@ function hasNoDisks({ state, bytes }: ControlSessionRecord): boolean {
   return state === 'evicted' || state === 'purged' || (state === 'failed' && bytes.ws + bytes.home + bytes.docker === 0);
 }
 
-const PAUSED_NOTICE ="Paused: the runner's storage is full. It continues when there is space.";
+const PAUSED_NOTICE = "Paused: the runner's storage is full. It continues when there is space.";
 const CONTINUED_NOTICE = 'The runner has space again. This session continues.';
 
 /** The synthetic record of a local runner that is set up but stopped: it starts on the next turn. */
@@ -691,8 +693,7 @@ export class RunnerService {
     const end = (async () => {
       await this.waitForCliExit(sessionId);
       const record = await this.waitForSave(client, runnerId, sessionId, 'turnEndMs');
-      const save = missingSave(record);
-      if (save) await this.saves.first({ sessionId, runnerId, save, envKey: record!.envKey });
+      if (lacksSave(record)) await this.saves.first({ sessionId, runnerId, save: record.save, envKey: record.envKey });
     })().catch((error: unknown) => {
       this.deps.log.warn(`[runner] session ${sessionId}: cannot tell whether runner ${runnerId} has saved the turn: ${message(error)}`);
     }).finally(() => {
@@ -798,11 +799,10 @@ export class RunnerService {
   private async fetchFreedSession(target: ProjectTarget): Promise<boolean> {
     const { client, runnerId, sessionId, report } = target;
     const record = await this.sessionRecord(client, runnerId, sessionId);
-    const save = missingSave(record);
-    if (!save || !hasNoDisks(record!)) return false;
-    report?.(`Fetching the last turn's work from the runner (${formatBytes(save.bytes)}) before the session starts again.`);
+    if (!lacksSave(record) || !hasNoDisks(record)) return false;
+    report?.(`Fetching the last turn's work from the runner (${formatBytes(record.save.bytes)}) before the session starts again.`);
     try {
-      await this.copyMissing(target, record!);
+      await this.copyMissing(target, record);
       return true;
     } catch (error) {
       throw new Error(`This session's last turn is saved on runner ${runnerId} and could not be fetched: ${message(error)}. What arrived is kept: send your message again to continue there.`);
@@ -811,15 +811,15 @@ export class RunnerService {
 
   /** Copies the session's save now; when a newer one has replaced it, that one. */
   private async copyMissing(target: ProjectTarget, record: ControlSessionRecord): Promise<void> {
-    const save = missingSave(record);
-    if (!save) return;
+    if (!lacksSave(record)) return;
     try {
-      await this.copySave(target, save);
+      await this.copySave(target, record.save);
     } catch (error) {
       if ((error as { exitCode?: unknown }).exitCode !== MISSING_SAVE_EXIT) throw error;
-      const newer = missingSave(await this.sessionRecord(target.client, target.runnerId, target.sessionId));
-      if (newer?.saveId === save.saveId) throw error;
-      if (newer) await this.copySave(target, newer);
+      const newer = await this.sessionRecord(target.client, target.runnerId, target.sessionId);
+      if (!lacksSave(newer)) return;
+      if (newer.save.saveId === record.save.saveId) throw error;
+      await this.copySave(target, newer.save);
     }
   }
 
@@ -837,7 +837,7 @@ export class RunnerService {
     } catch (error) {
       // Replaced by a newer save: the state names that one, and the queue goes on with it.
       if ((error as { exitCode?: unknown }).exitCode === MISSING_SAVE_EXIT) await this.refreshState();
-      else if (LACKS_COMMITS.test(message(error))) await this.askForFullSave(client, sessionId, save.saveId);
+      else if (LACKS_COMMITS.test(message(error))) this.askForFullSave(client, sessionId, save.saveId);
       throw error;
     }
     if (!copied) return;
@@ -848,12 +848,16 @@ export class RunnerService {
     }
   }
 
-  /** This computer no longer has a commit the save builds on, so it can never use it: the runner writes a complete one. Asked once per save. */
-  private async askForFullSave(client: RunnerControlPort, sessionId: string, saveId: string): Promise<void> {
+  /** This computer no longer has a commit the save builds on, so it can never use it: the runner writes a complete one. Asked once per save, and not waited for: other saves are fetched meanwhile. */
+  private askForFullSave(client: RunnerControlPort, sessionId: string, saveId: string): void {
     if (this.fullSaveAsked.get(sessionId) === saveId) return;
-    this.deps.log.warn(`[runner] session ${sessionId}: this computer lacks commits its save builds on; asking the runner for a complete one`);
-    await client.controlRpc('session.save', { sessionId, full: true }, { timeoutMs: SAVE_TIMEOUT_MS });
     this.fullSaveAsked.set(sessionId, saveId);
+    this.deps.log.warn(`[runner] session ${sessionId}: this computer lacks commits its save builds on; asking the runner for a complete one`);
+    client.controlRpc('session.save', { sessionId, full: true }, { timeoutMs: SAVE_TIMEOUT_MS }).catch((error: unknown) => {
+      // The next try to fetch it asks again.
+      if (this.fullSaveAsked.get(sessionId) === saveId) this.fullSaveAsked.delete(sessionId);
+      this.deps.log.warn(`[runner] session ${sessionId}: the runner could not write a complete save: ${message(error)}`);
+    });
   }
 
   /**
@@ -886,11 +890,11 @@ export class RunnerService {
     try {
       // The others get their turn when they are back, which brings a new state read.
       const reachable = runners.filter((runner) => runner.online && !runner.outdated).map((runner) => runner.runnerId);
-      const missing = records.filter((r) => reachable.includes(r.runnerId) && missingSave(r) && this.copied.get(r.sessionId) !== r.save!.saveId);
+      const missing = records.filter(lacksSave).filter((r) => reachable.includes(r.runnerId) && this.copied.get(r.sessionId) !== r.save.saveId);
       // A session missing here belongs to another computer that uses the same control server.
       const here = missing.length ? await this.deps.sessions.phases(missing.map((r) => r.sessionId)) : new Map();
       this.saves.update(runners.map((runner) => runner.runnerId), missing.filter((r) => here.has(r.sessionId))
-        .map(({ sessionId, runnerId, save, envKey }) => ({ sessionId, runnerId, save: save!, envKey })));
+        .map(({ sessionId, runnerId, save, envKey }) => ({ sessionId, runnerId, save, envKey })));
     } catch (error) {
       this.deps.log.warn(`[runner] cannot tell which saves this computer lacks: ${message(error)}`);
     }
@@ -1042,7 +1046,7 @@ export class RunnerService {
     if (reason === DELETED) this.transfer.dropSave(sessionId);
     try {
       const client = await this.clientForConnection(this.purgeConnection(runnerId), { start: true });
-      await client.controlRpc('session.purge', { sessionId, reason, ...(reason === DELETED ? { force: true } : {}) }, { timeoutMs: PURGE_TIMEOUT_MS });
+      await client.controlRpc('session.purge', { sessionId, reason, ...(reason === DELETED ? { force: true } : {}) }, { timeoutMs: REMOVE_TIMEOUT_MS });
       this.setPending(sessionId, null);
       this.deps.log.info(`[runner] session ${sessionId} purged on its runner (${reason})`);
       this.notifyStateSoon();
@@ -1095,13 +1099,13 @@ export class RunnerService {
 
   /** Free the session's disks. A save this computer lacks stays on the runner. */
   freeOnRunner(runnerId: string, sessionId: string): Promise<void> {
-    return this.onRunner(runnerId, (client) => client.controlRpc('session.free', { sessionId }, { timeoutMs: PURGE_TIMEOUT_MS }));
+    return this.onRunner(runnerId, (client) => client.controlRpc('session.free', { sessionId }, { timeoutMs: REMOVE_TIMEOUT_MS }));
   }
 
   /** Remove all of the session from the runner, its save and what was fetched of that too. Work already copied to this computer stays. */
   deleteFromRunner(runnerId: string, sessionId: string): Promise<void> {
     return this.onRunner(runnerId, async (client) => {
-      await client.controlRpc('session.purge', { sessionId, reason: 'deleted from the runner in Settings', force: true }, { timeoutMs: PURGE_TIMEOUT_MS });
+      await client.controlRpc('session.purge', { sessionId, reason: 'deleted from the runner in Settings', force: true }, { timeoutMs: REMOVE_TIMEOUT_MS });
       this.tellPurgeListeners(sessionId);
       this.setPending(sessionId, null);
       this.transfer.dropSave(sessionId);
@@ -1156,7 +1160,7 @@ export class RunnerService {
     }
     for (const record of snapshot.sessions) {
       const failed = this.copyErrors.get(record.sessionId);
-      if (!failed || missingSave(record)?.saveId !== failed.saveId) continue;
+      if (!failed || !lacksSave(record) || record.save.saveId !== failed.saveId) continue;
       (snapshot.copyErrors ??= {})[record.sessionId] = { message: failed.message, at: failed.at };
     }
     this.lastState = snapshot;

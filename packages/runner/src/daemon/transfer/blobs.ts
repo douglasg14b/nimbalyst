@@ -76,14 +76,9 @@ export class BlobStore {
     this.log = opts.logger ?? noopLogger;
   }
 
-  /** Creates the folder, checks parts whose last byte arrived just before a restart, and starts the hourly cleanup. */
+  /** Creates the folder and starts the hourly cleanup. A part whose last byte arrived just before a restart is checked by the next put(). */
   async init(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
-    for (const name of await readdir(this.dir)) {
-      if (!name.endsWith(PART)) continue;
-      const id = name.slice(0, -PART.length);
-      if ((await this.hash(name)) === id) await this.publish(id);
-    }
     await this.sweep();
     this.timer = setInterval(() => void this.sweep(), SWEEP_INTERVAL_MS);
     this.timer.unref?.();
@@ -210,14 +205,10 @@ export class BlobStore {
       upload.held = 0;
       return BAD_BLOB_EXIT;
     }
-    await this.publish(id);
-    upload.done = true;
-    return 0;
-  }
-
-  private async publish(id: string): Promise<void> {
     await rename(join(this.dir, id + PART), join(this.dir, id));
     syncDir(this.dir);
+    upload.done = true;
+    return 0;
   }
 
   private async hash(name: string): Promise<string> {

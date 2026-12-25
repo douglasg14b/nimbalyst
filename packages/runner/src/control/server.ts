@@ -388,8 +388,12 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         if (message.cwd !== undefined) open.cwd = message.cwd;
         if (message.attachProcessId !== undefined) open.attachProcessId = message.attachProcessId;
         if (message.resumeFromOffset !== undefined) open.resumeFromOffset = message.resumeFromOffset;
-        // Reattaching goes on with the turn it was.
-        if (op === 'claude' && message.attachProcessId === undefined) Object.assign(open, lifecycle.turnStarting(channelId, runner.runnerId, message.sessionId));
+        // Reattaching goes on with the turn it was. turnAnswered() takes the new turn back when the runner refuses it.
+        const started = op === 'claude' && message.attachProcessId === undefined ? lifecycle.turnStarting(channelId, runner.runnerId, message.sessionId) : null;
+        if (started) {
+          open.turn = started.turn;
+          open.have = started.have;
+        }
         send(runner.ws, open);
         return;
       }

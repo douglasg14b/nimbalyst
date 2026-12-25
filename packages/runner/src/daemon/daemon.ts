@@ -55,7 +55,7 @@ const PREBUILD_INSTALL_SECONDS = 10 * 60;
 /** When a prebuild's session.create stops installing: the control server gives the whole call 30 minutes. */
 const PREBUILD_CREATE_MS = 25 * 60_000;
 
-type OpenMessage =Extract<ControlToRunner, { type: 'open' }>;
+type OpenMessage = Extract<ControlToRunner, { type: 'open' }>;
 
 /** A channel id that fits the u32 of a binary data frame. */
 export function isChannelId(value: unknown): value is number {

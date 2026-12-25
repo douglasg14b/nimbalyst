@@ -205,42 +205,39 @@ export function onlyOnRunnerText(sessions: RunnerSessionRecord[]): string | null
   return parts.length ? parts.join(' · ') : null;
 }
 
-export interface SessionActions {
-  /** Why the control server would refuse it now; null when it would not. */
-  save: string | null;
-  free: string | null;
-  remove: string | null;
+const isWorking = (session: RunnerSessionRecord): boolean => session.processes > 0 || session.work === 'working';
+
+/** Why the control server would refuse session.save now (saveNow() in its lifecycle.ts); null when it would not. */
+function saveRefusal(session: RunnerSessionRecord, runner: RunnerRecord): string | null {
+  if (isWorking(session)) return 'Claude is working. The work is saved when the turn ends.';
+  if (session.work === 'none') return 'There is nothing to save.';
+  if (session.work !== 'unsaved') return 'The work is saved already.';
+  if (isFreed(session) || sessionDiskBytes(session) === 0) return 'Nothing of this session is left on the runner to save.';
+  return runner.outdated ? 'The runner has to update itself first.' : null;
 }
 
-/** What can be done with a session now: the rules of the control server's session.save, session.free and session.purge. */
-export function sessionActions(session: RunnerSessionRecord, runner: RunnerRecord): SessionActions {
-  if (!runner.online) {
-    const offline = 'The runner is offline.';
-    return { save: offline, free: offline, remove: offline };
-  }
-  const working = session.processes > 0 || session.work === 'working';
-  return {
-    save: working ? 'Claude is working. The work is saved when the turn ends.'
-      : session.work !== 'unsaved' ? (session.work === 'none' ? 'There is nothing to save.' : 'The work is saved already.')
-        : isFreed(session) || sessionDiskBytes(session) === 0 ? 'Nothing of this session is left on the runner to save.'
-          : runner.outdated ? 'The runner has to update itself first.'
-            : null,
-    free: working ? 'Claude is working in this session.'
-      : session.work === 'unsaved' ? 'The work is not saved yet.'
-        : isFreed(session) ? 'Its space is free already.'
-          : null,
-    remove: null,
-  };
+/** The same for session.free (canFree() in its policy.ts). */
+function freeRefusal(session: RunnerSessionRecord): string | null {
+  if (isWorking(session)) return 'Claude is working in this session.';
+  if (session.work === 'unsaved') return 'The work is not saved yet.';
+  return isFreed(session) ? 'Its space is free already.' : null;
 }
 
-/** What "Delete from runner" loses, for its confirmation. */
-export function deleteFromRunnerWarning(session: RunnerSessionRecord, here: boolean): string {
+/** Why each action on a session is not possible now; null for one that is. */
+export function sessionRefusals(session: RunnerSessionRecord, runner: RunnerRecord): Record<'save' | 'free' | 'remove', string | null> {
+  const offline = runner.online ? null : 'The runner is offline.';
+  return { save: offline ?? saveRefusal(session, runner), free: offline ?? freeRefusal(session), remove: offline };
+}
+
+/** What "Delete from runner" loses, for its confirmation. `here`: the session is on this computer; undefined while that is not known. */
+export function deleteFromRunnerWarning(session: RunnerSessionRecord, here: boolean | undefined): string {
   const partly = here && session.copiedTurn ? ` This computer has the work up to turn ${session.copiedTurn} of ${session.turn}.` : '';
   if (session.work === 'none') return 'Nothing is lost: Claude never started in this session.';
   if (session.work === 'working') return `Claude is working in this session. It is stopped, and the work of this turn is lost.${partly}`;
   if (session.work === 'copied') {
-    return here
-      ? 'Nothing is lost: the work is on this computer. Your next message in the session sets it up on the runner again.'
+    if (here) return 'Nothing is lost: the work is on this computer. Your next message in the session sets it up on the runner again.';
+    return here === undefined
+      ? 'The work was copied from the runner. Whether it is on this computer is not known yet.'
       : 'The work was copied from the runner, but this session is not on this computer. Unless another computer has it, it is lost.';
   }
   if (sessionTotalBytes(session) === 0) return `This removes the entry only: ${NOTHING_LEFT}.${partly}`;
@@ -249,14 +246,14 @@ export function deleteFromRunnerWarning(session: RunnerSessionRecord, here: bool
 
 /** What the details of a session say about its work, its last error and its place in the cleanup. */
 export function sessionNotes(
-  session: RunnerSessionRecord, here: boolean, copyError?: { message: string; at: string },
+  session: RunnerSessionRecord, here: boolean | undefined, copyError?: { message: string; at: string },
 ): Array<{ text: string; error?: boolean }> {
   const notes: Array<{ text: string; error?: boolean }> = [];
   if (session.work === 'unsaved' && session.saveError) {
     notes.push({ text: `The runner could not save the last turn: ${session.saveError}`, error: true }, { text: 'It tries again by itself.' });
   }
   if (session.save) {
-    notes.push(!here
+    notes.push(here === false
       ? { text: 'This session is not on this computer, so its saved work stays on the runner.' }
       : copyError
         ? { text: `Copying the saved work to this computer failed ${formatRunnerTimeShort(copyError.at)}: ${copyError.message}. It is tried again by itself.`, error: true }

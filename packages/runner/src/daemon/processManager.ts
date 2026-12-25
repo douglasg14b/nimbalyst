@@ -94,7 +94,7 @@ interface ProcessEntry {
 /** What is kept of an ended process. */
 interface ProcessResult extends Pick<ProcessEntry, 'processId' | 'sessionId' | 'buffer' | 'detachedAtOffset'> {
   exit: ExitStatus;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 /** Replay is sent in slices so one frame never carries the whole buffer. */
@@ -403,7 +403,7 @@ export class ProcessManager {
   private keepResult(entry: ProcessEntry, exit: ExitStatus): void {
     const { processId, sessionId, buffer, detachedAtOffset } = entry;
     const { uncollectedMs, collectedMs, totalBytes } = this.opts.results;
-    this.keepFor({ processId, sessionId, buffer, detachedAtOffset, exit, timer: undefined as never }, entry.channelId === null ? uncollectedMs : collectedMs);
+    this.keepFor({ processId, sessionId, buffer, detachedAtOffset, exit }, entry.channelId === null ? uncollectedMs : collectedMs);
     let bytes = [...this.results.values()].reduce((n, r) => n + r.buffer.size, 0);
     for (const oldest of this.results.values()) {
       if (bytes <= totalBytes) break;

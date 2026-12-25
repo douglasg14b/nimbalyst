@@ -73,18 +73,18 @@ export class SpaceWatch {
     if (total === 0) return;
     const enough = Math.max(total * RESUME_SHARE, floorBytes * RESUME_FLOORS);
     if (free < floorBytes || (this.isPaused && free < enough)) {
-      const first = !this.isPaused;
-      this.isPaused = true;
       // Each time: a session may have been started, or resumed for its save, since.
       await store.pauseRunning(this.opts.skip);
-      if (!first) return;
+      if (this.isPaused) return;
+      this.isPaused = true;
       logger.warn(`the session storage is almost full (${free} bytes free): the running sessions are paused`, { free, total });
       this.opts.send({ type: 'event', kind: 'storage.paused', detail: { free, total } });
       this.opts.report();
       return;
     }
+    // Also one that could not be resumed the last time.
+    if (this.isPaused || store.paused().length > 0) await store.resumePaused();
     if (this.isPaused) {
-      await store.resumePaused();
       this.isPaused = false;
       logger.info(`the session storage has ${free} bytes free: the paused sessions continue`, { free, total });
       this.opts.send({ type: 'event', kind: 'storage.resumed', detail: { free, total } });

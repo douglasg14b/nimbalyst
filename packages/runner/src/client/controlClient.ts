@@ -319,10 +319,9 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
 
   private onWelcome(protocolVersion: number): void {
     if (protocolVersion !== PROTOCOL_VERSION) {
-      const older = !(protocolVersion > PROTOCOL_VERSION);
-      this.incompatible = new ControlClientError('incompatible', older
-        ? `The control server is older than this Nimbalyst (protocol ${protocolVersion}, needed ${PROTOCOL_VERSION}). Redeploy the control server.`
-        : `The control server is newer than this Nimbalyst (protocol ${protocolVersion}, this app has ${PROTOCOL_VERSION}). Update Nimbalyst.`);
+      this.incompatible = new ControlClientError('incompatible', protocolVersion > PROTOCOL_VERSION
+        ? `The control server is newer than this Nimbalyst (protocol ${protocolVersion}, this app has ${PROTOCOL_VERSION}). Update Nimbalyst.`
+        : `The control server is older than this Nimbalyst (protocol ${protocolVersion}, needed ${PROTOCOL_VERSION}). Redeploy the control server.`);
       const first = this.firstConnect;
       this.firstConnect = null;
       this.failPending(() => true, this.incompatible.code, this.incompatible.message);

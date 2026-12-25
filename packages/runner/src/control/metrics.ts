@@ -57,7 +57,7 @@ export class ControlMetrics {
       () => perRunner(BASE_STATES, source.bases(), () => 1));
     registry.gauge({ name: 'nimbalyst_runner_online', description: '1 while the runner is connected.', unit: '1', labels: ['runner'], int: true },
       () => source.runners().map((r) => ({ attributes: { runner: r.runnerId }, value: r.online ? 1 : 0 })));
-    registry.gauge({ name: 'nimbalyst_runner_usage_bytes', description: 'Bytes counted against the runner\'s budget (store used plus home volumes).', unit: 'By', labels: ['runner'], int: true },
+    registry.gauge({ name: 'nimbalyst_runner_usage_bytes', description: 'Bytes counted against the runner\'s budget (store used plus home volumes outside it).', unit: 'By', labels: ['runner'], int: true },
       () => source.runners().map((r) => ({ attributes: { runner: r.runnerId }, value: r.nimBytes })));
     registry.gauge({ name: 'nimbalyst_runner_budget_bytes', description: 'The runner\'s disk budget.', unit: 'By', labels: ['runner'], int: true },
       () => source.runners().map((r) => ({ attributes: { runner: r.runnerId }, value: r.budgetBytes })));

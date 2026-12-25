@@ -18,7 +18,7 @@ import { DaemonError } from '../errors.ts';
 import type { ExecHandle } from '../exec.ts';
 import { KeyedMutex } from '../inventory.ts';
 import { GIT_STORE_FUNCTIONS } from './gitStore.ts';
-import { helperRunArgs, opHandle, runHelper, type ChildIO, type HelperSpec } from './helper.ts';
+import { helperRunArgs, opHandle, runHelper, type BlobIO, type ChildIO, type HelperSpec } from './helper.ts';
 
 /**
  * Fetches a bundle from stdin into the repo's store (created on first use).
@@ -135,9 +135,8 @@ export class RepoStore {
   }
 
   /** git.push: takes a bundle on stdin. */
-  receive(rawRepoId: unknown, sessionId: string): ExecHandle {
-    const repoId = validateRepoId(rawRepoId);
-    return this.write('git.push', repoId, sessionId, (image) => this.helper(image, false, GIT_PUSH_SCRIPT, [repoId]));
+  receive(repoId: string, sessionId: string, io: BlobIO): Promise<number> {
+    return this.write('git.push', repoId, sessionId, (image) => this.helper(image, false, GIT_PUSH_SCRIPT, [repoId]), { ...io, stdout: io.stderr });
   }
 
   /**
@@ -154,35 +153,30 @@ export class RepoStore {
     validateShas(tips.map((t) => t.sha), 'opArgs.tips');
     if (token !== undefined && typeof token !== 'string') throw new DaemonError('bad_request', 'env.GH_TOKEN must be a string');
     const args = [repoId, opArgs.url, String(shas.length), ...shas, ...tips.flatMap((t) => [t.ref, t.sha])];
-    return this.write('repo.fetch', repoId, sessionId, (image) => ({
+    return opHandle((io) => this.write('repo.fetch', repoId, sessionId, (image) => ({
       ...this.helper(image, false, REPO_FETCH_SCRIPT, args),
       network: true,
       env: { GIT_TERMINAL_PROMPT: '0', ...(token ? withGithubCredentialHelper({ GH_TOKEN: token }) : {}) },
-    }));
+    }), { ...io, stdout: io.stderr }));
   }
 
   /**
-   * Stores a bundle this runner made itself, on its way to the desktop. Otherwise
-   * the desktop would have to send an agent's commits back before the next turn.
-   * Resolves whatever happens: without it, the desktop does send them. So it does
-   * not wait for another transfer either, which may be an upload of many minutes.
+   * Stores the commits of a session's save. Otherwise the desktop would have to
+   * send an agent's commits back before the session can be rebuilt. Resolves
+   * whatever happens: without it, the desktop does send them.
    */
-  async keep(rawRepoId: unknown, sessionId: string, bundle: Readable, signal: AbortSignal): Promise<void> {
+  async keep(repoId: string, sessionId: string, bundle: Readable, signal: AbortSignal): Promise<void> {
     try {
-      const repoId = validateRepoId(rawRepoId);
-      if (this.writes.isHeld(repoId)) return;
       const stderr = new PassThrough().resume();
-      await this.runWrite('git.export', repoId, sessionId, (image) => this.helper(image, false, GIT_PUSH_SCRIPT, [repoId]), { stdin: bundle, stderr, signal });
+      await this.write('save', repoId, sessionId, (image) => this.helper(image, false, GIT_PUSH_SCRIPT, [repoId]), { stdin: bundle, stderr, signal });
     } catch (err) {
-      this.log.warn(`git.export: the runner's store did not take the commits: ${errorMessage(err)}`, { sessionId, err: errorMessage(err) });
+      this.log.warn(`save: the runner's store did not take the commits: ${errorMessage(err)}`, { sessionId, err: errorMessage(err) });
+    } finally {
+      bundle.destroy();
     }
   }
 
-  private write(op: string, repoId: string, sessionId: string, spec: (image: string) => HelperSpec): ExecHandle {
-    return opHandle((io) => this.runWrite(op, repoId, sessionId, spec, { ...io, stdout: io.stderr }));
-  }
-
-  private runWrite(op: string, repoId: string, sessionId: string, spec: (image: string) => HelperSpec, io: ChildIO): Promise<number> {
+  private write(op: string, repoId: string, sessionId: string, spec: (image: string) => HelperSpec, io: ChildIO): Promise<number> {
     if (this.writes.isHeld(repoId)) io.stderr.write('waiting for another transfer of this repository\n');
     return this.writes.run(repoId, async () => {
       const { docker, run } = this.opts;
@@ -220,7 +214,7 @@ export class RepoStore {
 
 /**
  * Takes a bundle on stdin (or nothing), makes "$2" the store's only commit, and
- * prints it as the tar config.import takes: config/ at the root, and the
+ * prints it as the tar CONFIG_IMPORT_SCRIPT takes: config/ at the root, and the
  * project's memory/"$3" as memory/.
  */
 export const CONFIG_UNPACK_SCRIPT = `set -e

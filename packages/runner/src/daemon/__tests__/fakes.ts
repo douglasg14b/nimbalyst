@@ -225,7 +225,7 @@ export class FakeStore implements SessionStore {
     return bytes;
   }
 
-  async inventory(processes: (sessionId: string) => number) {
+  async inventory() {
     const ids = new Set([...this.records.keys(), ...this.volumes.keys()]);
     return {
       disk: { total: 1000, free: 400 },
@@ -233,16 +233,53 @@ export class FakeStore implements SessionStore {
         sessionId,
         hostState: (this.records.get(sessionId)?.state === 'stopped' ? 'stopped' : this.records.has(sessionId) ? 'running' : 'absent') as 'running' | 'stopped' | 'absent',
         bytes: { ...(this.volumes.get(sessionId) ?? { ws: 0, home: 0, docker: 0 }) },
-        processes: processes(sessionId),
       })),
       store: { total: 2000, free: 1500, used: 500, reflink: true },
       bases: [...this.bases].map(([baseId, bytes]) => ({ baseId, createdAt: '2026-12-06T00:00:00.000Z', bytes })),
+      system: { storeFile: 5, dockerImages: 4, imageCache: 3, projectHistory: 2, sessionHomes: 1 },
     };
   }
 
-  execTarget(sessionId: string): ExecTarget | null {
+  async start(sessionId: string): Promise<boolean> {
+    this.lifecycle.push(`start:${sessionId}`);
     const rec = this.records.get(sessionId);
-    return rec && rec.state === 'running' ? { hostId: rec.containerId, containerId: rec.devId, user: rec.user, workspaceDir: rec.workspaceDir } : null;
+    if (!rec) return false;
+    Object.assign(rec, { state: 'running', paused: false });
+    return true;
+  }
+
+  async restart(sessionId: string): Promise<boolean> {
+    this.lifecycle.push(`restart:${sessionId}`);
+    return this.host(sessionId) !== null;
+  }
+
+  host(sessionId: string): SessionRecord | null {
+    const rec = this.records.get(sessionId);
+    return rec?.state === 'running' && !rec.paused ? rec : null;
+  }
+
+  paused(): string[] {
+    return [...this.records.values()].filter((rec) => rec.paused).map((rec) => rec.sessionId);
+  }
+
+  async pauseRunning(skip: (sessionId: string) => boolean): Promise<void> {
+    for (const rec of this.records.values()) {
+      if (rec.state !== 'running' || rec.paused || skip(rec.sessionId)) continue;
+      this.lifecycle.push(`pause:${rec.sessionId}`);
+      rec.paused = true;
+    }
+  }
+
+  async resumePaused(): Promise<void> {
+    for (const rec of this.records.values()) {
+      if (rec.paused) this.lifecycle.push(`resume:${rec.sessionId}`);
+      rec.paused = false;
+    }
+  }
+
+  execTarget(sessionId: string): ExecTarget | null {
+    const rec = this.host(sessionId);
+    return rec ? { hostId: rec.containerId, containerId: rec.devId, user: rec.user, workspaceDir: rec.workspaceDir } : null;
   }
 }
 
@@ -260,6 +297,10 @@ export class FakeOps implements OpRunner {
 
   async mirrorHas(_repoId: string, shas: string[]): Promise<string[]> {
     return shas.filter((s) => !this.mirror.has(s));
+  }
+
+  async blobHas(): Promise<number> {
+    return 7;
   }
 
   /** What listPorts answers; the targets it was asked about. */

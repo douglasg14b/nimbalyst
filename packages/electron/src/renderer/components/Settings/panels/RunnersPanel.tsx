@@ -9,6 +9,7 @@ import { buttonClass, cellClass, headingClass, hintClass, inputClass, labelClass
 import {
   RUNNER_BASE_STATE_LABELS,
   RUNNER_VM_STATE_LABELS,
+  RUNNER_WORK_LABELS,
   formatEnvKey,
   formatRunnerBytes,
   formatRunnerTime,
@@ -278,18 +279,18 @@ export function RunnersPanel() {
                           <th className={cellClass}>VM</th>
                           <th className={cellClass}>Disk</th>
                           <th className={cellClass}>Last active</th>
-                          <th className={cellClass}>Copy on this computer</th>
+                          <th className={cellClass}>Work</th>
                         </tr>
                       </thead>
                       <tbody>
                         {sessions.map((session) => (
-                          <tr key={session.sessionId} className="border-t border-[var(--nim-border)]" title={session.lastError ?? undefined}>
+                          <tr key={session.sessionId} className="border-t border-[var(--nim-border)]" title={session.saveError ?? session.lastError ?? undefined}>
                             <td className={`${cellClass} font-mono`}>{session.branch ?? session.sessionId}</td>
                             <td className={cellClass}><RepoName repoId={session.repoId} /></td>
                             <td className={cellClass}>{RUNNER_VM_STATE_LABELS[session.state] ?? session.state}</td>
                             <td className={cellClass}>{formatRunnerBytes(sessionDiskBytes(session))}</td>
                             <td className={cellClass}>{formatRunnerTime(session.lastActiveAt)}</td>
-                            <td className={cellClass}>{session.kitSeq ? `turn ${session.kitSeq}` : 'none yet'}</td>
+                            <td className={cellClass}>{RUNNER_WORK_LABELS[session.work] ?? session.work}</td>
                           </tr>
                         ))}
                       </tbody>

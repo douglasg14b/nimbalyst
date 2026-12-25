@@ -6,14 +6,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { NEWEST_REF } from '@nimbalyst/runner/protocol';
-import { execGit, type GitExecOptions } from '../runnerGit';
+import { execGit, SAME_PACK, type GitExecOptions } from '../runnerGit';
 
 /** Files are stored byte for byte, whatever .gitattributes says. */
 const VERBATIM_ATTRIBUTES = '* -text -eol -ident -filter -working-tree-encoding -export-ignore -export-subst\n';
 
+/** With a fixed date the same content on the same parent is the same commit, so an upload that was cut off continues in the next turn. */
 const IDENTITY = {
-  GIT_AUTHOR_NAME: 'Nimbalyst', GIT_AUTHOR_EMAIL: 'checkpoint@nimbalyst.invalid',
-  GIT_COMMITTER_NAME: 'Nimbalyst', GIT_COMMITTER_EMAIL: 'checkpoint@nimbalyst.invalid',
+  GIT_AUTHOR_NAME: 'Nimbalyst', GIT_AUTHOR_EMAIL: 'checkpoint@nimbalyst.invalid', GIT_AUTHOR_DATE: '1700000000 +0000',
+  GIT_COMMITTER_NAME: 'Nimbalyst', GIT_COMMITTER_EMAIL: 'checkpoint@nimbalyst.invalid', GIT_COMMITTER_DATE: '1700000000 +0000',
 };
 
 export class PrivateRepo {
@@ -40,7 +41,7 @@ export class PrivateRepo {
   }
 
   async git(args: string[], options: GitExecOptions = {}): Promise<string> {
-    return (await execGit(this.dir, args, { ...options, env: { ...IDENTITY, GIT_DIR: this.dir, ...options.env } })).trim();
+    return (await execGit(this.dir, args, { ...options, env: { ...IDENTITY, LC_ALL: 'C', GIT_DIR: this.dir, ...options.env } })).trim();
   }
 
   /** The object a revision names; null when there is none. A repository git cannot read rejects: it is not an empty one. */
@@ -65,7 +66,7 @@ export class PrivateRepo {
   /** Bundles a commit without what `base` has. `base` must be its parent. */
   async bundle(file: string, commit: string, base: string | null): Promise<void> {
     await this.setRef(NEWEST_REF, commit);
-    await this.git(['bundle', 'create', '-q', file, NEWEST_REF, ...(base ? [`^${base}`] : [])]);
+    await this.git([...SAME_PACK, 'bundle', 'create', '-q', file, NEWEST_REF, ...(base ? [`^${base}`] : [])]);
   }
 
   /** Takes a bundle's commit. Rejects when it is incomplete; git checks every file it leads to. */

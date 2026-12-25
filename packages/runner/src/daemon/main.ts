@@ -20,7 +20,10 @@
 // INVENTORY_INTERVAL_MS (60 s), SIZE_CACHE_MS (`docker system df -v` and filefrag cache, 60 s).
 // Revision 4: STORE_DIR (disk store on a reflink filesystem, default
 // /var/lib/nimbalyst-runner/store), DOCKER_DISK_BYTES (64 GiB) and WS_DISK_BYTES
-// (32 GiB), the apparent sizes of each session's sparse disks.
+// (32 GiB), the apparent sizes of each session's sparse disks. STORE_IMAGE (default
+// <DATA_DIR>/store.img) is the store's file, for its size in the inventory.
+// DATA_DIR (/var/lib/nimbalyst-runner), on the system disk: saves/ holds the sessions'
+// save files and state, blobs/ what desktops upload. Neither may be in the store.
 // Logging: readable lines on stdout (journald, `docker logs`). LOG_LEVEL (debug, info
 // (default), warn, error). LOG_OTLP_URL (full OTLP/HTTP logs endpoint, e.g.
 // https://logs.example/api/<org>/v1/logs) also ships every record there; LOG_OTLP_AUTH_FILE
@@ -30,7 +33,7 @@
 // Updates: STATUS_FILE (default /run/nimbalyst-runner/status.json) is where the daemon
 // reports version, connection and running processes for the updater; see status.ts.
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { cpus, hostname, totalmem } from 'node:os';
 import { join } from 'node:path';
@@ -39,10 +42,12 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createLogger, errorMessage, fanOutSink, isLogLevel, OtlpLogShipper, prettySink } from '../log/logger.ts';
 import type { OtlpMetricsExporter } from '../log/metrics.ts';
 import { encodeDataFrame } from '../protocol/frames.ts';
+import type { RunnerToControl } from '../protocol/messages.ts';
 import { runCommand } from './command.ts';
 import { BUILTIN_DEFAULT_IMAGE, ContainerManager, DEFAULT_SESSION_VM_LIMITS, type Isolation, type SessionVmLimits } from './containers.ts';
 import { ControlConnection } from './controlConnection.ts';
 import { RunnerDaemon } from './daemon.ts';
+import { DiskRepair } from './diskRepair.ts';
 import { DiskStore } from './diskStore.ts';
 import { DockerExecBackend } from './exec.ts';
 import { HostSampler, type HostSamplerOptions } from './hostSampler.ts';
@@ -51,7 +56,12 @@ import { metricsUrlFromEnv, startDaemonMetrics } from './metrics.ts';
 import { DockerOps } from './ops.ts';
 import { ProcessManager } from './processManager.ts';
 import { RegistryCache } from './registryCache.ts';
+import { SessionSaver } from './sessionSaver.ts';
+import { readSessionUsage } from './sessionUsage.ts';
+import { SpaceWatch } from './spaceWatch.ts';
 import { DEFAULT_STATUS_FILE, readReleaseVersion, StatusFile } from './status.ts';
+import { BlobStore } from './transfer/blobs.ts';
+import { SaveFiles } from './transfer/saveFiles.ts';
 
 /** The release this daemon belongs to (the bundle's VERSION file), or `dev` for a source checkout. */
 const releaseVersion = readReleaseVersion(new URL('../../VERSION', import.meta.url));
@@ -265,8 +275,9 @@ async function main(): Promise<void> {
   let control: ControlConnection | null = null;
   let status: StatusFile | null = null;
   const sizeCacheMs = positiveInt('SIZE_CACHE_MS', 60_000);
+  const dataDir = process.env.DATA_DIR || '/var/lib/nimbalyst-runner';
   const disks = new DiskStore({
-    dir: process.env.STORE_DIR || '/var/lib/nimbalyst-runner/store',
+    dir: process.env.STORE_DIR || join(dataDir, 'store'),
     dockerDiskBytes: positiveInt('DOCKER_DISK_BYTES', 64 * 1024 ** 3),
     wsDiskBytes: positiveInt('WS_DISK_BYTES', 32 * 1024 ** 3),
     run: runCommand,
@@ -275,6 +286,14 @@ async function main(): Promise<void> {
   });
   // Without the store no session can start; fail loudly instead of reporting an empty runner.
   await disks.init();
+  // Likewise: without its saves a daemon could not say which work is safe.
+  const saves = new SaveFiles({ dir: join(dataDir, 'saves'), logger });
+  saves.init();
+  const blobs = new BlobStore({ dir: join(dataDir, 'blobs'), logger });
+  await blobs.init();
+  if (statSync(join(dataDir, 'saves')).dev === statSync(disks.dir).dev) {
+    logger.warn(`saves are on the same disk as the session storage ${disks.dir}: when that is full, no turn can be saved`, { dataDir, storeDir: disks.dir });
+  }
   const containers = new ContainerManager({
     run: runCommand,
     disks,
@@ -286,6 +305,7 @@ async function main(): Promise<void> {
     destroyVolumes: process.env.DESTROY_VOLUMES === '1',
     registryMirror: process.env.REGISTRY_MIRROR || '',
     diskPath: process.env.DISK_PATH || '/var/lib/docker',
+    storeImage: process.env.STORE_IMAGE || join(dataDir, 'store.img'),
     sizeCacheMs,
     vmLimits,
     runcLimits,
@@ -306,6 +326,7 @@ async function main(): Promise<void> {
       sendData: (channelId, stream, payload) => {
         control?.sendFrame(encodeDataFrame(channelId, stream, payload));
       },
+      congested: () => control?.congested ?? false,
     },
     replayBufferBytes,
     detachedTtlMs,
@@ -313,6 +334,7 @@ async function main(): Promise<void> {
       reporter?.poke();
       status?.write();
     },
+    onClaudeExit: (sessionId) => saver.ended(sessionId),
     logger,
   });
   // Short-lived helper containers (git on the mirrors, the Docker Hub cache) run the session host image.
@@ -320,7 +342,49 @@ async function main(): Promise<void> {
     await containers.ensureSessionHostImage();
     return containers.sessionHostImage;
   };
-  const ops = new DockerOps({ run: runCommand, helperImage, logger });
+  const ops = new DockerOps({
+    run: runCommand,
+    helperImage,
+    blobs,
+    saves,
+    onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit),
+    logger,
+  });
+  const send = (msg: RunnerToControl): void => {
+    control?.send(msg);
+  };
+  const saver = new SessionSaver({
+    run: runCommand,
+    files: saves,
+    store: containers,
+    hasClaude: (sessionId) => processes.hasClaude(sessionId),
+    repos: ops.repos,
+    send,
+    changed: () => {
+      reporter?.poke();
+      status?.write();
+    },
+    onSaved: (sessionId) => void repair.check(sessionId).catch((err) => logger.warn(`checking the disks of session ${sessionId}: ${errorMessage(err)}`, { sessionId, err: errorMessage(err) })),
+    logger,
+  });
+  saver.init();
+  const repair = new DiskRepair({
+    run: runCommand,
+    store: containers,
+    isIdle: (sessionId) => processes.list(sessionId).length === 0 && !saver.isSaving(sessionId),
+    hasSpace: () => !spaceWatch.paused,
+    send,
+    logger,
+  });
+  const spaceWatch: SpaceWatch = new SpaceWatch({
+    store: containers,
+    space: () => disks.totals(),
+    skip: (sessionId) => daemon.mustRun(sessionId),
+    send,
+    report: () => void reporter?.report(),
+    onSpace: () => void repair.repairWaiting(),
+    logger,
+  });
   const registryCache = process.env.REGISTRY_MIRROR
     ? new RegistryCache({
       run: runCommand,
@@ -331,13 +395,17 @@ async function main(): Promise<void> {
       logger,
     })
     : undefined;
-  const daemon = new RunnerDaemon({
+  const daemon: RunnerDaemon = new RunnerDaemon({
     store: containers,
     processes,
+    saver,
+    saves,
+    uploadBytes: () => blobs.bytes(),
+    readUsage: (host) => readSessionUsage('docker', runCommand, host),
+    repair: (sessionId) => repair.repair(sessionId),
+    pausedForSpace: () => spaceWatch.paused,
     ops,
-    send: msg => {
-      control?.send(msg);
-    },
+    send,
     name,
     daemonVersion: daemonVersion(),
     capacity: () => ({ cpus: cpus().length, memoryMb: Math.round(totalmem() / 1024 / 1024), processes: processes.list().length }),
@@ -359,6 +427,7 @@ async function main(): Promise<void> {
   } catch (err) {
     logger.error(`container rediscovery failed: ${errorMessage(err)}`, { err: errorMessage(err) });
   }
+  spaceWatch.start();
   // Build the session host image now so the first session.create does not wait for it.
   containers.ensureSessionHostImage().catch(err => logger.error(`session host image: ${errorMessage(err)}`, { image: sessionHostImage, err: errorMessage(err) }));
 
@@ -381,7 +450,7 @@ async function main(): Promise<void> {
   status = new StatusFile({
     path: process.env.STATUS_FILE || DEFAULT_STATUS_FILE,
     version: releaseVersion,
-    state: () => ({ connected: control?.connected ?? false, runningProcesses: processes.list().length, activeRpcs: daemon.activeRpcs }),
+    state: () => ({ connected: control?.connected ?? false, runningProcesses: processes.running, activeRpcs: daemon.activeRpcs + saver.active }),
     logger,
   });
   status.start();
@@ -404,6 +473,8 @@ async function main(): Promise<void> {
     logger.info(`${signal}: closing control server connection`, { signal });
     metrics?.stop();
     registryCache?.stop();
+    spaceWatch.stop();
+    blobs.stop();
     reporter?.stop();
     status?.stop();
     control?.stop();

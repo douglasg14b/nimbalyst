@@ -23,20 +23,28 @@
 // CLI on the runner, so neither a planted symlink nor a ${localEnv:...} reference
 // in a definition can reach runner files or daemon secrets.
 //
-// stop/slim/purge/snapshot/base deletion, disk preparation and the inventory
-// hold one exclusive lock, so an inventory never mixes sizes from before and
-// after a removal and a base is never deleted while a session clones it.
+// Locks, always taken in this order:
+// 1. One per session, for everything that changes its host or disks. A session
+//    that will not stop holds up nobody else.
+// 2. One per base, for cloning from it, making it and deleting it, so a base is
+//    never deleted while a session clones it.
+// 3. The change gate, around every step that adds or removes disks and volumes,
+//    and around the inventory's reading, so an inventory never mixes sizes from
+//    before and after a removal. `docker stop` and `docker rm` stay outside it: they
+//    may take minutes and free nothing.
+// `docker ps` is asked without a lock, so its answer may be older than what a
+// lifecycle step did meanwhile; refresh() then leaves that session alone.
 import { createHash } from 'node:crypto';
-import { statfs } from 'node:fs/promises';
+import { stat, statfs } from 'node:fs/promises';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { RUNNER_CLAUDE_HOME, RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES } from '../protocol/claudeConfig.ts';
-import type { RunnerBaseInfo, RunnerInventorySession, SessionCreateParams, SessionInfo, SessionRepoSpec, SessionSetupSpec } from '../protocol/messages.ts';
+import type { RunnerBaseInfo, SessionCreateParams, SessionInfo, SessionRepoSpec, SessionSetupSpec, SystemUsage } from '../protocol/messages.ts';
 import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
 import { DOCKER_IMG, type DiskStore, type StoreTotals } from './diskStore.ts';
 import { DaemonError } from './errors.ts';
 import { inHost, TOOLS_BIN_IN_CONTAINER, type ExecTarget } from './exec.ts';
 import { parseHostRequirements, type SessionResources } from './hostRequirements.ts';
-import { buildSessions, Mutex, parseVolumeSizes } from './inventory.ts';
+import { buildSessions, ChangeGate, KeyedMutex, parseDockerUsage, type DockerUsage, type SessionSizes } from './inventory.ts';
 
 export const LABEL_SESSION = 'nimbalyst.session';
 export const LABEL_MANAGED = 'nimbalyst.managed';
@@ -51,6 +59,8 @@ export const HOST_MIRRORS = '/mirrors';
 /** Each desktop's Claude config: /config/<storeId>.git inside git helpers. No session host mounts it. */
 export const CONFIG_VOLUME = 'nim-config';
 export const HOST_CONFIG = '/config';
+/** The Docker Hub cache's blobs (registryCache.ts; the installer creates it). */
+const REGISTRY_CACHE_VOLUME = 'nim-registry-mirror';
 /** Claude state inside the dev container; ~/.claude links here. The desktop rewrites config paths to it. */
 export const CLAUDE_HOME_MOUNT = RUNNER_CLAUDE_HOME;
 export const CLAUDE_IN_CONTAINER = '/usr/local/bin/claude';
@@ -113,6 +123,8 @@ export interface SessionRecord {
   devId: string;
   workspaceDir: string;
   state: SessionInfo['state'];
+  /** Frozen by `docker pause`, with everything that runs in it, because the storage is almost full. */
+  paused?: boolean;
   /** Non-root user the CLI runs as; empty until known. */
   user: string;
   /** Only on the record create() returns: that call created the workspace disk. */
@@ -131,9 +143,10 @@ type SetupFeatures = Pick<SessionRecord, 'featuresMissing' | 'featuresFailed'>;
 
 export interface StoreInventory {
   disk: { total: number; free: number };
-  sessions: RunnerInventorySession[];
+  sessions: SessionSizes[];
   store?: StoreTotals;
   bases?: RunnerBaseInfo[];
+  system?: Omit<SystemUsage, 'saves'>;
 }
 
 /** What the daemon needs from the container side; the tests substitute a fake. */
@@ -142,8 +155,12 @@ export interface SessionStore {
   get(sessionId: string): Promise<SessionRecord | null>;
   list(): Promise<SessionRecord[]>;
   destroy(sessionId: string): Promise<boolean>;
+  /** Makes an existing session host run, resuming a paused one; no setup. False when there is none. */
+  start(sessionId: string): Promise<boolean>;
   /** Stops the session host; disks kept. False when there is none. */
   stop(sessionId: string): Promise<boolean>;
+  /** Stops a running session host and starts it again, which mounts its disks anew. False when it does not run. */
+  restart(sessionId: string): Promise<boolean>;
   /** Host must not be running. Removes the host and docker.img; returns the bytes it held. */
   slim(sessionId: string): Promise<number>;
   /** Removes the host, the session's disks and volumes; returns the bytes they held. */
@@ -153,9 +170,17 @@ export interface SessionStore {
   /** Removes a base; returns its exclusive bytes. */
   deleteBase(baseId: string): Promise<number>;
   /** Disk totals and per-session state and sizes. */
-  inventory(processes: (sessionId: string) => number): Promise<StoreInventory>;
+  inventory(): Promise<StoreInventory>;
   /** Cached exec target for a running session, without a docker round trip. */
   execTarget(sessionId: string): ExecTarget | null;
+  /** The session host while it can run commands, i.e. not paused, stopping or starting. Cached like execTarget. */
+  host(sessionId: string): SessionRecord | null;
+  /** Sessions whose host is paused, as of the last look at Docker. */
+  paused(): string[];
+  /** Pauses every running session host except those `skip` names. */
+  pauseRunning(skip: (sessionId: string) => boolean): Promise<void>;
+  /** Resumes every paused session host. */
+  resumePaused(): Promise<void>;
 }
 
 export interface ContainerManagerOptions {
@@ -179,6 +204,8 @@ export interface ContainerManagerOptions {
   registryMirror?: string;
   /** Path whose filesystem holds the runner's Docker data, for the disk totals. */
   diskPath?: string;
+  /** The disk store's image file on that filesystem, when it is one. */
+  storeImage?: string;
   /** `docker system df -v` is slow; its sizes are reused for this long. Default 60 s. */
   sizeCacheMs?: number;
   /** Pause between volume removal attempts. Default 1 s. */
@@ -371,8 +398,17 @@ export class ContainerManager implements SessionStore {
   private imageReady: Promise<void> | null = null;
   /** Session host images built by this process; a create that saw it change waited for a build. */
   private imageBuilds = 0;
-  private readonly exclusive = new Mutex();
-  private sizeCache: { at: number; sizes: Map<string, number> } | null = null;
+  private readonly sessionLocks = new KeyedMutex();
+  private readonly baseLocks = new KeyedMutex();
+  private readonly gate = new ChangeGate();
+  /** Sessions whose host is being stopped or started: nothing new runs in them. */
+  private readonly switching = new Set<string>();
+  /** Counts lifecycle steps, to tell a `docker ps` from before one apart: per session, the step that set its state or removed its host. */
+  private clock = 0;
+  private readonly changedAt = new Map<string, number>();
+  /** Hosts whose failed pause was logged. */
+  private readonly unpausable = new Set<string>();
+  private usageCache: { at: number; usage: DockerUsage } | null = null;
 
   constructor(opts: ContainerManagerOptions) {
     this.opts = {
@@ -383,6 +419,7 @@ export class ContainerManager implements SessionStore {
       hostReadyTimeoutMs: 120_000,
       registryMirror: '',
       diskPath: '/var/lib/docker',
+      storeImage: '',
       sizeCacheMs: 60_000,
       retryDelayMs: 1000,
       vmLimits: DEFAULT_SESSION_VM_LIMITS,
@@ -415,7 +452,7 @@ export class ContainerManager implements SessionStore {
   async rediscover(): Promise<SessionRecord[]> {
     await this.refresh();
     for (const rec of this.records.values()) {
-      if (rec.state !== 'running') continue;
+      if (rec.state !== 'running' || rec.paused) continue; // resumePaused() looks at a paused one
       try {
         await this.locateDev(rec);
       } catch (err) {
@@ -438,9 +475,18 @@ export class ContainerManager implements SessionStore {
   }
 
   execTarget(sessionId: string): ExecTarget | null {
-    const rec = this.records.get(sessionId);
-    if (!rec || rec.state !== 'running' || !rec.user || !rec.devId) return null;
+    const rec = this.host(sessionId);
+    if (!rec?.user || !rec.devId) return null;
     return { hostId: rec.containerId, containerId: rec.devId, user: rec.user, workspaceDir: rec.workspaceDir };
+  }
+
+  host(sessionId: string): SessionRecord | null {
+    const rec = this.records.get(sessionId);
+    return rec?.state === 'running' && !rec.paused && !this.switching.has(sessionId) ? rec : null;
+  }
+
+  paused(): string[] {
+    return [...this.records.values()].filter((rec) => rec.paused).map((rec) => rec.sessionId);
   }
 
   async get(sessionId: string): Promise<SessionRecord | null> {
@@ -466,7 +512,7 @@ export class ContainerManager implements SessionStore {
     }
     const pending = this.inflight.get(sessionId);
     if (pending) return pending;
-    const promise = this.createOrReuse(sessionId, setup, fromBase).finally(() => this.inflight.delete(sessionId));
+    const promise = this.sessionLocks.run(sessionId, () => this.createOrReuse(sessionId, setup, fromBase)).finally(() => this.inflight.delete(sessionId));
     this.inflight.set(sessionId, promise);
     return promise;
   }
@@ -474,23 +520,38 @@ export class ContainerManager implements SessionStore {
   async destroy(sessionId: string): Promise<boolean> {
     validateSessionId(sessionId);
     await this.inflight.get(sessionId)?.catch(() => undefined);
-    return this.exclusive.run(async () => {
+    return this.sessionLocks.run(sessionId, async () => {
       await this.refresh();
       const rec = this.records.get(sessionId);
       if (!rec) return false;
       // The dev container lives inside the session host and goes with it.
-      await this.removeHost(rec.containerId);
-      this.records.delete(sessionId);
+      await this.removeHost(rec);
       await this.pruneOldHostImages();
       if (this.opts.destroyVolumes) {
-        for (const vol of Object.values(sessionVolumes(sessionId))) {
-          const r = await this.docker(['volume', 'rm', vol]);
-          if (r.code !== 0) this.opts.logger.warn(`volume rm ${vol} failed: ${r.stderr.trim()}`, { sessionId, volume: vol, code: r.code, err: r.stderr.trim() });
-          else this.sizeCache?.sizes.delete(vol);
-        }
-        await this.disks.removeSession(sessionId);
+        await this.gate.change(async () => {
+          for (const vol of Object.values(sessionVolumes(sessionId))) {
+            const r = await this.docker(['volume', 'rm', vol]);
+            if (r.code !== 0) this.opts.logger.warn(`volume rm ${vol} failed: ${r.stderr.trim()}`, { sessionId, volume: vol, code: r.code, err: r.stderr.trim() });
+            else this.usageCache?.usage.volumes.delete(vol);
+          }
+          await this.disks.removeSession(sessionId);
+        });
       }
       this.opts.logger.info(`destroyed session ${sessionId}`, { sessionId });
+      return true;
+    });
+  }
+
+  async start(sessionId: string): Promise<boolean> {
+    validateSessionId(sessionId);
+    await this.inflight.get(sessionId)?.catch(() => undefined);
+    return this.sessionLocks.run(sessionId, async () => {
+      await this.refresh();
+      const rec = this.records.get(sessionId);
+      if (!rec) return false;
+      await this.unpause(rec);
+      if (rec.state === 'stopped') await this.startHost(rec);
+      if (!rec.devId) await this.locateDev(rec);
       return true;
     });
   }
@@ -498,31 +559,112 @@ export class ContainerManager implements SessionStore {
   async stop(sessionId: string): Promise<boolean> {
     validateSessionId(sessionId);
     if (this.inflight.has(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is being created`);
-    return this.exclusive.run(async () => {
+    return this.sessionLocks.run(sessionId, async () => {
       await this.refresh();
       const rec = this.records.get(sessionId);
       if (!rec) return false;
-      // 30 s: the entrypoint stops the dev container and dockerd and unmounts both disks.
-      if (rec.state === 'running') ensureOk(await this.docker(['stop', '-t', '30', rec.containerId], 90_000), 'docker stop (session host)');
-      rec.state = 'stopped';
+      await this.stopHost(rec);
       this.opts.logger.info(`stopped session ${sessionId}`, { sessionId });
       return true;
     });
   }
 
+  async restart(sessionId: string): Promise<boolean> {
+    validateSessionId(sessionId);
+    return this.sessionLocks.run(sessionId, async () => {
+      await this.refresh();
+      const rec = this.records.get(sessionId);
+      if (rec?.state !== 'running') return false;
+      await this.stopHost(rec);
+      await this.startHost(rec);
+      await this.locateDev(rec);
+      this.opts.logger.info(`restarted session ${sessionId}`, { sessionId });
+      return true;
+    });
+  }
+
+  async pauseRunning(skip: (sessionId: string) => boolean): Promise<void> {
+    await this.refresh();
+    const running = [...this.records.values()].filter((rec) => rec.state !== 'stopped' && rec.containerId && !rec.paused && !this.switching.has(rec.sessionId) && !skip(rec.sessionId));
+    await Promise.all(running.map((rec) => this.settledHost(rec, async () => {
+      // Asked again: the lock may have been held by its stop, or by a start for its save.
+      if (rec.paused || rec.state === 'stopped' || this.records.get(rec.sessionId) !== rec || skip(rec.sessionId)) return;
+      const r = await this.docker(['pause', rec.containerId], 30_000);
+      if (r.code === 0) {
+        this.setState(rec, rec.state, true);
+        this.unpausable.delete(rec.containerId);
+      } else if (!this.unpausable.has(rec.containerId)) {
+        this.unpausable.add(rec.containerId);
+        this.opts.logger.error(`session ${rec.sessionId} could not be paused: ${r.stderr.trim()}`, { sessionId: rec.sessionId, code: r.code, err: r.stderr.trim() });
+      }
+    })));
+  }
+
+  async resumePaused(): Promise<void> {
+    await this.refresh();
+    await Promise.all([...this.records.values()].filter((rec) => rec.paused).map((rec) => this.settledHost(rec, async () => {
+      await this.unpause(rec);
+      // Found paused when the daemon started: its dev container is not known yet.
+      if (rec.state === 'running' && !rec.devId) await this.locateDev(rec);
+    }).catch((err) => this.opts.logger.error(`session ${rec.sessionId} could not be resumed: ${errorMessage(err)}`, { sessionId: rec.sessionId, err: errorMessage(err) }))));
+  }
+
+  /** Under the session's lock. A session being created holds it for as long as its setup runs, and fills the storage meanwhile, so that one is not waited for. */
+  private settledHost(rec: SessionRecord, fn: () => Promise<void>): Promise<void> {
+    return this.inflight.has(rec.sessionId) ? fn() : this.sessionLocks.run(rec.sessionId, fn);
+  }
+
+  /** Docker runs nothing in a paused container, and older versions do not stop or remove one. */
+  private async unpause(rec: SessionRecord): Promise<void> {
+    if (!rec.paused) return;
+    const r = await this.docker(['unpause', rec.containerId], 30_000);
+    if (r.code !== 0) this.opts.logger.warn(`docker unpause of session ${rec.sessionId}: ${r.stderr.trim()}`, { sessionId: rec.sessionId, code: r.code, err: r.stderr.trim() });
+    this.setState(rec, rec.state, false);
+  }
+
+  private async stopHost(rec: SessionRecord): Promise<void> {
+    if (rec.state !== 'running') return;
+    this.switching.add(rec.sessionId);
+    try {
+      await this.unpause(rec);
+      // 30 s: the entrypoint stops the dev container and dockerd and unmounts both disks.
+      ensureOk(await this.docker(['stop', '-t', '30', rec.containerId], 90_000), 'docker stop (session host)');
+      this.setState(rec, 'stopped');
+    } finally {
+      this.switching.delete(rec.sessionId);
+    }
+  }
+
+  /** `docker start` keeps the VM size the host was created with; the repo's size applies to a new host only. */
+  private async startHost(rec: SessionRecord): Promise<void> {
+    this.switching.add(rec.sessionId);
+    try {
+      ensureOk(await this.docker(['start', rec.containerId]), 'docker start (session host)');
+      this.setState(rec, 'running');
+      await this.waitForHostDocker(rec.containerId);
+      // The dev container does not start with the host.
+      rec.devId = '';
+    } finally {
+      this.switching.delete(rec.sessionId);
+    }
+  }
+
+  private setState(rec: SessionRecord, state: SessionRecord['state'], paused = false): void {
+    rec.state = state;
+    rec.paused = paused;
+    this.changedAt.set(rec.sessionId, ++this.clock);
+  }
+
   async slim(sessionId: string): Promise<number> {
     validateSessionId(sessionId);
     if (this.inflight.has(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is being created`);
-    return this.exclusive.run(async () => {
+    return this.sessionLocks.run(sessionId, async () => {
       await this.refresh();
       const rec = this.records.get(sessionId);
       if (rec?.state === 'running') throw new DaemonError('bad_request', `session ${sessionId} is running; stop it before slimming`);
       // A stopped host still has the disk directory mounted: the host goes first.
-      if (rec) {
-        await this.removeHost(rec.containerId);
-        this.records.delete(sessionId);
-      }
-      const freed = await this.disks.dropImage(sessionId, DOCKER_IMG);
+      if (rec) await this.removeHost(rec);
+      const freed = await this.gate.change(() => this.disks.dropImage(sessionId, DOCKER_IMG));
       if (rec) await this.pruneOldHostImages();
       this.opts.logger.info(`slimmed session ${sessionId}: dropped ${DOCKER_IMG} (${freed} bytes)`, { sessionId, freedBytes: freed });
       return freed;
@@ -532,19 +674,21 @@ export class ContainerManager implements SessionStore {
   async purge(sessionId: string): Promise<number> {
     validateSessionId(sessionId);
     await this.inflight.get(sessionId)?.catch(() => undefined);
-    return this.exclusive.run(async () => {
+    return this.sessionLocks.run(sessionId, async () => {
       await this.refresh();
       const rec = this.records.get(sessionId);
       const legacyHost = this.legacyHosts.get(sessionId);
-      const sizes = await this.volumeSizes();
+      const sizes = (await this.dockerUsage()).volumes;
       const volumes = [...Object.values(sessionVolumes(sessionId)), ...Object.values(legacyVolumes(sessionId))];
       // nim-disk is a bind of the session's store directory: its bytes are the disks', counted below.
       let freed = volumes.filter((v) => v !== sessionVolumes(sessionId).disk).reduce((n, v) => n + (sizes.get(v) ?? 0), 0);
-      for (const host of [rec?.containerId, legacyHost]) if (host) await this.removeHost(host);
-      this.records.delete(sessionId);
+      if (rec) await this.removeHost(rec);
+      if (legacyHost) await this.removeHost({ containerId: legacyHost });
       this.legacyHosts.delete(sessionId);
-      for (const volume of volumes) await this.removeVolume(volume);
-      freed += await this.disks.removeSession(sessionId);
+      freed += await this.gate.change(async () => {
+        for (const volume of volumes) await this.removeVolume(volume);
+        return this.disks.removeSession(sessionId);
+      });
       if (rec || legacyHost) await this.pruneOldHostImages();
       this.opts.logger.info(`purged session ${sessionId} (${freed} bytes)`, { sessionId, freedBytes: freed });
       return freed;
@@ -555,25 +699,32 @@ export class ContainerManager implements SessionStore {
     validateSessionId(sessionId);
     validateBaseId(baseId);
     if (this.inflight.has(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is being created`);
-    return this.exclusive.run(async () => {
+    return this.sessionLocks.run(sessionId, async () => {
       await this.refresh();
       const rec = this.records.get(sessionId);
       if (rec && rec.state !== 'stopped') throw new DaemonError('bad_request', `session ${sessionId} is ${rec.state}; stop it before a snapshot`);
-      return this.disks.snapshot(sessionId, baseId);
+      return this.changeBase(baseId, () => this.disks.snapshot(sessionId, baseId));
     });
   }
 
   async deleteBase(baseId: string): Promise<number> {
     validateBaseId(baseId);
-    return this.exclusive.run(() => this.disks.deleteBase(baseId));
+    return this.changeBase(baseId, () => this.disks.deleteBase(baseId));
   }
 
-  async inventory(processes: (sessionId: string) => number): Promise<StoreInventory> {
-    return this.exclusive.run(async () => {
+  /** A change to the disk store that reads or writes a base. */
+  private changeBase<T>(baseId: string, fn: () => Promise<T>): Promise<T> {
+    return this.baseLocks.run(baseId, () => this.gate.change(fn));
+  }
+
+  async inventory(): Promise<StoreInventory> {
+    // Slow, so before the gate. A volume removed since then is not in the list read inside it.
+    const usage = await this.dockerUsage();
+    return this.gate.read(async () => {
       await this.refresh();
       const listed = ensureOk(await this.docker(['volume', 'ls', '-q', '--filter', 'name=nim-']), 'docker volume ls');
       const volumes = listed.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
-      const sizes = await this.volumeSizes();
+      const sizes = usage.volumes;
       const hosts = new Map<string, 'running' | 'stopped'>();
       for (const rec of this.records.values()) hosts.set(rec.sessionId, rec.state === 'stopped' ? 'stopped' : 'running');
       const disks = new Map<string, { ws: number; docker: number }>();
@@ -587,28 +738,49 @@ export class ContainerManager implements SessionStore {
       }
       return {
         disk,
-        sessions: buildSessions({ volumes, volumeSizes: sizes, disks, hosts, legacyHosts: new Set(this.legacyHosts.keys()), processes }),
+        sessions: buildSessions({ volumes, volumeSizes: sizes, disks, hosts, legacyHosts: new Set(this.legacyHosts.keys()) }),
         store: await this.disks.totals(),
         bases: await this.disks.bases(),
+        system: await this.systemUsage(usage),
       };
     });
   }
 
-  /** Cached volume sizes from `docker system df -v`; entries for removed volumes are dropped at once. */
-  private async volumeSizes(): Promise<Map<string, number>> {
-    if (this.sizeCache && Date.now() - this.sizeCache.at < this.opts.sizeCacheMs) return this.sizeCache.sizes;
+  private async systemUsage({ volumes, images }: DockerUsage): Promise<Omit<SystemUsage, 'saves'>> {
+    const image = this.opts.storeImage ? await stat(this.opts.storeImage).catch(() => null) : null;
+    let sessionHomes = 0;
+    for (const [name, bytes] of volumes) if (name.startsWith('nim-home-')) sessionHomes += bytes;
+    return {
+      storeFile: image ? image.blocks * 512 : 0,
+      dockerImages: images,
+      imageCache: volumes.get(REGISTRY_CACHE_VOLUME) ?? 0,
+      projectHistory: (volumes.get(MIRRORS_VOLUME) ?? 0) + (volumes.get(CONFIG_VOLUME) ?? 0),
+      sessionHomes,
+    };
+  }
+
+  /** `docker system df -v`, cached; removed volumes are dropped from it at once. */
+  private async dockerUsage(): Promise<DockerUsage> {
+    if (this.usageCache && Date.now() - this.usageCache.at < this.opts.sizeCacheMs) return this.usageCache.usage;
     const r = await this.docker(['system', 'df', '-v', '--format', '{{json .}}'], 5 * 60_000);
     if (r.code !== 0) {
       this.opts.logger.warn(`docker system df failed: ${r.stderr.trim()}`, { code: r.code, err: r.stderr.trim() });
-      return this.sizeCache?.sizes ?? new Map();
+      return this.usageCache?.usage ?? { volumes: new Map(), images: 0 };
     }
-    this.sizeCache = { at: Date.now(), sizes: parseVolumeSizes(r.stdout) };
-    return this.sizeCache.sizes;
+    this.usageCache = { at: Date.now(), usage: parseDockerUsage(r.stdout) };
+    return this.usageCache.usage;
   }
 
   /** Removes a session host and its anonymous volumes (docker:dind declares one for /var/lib/docker). */
-  private async removeHost(containerId: string): Promise<void> {
-    ensureOk(await this.docker(['rm', '-f', '-v', containerId]), 'docker rm (session host)');
+  private async removeHost(host: SessionRecord | { containerId: string }): Promise<void> {
+    if ('sessionId' in host) await this.unpause(host);
+    ensureOk(await this.docker(['rm', '-f', '-v', host.containerId]), 'docker rm (session host)');
+    if ('sessionId' in host) this.forget(host.sessionId);
+  }
+
+  private forget(sessionId: string): void {
+    this.records.delete(sessionId);
+    this.changedAt.set(sessionId, ++this.clock);
   }
 
   /** Retries, then verifies the volume is really gone; throws if it is not. */
@@ -617,7 +789,7 @@ export class ContainerManager implements SessionStore {
     for (let attempt = 1; attempt <= 5; attempt++) {
       const r = await this.docker(['volume', 'rm', volume]);
       if (r.code === 0 || !(await this.volumeExists(volume))) {
-        this.sizeCache?.sizes.delete(volume);
+        this.usageCache?.usage.volumes.delete(volume);
         return;
       }
       last = r.stderr.trim();
@@ -663,12 +835,12 @@ export class ContainerManager implements SessionStore {
     const timings: Record<string, number> = {};
     const existing = this.records.get(sessionId);
     if (existing && existing.state !== 'starting') {
-      // `docker start` keeps the VM size the host was created with; the repo's size applies to a new host only.
+      // Its processes are alive, and a client may attach to one. It resumes with the others.
+      if (existing.paused && existing.devId) return { ...existing, freshWorkspace: false };
+      await this.unpause(existing);
       if (existing.state === 'stopped') {
         const t = Date.now();
-        ensureOk(await this.docker(['start', existing.containerId]), 'docker start (session host)');
-        existing.state = 'running';
-        await this.waitForHostDocker(existing.containerId);
+        await this.startHost(existing);
         timings.host_start = Date.now() - t;
       } else {
         await this.waitForHostDocker(existing.containerId);
@@ -695,7 +867,8 @@ export class ContainerManager implements SessionStore {
     let features: SetupFeatures = {};
     try {
       const diskStart = Date.now();
-      const prepared = await this.exclusive.run(() => this.disks.prepareSession(sessionId, fromBase));
+      const prepare = () => this.disks.prepareSession(sessionId, fromBase);
+      const prepared = await (fromBase ? this.changeBase(fromBase, prepare) : this.gate.change(prepare));
       timings[prepared.clonedFrom ? 'disk_clone' : 'disk_create'] = Date.now() - diskStart;
       const vols = sessionVolumes(sessionId);
       const labels = ['--label', `${LABEL_SESSION}=${sessionId}`, '--label', `${LABEL_MANAGED}=1`];
@@ -722,10 +895,10 @@ export class ContainerManager implements SessionStore {
         features = ran.features;
         if (prepared.retarget) await this.disks.clearRetarget(sessionId);
       } catch (err) {
-        await this.docker(['rm', '-f', '-v', rec.containerId]);
+        await this.removeHost(rec).catch(() => undefined);
         throw err;
       }
-      rec.state = 'running';
+      this.setState(rec, 'running', rec.paused);
       this.opts.logger.info(`session ${sessionId} running: host ${rec.containerId.slice(0, 12)} (${this.opts.isolation}), dev ${rec.devId.slice(0, 12)} as ${rec.user}${prepared.freshWorkspace ? ', fresh workspace' : ''}${prepared.clonedFrom ? `, cloned from base ${prepared.clonedFrom}` : ''}`, {
         sessionId,
         hostId: rec.containerId.slice(0, 12),
@@ -841,14 +1014,19 @@ export class ContainerManager implements SessionStore {
     }
   }
 
-  /** Re-reads session hosts from docker. Records still starting are left alone; rev 3 hosts are kept apart. */
+  /**
+   * Re-reads session hosts from docker. Records still starting, and those a
+   * lifecycle step changed since docker was asked, are left alone; rev 3 hosts
+   * are kept apart.
+   */
   private async refresh(): Promise<void> {
+    const asked = this.clock;
     const r = ensureOk(await this.docker([
       'ps', '-a', '--no-trunc',
       '--filter', `label=${LABEL_MANAGED}=1`,
       '--format', `{{.ID}}\t{{.Label "${LABEL_SESSION}"}}\t{{.State}}\t{{.Label "${LABEL_LAYOUT}"}}`,
     ]), 'docker ps');
-    const seen = new Map<string, { containerId: string; state: SessionRecord['state'] }>();
+    const seen = new Map<string, { containerId: string; state: SessionRecord['state']; paused: boolean }>();
     this.legacyHosts.clear();
     for (const line of r.stdout.split('\n')) {
       const [containerId, sessionId, dockerState, layout] = line.trim().split('\t');
@@ -857,21 +1035,20 @@ export class ContainerManager implements SessionStore {
         this.legacyHosts.set(sessionId, containerId);
         continue;
       }
-      const state: SessionRecord['state'] = dockerState === 'running' ? 'running' : 'stopped';
+      const paused = dockerState === 'paused';
+      const state: SessionRecord['state'] = dockerState === 'running' || paused ? 'running' : 'stopped';
       const prior = seen.get(sessionId);
-      if (!prior || (prior.state !== 'running' && state === 'running')) seen.set(sessionId, { containerId, state });
+      if (!prior || (prior.state !== 'running' && state === 'running')) seen.set(sessionId, { containerId, state, paused });
     }
-    for (const [sessionId, rec] of this.records) {
-      if (rec.state !== 'starting' && !seen.has(sessionId)) this.records.delete(sessionId);
+    const newer = (sessionId: string): boolean => this.records.get(sessionId)?.state === 'starting' || (this.changedAt.get(sessionId) ?? 0) > asked;
+    for (const sessionId of this.records.keys()) {
+      if (!newer(sessionId) && !seen.has(sessionId)) this.records.delete(sessionId);
     }
-    for (const [sessionId, found] of seen) {
+    for (const [sessionId, { containerId, state, paused }] of seen) {
+      if (newer(sessionId)) continue;
       const rec = this.records.get(sessionId);
-      if (rec?.state === 'starting') continue;
-      if (rec && rec.containerId === found.containerId) {
-        rec.state = found.state;
-      } else {
-        this.records.set(sessionId, { sessionId, containerId: found.containerId, devId: '', workspaceDir: WORKSPACE_DIR, state: found.state, user: '' });
-      }
+      if (rec?.containerId === containerId) Object.assign(rec, { state, paused });
+      else this.records.set(sessionId, { sessionId, containerId, devId: '', workspaceDir: WORKSPACE_DIR, state, paused, user: '' });
     }
   }
 

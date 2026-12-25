@@ -10,20 +10,22 @@
 import * as fs from 'fs';
 import { randomUUID } from 'crypto';
 import * as path from 'path';
-import { Readable } from 'stream';
 import { CONFIG_STORED_LINE, MISSING_BASE_EXIT } from '@nimbalyst/runner/protocol';
 import type { ConfigCopy } from '../claudeConfig/collect';
 import { configImportStream, memoryKey } from '../claudeConfig/commit';
-import type { TransferChannel } from './channel';
+import type { TransferChannel, TransferRequest } from './channel';
 import type { TransferTarget } from './index';
 import { PrivateRepo } from './privateRepo';
 import { KeyedQueue } from './queue';
+import type { FileUpload } from './resume';
 
 const SNAPSHOT_REF = 'refs/heads/snapshot';
 const STORE_ID_KEY = 'nimbalyst.storeId';
+const storedRef = (runnerId: string) => `refs/runners/${Buffer.from(runnerId).toString('hex')}`;
 
 export interface ConfigTransferDeps {
   channel: TransferChannel;
+  uploads: FileUpload;
   /** The private repository's folder. */
   dir: () => string;
   tempFile: (sessionId: string, name: string) => string;
@@ -55,7 +57,7 @@ export class ConfigTransfer {
     const storeId = await (this.storeId ??= this.readStoreId(repo));
     const tree = await this.queue.run('snapshot', () => this.snapshot(repo, copy));
     const memory = memoryKey(copy);
-    const runnerRef = `refs/runners/${Buffer.from(runnerId).toString('hex')}`;
+    const runnerRef = storedRef(runnerId);
 
     const attempt = async (base: string | null): Promise<string> => {
       const unchanged = base !== null && (await repo.resolve(`${base}^{tree}`)) === tree;
@@ -64,10 +66,9 @@ export class ConfigTransfer {
       let report = '';
       try {
         if (!unchanged) await this.queue.run('bundle', () => repo.bundle(file, commit, base));
-        await this.deps.channel.run({
-          ...target, op: 'config.apply',
+        const request: TransferRequest = {
+          client: target.client, runnerId, sessionId, op: 'config.apply',
           opArgs: { storeId, commit, ...(memory ? { memoryKey: memory } : {}) },
-          input: () => (unchanged ? Readable.from([]) : fs.createReadStream(file)),
           consume: async (stdout) => {
             report = '';
             for await (const chunk of stdout.setEncoding('utf8')) {
@@ -78,7 +79,9 @@ export class ConfigTransfer {
               stored();
             }
           },
-        });
+        };
+        if (unchanged) await this.deps.channel.run(request);
+        else await this.deps.uploads.run({ ...request, report: target.report }, file);
         return report;
       } finally {
         fs.rmSync(file, { force: true });
@@ -92,6 +95,14 @@ export class ConfigTransfer {
       if (base === null || (error as { exitCode?: unknown }).exitCode !== MISSING_BASE_EXIT) throw error;
       return attempt(null);
     }
+  }
+
+  /** The copy this runner last stored; null when it has none of this computer's. */
+  async storedOn(runnerId: string): Promise<{ storeId: string; commit: string } | null> {
+    const repo = this.open();
+    const commit = repo.exists() ? await repo.resolve(storedRef(runnerId)) : null;
+    if (!commit) return null;
+    return { storeId: await (this.storeId ??= this.readStoreId(repo)), commit };
   }
 
   /** The tree of this copy. Its commit has no parent: only what runners have needs history. */

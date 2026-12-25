@@ -112,7 +112,7 @@ async function runner(port: number, watchers: Peer[] = [], options: { autoPong?:
   const peer = await Peer.connect(port, RUNNER_TOKEN, options);
   peers.push(peer);
   await peer.json('welcome');
-  peer.send({ type: 'hello', name: 'Runner One', daemonVersion: '0.0.1', processes: [] });
+  peer.send({ type: 'hello', name: 'Runner One', protocolVersion: PROTOCOL_VERSION, daemonVersion: '0.0.1', processes: [] });
   for (const watcher of watchers) expect((await watcher.json('runner_status')).runner.online).toBe(true);
   return peer;
 }
@@ -476,8 +476,8 @@ describe('control server rev 3: ops, control_rpc, inventory and state', () => {
     const port = await setup({ tickIntervalMs: 0 });
     const c = await client(port);
     const b = await runner(port, [c]);
-    c.send({ type: 'open', id: 'o1', runnerId: 'runner-1', sessionId: 's1', op: 'git.export', opArgs: { since: ['abc'] }, args: [], env: {} });
-    expect(await b.json('open')).toMatchObject({ op: 'git.export', opArgs: { since: ['abc'] }, sessionId: 's1' });
+    c.send({ type: 'open', id: 'o1', runnerId: 'runner-1', sessionId: 's1', op: 'save.fetch', opArgs: { saveId: 'abc' }, args: [], env: {} });
+    expect(await b.json('open')).toMatchObject({ op: 'save.fetch', opArgs: { saveId: 'abc' }, sessionId: 's1' });
     c.send({ type: 'open', id: 'o2', runnerId: 'runner-1', sessionId: 's1', op: 'rm -rf', args: [], env: {} });
     expect(await c.json('open_failed')).toMatchObject({ id: 'o2', error: { code: 'bad_request' } });
   });
@@ -614,6 +614,87 @@ describe('control server rev 3: ops, control_rpc, inventory and state', () => {
     b.send({ type: 'rpc_result', id: rpc.id, ok: true, result: { sessionId, containerId: 'c', workspaceDir: '/workspaces/project', state: 'running', processes: [], freshWorkspace: true, ...result } });
     expect(await c.json('rpc_result')).toMatchObject({ ok: true });
   }
+
+  /** The control server's record of one session; also a sync point for what the runner sent before. */
+  async function sessionRecord(c: Peer, sessionId: string): Promise<any> {
+    c.send({ type: 'control_rpc', id: 'rec', method: 'state.sessions', params: {} });
+    return (await c.json('rpc_result')).result.find((s: any) => s.sessionId === sessionId);
+  }
+
+  it('numbers the turn on an open that starts Claude, not on an attach, and takes it back when the open fails', async () => {
+    const port = await setup({ tickIntervalMs: 0 });
+    const c = await client(port);
+    const b = await runner(port, [c]);
+    await ensure(c, b, 's1');
+    c.send({ type: 'open', id: 'o1', runnerId: 'runner-1', sessionId: 's1', args: ['-p'], env: {} });
+    const open = await b.json('open');
+    expect(open).toMatchObject({ turn: 1, have: [] });
+    b.send({ type: 'opened', channelId: open.channelId,processId: 'p1', replayFromOffset: 0, replayedBytes: 0, gap: false });
+    await c.json('opened');
+    expect(await sessionRecord(c, 's1')).toMatchObject({ turn: 1, work: 'working' });
+
+    c.send({ type: 'open', id: 'o2', runnerId: 'runner-1', sessionId: 's1', args: [], env: {}, attachProcessId: 'p1' });
+    const attach = await b.json('open');
+    expect(attach).not.toHaveProperty('turn');
+    b.send({ type: 'open_failed', channelId: attach.channelId, error: { code: 'not_found', message: 'gone' } });
+    await c.json('open_failed');
+    expect(await sessionRecord(c, 's1')).toMatchObject({ turn: 1 });
+
+    c.send({ type: 'open', id: 'o3', runnerId: 'runner-1', sessionId: 's1', args: [], env: {} });
+    const second = await b.json('open');
+    expect(second.turn).toBe(2);
+    b.send({ type: 'open_failed', channelId: second.channelId, error: { code: 'internal', message: 'no' } });
+    await c.json('open_failed');
+    expect(await sessionRecord(c, 's1')).toMatchObject({ turn: 1 });
+  });
+
+  it('takes a save the runner reports, tells the clients, and says so in the record', async () => {
+    const port = await setup({ tickIntervalMs: 0 });
+    const c = await client(port);
+    const b = await runner(port, [c]);
+    await ensure(c, b, 's1');
+    c.send({ type: 'open', id: 'o1', runnerId: 'runner-1', sessionId: 's1', args: [], env: {} });
+    const { channelId } = await b.json('open');
+    b.send({ type: 'opened', channelId, processId: 'p1', replayFromOffset: 0, replayedBytes: 0, gap: false });
+    b.send({ type: 'exit', channelId, processId: 'p1', code: 0, signal: null });
+    await c.json('opened');
+    await c.json('exit');
+    expect(await sessionRecord(c, 's1')).toMatchObject({ work: 'unsaved' });
+    const save = { saveId: 'a'.repeat(64), turn: 1, bytes: 10, at: '2026-12-25T10:00:00.000Z' };
+    b.send({ type: 'save', sessionId: 's1', turn: 1, save });
+    expect((await c.json('session_saved')).session).toMatchObject({ sessionId: 's1', work: 'saved', save });
+    expect(await sessionRecord(c, 's1')).toMatchObject({ work: 'saved', savedTurn: 1, save });
+  });
+
+  it('accepts a runner of another version but marks it outdated and starts nothing on it, and tells clients when a runner pauses for space', async () => {
+    const port = await setup({ tickIntervalMs: 0 });
+    const c = await client(port);
+    const b = await runner(port, [c]);
+    const inventory = (pausedForSpace?: boolean) => b.send({ type: 'inventory', disk: { total: 1, free: 1 }, sessions: [], ...(pausedForSpace === undefined ? {} : { pausedForSpace }) });
+    inventory();
+    inventory(true);
+    expect((await c.json('runner_status')).runner).toMatchObject({ online: true, pausedForSpace: true });
+    inventory(true);
+    inventory(false);
+    expect((await c.json('runner_status')).runner).toMatchObject({ pausedForSpace: false });
+
+    b.send({ type: 'hello', name: 'Runner One', daemonVersion: '0.0.1', processes: [] });
+    expect((await c.json('runner_status')).runner).toMatchObject({ online: true, outdated: true });
+    c.send({ type: 'control_rpc', id: 'e', method: 'session.ensure', params: { sessionId: 's1', runnerId: 'runner-1' } });
+    expect(await c.json('rpc_result')).toMatchObject({ ok: false, error: { code: 'bad_request', message: expect.stringContaining('updates itself') } });
+    b.send({ type: 'hello', name: 'Runner One', protocolVersion: PROTOCOL_VERSION, daemonVersion: '0.0.2', processes: [] });
+    expect((await c.json('runner_status')).runner).not.toHaveProperty('outdated');
+  });
+
+  it('closes while a step on a runner is still going', async () => {
+    const port = await setup({ tickIntervalMs: 0 });
+    const c = await client(port);
+    const b = await runner(port, [c]);
+    c.send({ type: 'control_rpc', id: 'e1', method: 'session.ensure', params: { sessionId: 's1', runnerId: 'runner-1' } });
+    await b.json('rpc');
+    await control!.close();
+    control = null;
+  });
 
   it('serves the operations record and its summary to a client token, with filters', async () => {
     const port = await setup({ tickIntervalMs: 0 });

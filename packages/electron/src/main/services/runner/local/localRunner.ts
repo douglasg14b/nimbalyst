@@ -461,7 +461,7 @@ export class LocalRunnerManager {
     }
   }
 
-  /** Sessions with state not copied back (kitConfirmedAt older than lastActiveAt), or null when the control server cannot be read. */
+  /** Sessions whose latest work is on the runner only, or null when the control server cannot be read. */
   private async unconfirmedSessions(engine: DockerEnginePort): Promise<string[] | null> {
     const { control, runner } = await this.inspect(engine);
     if (!control && !runner) return [];
@@ -469,8 +469,9 @@ export class LocalRunnerManager {
     try {
       const sessions = await this.readState<ControlSessionRecord[]>(this.targetOf(control), '/v1/state/sessions');
       return sessions
-        .filter((s) => s.state !== 'evicted' && s.state !== 'purged')
-        .filter((s) => !s.kitConfirmedAt || Date.parse(s.kitConfirmedAt) < Date.parse(s.lastActiveAt))
+        // A save outlives its session's disks; unsaved work does not.
+        .filter((s) => s.work === 'saved'
+          || ((s.work === 'working' || s.work === 'unsaved') && s.state !== 'evicted' && s.state !== 'purged'))
         .map((s) => s.sessionId);
     } catch (error) {
       this.deps.log.warn(`[local-runner] cannot read sessions before removing data: ${message(error)}`);

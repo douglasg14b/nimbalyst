@@ -1,8 +1,7 @@
 // A runner without Docker or VMs, for tests of whole transfers: the real control
-// server and daemon behind a metered link, and a stand-in `docker` that runs the
-// real helper and session-host scripts on folders in place of volumes.
+// server and daemon behind a metered link, and a stand-in `docker`.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { meteredLink, type MeteredLink } from '../../client/__tests__/meteredLink.ts';
@@ -10,45 +9,16 @@ import { startControlServer } from '../../control/server.ts';
 import { encodeDataFrame } from '../../protocol/frames.ts';
 import type { RunnerToControl, SessionCreateParams } from '../../protocol/messages.ts';
 import { runCommand } from '../command.ts';
-import { HOST_CLAUDE_HOME, type SessionRecord } from '../containers.ts';
+import type { SessionRecord } from '../containers.ts';
 import { ControlConnection } from '../controlConnection.ts';
 import { RunnerDaemon } from '../daemon.ts';
 import { DockerOps } from '../ops.ts';
 import { ProcessManager } from '../processManager.ts';
+import { SessionSaver } from '../sessionSaver.ts';
+import { BlobStore } from '../transfer/blobs.ts';
+import { SaveFiles } from '../transfer/saveFiles.ts';
 import { FakeBackend, FakeStore } from './fakes.ts';
-
-/**
- * `docker run` and `docker exec` as a local process: container paths in the
- * command become folders under this script's own, and only declared variables
- * reach it. Every argv is logged, with the variables. HOME is this script's
- * folder, so a .gitconfig there can stand in for GitHub.
- */
-const LOCAL_DOCKER = `#!/usr/bin/env node
-const fs = require('fs'), path = require('path');
-const { spawn } = require('child_process');
-const args = process.argv.slice(2);
-if (args[0] !== 'run' && args[0] !== 'exec') process.exit(0);
-const declared = {}, folders = {};
-let i = 1, entrypoint = [];
-for (; args[i].startsWith('-'); i++) {
-  const flag = args[i];
-  if (flag === '-i' || flag === '--rm') continue;
-  const value = args[++i];
-  if (flag === '--entrypoint') entrypoint = [value];
-  if (flag === '-e') { const at = value.indexOf('='); if (at < 0) declared[value] = process.env[value] ?? ''; else declared[value.slice(0, at)] = value.slice(at + 1); }
-  if (flag === '--mount') { const m = /src=([^,]+),dst=([^,]+)/.exec(value); folders[m[2]] = path.join(__dirname, m[1]); }
-}
-const name = args[i++];
-fs.appendFileSync(path.join(__dirname, 'docker.log'), JSON.stringify({ args, env: declared }) + '\\n');
-const env = { PATH: __dirname + path.delimiter + process.env.PATH, HOME: __dirname, ...declared };
-if (args[0] === 'exec') { folders['${HOST_CLAUDE_HOME}'] = path.join(__dirname, 'home-' + name); folders['/workspaces/'] = path.join(__dirname, 'ws-'); }
-for (const dir of Object.values(folders)) if (!dir.endsWith('ws-')) fs.mkdirSync(dir, { recursive: true });
-const local = (s) => Object.entries(folders).reduce((out, [from, to]) => out.split(from).join(to), s);
-const [cmd, ...rest] = [...entrypoint, ...args.slice(i)].map(local);
-const child = spawn(cmd, rest, { stdio: 'inherit', env });
-child.on('close', (code) => process.exit(code ?? 1));
-child.on('error', () => process.exit(127));
-`;
+import { writeLocalDocker } from './localDocker.ts';
 
 /** Sessions whose workspace is a clone of the runner's store, as nim-session-setup makes it. */
 class CloningStore extends FakeStore {
@@ -80,7 +50,7 @@ class CloningStore extends FakeStore {
 
   override async purge(sessionId: string): Promise<number> {
     rmSync(join(this.dir, `ws-${sessionId}`), { recursive: true, force: true });
-    rmSync(join(this.dir, `home-ctr-${sessionId}`), { recursive: true, force: true });
+    for (const part of ['home', 'host']) rmSync(join(this.dir, `${part}-ctr-${sessionId}`), { recursive: true, force: true });
     return super.purge(sessionId);
   }
 }
@@ -94,9 +64,11 @@ export interface TransferRig {
   /** The session's Claude home on the runner. */
   home(sessionId: string): string;
   workspace(sessionId: string): string;
-  /** Ends the session's CLI and stops its VM, as the runner does with a session nobody came back to. */
+  /** Claude ends by itself in the session. Resolves once the turn is saved, or the save failed. */
+  endTurn(sessionId: string): Promise<void>;
+  /** Ends the session's CLI, waits for its save and stops its VM, as the runner does with a session nobody came back to. */
   stopSession(sessionId: string): Promise<void>;
-  /** The runner no longer has the session or its volumes. */
+  /** The runner no longer has the session or its volumes. A save that was not fetched stays, as after an eviction. */
   forgetSession(sessionId: string): Promise<void>;
   /** A Docker volume as a folder. */
   volume(name: string): string;
@@ -110,22 +82,32 @@ export interface TransferRig {
 /** `hello` changes what the runner reports, e.g. to stand in for an older one. */
 export async function startTransferRig(dir: string, options: { hello?: (hello: RunnerToControl) => RunnerToControl } = {}): Promise<TransferRig> {
   mkdirSync(dir, { recursive: true });
-  const docker = join(dir, 'docker');
-  writeFileSync(docker, LOCAL_DOCKER);
-  chmodSync(docker, 0o755);
+  const docker = writeLocalDocker(dir);
 
   const control = await startControlServer({ clientTokens: ['c'], runnerTokens: { r: { runnerId: 'runner-1' } }, tickIntervalMs: 0 });
   const link = await meteredLink(control.port);
   const store = new CloningStore(dir);
   let connection: ControlConnection | null = null;
+  const send = (m: RunnerToControl): void => void connection?.send(m);
+  const backend = new FakeBackend();
   const processes = new ProcessManager({
-    backend: new FakeBackend(),
-    sink: { send: (m) => void connection?.send(m), sendData: (ch, stream, payload) => void connection?.sendFrame(encodeDataFrame(ch, stream, payload)) },
+    backend,
+    sink: {
+      send,
+      sendData: (ch, stream, payload) => void connection?.sendFrame(encodeDataFrame(ch, stream, payload)),
+      congested: () => connection?.congested ?? false,
+    },
     replayBufferBytes: 8 * 1024 * 1024,
     detachedTtlMs: 60_000,
+    onClaudeExit: (sessionId) => saver.ended(sessionId),
   });
-  const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image' });
-  const daemon = new RunnerDaemon({ store, processes, ops, send: (m) => connection?.send(m), name: 'runner', daemonVersion: '1' });
+  const saves = new SaveFiles({ dir: join(dir, 'data', 'saves') });
+  saves.init();
+  const blobs = new BlobStore({ dir: join(dir, 'data', 'blobs') });
+  await blobs.init();
+  const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit) });
+  const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (sessionId) => processes.hasClaude(sessionId), repos: ops.repos, send });
+  const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send, name: 'runner', daemonVersion: '1' });
   await new Promise<void>((resolve) => {
     connection = new ControlConnection({
       url: `ws://127.0.0.1:${control.port}`,
@@ -146,8 +128,14 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
     runnerId: 'runner-1',
     home: (sessionId) => join(dir, `home-ctr-${sessionId}`),
     workspace: (sessionId) => join(dir, `ws-${sessionId}`),
+    endTurn: async (sessionId) => {
+      for (const { processId } of processes.list(sessionId)) backend.handles.find((h) => h.spec.processId === processId)?.exit(0);
+      while (processes.hasClaude(sessionId)) await new Promise((resolve) => setTimeout(resolve, 5));
+      await saver.settled(sessionId);
+    },
     stopSession: async (sessionId) => {
       await processes.killSession(sessionId);
+      await saver.settled(sessionId);
       await store.stop(sessionId);
     },
     forgetSession: async (sessionId) => { await store.purge(sessionId); },
@@ -162,6 +150,7 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
       execFileSync('git', ['config', 'uploadpack.allowAnySHA1InWant', 'true'], { cwd: repository });
     },
     close: async () => {
+      blobs.stop();
       connection?.stop();
       await link.close();
       await control.close();

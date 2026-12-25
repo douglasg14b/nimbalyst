@@ -29,6 +29,13 @@ export interface GitExecOptions {
 }
 export type GitExec = (cwd: string, args: string[], options?: GitExecOptions) => Promise<string>;
 
+/**
+ * Git options for a bundle that is uploaded: with one thread, the same commits
+ * make the same file, which the runner knows by its hash. An upload that was cut
+ * off then continues, also after a failed turn start or an app restart.
+ */
+export const SAME_PACK = ['-c', 'pack.threads=1'];
+
 /** The host sets the app's git environment (enhanced PATH, sanitized GIT_* vars); tests keep process.env. */
 let gitEnv: () => NodeJS.ProcessEnv = () => process.env;
 export function setRunnerGitEnv(provider: () => NodeJS.ProcessEnv): void {
@@ -51,7 +58,7 @@ export const execGit: GitExec = (cwd, args, options) =>
       if (error) {
         const timedOut = timeoutMs > 0 && (error as { killed?: boolean }).killed;
         const detail = timedOut ? `no answer within ${Math.round(timeoutMs / 1000)} s` : (stderr || error.message || '').toString().trim();
-        reject(Object.assign(new Error(`git ${args[0]} failed: ${detail}`), { stderr: String(stderr ?? ''), code: (error as { code?: unknown }).code }));
+        reject(Object.assign(new Error(`git ${args[args[0] === '-c' ? 2 : 0]} failed: ${detail}`), { stderr: String(stderr ?? ''), code: (error as { code?: unknown }).code }));
         return;
       }
       resolve(String(stdout));
@@ -192,6 +199,11 @@ export class RunnerGit {
     await this.git(cwd, ['update-ref', ref, sha]);
   }
 
+  /** Points a branch at a commit, creating it if needed. Rejects for one checked out in any worktree. */
+  async moveBranch(cwd: string, branch: string, sha: string): Promise<void> {
+    await this.git(cwd, ['branch', '--force', '--no-track', branch, sha]);
+  }
+
   /** Commits to ask the mirror about for a tip: the tip and first-parent ancestors at doubling distances. */
   async probeCommits(cwd: string, tip: string): Promise<string[]> {
     const chain = (await this.git(cwd, ['rev-list', '--first-parent', `--max-count=${PROBE_DEPTH + 1}`, tip]))
@@ -222,7 +234,7 @@ export class RunnerGit {
    */
   async createBundle(cwd: string, file: string, refs: string[], exclude: string[]): Promise<boolean> {
     try {
-      await this.git(cwd, ['bundle', 'create', file, ...refs, ...exclude.map((sha) => `^${sha}`)]);
+      await this.git(cwd, [...SAME_PACK, 'bundle', 'create', file, ...refs, ...exclude.map((sha) => `^${sha}`)]);
       return true;
     } catch (error) {
       if (/empty bundle/i.test(String((error as { stderr?: string }).stderr ?? (error as Error).message))) return false;

@@ -1,8 +1,8 @@
 /**
- * Runs one transfer over a control server channel to completion: input to the
- * op's stdin, its stdout to a consumer, one retry when the channel is lost, and
- * one log line with the bytes it moved. A transfer may take as long as it needs,
- * but fails when nothing moves: no bytes either way and no word from the runner.
+ * Runs one transfer over a control server channel: input to the op's stdin, its
+ * stdout to a consumer, and one log line with the bytes it moved. A transfer may
+ * take as long as it needs, but fails when nothing moves: no bytes either way and
+ * no word from the runner.
  */
 import { Transform, type Readable } from 'stream';
 import { pipeline } from 'stream/promises';
@@ -31,9 +31,14 @@ export interface TransferChannelDeps {
   stallMs?: number;
 }
 
-/** Channel loss: the op is run again once (runner README rev 3). Not a clean non-zero exit. */
-const RETRYABLE_CODES = new Set(['output_gap', 'stdin_lost', 'process_gone', 'spawn_interrupted', 'replaced', 'runner_offline', 'disconnected']);
-/** For repo.fetch, which reports git's progress all along. */
+const LOST_CODES = new Set(['interrupted', 'output_gap', 'process_gone', 'spawn_interrupted', 'replaced', 'runner_offline', 'disconnected', 'timeout']);
+
+/** The connection failed the transfer, not the transfer itself: trying again can help. */
+export function isChannelLost(error: unknown): boolean {
+  return LOST_CODES.has(String((error as { code?: unknown } | null)?.code));
+}
+
+/** For repo.fetch, which reports git's progress all along, and save.fetch, which only reads a file. */
 const STALL_MS = 2 * 60_000;
 /**
  * For the others, which may look idle for minutes: skill installs, a workspace
@@ -71,18 +76,19 @@ function counter(onBytes: (bytes: number) => void): Transform {
 export class TransferChannel {
   constructor(private readonly deps: TransferChannelDeps) {}
 
-  /** Resolves on exit code 0; anything else rejects, with the runner's `exitCode` when the op itself failed. */
+  /** `attempt`, and once more when its channel is lost. For ops that move no file by offset (resume.ts has those). */
   async run(request: TransferRequest): Promise<void> {
     try {
       await this.attempt(request);
     } catch (error) {
-      if (!RETRYABLE_CODES.has(String((error as { code?: unknown }).code))) throw error;
+      if (!isChannelLost(error)) throw error;
       this.deps.log.warn(`[runner] ${message(error)}; running ${request.op} again`);
       await this.attempt(request);
     }
   }
 
-  private async attempt({ client, runnerId, sessionId, op, opArgs, env, input, consume }: TransferRequest): Promise<void> {
+  /** Resolves on exit code 0; anything else rejects, with the runner's `exitCode` when the op itself failed. */
+  async attempt({ client, runnerId, sessionId, op, opArgs, env, input, consume }: TransferRequest): Promise<void> {
     const label = `${op} on runner ${runnerId}`;
     const startedAt = Date.now();
     let sent = 0;
@@ -90,7 +96,7 @@ export class TransferChannel {
     let stderr = '';
     const process = client.openProcess({ runnerId, sessionId, op, ...(opArgs ? { opArgs } : {}), args: [], env: env ?? {} });
 
-    const stallMs = this.deps.stallMs ?? (op === 'repo.fetch' ? STALL_MS : SILENT_STALL_MS);
+    const stallMs = this.deps.stallMs ?? (op === 'repo.fetch' || op === 'save.fetch' ? STALL_MS : SILENT_STALL_MS);
     let stalled = (): void => {};
     const timer = setTimeout(() => stalled(), stallMs);
     const moved = () => { timer.refresh(); };
@@ -98,15 +104,16 @@ export class TransferChannel {
       moved();
       stderr = (stderr + chunk.toString('utf8')).slice(-STDERR_TAIL);
     });
+    /** The process is over and its stdout has ended, so what arrived of it can still be read. */
+    let over = false;
     const exited = new Promise<void>((resolve, reject) => {
-      stalled = () => {
-        process.kill('SIGKILL');
-        reject(new Error(`${label} was stopped: nothing moved for ${Math.round(stallMs / 1000)} s${lastWords(stderr)}`));
-      };
+      stalled = () => reject(new Error(`${label} was stopped: nothing moved for ${Math.round(stallMs / 1000)} s${lastWords(stderr)}`));
       process.once('error', (error) => {
+        over = true;
         reject(Object.assign(new Error(`${label} failed: ${message(error)}`), { code: (error as { code?: unknown }).code }));
       });
       process.once('exit', (code, signal) => {
+        over = true;
         if (code === 0) resolve();
         else reject(Object.assign(new Error(`${label} failed (exit ${code ?? signal ?? 'unknown'})${lastWords(stderr)}`), { exitCode: code }));
       });
@@ -118,9 +125,12 @@ export class TransferChannel {
     try {
       await Promise.all([exited, fed, piped, consumed]);
     } catch (error) {
-      // Release this attempt's streams before a retry reuses the same files.
+      // Release this attempt's streams before a retry reuses the same files, which then hold all that arrived.
       process.stdin.destroy();
-      process.stdout.destroy();
+      if (!over) {
+        process.kill('SIGKILL');
+        process.stdout.destroy();
+      }
       await Promise.allSettled([fed, piped, consumed]);
       throw error;
     } finally {

@@ -57,6 +57,12 @@ export interface ControlServerConfig {
   tickIntervalMs?: number;
   /** Eviction target as a fraction of the budget. Default 0.85. */
   lowWater?: number;
+  /** Cleanup starts when more than this fraction of a runner's disk store is used. Default 0.8. */
+  cleanupStart?: number;
+  /** ...and stops once no more than this fraction is. Default 0.7. */
+  cleanupStop?: number;
+  /** How long session.ensure waits for cleanup to make room for a new session. Default 10 min. */
+  spaceWaitMs?: number;
   /** Per-runner disk budget for session volumes. Default 48 GB. */
   defaultBudgetBytes?: number;
   /** session.create issued by session.ensure (and by prebuilds). Default 30 min. */
@@ -216,11 +222,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
           else reject(new ControlError(reply.error.code, reply.error.message));
         });
       }),
-    openChannels: (sessionId) => {
-      let n = 0;
-      for (const channel of channels.values()) if (channel.sessionId === sessionId) n++;
-      return n;
-    },
+    openChannels: (sessionId) => [...channels.values()].filter((channel) => channel.sessionId === sessionId).map((channel) => channel.op),
   };
 
   const budgets: Record<string, number> = {};
@@ -235,6 +237,9 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     budgets,
     logger: log,
     onOperation: (op) => controlMetrics?.recordOperation(op),
+    onSaved: (session) => {
+      for (const client of clients) send(client.ws, { type: 'session_saved', session });
+    },
     ...(config.idleStopMs !== undefined ? { idleStopMs: config.idleStopMs } : {}),
     ...(config.slimAfterMs !== undefined ? { slimAfterMs: config.slimAfterMs } : {}),
     ...(config.lowWater !== undefined ? { lowWater: config.lowWater } : {}),
@@ -243,6 +248,9 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     ...(config.baseUnusedTtlMs !== undefined ? { baseUnusedTtlMs: config.baseUnusedTtlMs } : {}),
     ...(config.baseIdleTtlMs !== undefined ? { baseIdleTtlMs: config.baseIdleTtlMs } : {}),
     ...(config.storeFloor !== undefined ? { storeFloor: config.storeFloor } : {}),
+    ...(config.cleanupStart !== undefined ? { cleanupStart: config.cleanupStart } : {}),
+    ...(config.cleanupStop !== undefined ? { cleanupStop: config.cleanupStop } : {}),
+    ...(config.spaceWaitMs !== undefined ? { spaceWaitMs: config.spaceWaitMs } : {}),
   });
   lifecycle.start();
 
@@ -282,7 +290,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     }
     const { channelId, sessionId, op, bytesUp, bytesDown } = channel;
     log.info(`channel ${channelId} (${op}) closed: ${bytesUp} bytes from the desktop, ${bytesDown} to it`, { channelId, sessionId, op, bytesUp, bytesDown });
-    lifecycle.channelClosed(channelId, sessionId, op, exitCode);
+    lifecycle.channelClosed(sessionId, op, exitCode);
   };
 
   const finishRpc = (controlId: string): PendingRpc | undefined => {
@@ -380,6 +388,8 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         if (message.cwd !== undefined) open.cwd = message.cwd;
         if (message.attachProcessId !== undefined) open.attachProcessId = message.attachProcessId;
         if (message.resumeFromOffset !== undefined) open.resumeFromOffset = message.resumeFromOffset;
+        // Reattaching goes on with the turn it was.
+        if (op === 'claude' && message.attachProcessId === undefined) Object.assign(open, lifecycle.turnStarting(channelId, runner.runnerId, message.sessionId));
         send(runner.ws, open);
         return;
       }
@@ -419,15 +429,25 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         };
         if (message.capacity) info.capacity = message.capacity;
         if (typeof message.daemonVersion === 'string') info.daemonVersion = message.daemonVersion;
-        if (typeof message.transferVersion === 'number') info.transferVersion = message.transferVersion;
+        if (message.protocolVersion !== PROTOCOL_VERSION) info.outdated = true;
         registry.set(runner.runnerId, { info, processes: Array.isArray(message.processes) ? message.processes : [] });
-        log.info(`runner ${runner.runnerId} hello (${info.name})`, { runnerId: runner.runnerId, runnerName: info.name, daemonVersion: info.daemonVersion });
-        lifecycle.runnerOnline(runner.runnerId, { name: info.name, ...(info.daemonVersion ? { daemonVersion: info.daemonVersion } : {}), ...(info.capacity ? { capacity: info.capacity } : {}) });
+        log.info(`runner ${runner.runnerId} hello (${info.name})`, { runnerId: runner.runnerId, runnerName: info.name, daemonVersion: info.daemonVersion, protocolVersion: message.protocolVersion });
+        lifecycle.runnerOnline(runner.runnerId, info);
         broadcastRunnerStatus(info);
         return;
       }
-      case 'inventory':
+      case 'inventory': {
         lifecycle.inventory(runner.runnerId, message);
+        const info = registry.get(runner.runnerId)?.info;
+        const paused = message.pausedForSpace === true;
+        if (info && (info.pausedForSpace ?? false) !== paused) {
+          info.pausedForSpace = paused;
+          broadcastRunnerStatus(info);
+        }
+        return;
+      }
+      case 'save':
+        lifecycle.saveReported(runner.runnerId, message);
         return;
       case 'event':
         lifecycle.runnerEvent(runner.runnerId, message);
@@ -440,6 +460,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         return;
       }
       case 'opened': {
+        lifecycle.turnAnswered(runner.runnerId, message.channelId, true);
         const channel = channels.get(message.channelId);
         if (!channel || channel.runner !== runner || channel.processId !== null || typeof message.processId !== 'string') return;
         const key = processKey(runner.runnerId, message.processId);
@@ -453,7 +474,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         }
         channel.processId = message.processId;
         processChannels.set(key, channel.channelId);
-        lifecycle.channelOpened(channel.channelId, channel.sessionId, channel.op);
+        lifecycle.channelTraffic(channel.sessionId, channel.op);
         send(channel.client.ws, {
           type: 'opened',
           id: channel.openId,
@@ -466,6 +487,8 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         return;
       }
       case 'open_failed': {
+        // Also when the client is gone by now.
+        lifecycle.turnAnswered(runner.runnerId, message.channelId, false);
         const channel = channels.get(message.channelId);
         if (!channel || channel.runner !== runner) return;
         removeChannel(channel);
@@ -772,12 +795,11 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
       desktopSockets.close();
       runnerSockets.close();
       server.closeAllConnections();
+      // No reply reaches a step any more, so nothing writes to the database once the server is closed.
+      lifecycle.shutdown();
       server.close(() => {
-        // A tick in flight may still write; let it finish before closing the database.
-        void lifecycle.shutdown().finally(() => {
-          store.close();
-          resolve();
-        });
+        store.close();
+        resolve();
       });
     });
     return closing;

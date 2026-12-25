@@ -1,15 +1,16 @@
 /**
  * The project's commits: to the runner's store before a turn, and the session's
- * branch and checkpoint back after it.
+ * branch and checkpoint back into the project from its save.
  */
 import * as fs from 'fs';
-import { pipeline } from 'stream/promises';
+import type { SaveManifest } from '@nimbalyst/runner/protocol';
 import type { RunnerLog } from '../RunnerService';
 import { runnerRefs, type RunnerGit } from '../runnerGit';
 import type { RunnerSyncState } from '../runnerMetadata';
 import { formatBytes, type TransferChannel } from './channel';
 import type { TransferTarget } from './index';
 import { KeyedQueue } from './queue';
+import { LARGE_UPLOAD_BYTES, type FileUpload } from './resume';
 
 export interface Tip {
   ref: string;
@@ -22,23 +23,19 @@ export interface ProjectTarget extends TransferTarget {
   repoId: string;
   /** Where the runner can get the project's pushed commits itself. Absent for a project that is not on GitHub. */
   github?: { url: string; token: string | null };
-  /** Tells the user what a slow send is about, one line each. */
-  report?: (text: string) => void;
 }
-
-/** An upload above this is worth telling the user about. */
-const LARGE_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 export interface CollectedCommits {
   branchSha?: string;
   checkpointSha?: string;
-  /** The branch head on the runner as fetched, even when git kept the local branch where it was. */
+  /** The branch head on the runner, even when git kept the local branch where it was. */
   runnerBranchHead?: string;
   uncommitted: boolean;
 }
 
 export interface ProjectTransferDeps {
   channel: TransferChannel;
+  uploads: FileUpload;
   git: RunnerGit;
   tempFile: (sessionId: string, name: string) => string;
   log: RunnerLog;
@@ -90,7 +87,7 @@ export class ProjectTransfer {
       if (size > LARGE_UPLOAD_BYTES) {
         report?.(`${fetched.error ? `The runner could not fetch this project from GitHub (${fetched.error}). ` : ''}Uploading ${formatBytes(size)} of its history from this computer.`);
       }
-      await this.deps.channel.run({ ...target, op: 'git.push', opArgs: { repoId }, input: () => fs.createReadStream(file) });
+      await this.deps.uploads.run({ client, runnerId, sessionId, report, op: 'git.push', opArgs: { repoId } }, file);
     } finally {
       fs.rmSync(file, { force: true });
     }
@@ -99,7 +96,7 @@ export class ProjectTransfer {
   /** Has the runner fetch what was pushed of these tips. A failure is an answer, not an error: the upload is the fallback. */
   private async fetchFromGithub(target: ProjectTarget, missing: Tip[]): Promise<{ /** Asked for, not necessarily there. */ shas: string[]; error?: string }> {
     const { github, repoCwd, repoId, sessionId, runnerId } = target;
-    if (!github || target.transferVersion < 1) return { shas: [] };
+    if (!github) return { shas: [] };
     let shas: string[] = [];
     try {
       shas = await this.deps.git.pushedCommits(repoCwd, missing.map((tip) => tip.sha));
@@ -116,52 +113,55 @@ export class ProjectTransfer {
     }
   }
 
-  /** git.export: fetch the session branch and its checkpoint into the project. */
-  async collect({ client, runnerId, sessionId, repoCwd, repoId }: ProjectTarget, sync: RunnerSyncState & { branch: string }): Promise<CollectedCommits> {
+  /**
+   * Brings the session branch and its checkpoint into the project from a save's
+   * bundle, or without one when this computer had all of it. Doing it again
+   * changes nothing.
+   */
+  async receive(
+    { sessionId, repoCwd }: ProjectTarget, sync: RunnerSyncState & { branch: string }, manifest: SaveManifest, bundle: string | null,
+  ): Promise<CollectedCommits> {
     const { git, log } = this.deps;
     const { branch } = sync;
-    const since = [...new Set([sync.baseSha, sync.branchSha, sync.checkpointSha].filter((s): s is string => !!s))];
-    const file = this.deps.tempFile(sessionId, 'export.bundle');
-    try {
-      await this.deps.channel.run({
-        client, runnerId, sessionId, op: 'git.export', opArgs: { repoId, since },
-        consume: (stdout) => pipeline(stdout, fs.createWriteStream(file)),
-      });
-      // The runner sends nothing when this desktop already has everything, and
-      // git may leave out a ref whose tip is in `since`; that tip is the one we hold.
-      const heads = fs.statSync(file).size > 0 ? await git.bundleHeads(repoCwd, file) : [];
-      const checkpointRef = runnerRefs.checkpoint(sessionId);
-      const branchRef = runnerRefs.branch(branch);
-      const checkpoint = heads.find((h) => h.ref === checkpointRef);
-      const branchHead = heads.find((h) => h.ref === branchRef);
-      const checkpointSpec = checkpoint ? [`${checkpointRef}:${checkpointRef}`] : [];
-      let branchMoved = false;
-      if (branchHead) {
-        try {
-          await git.fetchBundle(repoCwd, file, [...checkpointSpec, `${branchRef}:${branchRef}`]);
-          branchMoved = true;
-        } catch (error) {
-          // Git refuses to move a branch checked out locally. The checkpoint's
-          // parent chain still carries the runner's commits, so keep going.
-          log.warn(`[runner] session ${sessionId}: ${branch} was not moved (${(error as Error).message}); fetched the checkpoint only`);
-          if (checkpointSpec.length > 0) await git.fetchBundle(repoCwd, file, checkpointSpec);
-        }
-      } else if (checkpointSpec.length > 0) {
-        await git.fetchBundle(repoCwd, file, checkpointSpec);
+    const checkpointRef = runnerRefs.checkpoint(sessionId);
+    const branchRef = runnerRefs.branch(branch);
+    const heads = bundle ? await git.bundleHeads(repoCwd, bundle) : [];
+    const checkpointSpec = heads.some((h) => h.ref === checkpointRef) ? [`${checkpointRef}:${checkpointRef}`] : [];
+    const branchSpec = heads.some((h) => h.ref === branchRef) ? [`${branchRef}:${branchRef}`] : [];
+    // Git refuses to move a branch checked out locally. The checkpoint's parent
+    // chain still carries the runner's commits, so keep going.
+    const notMoved = (error: unknown) => log.warn(`[runner] session ${sessionId}: ${branch} was not moved: ${(error as Error).message}`);
+    let branchMoved = false;
+    if (bundle && branchSpec.length > 0) {
+      try {
+        await git.fetchBundle(repoCwd, bundle, [...checkpointSpec, ...branchSpec]);
+        branchMoved = true;
+      } catch (error) {
+        notMoved(error);
+        if (checkpointSpec.length > 0) await git.fetchBundle(repoCwd, bundle, checkpointSpec);
       }
-      // Nothing new is "no change": the turn is still confirmed, with the checkpoint we hold (if any).
-      const checkpointSha = checkpoint?.sha ?? sync.checkpointSha;
-      const branchSha = branchHead && branchMoved ? branchHead.sha : sync.branchSha;
-      // The session branch is visible from the first turn, at its base until the agent commits.
-      if (!(await git.resolveRef(repoCwd, branchRef)) && sync.baseSha) await git.updateRef(repoCwd, branchRef, branchSha ?? sync.baseSha);
-      return {
-        branchSha,
-        checkpointSha,
-        runnerBranchHead: branchHead?.sha ?? sync.branchSha,
-        uncommitted: checkpointSha ? await git.checkpointHasChanges(repoCwd, checkpointSha) : false,
-      };
-    } finally {
-      fs.rmSync(file, { force: true });
+    } else if (bundle && checkpointSpec.length > 0) {
+      await git.fetchBundle(repoCwd, bundle, checkpointSpec);
     }
+    // The runner deletes the save once this is confirmed, so all it stands for must be here.
+    for (const sha of [manifest.branchSha, manifest.checkpointSha]) {
+      if (sha && !(await git.resolveRef(repoCwd, sha))) throw new Error(`the save builds on commit ${sha}, which this project does not have`);
+    }
+    // Git leaves a ref out of the bundle when this computer has its commit.
+    if (manifest.checkpointSha && checkpointSpec.length === 0) await git.updateRef(repoCwd, checkpointRef, manifest.checkpointSha);
+    // A branch the runner did not move stays where the user has it.
+    if (manifest.branchSha && branchSpec.length === 0 && manifest.branchSha !== sync.branchSha) {
+      branchMoved = await git.moveBranch(repoCwd, branch, manifest.branchSha).then(() => true, (error) => (notMoved(error), false));
+    }
+    const checkpointSha = manifest.checkpointSha ?? sync.checkpointSha;
+    const branchSha = branchMoved ? manifest.branchSha : sync.branchSha;
+    // The session branch is visible from the first turn, at its base until the agent commits.
+    if (!(await git.resolveRef(repoCwd, branchRef)) && sync.baseSha) await git.updateRef(repoCwd, branchRef, branchSha ?? sync.baseSha);
+    return {
+      branchSha,
+      checkpointSha,
+      runnerBranchHead: manifest.branchSha ?? sync.branchSha,
+      uncommitted: checkpointSha ? await git.checkpointHasChanges(repoCwd, checkpointSha) : false,
+    };
   }
 }

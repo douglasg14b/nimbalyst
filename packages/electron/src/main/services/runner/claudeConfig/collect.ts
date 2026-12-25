@@ -18,7 +18,7 @@ export interface ClaudeConfigSource {
 }
 
 export interface ClaudeConfigEntry {
-  /** Path inside the tar, '/'-separated. */
+  /** Path inside the copy, '/'-separated. */
   archivePath: string;
   source: string;
   dir: boolean;
@@ -52,7 +52,7 @@ const SKIPPED_DIRS = new Set(['node_modules', '.git']);
 const SKIPPED_PATHS = new Set(['skills/.trash']);
 const PLUGINS_ENTRY = 'nimbalyst-plugins';
 
-/** Lists what the tar will hold, without reading file contents. */
+/** Lists what the copy will hold, without reading file contents. */
 export async function scanClaudeConfig(source: ClaudeConfigSource): Promise<ClaudeConfigScan> {
   const entries: ClaudeConfigEntry[] = [];
   const seen = new Set<string>();

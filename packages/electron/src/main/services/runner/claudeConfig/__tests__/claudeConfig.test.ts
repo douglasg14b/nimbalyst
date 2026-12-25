@@ -4,11 +4,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { claudeProjectKey, scanClaudeConfig } from '../collect';
+import { claudeProjectKey, scanClaudeConfig, type ConfigCopy } from '../collect';
+import { configImportStream, memoryKey } from '../commit';
 import { environmentNotice } from '../notices';
 import { rewriteConfigPaths } from '../settings';
 import { ClaudeConfigSync } from '../sync';
-import { buildClaudeConfigTar } from '../tar';
 
 let root: string;
 let configDir: string;
@@ -18,12 +18,19 @@ function write(file: string, content: string) {
   fs.writeFileSync(file, content);
 }
 
-/** Extracts with the system tar (the runner's session host runs busybox tar). */
-function extract(tar: Buffer): string {
+/** The copy as git has it: checked out, byte for byte. */
+async function extract(copy: ConfigCopy): Promise<string> {
   const out = fs.mkdtempSync(path.join(root, 'out-'));
-  const r = spawnSync('tar', ['-xf', '-'], { input: tar, cwd: out, windowsHide: true });
-  expect(r.stderr.toString()).toBe('');
-  expect(r.status).toBe(0);
+  const git = (args: string[], input?: Buffer) => {
+    const r = spawnSync('git', ['-c', 'core.autocrlf=false', ...args], { input, cwd: out, windowsHide: true });
+    expect(r.stderr.toString()).toBe('');
+    expect(r.status).toBe(0);
+  };
+  const chunks: Buffer[] = [];
+  for await (const chunk of configImportStream(copy, 'refs/heads/copy', null)) chunks.push(Buffer.from(chunk));
+  git(['init', '-q']);
+  git(['fast-import', '--quiet', '--date-format=raw'], Buffer.concat(chunks));
+  git(['checkout', '-q', 'copy']);
   return out;
 }
 
@@ -61,9 +68,11 @@ describe('Claude config bundle', () => {
 
     const scan = await scanClaudeConfig({ configDir, memoryDir, pluginDirs: [pluginDir] });
     expect(scan.plugins).toEqual(['/opt/nimbalyst/claude-home/nimbalyst-plugins/claude-plugin']);
-    const out = extract(await buildClaudeConfigTar(scan, configDir));
+    const copy = { scan, configDir, memoryDir };
+    const tree = await extract(copy);
+    const out = path.join(tree, 'config');
 
-    expect(fs.readdirSync(out).sort()).toEqual(['CLAUDE.md', 'hooks', 'memory', 'nimbalyst-plugins', 'settings.json', 'skills']);
+    expect(fs.readdirSync(out).sort()).toEqual(['CLAUDE.md', 'hooks', 'nimbalyst-plugins', 'settings.json', 'skills']);
     const settings = JSON.parse(fs.readFileSync(path.join(out, 'settings.json'), 'utf8'));
     expect(settings.hooks.PreToolUse[0].hooks[0].command).toBe('node /opt/nimbalyst/claude-home/hooks/approve.ts');
     expect(settings.env).toEqual({ CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' });
@@ -71,7 +80,7 @@ describe('Claude config bundle', () => {
     expect(fs.existsSync(path.join(out, 'skills', 'review', 'node_modules'))).toBe(false);
     expect(fs.existsSync(path.join(out, 'skills', 'review', '.git'))).toBe(false);
     expect(fs.readFileSync(path.join(out, ...deep.split('/')), 'utf8')).toBe('deep\n');
-    expect(fs.readFileSync(path.join(out, 'memory', 'MEMORY.md'), 'utf8')).toBe('- fact\n');
+    expect(fs.readFileSync(path.join(tree, 'memory', memoryKey(copy)!, 'MEMORY.md'), 'utf8')).toBe('- fact\n');
     expect(fs.readFileSync(path.join(out, 'nimbalyst-plugins', 'claude-plugin', '.claude-plugin', 'plugin.json'), 'utf8')).toBe('{"name":"planning"}');
     if (process.platform !== 'win32') {
       expect(fs.statSync(path.join(out, 'skills', 'review', 'run.sh')).mode & 0o111).not.toBe(0);

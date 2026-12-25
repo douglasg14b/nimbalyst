@@ -21,18 +21,33 @@ export function parseDockerSize(text: unknown): number {
 
 const VOLUME = /^nim-(ws|home|docker|disk)-([A-Za-z0-9][A-Za-z0-9_.-]{0,62})$/;
 
-/** Volume name -> bytes, from `docker system df -v --format '{{json .}}'`. */
-export function parseVolumeSizes(dfJson: string): Map<string, number> {
-  const out = new Map<string, number>();
-  let parsed: { Volumes?: { Name?: unknown; Size?: unknown }[] };
+/** What `docker system df` says of the runner's own engine. */
+export interface DockerUsage {
+  /** Volume name -> bytes. */
+  volumes: Map<string, number>;
+  images: number;
+}
+
+/** From `docker system df -v --format '{{json .}}'`. */
+export function parseDockerUsage(dfJson: string): DockerUsage {
+  const out: DockerUsage = { volumes: new Map(), images: 0 };
+  let parsed: { Volumes?: { Name?: unknown; Size?: unknown }[]; Images?: { UniqueSize?: unknown; SharedSize?: unknown }[] };
   try {
     parsed = JSON.parse(dfJson.trim().split('\n')[0] ?? '{}');
   } catch {
     return out;
   }
   for (const v of parsed.Volumes ?? []) {
-    if (typeof v?.Name === 'string') out.set(v.Name, parseDockerSize(v.Size));
+    if (typeof v?.Name === 'string') out.volumes.set(v.Name, parseDockerSize(v.Size));
   }
+  // Docker does not say which images share which layers. Versions of one image share
+  // nearly all of theirs, so the largest share is counted once.
+  let shared = 0;
+  for (const image of parsed.Images ?? []) {
+    out.images += parseDockerSize(image?.UniqueSize);
+    shared = Math.max(shared, parseDockerSize(image?.SharedSize));
+  }
+  out.images += shared;
   return out;
 }
 
@@ -46,8 +61,10 @@ export interface SessionFacts {
   hosts: ReadonlyMap<string, 'running' | 'stopped'>;
   /** Sessions with a rev 3 host (no layout label). */
   legacyHosts: ReadonlySet<string>;
-  processes: (sessionId: string) => number;
 }
+
+/** A session as the disks and Docker show it; the daemon adds what it knows of its processes and saves. */
+export type SessionSizes = Pick<RunnerInventorySession, 'sessionId' | 'hostState' | 'bytes'>;
 
 /**
  * Per-session inventory (rev 4). ws and docker are the exclusive bytes of the
@@ -56,8 +73,8 @@ export interface SessionFacts {
  * reported absent with zero bytes: it is not migrated, and the control server
  * treats it as evicted.
  */
-export function buildSessions(facts: SessionFacts): RunnerInventorySession[] {
-  const { volumes, volumeSizes, disks, hosts, legacyHosts, processes } = facts;
+export function buildSessions(facts: SessionFacts): SessionSizes[] {
+  const { volumes, volumeSizes, disks, hosts, legacyHosts } = facts;
   const home = new Map<string, number>();
   const legacy = new Set(legacyHosts);
   const ids = new Set<string>([...disks.keys(), ...hosts.keys(), ...legacyHosts]);
@@ -68,7 +85,7 @@ export function buildSessions(facts: SessionFacts): RunnerInventorySession[] {
     if (m[1] === 'home') home.set(m[2], volumeSizes.get(name) ?? 0);
     if (m[1] === 'ws' || m[1] === 'docker') legacy.add(m[2]);
   }
-  const sessions: RunnerInventorySession[] = [];
+  const sessions: SessionSizes[] = [];
   for (const sessionId of ids) {
     const current = disks.has(sessionId) || hosts.has(sessionId);
     const d = disks.get(sessionId);
@@ -77,7 +94,7 @@ export function buildSessions(facts: SessionFacts): RunnerInventorySession[] {
       : legacy.has(sessionId)
         ? { ws: 0, home: 0, docker: 0 }
         : { ws: 0, home: home.get(sessionId) ?? 0, docker: 0 };
-    sessions.push({ sessionId, hostState: hosts.get(sessionId) ?? 'absent', bytes, processes: processes(sessionId) });
+    sessions.push({ sessionId, hostState: hosts.get(sessionId) ?? 'absent', bytes });
   }
   return sessions.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
 }
@@ -156,6 +173,36 @@ export class Mutex {
     const result = this.tail.then(fn);
     this.tail = result.then(() => undefined, () => undefined);
     return result;
+  }
+}
+
+/** Any number of changes at once, or one reading: a reading sees all of a change or nothing of it. */
+export class ChangeGate {
+  private readonly changes = new Set<Promise<unknown>>();
+  private reading: Promise<void> | null = null;
+
+  async change<T>(fn: () => Promise<T>): Promise<T> {
+    while (this.reading) await this.reading;
+    const change = fn();
+    this.changes.add(change);
+    try {
+      return await change;
+    } finally {
+      this.changes.delete(change);
+    }
+  }
+
+  async read<T>(fn: () => Promise<T>): Promise<T> {
+    while (this.reading) await this.reading;
+    let done!: () => void;
+    this.reading = new Promise((resolve) => (done = resolve));
+    try {
+      await Promise.allSettled(this.changes);
+      return await fn();
+    } finally {
+      this.reading = null;
+      done();
+    }
   }
 }
 

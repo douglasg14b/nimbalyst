@@ -3,7 +3,12 @@
 // inventories, answers control_rpc methods, and runs the policy tick: the plan
 // comes from policy.ts, and every step is re-verified under the session's lock
 // right before it runs. A destructive step writes its intent event before the
-// runner RPC and changes state only on success.
+// runner RPC and changes state only on success. Steps on different sessions run
+// side by side, and a pass does not wait for the steps of an earlier one.
+//
+// Turns say where a session's work is. The turn is counted here, before a new
+// Claude process is opened; the runner reports which turn its save file holds,
+// and the desktop which turn it has copied. policy.ts workState compares them.
 //
 // Rev 4 (README "Revision 4"): it also keeps the environment registry and the
 // bases on each runner. env.observe schedules prebuilds (one at a time per
@@ -11,13 +16,14 @@
 // listed and never subject to session policy), session.ensure clones new and
 // slim sessions from a ready base, and the tick deletes unused bases.
 //
-// Every step that reaches a runner (start, stop, slim, evict, purge, base build
-// and delete) is also written to the operations record with its duration,
+// Every step that reaches a runner (start, save, stop, slim, evict, purge, base
+// build and delete) is also written to the operations record with its duration,
 // outcome and phases (recordOperation), at the point that decides its outcome.
 import { randomBytes } from 'node:crypto';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
-import { conversationRole } from '../protocol/transfer.ts';
+import { TRANSFERS, isTransferOp } from '../protocol/transfer.ts';
 import type {
+  ChannelOp,
   ControlBaseRecord,
   ControlEnvironmentRecord,
   ControlOperationKind,
@@ -29,39 +35,53 @@ import type {
   ControlSessionRecord,
   ControlSessionState,
   ControlStartSource,
+  PrebuildConfig,
   RpcError,
   RunnerBaseInfo,
   RunnerInventorySession,
   RunnerRpcMethod,
   RunnerRpcMethods,
   RunnerToControl,
+  SaveInfo,
+  SessionCreateParams,
   SessionRepoSpec,
   SessionSetupSpec,
+  SystemUsage,
 } from '../protocol/messages.ts';
 import {
-  DEFAULT_STORE_FLOOR,
   baseExpiry,
   builderSessionId,
-  canDeleteBaseForBudget,
+  canArchive,
+  canDeleteBaseForSpace,
   canEvict,
+  canFree,
   canIdleStop,
-  canPurgeLegacy,
   canSlim,
   checkAdmission,
+  cleaningNow,
   holdsVolumes,
   isBuilderSession,
-  isKitConfirmed,
+  isGone,
+  needsCleanup,
   planPolicy,
+  retryPauseMs,
+  sessionSpace,
+  storeMarks,
   totalBytes,
+  workState,
+  type Admission,
   type BaseAction,
   type BaseFacts,
+  type CleanupConfig,
+  type Cleaning,
   type PolicyConfig,
   type RunnerFacts,
   type SessionAction,
   type SessionFacts,
+  type Space,
 } from './policy.ts';
 import { errorText, outcomeOf, sanitizeTimings, startSource } from './operations.ts';
-import type { ControlStore } from './store.ts';
+import type { ControlStore, StoredSession } from './store.ts';
 
 export class ControlError extends Error {
   readonly code: RpcError['code'];
@@ -75,19 +95,18 @@ export class ControlError extends Error {
 export interface RunnerLink {
   isOnline(runnerId: string): boolean;
   call<M extends RunnerRpcMethod>(runnerId: string, method: M, params: RunnerRpcMethods[M]['params'], timeoutMs: number): Promise<RunnerRpcMethods[M]['result']>;
-  /** Channels currently open to the session through this control server. */
-  openChannels(sessionId: string): number;
+  /** What the channels currently open to the session through this control server run. */
+  openChannels(sessionId: string): ChannelOp[];
 }
 
-export interface LifecycleOptions {
+/** CleanupConfig: when cleanup starts and stops (policy.ts). lowWater defaults to 0.85. */
+export interface LifecycleOptions extends Partial<CleanupConfig> {
   store: ControlStore;
   link: RunnerLink;
   /** Default 15 min. */
   idleStopMs?: number;
   /** Slim a stopped session idle this long, budget or not. Default 24 h; 0 disables. */
   slimAfterMs?: number;
-  /** Default 0.85. */
-  lowWater?: number;
   /** Budget for runners without their own. Default 48 GB (a runner with about 60 GB usable). */
   defaultBudgetBytes?: number;
   budgets?: Record<string, number>;
@@ -95,16 +114,18 @@ export interface LifecycleOptions {
   createTimeoutMs?: number;
   /** stop, slim, purge. Default 5 min. */
   opTimeoutMs?: number;
-  /** Activity is persisted at most this often per session (immediately when it un-confirms a kit). Default 2 s. */
+  /** How long session.ensure waits for cleanup to make room. Default 10 min. */
+  spaceWaitMs?: number;
+  /** Activity is written at most this often per session. Default 2 s. */
   activityWriteMs?: number;
   /** Rev 4: delete a ready base never used this long (and a superseded one unused this long). Default 24 h. */
   baseUnusedTtlMs?: number;
   /** Rev 4: delete a base last used longer ago than this. Default 7 days. */
   baseIdleTtlMs?: number;
-  /** Rev 4: fraction of the disk store kept free (admission and budget). Default 0.1. */
-  storeFloor?: number;
   /** Every recorded operation, after it is written (the control server's metrics). Must not throw. */
   onOperation?: (op: ControlOperationRecord) => void;
+  /** A session's save was written or failed. Must not throw. */
+  onSaved?: (session: ControlSessionRecord) => void;
   now?: () => number;
   logger?: Logger;
 }
@@ -129,6 +150,8 @@ export const DEFAULT_BUDGET_BYTES = 48_000_000_000;
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const STORE_ID = /^[A-Za-z0-9-]{1,64}$/;
 /** dc2:<tree sha>:<runtime key>, dcj2:<blob sha>:<runtime key>, default2:<runtime key> (earlier: no runtime key, or ...1); kept loose so the desktop can add schemes. */
 const ENV_KEY = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 /** Ids this control server mints; only these are cleaned up when found unknown on a runner. */
@@ -139,18 +162,31 @@ const PREBUILD_BRANCH = 'nimbalyst/prebuild';
 const PREBUILD_RETRY_MS = 60 * 60_000;
 /** A ready base missing from an inventory is treated as gone only after this long (an inventory may predate its snapshot). */
 const BASE_VANISH_GRACE_MS = 5 * 60_000;
+/** A save may start the session's VM and read a large workspace. */
+const SAVE_TIMEOUT_MS = 30 * 60_000;
 const STATES: ControlSessionState[] = ['creating', 'running', 'stopped', 'slim', 'evicted', 'purged', 'failed'];
 
-interface Activity {
-  last: number;
-  persisted: number;
-  confirmedAt: number | null;
+/** Steps that change what a session has on the runner: their runner method and events. */
+const STEPS = {
+  stop: { method: 'session.stop', op: 'session.stop', state: 'stopped', events: ['session.stopping', 'session.stopped', 'session.stop_failed'] },
+  slim: { method: 'session.slim', op: 'session.slim', state: 'slim', events: ['session.slimming', 'session.slimmed', 'session.slim_failed'] },
+  evict: { method: 'session.purge', op: 'session.evict', state: 'evicted', events: ['session.evicting', 'session.evicted', 'session.evict_failed'] },
+  purge: { method: 'session.purge', op: 'session.purge', state: 'purged', events: ['session.purging', 'session.purged', 'session.purge_failed'] },
+} as const;
+
+/** What the control server knows of a runner since it started. */
+interface RunnerRuntime {
+  /** Order of the last inventory and the last finished destructive step (this.seq). */
+  inventorySeq: number;
+  actionSeq: number;
+  cleaning: Cleaning;
+  outdated?: boolean;
+  pausedForSpace?: boolean;
+  system?: SystemUsage;
 }
 
-interface RunnerRuntime {
-  lastInventoryAt: number;
-  lastActionAt: number;
-}
+/** Failures in a row, and when to try again. */
+type Retries = Map<string, { failures: number; at: number }>;
 
 const parseMs = (iso: string | undefined): number => (iso ? Date.parse(iso) : Number.NaN);
 
@@ -158,6 +194,18 @@ function sanitizeBytes(raw: unknown): ControlSessionRecord['bytes'] {
   const b = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
   return { ws: n(b.ws), home: n(b.home), docker: n(b.docker) };
+}
+
+function validSave(raw: unknown): SaveInfo | undefined {
+  const s = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  if (typeof s.saveId !== 'string' || !SHA256.test(s.saveId) || !Number.isSafeInteger(s.turn) || (s.turn as number) < 0) return undefined;
+  if (typeof s.bytes !== 'number' || !Number.isFinite(s.bytes) || typeof s.at !== 'string') return undefined;
+  return { saveId: s.saveId, turn: s.turn as number, bytes: s.bytes, at: s.at };
+}
+
+/** Commits of the session the desktop is known to hold: a save leaves them out. */
+function knownCommits(rec: Pick<StoredSession, 'baseSha' | 'checkpointSha'>): string[] {
+  return [rec.baseSha, rec.checkpointSha].filter((sha) => sha !== undefined);
 }
 
 /** What a runner's report says the tier is. Evicted and purged records only change when the session runs again. */
@@ -206,18 +254,15 @@ function validStore(raw: unknown): { total: number; free: number; used: number; 
 export class Lifecycle {
   private readonly store: ControlStore;
   private readonly link: RunnerLink;
-  private readonly idleStopMs: number;
-  private readonly slimAfterMs: number;
-  private readonly lowWater: number;
+  private readonly policy: PolicyConfig;
   private readonly defaultBudgetBytes: number;
   private readonly budgets: Record<string, number>;
   private readonly createTimeoutMs: number;
   private readonly opTimeoutMs: number;
+  private readonly spaceWaitMs: number;
   private readonly activityWriteMs: number;
-  private readonly baseUnusedTtlMs: number | undefined;
-  private readonly baseIdleTtlMs: number | undefined;
-  private readonly storeFloor: number;
   private readonly onOperation: ((op: ControlOperationRecord) => void) | undefined;
+  private readonly onSaved: (session: ControlSessionRecord) => void;
   private readonly now: () => number;
   private readonly log: Logger;
 
@@ -233,38 +278,55 @@ export class Lifecycle {
   private readonly baseOps = new Set<string>();
   /** Builder sessions with a cleanup purge in flight. */
   private readonly builderPurges = new Set<string>();
-  /** Sessions a rev 4 runner reports in the rev 3 layout (absent, zero bytes). */
-  private readonly legacy = new Set<string>();
-  private readonly legacyReported = new Set<string>();
+  /** `${runnerId}\n${repoId}\n${envKey}` -> the Claude config its prebuild includes. */
+  private readonly prebuildConfigs = new Map<string, PrebuildConfig>();
 
-  /** Session id -> runner id of a lifecycle step in flight (held under the session lock). */
-  private readonly inflight = new Map<string, string>();
+  /** Sessions with a step in flight or waiting. */
   private readonly locks = new Map<string, Promise<void>>();
-  private readonly activity = new Map<string, Activity>();
+  /** Session saves in flight. They hold no lock: starting a turn does not wait for one. */
+  private readonly saves = new Map<string, { runnerId: string; done: Promise<void> }>();
+  /** Session or base id -> what the step in flight on it will free. */
+  private readonly freeing = new Map<string, { runnerId: string; space: Space }>();
+  private readonly saveRetries: Retries = new Map();
+  private readonly stepRetries: Retries = new Map();
+  /** Session -> id of its recorded save, when the last inventory did not list it. */
+  private readonly missingSaves = new Map<string, string>();
+  /** Saves a session.saveCopied is in flight for. */
+  private readonly droppingSaves = new Set<string>();
+  /** Session -> inventories in a row that had nothing of it. */
+  private readonly absent = new Map<string, number>();
+  /** Channels whose new Claude process the runner has not answered for: the turn each one started. */
+  private readonly startingTurns = new Map<number, { runnerId: string; sessionId: string; turn: number }>();
+  /** Session -> when its activity was last written. */
+  private readonly touched = new Map<string, number>();
+  /** Session starts waiting for cleanup, woken by the runner's next inventory. */
+  private readonly spaceWaiters = new Map<string, { runnerId: string; wake: () => void }>();
   private readonly runtime = new Map<string, RunnerRuntime>();
-  /** Open channels that save a conversation to the desktop: channel id -> session and open time. */
-  private readonly kitExports = new Map<number, { sessionId: string; openedAt: number }>();
-  /** Session -> open time of its last save that exited 0: what a confirmation can vouch for. */
-  private readonly lastKitExport = new Map<string, number>();
-  private ticking: Promise<void> | null = null;
+  private seq = 0;
   private tickRequested = false;
   private stopped = false;
 
   constructor(opts: LifecycleOptions) {
     this.store = opts.store;
     this.link = opts.link;
-    this.idleStopMs = opts.idleStopMs ?? 15 * 60_000;
-    this.slimAfterMs = opts.slimAfterMs ?? 24 * 60 * 60_000;
-    this.lowWater = opts.lowWater ?? 0.85;
+    this.policy = {
+      idleStopMs: opts.idleStopMs ?? 15 * 60_000,
+      slimAfterMs: opts.slimAfterMs ?? 24 * 60 * 60_000,
+      lowWater: opts.lowWater ?? 0.85,
+      ...(opts.storeFloor !== undefined ? { storeFloor: opts.storeFloor } : {}),
+      ...(opts.cleanupStart !== undefined ? { cleanupStart: opts.cleanupStart } : {}),
+      ...(opts.cleanupStop !== undefined ? { cleanupStop: opts.cleanupStop } : {}),
+      ...(opts.baseUnusedTtlMs !== undefined ? { baseUnusedTtlMs: opts.baseUnusedTtlMs } : {}),
+      ...(opts.baseIdleTtlMs !== undefined ? { baseIdleTtlMs: opts.baseIdleTtlMs } : {}),
+    };
     this.defaultBudgetBytes = opts.defaultBudgetBytes ?? DEFAULT_BUDGET_BYTES;
     this.budgets = opts.budgets ?? {};
     this.createTimeoutMs = opts.createTimeoutMs ?? 30 * 60_000;
     this.opTimeoutMs = opts.opTimeoutMs ?? 5 * 60_000;
+    this.spaceWaitMs = opts.spaceWaitMs ?? 10 * 60_000;
     this.activityWriteMs = opts.activityWriteMs ?? 2000;
-    this.baseUnusedTtlMs = opts.baseUnusedTtlMs;
-    this.baseIdleTtlMs = opts.baseIdleTtlMs;
-    this.storeFloor = opts.storeFloor ?? DEFAULT_STORE_FLOOR;
     this.onOperation = opts.onOperation;
+    this.onSaved = opts.onSaved ?? (() => {});
     this.now = opts.now ?? Date.now;
     this.log = opts.logger ?? noopLogger;
   }
@@ -307,23 +369,14 @@ export class Lifecycle {
     return this.budgets[runnerId] ?? this.defaultBudgetBytes;
   }
 
-  /**
-   * Control server start. Activity seen by a previous process is unknown, so
-   * every session that may be running counts as active now: a confirmation
-   * from before the restart cannot make it evictable. Every runner is offline
-   * until it says hello again.
-   */
+  /** Control server start: every runner is offline until it says hello again. */
   start(): void {
-    const now = this.iso();
-    for (const rec of this.store.listSessions()) {
-      if (rec.state === 'running' || rec.state === 'creating') this.store.setLastActive(rec.sessionId, now);
-    }
     for (const runner of this.store.listRunners()) if (runner.online) this.store.putRunner({ ...runner, online: false });
   }
 
   // ---------- runner reports ----------
 
-  runnerOnline(runnerId: string, hello: { name: string; daemonVersion?: string; capacity?: Record<string, number> }): void {
+  runnerOnline(runnerId: string, hello: { name: string; daemonVersion?: string; capacity?: Record<string, number>; outdated?: boolean }): void {
     const prior = this.store.getRunner(runnerId);
     const rec: ControlRunnerRecord = {
       runnerId,
@@ -339,11 +392,14 @@ export class Lifecycle {
     if (prior?.store) rec.store = prior.store;
     this.store.putRunner(rec);
     // Sizes from before this connection may be stale: nothing destructive until a new inventory.
-    this.runtime.set(runnerId, { lastInventoryAt: 0, lastActionAt: this.now() });
-    this.event('runner.online', { runnerId, detail: { name: hello.name, daemonVersion: hello.daemonVersion } });
+    const { cleaning, system } = this.runtimeFor(runnerId);
+    this.runtime.set(runnerId, { inventorySeq: 0, actionSeq: ++this.seq, cleaning, ...(system ? { system } : {}), ...(hello.outdated ? { outdated: true } : {}) });
+    this.event('runner.online', { runnerId, detail: { name: hello.name, daemonVersion: hello.daemonVersion, ...(hello.outdated ? { outdated: true } : {}) } });
   }
 
   runnerOffline(runnerId: string): void {
+    // Claude may have started for these: their turn stands, and what it left is saved like any other.
+    for (const [channelId, start] of this.startingTurns) if (start.runnerId === runnerId) this.startingTurns.delete(channelId);
     const rec = this.store.getRunner(runnerId);
     if (rec) this.store.putRunner({ ...rec, online: false, lastSeenAt: this.iso() });
     this.event('runner.offline', { runnerId });
@@ -353,9 +409,10 @@ export class Lifecycle {
     const items = Array.isArray(inv.sessions) ? inv.sessions : [];
     // Rev 4 runners report their disk store; everything rev 4 below is gated on it.
     const store = validStore(inv.store);
-    const seen = new Set<string>();
+    const seen = new Map<string, RunnerInventorySession>();
     const builders = new Set<string>();
     let nimBytes = 0;
+    /** Claude files on the system disk; those in the store are in store.used. */
     let homeBytes = 0;
     for (const item of items) {
       if (!item || typeof item.sessionId !== 'string' || !SESSION_ID.test(item.sessionId)) continue;
@@ -367,18 +424,19 @@ export class Lifecycle {
         builders.add(sessionId);
         continue;
       }
-      seen.add(sessionId);
-      homeBytes += bytes.home;
+      seen.set(sessionId, item);
+      const homeInStore = item.homeInStore === true;
+      if (!homeInStore) homeBytes += bytes.home;
       const processes = typeof item.processes === 'number' && item.processes > 0 ? Math.round(item.processes) : 0;
       const host = item.hostState === 'running' || item.hostState === 'stopped' ? item.hostState : 'absent';
-      // The daemon reports a rev 3 session (legacy volumes, no disks) absent with zero bytes.
-      if (store && host === 'absent' && totalBytes({ bytes }) === 0) this.legacy.add(sessionId);
-      else this.legacy.delete(sessionId);
       const rec = this.store.getSession(sessionId);
       if (!rec) {
-        // Created around the control server (a raw session.create) or before it kept state: adopt, unconfirmed.
-        const state = observedState('stopped', host, bytes);
-        this.store.putSession({ sessionId, runnerId, state, createdAt: this.iso(), lastActiveAt: this.iso(), bytes, processes });
+        // Created around the control server (a raw session.create) or before it kept state. Claude may have run in it:
+        // turn 1, not saved. With nothing but its save file left it holds no volumes.
+        const nothing = host === 'absent' && totalBytes({ bytes }) === 0;
+        if (nothing && !item.save) continue;
+        const state = nothing ? 'evicted' : observedState('stopped', host, bytes);
+        this.store.putSession({ sessionId, runnerId, state, createdAt: this.iso(), lastActiveAt: this.iso(), turn: 1, bytes, homeInStore, processes });
         this.event('session.adopted', { runnerId, sessionId, detail: { state, bytes } });
         continue;
       }
@@ -390,8 +448,9 @@ export class Lifecycle {
         rec.runnerId = runnerId;
       }
       rec.bytes = bytes;
+      rec.homeInStore = homeInStore;
       rec.processes = processes;
-      if (!this.inflight.has(sessionId)) {
+      if (!this.locks.has(sessionId)) {
         const next = observedState(rec.state, host, bytes);
         if (next !== rec.state) {
           this.event('session.observed', { runnerId, sessionId, detail: { from: rec.state, to: next, hostState: host } });
@@ -400,20 +459,19 @@ export class Lifecycle {
           rec.state = next;
         }
       }
-      this.mergeActivity(rec);
       this.store.putSession(rec);
-      if (this.legacy.has(sessionId) && holdsVolumes(rec.state) && !isKitConfirmed(rec) && !this.legacyReported.has(sessionId)) {
-        // Purged by the policy only once the desktop confirms its kit; until then its volumes stay.
-        this.legacyReported.add(sessionId);
-        this.event('session.legacy_unconfirmed', { runnerId, sessionId, detail: { state: rec.state } });
-        this.log.warn(`session ${sessionId} on ${runnerId} is in the rev 3 layout and has no confirmed kit; its legacy volumes are kept`, { sessionId, runnerId });
-      }
     }
-    for (const rec of this.store.listSessions({ runnerId })) {
-      if (seen.has(rec.sessionId) || this.inflight.has(rec.sessionId) || !holdsVolumes(rec.state)) continue;
+    const rt = this.runtimeFor(runnerId);
+    for (const { sessionId } of this.store.listSessions({ runnerId })) {
+      const item = seen.get(sessionId);
+      // A runner of another version does not report saves as this one knows them.
+      if (!rt.outdated) this.reconcileSave(sessionId, validSave(item?.save), item?.saveError);
+      const rec = this.store.getSession(sessionId)!;
+      if (item) this.absent.delete(sessionId);
+      if (item || this.locks.has(sessionId) || !holdsVolumes(rec.state)) continue;
+      this.absent.set(sessionId, (this.absent.get(sessionId) ?? 0) + 1);
       if (rec.state === 'failed' && totalBytes(rec) === 0 && rec.processes === 0) continue;
-      this.event('session.vanished', { runnerId, sessionId: rec.sessionId, detail: { state: rec.state } });
-      this.mergeActivity(rec);
+      this.event('session.vanished', { runnerId, sessionId, detail: { state: rec.state } });
       this.store.putSession({ ...rec, state: 'failed', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0, lastError: 'no longer on the runner: its volumes were removed outside the control server' });
     }
     // Rev 4: clones share extents, so the store's used bytes (plus home volumes) is the real footprint.
@@ -422,11 +480,100 @@ export class Lifecycle {
     if (runner) {
       const disk = inv.disk && typeof inv.disk.total === 'number' && typeof inv.disk.free === 'number' ? { total: inv.disk.total, free: inv.disk.free } : runner.disk;
       this.store.putRunner({ ...runner, nimBytes, ...(disk ? { disk } : {}), ...(store ? { store } : {}), lastSeenAt: this.iso() });
-      if (nimBytes > runner.budgetBytes || (store && store.free < this.storeFloor * store.total)) this.requestTick();
     }
     if (store && Array.isArray(inv.bases)) this.reconcileBases(runnerId, inv.bases, builders);
-    const rt = this.runtimeFor(runnerId);
-    rt.lastInventoryAt = this.now();
+    rt.inventorySeq = ++this.seq;
+    rt.pausedForSpace = inv.pausedForSpace === true;
+    if (inv.system && typeof inv.system === 'object') rt.system = inv.system;
+    const facts = this.runnerFacts(runnerId);
+    rt.cleaning = cleaningNow(facts, this.policy);
+    if (needsCleanup(facts, this.policy)) this.requestTick();
+    for (const waiter of this.spaceWaiters.values()) if (waiter.runnerId === runnerId) waiter.wake();
+  }
+
+  /**
+   * The session's save file as an inventory lists it. A recorded save it does not
+   * list is only dropped by the second inventory in a row: the runner builds one at
+   * a time, so the first may be older than the save, the second is not. Until then
+   * nothing is freed on the word of that save (SessionFacts.saveMissing).
+   */
+  private reconcileSave(sessionId: string, listed: SaveInfo | undefined, error: RunnerInventorySession['saveError']): void {
+    const rec = this.store.getSession(sessionId)!;
+    if (listed && listed.saveId === rec.copiedSaveId) {
+      this.dropCopiedSave(rec.runnerId, sessionId, listed.saveId);
+      listed = undefined;
+    }
+    const known = rec.save;
+    if (listed && (!known || listed.turn >= known.turn)) {
+      this.takeSave(sessionId, listed);
+    } else if (known && this.missingSaves.get(sessionId) !== known.saveId) {
+      this.missingSaves.set(sessionId, known.saveId);
+    } else if (known) {
+      this.missingSaves.delete(sessionId);
+      this.patch(sessionId, (r) => {
+        delete r.save;
+        delete r.savedTurn;
+      });
+      this.event('session.save_lost', { runnerId: rec.runnerId, sessionId, detail: { turn: known.turn, saveId: known.saveId } });
+      this.log.warn(`the runner no longer has the save of ${sessionId} (turn ${known.turn}), and no desktop copied it`, { sessionId, runnerId: rec.runnerId, turn: known.turn });
+      if (listed) this.takeSave(sessionId, listed);
+    }
+    if (error && typeof error.message === 'string') this.noteSaveError(sessionId, error.turn, error.message);
+  }
+
+  private takeSave(sessionId: string, save: SaveInfo): void {
+    this.missingSaves.delete(sessionId);
+    const before = this.store.getSession(sessionId);
+    if (!before || before.save?.saveId === save.saveId || before.copiedSaveId === save.saveId) return;
+    const rec = this.patch(sessionId, (r) => {
+      r.save = save;
+      r.savedTurn = save.turn;
+      // A session this control server adopted: the runner knows its turn better.
+      r.turn = Math.max(r.turn, save.turn);
+      if (save.turn === r.turn) delete r.saveError;
+    });
+    if (save.turn === rec.turn) this.saveRetries.delete(sessionId);
+    this.event('session.saved', { runnerId: rec.runnerId, sessionId, detail: { turn: save.turn, bytes: save.bytes, saveId: save.saveId } });
+    this.onSaved(this.view(rec));
+  }
+
+  /** Records why the session's current turn is not saved. True when that is news. */
+  private noteSaveError(sessionId: string, turn: number, message: string): boolean {
+    const rec = this.store.getSession(sessionId);
+    if (!rec || rec.turn !== turn || rec.savedTurn === turn || rec.copiedTurn === turn || rec.saveError === message) return false;
+    this.onSaved(this.view(this.patch(sessionId, (r) => {
+      r.saveError = message;
+    })));
+    return true;
+  }
+
+  /** The runner saved a turn, or failed to. */
+  saveReported(runnerId: string, msg: Extract<RunnerToControl, { type: 'save' }>): void {
+    const sessionId = msg.sessionId;
+    if (typeof sessionId !== 'string' || this.store.getSession(sessionId)?.runnerId !== runnerId) return;
+    const save = validSave(msg.save);
+    if (save) {
+      this.takeSave(sessionId, save);
+      this.requestTick();
+    } else if (typeof msg.error === 'string' && this.noteSaveError(sessionId, msg.turn, msg.error)) {
+      this.event('session.save_failed', { runnerId, sessionId, detail: { turn: msg.turn, message: msg.error } });
+      // The attempt this control server asked for counts when its reply arrives.
+      if (!this.saves.has(sessionId)) this.noteFailure(this.saveRetries, sessionId);
+    }
+  }
+
+  /** The desktop holds this save, so the runner may delete it. Tried again whenever an inventory still lists it. */
+  private dropCopiedSave(runnerId: string, sessionId: string, saveId: string): void {
+    if (this.droppingSaves.has(saveId) || !this.link.isOnline(runnerId) || this.runtimeFor(runnerId).outdated) return;
+    this.droppingSaves.add(saveId);
+    this.link.call(runnerId, 'session.saveCopied', { sessionId, saveId }, this.opTimeoutMs)
+      .catch((err: unknown) => this.log.warn(`session.saveCopied for ${sessionId} failed: ${errorMessage(err)}`, { sessionId, runnerId, err: errorMessage(err) }))
+      .finally(() => this.droppingSaves.delete(saveId));
+  }
+
+  private noteFailure(retries: Retries, sessionId: string): void {
+    const failures = (retries.get(sessionId)?.failures ?? 0) + 1;
+    retries.set(sessionId, { failures, at: this.now() + retryPauseMs(failures) });
   }
 
   /**
@@ -495,7 +642,7 @@ export class Lifecycle {
       },
     ).finally(() => {
       this.baseOps.delete(baseId);
-      this.runtimeFor(runnerId).lastActionAt = this.now();
+      this.sizesChanged(runnerId);
     }).catch(() => undefined);
   }
 
@@ -517,7 +664,7 @@ export class Lifecycle {
       },
     ).finally(() => {
       this.builderPurges.delete(sessionId);
-      this.runtimeFor(runnerId).lastActionAt = this.now();
+      this.sizesChanged(runnerId);
     }).catch(() => undefined);
   }
 
@@ -530,83 +677,67 @@ export class Lifecycle {
 
   // ---------- activity (from channels the control server forwards) ----------
 
-  channelOpened(channelId: number, sessionId: string, op: string): void {
-    if (conversationRole(op) === 'save') this.kitExports.set(channelId, { sessionId, openedAt: this.now() });
-    else if (op === 'claude') this.touch(sessionId);
+  /**
+   * A new Claude process is about to be opened: counts the turn, before anything is
+   * sent, and returns what the runner's `open` carries. Null for a session without
+   * a record on this runner.
+   */
+  turnStarting(channelId: number, runnerId: string, sessionId: string): { turn: number; have: string[] } | null {
+    if (this.store.getSession(sessionId)?.runnerId !== runnerId) return null;
+    const { turn, baseSha, checkpointSha } = this.patch(sessionId, (r) => {
+      r.turn += 1;
+      delete r.saveError;
+    });
+    this.saveRetries.delete(sessionId);
+    this.absent.delete(sessionId);
+    this.startingTurns.set(channelId, { runnerId, sessionId, turn });
+    return { turn, have: knownCommits({ baseSha, checkpointSha }) };
+  }
+
+  /** The runner answered the open. A turn that did not start is taken back: the session's work is where it was. */
+  turnAnswered(runnerId: string, channelId: number, opened: boolean): void {
+    const start = this.startingTurns.get(channelId);
+    if (start?.runnerId !== runnerId) return;
+    this.startingTurns.delete(channelId);
+    if (opened || this.store.getSession(start.sessionId)?.turn !== start.turn) return;
+    this.patch(start.sessionId, (r) => {
+      r.turn -= 1;
+    });
   }
 
   channelTraffic(sessionId: string, op: string): void {
     if (op === 'claude') this.touch(sessionId);
   }
 
-  channelClosed(channelId: number, sessionId: string, op: string, exitCode: number | null | undefined): void {
-    if (op === 'claude') this.touch(sessionId);
-    if (conversationRole(op) === 'restore' && exitCode === 0 && this.store.getSession(sessionId)) {
-      this.store.setKitImportPending(sessionId, false);
-      this.event('kit.imported', { sessionId });
+  channelClosed(sessionId: string, op: string, exitCode: number | null | undefined): void {
+    this.channelTraffic(sessionId, op);
+    if (isTransferOp(op) && TRANSFERS[op].restoresConversation && exitCode === 0 && this.store.getSession(sessionId)) {
+      this.store.setRestorePending(sessionId, false);
+      this.event('conversation.restored', { sessionId });
     }
-    const exp = this.kitExports.get(channelId);
-    this.kitExports.delete(channelId);
-    if (exp && exitCode === 0) this.lastKitExport.set(exp.sessionId, exp.openedAt);
   }
 
-  /** Claude traffic. Persisted at most every activityWriteMs, but at once when it un-confirms a kit. */
-  touch(sessionId: string): void {
+  /** lastActiveAt orders cleanup and starts the idle stop. Written at most every activityWriteMs per session. */
+  private touch(sessionId: string): void {
     const now = this.now();
-    const a = this.activityFor(sessionId);
-    if (!a) return;
-    a.last = Math.max(a.last, now);
-    if (a.last - a.persisted >= this.activityWriteMs || (a.confirmedAt !== null && a.persisted <= a.confirmedAt)) this.persistActivity(sessionId, a);
-  }
-
-  private activityFor(sessionId: string): Activity | null {
-    let a = this.activity.get(sessionId);
-    if (!a) {
-      const rec = this.store.getSession(sessionId);
-      if (!rec) return null;
-      const last = parseMs(rec.lastActiveAt);
-      a = { last, persisted: last, confirmedAt: rec.kitConfirmedAt ? parseMs(rec.kitConfirmedAt) : null };
-      this.activity.set(sessionId, a);
-    }
-    return a;
-  }
-
-  private persistActivity(sessionId: string, a: Activity): void {
-    this.store.setLastActive(sessionId, this.iso(a.last));
-    a.persisted = a.last;
-  }
-
-  /** Writes every unpersisted activity; called before anything reads or decides on lastActiveAt. */
-  flushActivity(): void {
-    for (const [sessionId, a] of this.activity) if (a.last > a.persisted) this.persistActivity(sessionId, a);
-  }
-
-  /** Before writing a record read earlier: never let it carry an older lastActiveAt than the cache. */
-  private mergeActivity(rec: ControlSessionRecord): void {
-    const a = this.activity.get(rec.sessionId);
-    if (a && a.last > parseMs(rec.lastActiveAt)) {
-      rec.lastActiveAt = this.iso(a.last);
-      a.persisted = a.last;
-    }
-  }
-
-  private markActive(rec: ControlSessionRecord, at: number): void {
-    rec.lastActiveAt = this.iso(at);
-    const a = this.activity.get(rec.sessionId);
-    if (a) {
-      a.last = Math.max(a.last, at);
-      a.persisted = a.last;
-    }
+    if (now - (this.touched.get(sessionId) ?? 0) < this.activityWriteMs) return;
+    this.touched.set(sessionId, now);
+    this.store.setLastActive(sessionId, this.iso(now));
   }
 
   /** Re-reads the record, applies `fn` and writes it, synchronously, so no await can interleave. */
-  private patch(sessionId: string, fn: (rec: ControlSessionRecord) => void): ControlSessionRecord {
+  private patch(sessionId: string, fn: (rec: StoredSession) => void): StoredSession {
     const rec = this.store.getSession(sessionId);
     if (!rec) throw new ControlError('not_found', `no session ${sessionId}`);
-    this.mergeActivity(rec);
     fn(rec);
     this.store.putSession(rec);
     return rec;
+  }
+
+  /** The record as the desktop gets it. */
+  private view(rec: StoredSession): ControlSessionRecord {
+    const { copiedSaveId: _internal, ...record } = rec;
+    return { ...record, work: workState(rec, this.link.openChannels(rec.sessionId).includes('claude')) };
   }
 
   // ---------- control_rpc ----------
@@ -621,6 +752,10 @@ export class Lifecycle {
         const state = params.state;
         if (state !== undefined && !STATES.includes(state as ControlSessionState)) throw new ControlError('bad_request', `unknown state ${String(state)}`);
         const runnerId = typeof params.runnerId === 'string' ? params.runnerId : undefined;
+        if (params.sessionId !== undefined) {
+          const one = this.store.getSession(requireSessionId(params.sessionId));
+          return (one ? [this.view(one)] : []) as R;
+        }
         return this.stateSessions({ ...(runnerId ? { runnerId } : {}), ...(state ? { state: state as ControlSessionState } : {}) }) as R;
       }
       case 'state.events': {
@@ -630,8 +765,12 @@ export class Lifecycle {
       }
       case 'session.ensure':
         return (await this.ensure(params)) as R;
-      case 'session.kitConfirmed':
-        return this.kitConfirmed(params) as R;
+      case 'session.copied':
+        return this.copied(params) as R;
+      case 'session.save':
+        return (await this.saveNow(params)) as R;
+      case 'session.free':
+        return (await this.free(params)) as R;
       case 'session.setCompleted':
         return this.setCompleted(params) as R;
       case 'session.purge':
@@ -652,12 +791,22 @@ export class Lifecycle {
   }
 
   stateRunners(): ControlRunnerRecord[] {
-    return this.store.listRunners().map((r) => ({ ...r, online: this.link.isOnline(r.runnerId) }));
+    return this.store.listRunners().map((r) => {
+      const { outdated, pausedForSpace, system } = this.runtimeFor(r.runnerId);
+      const rec: ControlRunnerRecord = { ...r, online: this.link.isOnline(r.runnerId) };
+      if (outdated) rec.outdated = true;
+      if (pausedForSpace) rec.pausedForSpace = true;
+      if (system) rec.system = system;
+      if (r.store) {
+        const { startBytes, stopBytes } = storeMarks(r.store.total, this.policy);
+        rec.cleanup = { startBytes, stopBytes };
+      }
+      return rec;
+    });
   }
 
   stateSessions(filter: { runnerId?: string; state?: ControlSessionState } = {}): ControlSessionRecord[] {
-    this.flushActivity();
-    return this.store.listSessions(filter).filter((s) => !isBuilderSession(s.sessionId));
+    return this.store.listSessions(filter).filter((s) => !isBuilderSession(s.sessionId)).map((s) => this.view(s));
   }
 
   stateEnvironments(filter: { repoId?: string } = {}): ControlEnvironmentRecord[] {
@@ -676,7 +825,19 @@ export class Lifecycle {
     if (typeof repoId !== 'string' || !SHA.test(repoId)) throw new ControlError('bad_request', 'repoId must be a commit sha');
     if (typeof envKey !== 'string' || !ENV_KEY.test(envKey)) throw new ControlError('bad_request', 'envKey must be an environment key such as dc1:<sha>');
     if (typeof commit !== 'string' || !SHA.test(commit)) throw new ControlError('bad_request', 'commit must be a commit sha');
+    const config = params.config as Partial<PrebuildConfig> | null | undefined;
+    if (config !== undefined) {
+      if (typeof config?.storeId !== 'string' || !STORE_ID.test(config.storeId)) throw new ControlError('bad_request', 'config.storeId is not valid');
+      if (typeof config.commit !== 'string' || !SHA.test(config.commit)) throw new ControlError('bad_request', 'config.commit must be a commit sha');
+      this.prebuildConfigs.set(`${runnerId}\n${repoId}\n${envKey}`, { storeId: config.storeId, commit: config.commit });
+    }
+    this.requireCurrent(runnerId);
     return { base: this.observeEnv(runnerId, repoId, envKey, commit) };
+  }
+
+  private requireCurrent(runnerId: string): void {
+    if (!this.runtimeFor(runnerId).outdated) return;
+    throw new ControlError('bad_request', `runner ${runnerId} runs a version this control server cannot start sessions on. It updates itself once no session is running on it; try again after that`);
   }
 
   /** Registers the environment; starts a prebuild when the runner has no building or ready base for it. */
@@ -750,8 +911,14 @@ export class Lifecycle {
     this.event('base.building', { runnerId, sessionId: builder, detail: { baseId, repoId: base.repoId, envKey: base.envKey, commit: base.commit } });
     try {
       if (!this.link.isOnline(runnerId)) throw new ControlError('runner_offline', `runner ${runnerId} is not connected`);
-      const setup: SessionSetupSpec = { repo: { repoId: base.repoId, baseSha: base.commit, branch: PREBUILD_BRANCH } };
-      const created = await timed('runner_create', () => this.link.call(runnerId, 'session.create', { sessionId: builder, setup }, this.createTimeoutMs));
+      this.requireCurrent(runnerId);
+      const config = this.prebuildConfigs.get(`${runnerId}\n${base.repoId}\n${base.envKey}`);
+      const create: SessionCreateParams = {
+        sessionId: builder,
+        setup: { repo: { repoId: base.repoId, baseSha: base.commit, branch: PREBUILD_BRANCH } },
+        ...(config ? { config } : {}),
+      };
+      const created = await timed('runner_create', () => this.link.call(runnerId, 'session.create', create, this.createTimeoutMs));
       runnerPhases = sanitizeTimings(created?.timings) ?? {};
       await timed('runner_stop', () => this.link.call(runnerId, 'session.stop', { sessionId: builder }, this.opTimeoutMs));
       // Not idempotent: a lost reply is settled by the inventory (bases[]), never by a retry.
@@ -766,7 +933,7 @@ export class Lifecycle {
       // The next inventory that lists the builder purges it again.
       this.event('base.builder_purge_failed', { runnerId, sessionId: builder, detail: { baseId, code: e.code, message: e.message } });
     }
-    this.runtimeFor(runnerId).lastActionAt = this.now();
+    this.sizesChanged(runnerId);
     if (this.stopped) return;
     this.recordOperation({
       kind: 'base.build', runnerId, sessionId: builder, baseId, envKey: base.envKey, startedAtMs: started,
@@ -860,38 +1027,45 @@ export class Lifecycle {
     const repo = validateRepo(params.repo);
     const image = params.image;
     if (image !== undefined && (typeof image !== 'string' || !image)) throw new ControlError('bad_request', 'image must be a string');
-    if (!this.link.isOnline(runnerId)) throw new ControlError('runner_offline', `runner ${runnerId} is not connected`);
+    this.requireOnline(runnerId);
+    this.requireCurrent(runnerId);
 
     const requestedAt = this.now();
-    return this.withLock(sessionId, runnerId, async () => {
+    return this.withLock(sessionId, async () => {
       // Control server phases; the runner's timings are merged under them.
       const phases: Record<string, number> = {};
       const lockWait = this.now() - requestedAt;
       if (lockWait > 0) phases.lock_wait = lockWait;
-      this.flushActivity();
       const prior = this.store.getSession(sessionId);
       if (prior && prior.runnerId !== runnerId && holdsVolumes(prior.state) && prior.state !== 'failed') {
         throw new ControlError('bad_request', `session ${sessionId} lives on runner ${prior.runnerId}`);
       }
       const isNew = !prior || !holdsVolumes(prior.state) || prior.runnerId !== runnerId || (prior.state === 'failed' && totalBytes(prior) === 0);
-      const everRan = !!prior && (prior.kitSeq !== undefined || prior.state !== 'creating');
+      const everRan = !!prior && (prior.turn > 0 || prior.state !== 'creating');
       const source = (cloned: boolean, waitedForBase: boolean): ControlStartSource =>
         startSource({ priorState: prior?.state ?? null, isNew, everRan, cloned, waitedForBase });
       const startOp = { kind: 'session.start' as const, runnerId, sessionId, startedAtMs: requestedAt, ...(repo?.envKey ? { envKey: repo.envKey } : {}) };
+      if (isNew && prior?.save && prior.save.turn > (prior.copiedTurn ?? 0)) {
+        throw new ControlError('save_pending', `the last turn of session ${sessionId} is saved on runner ${runnerId} and not on this computer yet; it is being fetched, and the session can start once it is here`);
+      }
       if (isNew) {
-        const admission = checkAdmission(this.runnerFacts(runnerId), this.sessionFacts(), this.lowWater, { bases: this.baseFacts(), now: this.now(), storeFloor: this.storeFloor });
-        if (!admission.ok) {
-          this.event('admission.refused', { runnerId, sessionId, detail: { usedBytes: admission.usedBytes, projectedBytes: admission.projectedBytes, budgetBytes: admission.budgetBytes, unconfirmed: admission.unconfirmed, ...(admission.storeFreeBytes !== undefined ? { storeFreeBytes: admission.storeFreeBytes } : {}) } });
-          const error = new ControlError('runner_full', admission.message);
+        const { admission, waitedMs } = await this.makeRoom(runnerId, sessionId);
+        if (waitedMs !== undefined) phases.space_wait = waitedMs;
+        if (admission.verdict !== 'ok') {
+          const { verdict: _verdict, message, ...detail } = admission;
+          this.event('admission.refused', { runnerId, sessionId, detail });
+          const error = new ControlError('runner_full', message);
           this.recordOperation({ ...startOp, outcome: 'refused', source: source(false, false), phases, error });
           throw error;
         }
+        this.requireOnline(runnerId);
       }
-      const now = this.now();
-      const rec: ControlSessionRecord = prior
-        ? { ...prior }
-        : { sessionId, runnerId, state: 'creating', createdAt: this.iso(now), lastActiveAt: this.iso(now), bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 };
+      const now = this.iso();
+      // Read again: the wait may have been long, and what the runner and the desktop reported meanwhile stands.
+      const rec: StoredSession = this.store.getSession(sessionId)
+        ?? { sessionId, runnerId, state: 'creating', createdAt: now, lastActiveAt: now, turn: 0, bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 };
       rec.runnerId = runnerId;
+      rec.lastActiveAt = now;
       rec.state = 'creating';
       if (repo) {
         rec.repoId = repo.repoId;
@@ -900,10 +1074,10 @@ export class Lifecycle {
         if (repo.envKey) rec.envKey = repo.envKey;
       }
       delete rec.lastError;
-      this.markActive(rec, now);
       this.store.putSession(rec);
-      // A rebuild stays "rebuilt" until a kit.import succeeds, even across a failed create, a lost reply or a retry.
-      if (everRan && isNew) this.store.setKitImportPending(sessionId, true);
+      this.absent.delete(sessionId);
+      // A rebuild stays "rebuilt" until a conversation.restore succeeds, even across a failed create, a lost reply or a retry.
+      if (everRan && isNew) this.store.setRestorePending(sessionId, true);
 
       // Rev 4: a ready base for the environment. The daemon clones only missing disks (all of a new
       // session, docker.img of a slim one) and ignores fromBase for a host that still exists.
@@ -929,8 +1103,8 @@ export class Lifecycle {
         if (fromBase) this.unpinBase(fromBase);
       }
       phases.runner_create = Math.max(0, this.now() - createStart);
-      if (everRan && session.freshWorkspace === true) this.store.setKitImportPending(sessionId, true);
-      const rebuilt = this.store.isKitImportPending(sessionId);
+      if (everRan && session.freshWorkspace === true) this.store.setRestorePending(sessionId, true);
+      const rebuilt = this.store.isRestorePending(sessionId);
       // Only a disk really cloned counts as a use of the base.
       const cloned = typeof session.fromBase === 'string' && session.fromBase ? session.fromBase : undefined;
       if (cloned) {
@@ -942,127 +1116,244 @@ export class Lifecycle {
         r.processes = session.processes.length;
         if (cloned) r.baseId = cloned;
         delete r.lastError;
-        this.markActive(r, this.now());
+        r.lastActiveAt = this.iso();
       });
       this.event(!prior ? 'session.created' : rebuilt ? 'session.rebuilt' : 'session.started', { runnerId, sessionId, detail: { from: prior?.state ?? null, repo: repo ?? null, ...(cloned ? { fromBase: cloned } : {}) } });
       this.recordOperation({
         ...startOp, outcome: 'ok', source: source(!!cloned, chosen.waitedMs !== undefined),
         phases: { ...sanitizeTimings(session.timings), ...phases }, ...(cloned ? { baseId: cloned } : {}),
       });
-      return { session, record, rebuilt };
+      return { session, record: this.view(record), rebuilt };
     });
   }
 
-  private kitConfirmed(params: Record<string, unknown>): ControlRpcMethods['session.kitConfirmed']['result'] {
-    const sessionId = requireSessionId(params.sessionId);
-    const { kitSeq, checkpointSha } = params;
-    if (typeof kitSeq !== 'number' || !Number.isSafeInteger(kitSeq) || kitSeq < 0) throw new ControlError('bad_request', 'kitSeq must be a non-negative integer');
-    if (checkpointSha !== undefined && (typeof checkpointSha !== 'string' || !SHA.test(checkpointSha))) throw new ControlError('bad_request', 'checkpointSha must be a commit sha');
-    this.flushActivity();
-    const current = this.store.getSession(sessionId);
-    if (!current) throw new ControlError('not_found', `no session ${sessionId}`);
-    if (current.kitSeq !== undefined && kitSeq < current.kitSeq) return { record: current }; // a late, older confirmation
-    // The kit can only vouch for what happened before its export started.
-    const exportedAt = this.lastKitExport.get(sessionId);
-    const basis = exportedAt ?? this.now();
-    const record = this.patch(sessionId, (r) => {
-      const prev = r.kitConfirmedAt ? parseMs(r.kitConfirmedAt) : 0;
-      const at = Math.max(prev, basis);
-      r.kitSeq = kitSeq;
-      r.kitConfirmedAt = this.iso(at);
-      if (checkpointSha !== undefined) r.checkpointSha = checkpointSha as string;
-      const a = this.activityFor(sessionId);
-      if (a) a.confirmedAt = at;
+  private requireOnline(runnerId: string): void {
+    if (!this.link.isOnline(runnerId)) throw new ControlError('runner_offline', `runner ${runnerId} is not connected`);
+  }
+
+  /**
+   * Whether the runner has the space for a new session, after waiting for cleanup to
+   * make it when that can. Refused at once when nothing is left to free. While it
+   * waits every inventory is a new look, and it is refused when two in a row leave
+   * nothing to free (the first may be older than the last step), or after spaceWaitMs.
+   */
+  private async makeRoom(runnerId: string, sessionId: string): Promise<{ admission: Admission; waitedMs?: number }> {
+    const check = (): Admission => checkAdmission(this.runnerFacts(runnerId), this.sessionFacts(), this.baseFacts(), this.now(), this.policy);
+    let admission = check();
+    if (admission.verdict === 'ok' || (admission.verdict === 'refuse' && this.runnerFacts(runnerId).inventoryFresh)) return { admission };
+    const started = this.now();
+    this.event('session.waiting_for_space', { runnerId, sessionId, detail: { usedBytes: admission.usedBytes, working: admission.working, unsaved: admission.unsaved } });
+    let wake = (): void => {};
+    this.spaceWaiters.set(sessionId, { runnerId, wake: () => wake() });
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      wake();
+    }, this.spaceWaitMs);
+    for (let refusals = 0; admission.verdict !== 'ok' && refusals < 2 && !expired && !this.stopped;) {
+      this.requestTick();
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+      admission = check();
+      refusals = admission.verdict === 'refuse' && this.runnerFacts(runnerId).inventoryFresh ? refusals + 1 : 0;
+    }
+    clearTimeout(timer);
+    this.spaceWaiters.delete(sessionId);
+    const waitedMs = Math.max(0, this.now() - started);
+    this.event('session.waited_for_space', { runnerId, sessionId, detail: { admitted: admission.verdict === 'ok', seconds: Math.round(waitedMs / 1000) } });
+    return { admission, waitedMs };
+  }
+
+  // ---------- saves ----------
+
+  /**
+   * session.save on the runner, once at a time per session. Rejects with what the
+   * runner answered, which is recorded and retried after a pause.
+   */
+  private save(sessionId: string, reason: string, full = false): Promise<void> {
+    const inFlight = this.saves.get(sessionId);
+    if (inFlight) return inFlight.done;
+    const rec = this.store.getSession(sessionId)!;
+    // Not a failed save: no pause, and nothing to tell the user about the session.
+    this.requireOnline(rec.runnerId);
+    this.requireCurrent(rec.runnerId);
+    const done = this.runSave(rec, reason, full).finally(() => {
+      this.saves.delete(sessionId);
+      this.requestTick();
     });
-    this.event('kit.confirmed', { runnerId: record.runnerId, sessionId, detail: { kitSeq, checkpointSha: checkpointSha ?? null, confirmedAt: record.kitConfirmedAt, basis: exportedAt !== undefined ? 'kit.export' : 'now' } });
-    return { record };
+    this.saves.set(sessionId, { runnerId: rec.runnerId, done });
+    return done;
+  }
+
+  private async runSave({ sessionId, runnerId, turn, baseSha, checkpointSha, envKey }: StoredSession, reason: string, full: boolean): Promise<void> {
+    const op = { kind: 'session.save' as const, runnerId, sessionId, reason, startedAtMs: this.now(), ...(envKey ? { envKey } : {}) };
+    try {
+      this.event('session.saving', { runnerId, sessionId, detail: { turn, reason } });
+      const reply = await this.link.call(runnerId, 'session.save', {
+        sessionId, turn, ...(full ? { full, have: knownCommits({ baseSha }) } : { have: knownCommits({ baseSha, checkpointSha }) }),
+      }, SAVE_TIMEOUT_MS);
+      const save = validSave(reply?.save);
+      if (!save || save.turn < turn) throw new ControlError('internal', `the runner answered session.save for turn ${turn} with ${JSON.stringify(reply?.save ?? null)}`);
+      this.takeSave(sessionId, save);
+      this.saveRetries.delete(sessionId);
+      this.recordOperation({ ...op, outcome: 'ok', bytes: save.bytes });
+    } catch (err) {
+      const error = toControlError(err);
+      this.noteSaveError(sessionId, turn, error.message);
+      this.noteFailure(this.saveRetries, sessionId);
+      this.event('session.save_failed', { runnerId, sessionId, detail: { turn, code: error.code, message: error.message } });
+      this.recordOperation({ ...op, outcome: outcomeOf(error.code), error });
+      throw error;
+    }
+  }
+
+  private requireSession(raw: unknown): StoredSession {
+    const sessionId = requireSessionId(raw);
+    const rec = this.store.getSession(sessionId);
+    if (!rec) throw new ControlError('not_found', `no session ${sessionId}`);
+    return rec;
+  }
+
+  private async saveNow(params: Record<string, unknown>): Promise<ControlRpcMethods['session.save']['result']> {
+    const rec = this.requireSession(params.sessionId);
+    const { sessionId } = rec;
+    const { work } = this.view(rec);
+    if (work === 'working') throw new ControlError('bad_request', `Claude is running in session ${sessionId}; it is saved when the turn ends`);
+    const full = params.full === true && rec.turn > 0;
+    if (work === 'unsaved' || full) {
+      if (isGone(this.facts(rec))) throw new ControlError('bad_request', `nothing of session ${sessionId} is left on the runner to save`);
+      await this.save(sessionId, full ? 'the desktop lacks what the save builds on' : 'requested by the desktop', full);
+    }
+    return { record: this.view(this.store.getSession(sessionId)!) };
+  }
+
+  /** The desktop holds a save. One for an older turn than it already had is late, and one the runner has replaced says nothing of the new one. */
+  private copied(params: Record<string, unknown>): ControlRpcMethods['session.copied']['result'] {
+    const rec = this.requireSession(params.sessionId);
+    const { turn, saveId, checkpointSha } = params;
+    if (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn < 0) throw new ControlError('bad_request', 'turn must be a non-negative integer');
+    if (typeof saveId !== 'string' || !SHA256.test(saveId)) throw new ControlError('bad_request', 'saveId must be a SHA-256');
+    if (checkpointSha !== undefined && (typeof checkpointSha !== 'string' || !SHA.test(checkpointSha))) throw new ControlError('bad_request', 'checkpointSha must be a commit sha');
+    const { sessionId, runnerId } = rec;
+    if (turn > rec.turn) throw new ControlError('bad_request', `session ${sessionId} is at turn ${rec.turn}, not ${turn}`);
+    if (turn < (rec.copiedTurn ?? 0) || (rec.save?.turn === turn && rec.save.saveId !== saveId)) return { record: this.view(rec) };
+    const isCurrent = rec.save?.saveId === saveId;
+    const record = this.patch(sessionId, (r) => {
+      r.copiedTurn = turn;
+      r.copiedSaveId = saveId;
+      if (checkpointSha !== undefined) r.checkpointSha = checkpointSha as string;
+      if (isCurrent) {
+        delete r.save;
+        delete r.savedTurn;
+      }
+      if (turn === r.turn) delete r.saveError;
+    });
+    this.event('session.copied', { runnerId, sessionId, detail: { turn, saveId, checkpointSha: checkpointSha ?? null } });
+    if (isCurrent) {
+      this.missingSaves.delete(sessionId);
+      this.dropCopiedSave(runnerId, sessionId, saveId);
+    }
+    return { record: this.view(record) };
   }
 
   private setCompleted(params: Record<string, unknown>): ControlRpcMethods['session.setCompleted']['result'] {
-    const sessionId = requireSessionId(params.sessionId);
+    const current = this.requireSession(params.sessionId);
     const { completed } = params;
     if (typeof completed !== 'boolean') throw new ControlError('bad_request', 'completed must be a boolean');
-    const current = this.store.getSession(sessionId);
-    if (!current) throw new ControlError('not_found', `no session ${sessionId}`);
-    if (current.completed === completed) return { record: current };
-    const record = this.patch(sessionId, (r) => {
+    if (current.completed === completed) return { record: this.view(current) };
+    const record = this.patch(current.sessionId, (r) => {
       r.completed = completed;
     });
-    this.event(completed ? 'session.completed' : 'session.reopened', { runnerId: record.runnerId, sessionId });
-    return { record };
+    this.event(completed ? 'session.completed' : 'session.reopened', { runnerId: record.runnerId, sessionId: record.sessionId });
+    return { record: this.view(record) };
   }
 
-  private async purge(params: Record<string, unknown>): Promise<ControlRpcMethods['session.purge']['result']> {
-    const sessionId = requireSessionId(params.sessionId);
-    const reason = typeof params.reason === 'string' && params.reason ? params.reason : 'unspecified';
-    const existing = this.store.getSession(sessionId);
-    if (!existing) throw new ControlError('not_found', `no session ${sessionId}`);
-    const requestedAt = this.now();
-    return this.withLock(sessionId, existing.runnerId, async () => {
-      this.flushActivity();
+  /** Throws unless `rule` (canFree, canArchive) finds that nothing is lost. Call it under the session's lock. */
+  private requireFreeable(rec: StoredSession, rule: (s: SessionFacts) => boolean): SessionFacts {
+    const facts = this.facts(rec, true);
+    if (rule(facts)) return facts;
+    const why = facts.work === 'unsaved' ? `its last turn is not saved${rec.saveError ? `: ${rec.saveError}` : ''}`
+      : facts.work === 'saved' ? 'the runner no longer lists its save'
+        : 'Claude is running in it';
+    throw new ControlError('bad_request', `session ${rec.sessionId} cannot be freed: ${why}`);
+  }
+
+  private async free(params: Record<string, unknown>): Promise<ControlRpcMethods['session.free']['result']> {
+    const { sessionId } = this.requireSession(params.sessionId);
+    return this.withLock(sessionId, async () => {
       const rec = this.store.getSession(sessionId)!;
-      if (rec.state === 'purged') return { record: rec };
-      const { runnerId } = rec;
-      const purgeOp = { kind: 'session.purge' as const, runnerId, sessionId, startedAtMs: requestedAt, reason, ...(rec.envKey ? { envKey: rec.envKey } : {}) };
-      if (!this.link.isOnline(runnerId)) {
-        if (holdsVolumes(rec.state)) {
-          const error = new ControlError('runner_offline', `runner ${runnerId} is not connected; session ${sessionId} still has volumes there`);
-          this.recordOperation({ ...purgeOp, outcome: 'failed', error });
-          throw error;
-        }
-        const record = this.patch(sessionId, (r) => {
-          r.state = 'purged';
-          r.purgedAt = this.iso();
-        });
-        this.event('session.purged', { runnerId, sessionId, detail: { reason, freedBytes: 0, runnerOffline: true } });
-        this.recordOperation({ ...purgeOp, outcome: 'ok', bytes: 0 });
-        return { record };
-      }
-      this.event('session.purging', { runnerId, sessionId, detail: { reason, state: rec.state, bytes: rec.bytes } });
-      let freedBytes: number;
+      if (!holdsVolumes(rec.state)) return { record: this.view(rec) };
+      const facts = this.requireFreeable(rec, canFree);
+      this.requireOnline(rec.runnerId);
+      return { record: this.view(await this.step('evict', facts, 'requested by the desktop')) };
+    });
+  }
+
+  /**
+   * Archive: whatever is not saved is saved first, and the save file stays for the
+   * desktop. If that fails nothing is removed, and the desktop tries again later.
+   * force removes everything.
+   */
+  private async purge(params: Record<string, unknown>): Promise<ControlRpcMethods['session.purge']['result']> {
+    const existing = this.requireSession(params.sessionId);
+    const { sessionId, runnerId } = existing;
+    const reason = typeof params.reason === 'string' && params.reason ? params.reason : 'unspecified';
+    const force = params.force === true;
+    const startedAtMs = this.now();
+    const checked = async <T>(check: () => T | Promise<T>): Promise<T> => {
       try {
-        ({ freedBytes } = await this.link.call(runnerId, 'session.purge', { sessionId }, this.opTimeoutMs));
+        return await check();
       } catch (err) {
         const error = toControlError(err);
-        this.patch(sessionId, (r) => {
-          r.lastError = `session.purge: ${error.message}`;
-        });
-        this.event('session.purge_failed', { runnerId, sessionId, detail: { reason, code: error.code, message: error.message } });
-        this.recordOperation({ ...purgeOp, outcome: outcomeOf(error.code), error });
+        this.recordOperation({ kind: 'session.purge', runnerId, sessionId, startedAtMs, reason, outcome: outcomeOf(error.code), error, ...(existing.envKey ? { envKey: existing.envKey } : {}) });
         throw error;
       }
-      this.runtimeFor(runnerId).lastActionAt = this.now();
-      const record = this.patch(sessionId, (r) => {
-        r.state = 'purged';
-        r.purgedAt = this.iso();
-        r.bytes = { ws: 0, home: 0, docker: 0 };
-        r.processes = 0;
-        delete r.lastError;
+    };
+    // Archiving ends the turn; the runner then saves it like any other.
+    if (!force && this.view(existing).work === 'working') {
+      await checked(() => this.withLock(sessionId, async () => {
+        this.requireOnline(runnerId);
+        const facts = this.facts(this.store.getSession(sessionId)!, true);
+        if (facts.work === 'working') await this.step('stop', facts, 'archived while Claude was running');
+      }));
+    }
+    // Outside the lock: a save may take long, and the user may come back to the session meanwhile.
+    const before = this.facts(this.store.getSession(sessionId)!);
+    if (!force && before.work === 'unsaved' && !isGone(before)) await checked(() => this.save(sessionId, 'before archiving'));
+    return this.withLock(sessionId, async () => {
+      const rec = this.store.getSession(sessionId)!;
+      if (rec.state === 'purged' && !(force && rec.save)) return { record: this.view(rec) };
+      const facts = await checked(() => {
+        // Force also removes the save file, which only the runner can do.
+        if (holdsVolumes(rec.state) || (force && rec.save)) this.requireOnline(rec.runnerId);
+        return this.requireFreeable(rec, force ? () => true : canArchive);
       });
-      this.event('session.purged', { runnerId, sessionId, detail: { reason, freedBytes } });
-      this.recordOperation({ ...purgeOp, outcome: 'ok', bytes: freedBytes });
-      return { record };
+      return { record: this.view(await this.step('purge', facts, reason, { force, startedAtMs })) };
     });
   }
 
   // ---------- policy tick ----------
 
-  /** No more ticks; resolves when the one in progress (if any) is done. */
-  async shutdown(): Promise<void> {
+  /** No more passes. Steps in flight end with their connections; nothing waits for them. */
+  shutdown(): void {
     this.stopped = true;
-    await this.ticking?.catch(() => undefined);
+    for (const waiter of this.spaceWaiters.values()) waiter.wake();
   }
 
-  /** Runs one policy pass. Concurrent calls share the pass in progress. */
-  tick(): Promise<void> {
-    if (this.stopped) return Promise.resolve();
-    this.ticking ??= this.runTick().finally(() => {
-      this.ticking = null;
-    });
-    return this.ticking;
+  /**
+   * One policy pass: plans now, starts every step at once, and resolves when these
+   * steps are done. Passes may overlap: a session with a step in flight is not
+   * planned again, and what that step will free counts in the plan.
+   */
+  async tick(): Promise<void> {
+    if (this.stopped) return;
+    const runners = this.store.listRunners().map((r) => this.runnerFacts(r.runnerId));
+    const actions = planPolicy(this.now(), this.policy, runners, this.sessionFacts(), this.baseFacts());
+    await Promise.all(actions.map((action) => (action.kind === 'deleteBase' ? this.executeBaseDelete(action) : this.execute(action))));
   }
 
-  /** Soon, once: after an inventory over budget. */
+  /** Soon, once: after a report that may give the policy something to do. */
   requestTick(): void {
     if (this.tickRequested) return;
     this.tickRequested = true;
@@ -1072,41 +1363,20 @@ export class Lifecycle {
     });
   }
 
-  private policyConfig(): PolicyConfig {
-    return {
-      idleStopMs: this.idleStopMs,
-      slimAfterMs: this.slimAfterMs,
-      lowWater: this.lowWater,
-      storeFloor: this.storeFloor,
-      ...(this.baseUnusedTtlMs !== undefined ? { baseUnusedTtlMs: this.baseUnusedTtlMs } : {}),
-      ...(this.baseIdleTtlMs !== undefined ? { baseIdleTtlMs: this.baseIdleTtlMs } : {}),
-    };
-  }
-
-  private async runTick(): Promise<void> {
-    this.flushActivity();
-    const runners = this.store.listRunners().map((r) => this.runnerFacts(r.runnerId));
-    const actions = planPolicy(this.now(), this.policyConfig(), runners, this.sessionFacts(), this.baseFacts());
-    for (const action of actions) {
-      if (this.stopped) return;
-      if (action.kind === 'deleteBase') await this.executeBaseDelete(action);
-      else await this.execute(action);
-    }
-  }
-
   private async executeBaseDelete(action: BaseAction): Promise<void> {
     const { baseId, runnerId, reason } = action;
     const facts = this.baseFacts();
     const base = facts.find((b) => b.baseId === baseId);
     // Re-verify on fresh facts, synchronously with marking it busy: an ensure may have pinned or used it since the plan.
     const still = !!base && base.runnerId === runnerId && !base.busy && base.state === 'ready' && this.link.isOnline(runnerId) && (
-      action.budget ? canDeleteBaseForBudget(base, this.now())
-        : baseExpiry(base, this.now(), this.policyConfig(), facts.filter((b) => b.runnerId === runnerId)) !== null);
+      action.forSpace ? canDeleteBaseForSpace(base, this.now())
+        : baseExpiry(base, this.now(), this.policy, facts.filter((b) => b.runnerId === runnerId)) !== null);
     if (!still || !base) {
       this.log.info(`skipped deleting base ${baseId}: no longer applies`, { baseId, runnerId });
       return;
     }
     this.baseOps.add(baseId);
+    this.freeing.set(baseId, { runnerId, space: { store: base.exclusiveBytes, system: 0 } });
     try {
       this.event('base.deleting', { runnerId, detail: { baseId, reason, repoId: base.repoId, envKey: base.envKey, useCount: base.useCount, lastUsedAt: base.lastUsedAt ?? null, exclusiveBytes: base.exclusiveBytes } });
       const deleteOp = { kind: 'base.delete' as const, runnerId, baseId, envKey: base.envKey, reason, startedAtMs: this.now() };
@@ -1121,7 +1391,7 @@ export class Lifecycle {
         this.recordOperation({ ...deleteOp, outcome: outcomeOf(error.code), error });
         return;
       }
-      this.runtimeFor(runnerId).lastActionAt = this.now();
+      this.sizesChanged(runnerId);
       const current = this.store.getBase(baseId);
       if (current) {
         const { lastError: _ignored, ...rest } = current;
@@ -1131,68 +1401,88 @@ export class Lifecycle {
       this.recordOperation({ ...deleteOp, outcome: 'ok', bytes: freedBytes });
       this.log.info(`base.deleted ${baseId} on ${runnerId} (${reason})`, { baseId, runnerId, reason, freedBytes });
     } finally {
+      this.freeing.delete(baseId);
       this.baseOps.delete(baseId);
       this.notifyBase(baseId);
     }
   }
 
   private async execute(action: SessionAction): Promise<void> {
-    const { sessionId, runnerId, kind } = action;
-    if (this.inflight.has(sessionId)) return;
-    await this.withLock(sessionId, runnerId, async () => {
-      this.flushActivity();
-      const facts = this.sessionFacts().find((s) => s.sessionId === sessionId);
-      // Re-verify on fresh facts: the plan may be a few awaits old.
+    const { sessionId, runnerId, kind, reason } = action;
+    if (kind === 'save') return this.save(sessionId, reason).catch(() => undefined);
+    await this.withLock(sessionId, async () => {
+      const rec = this.store.getSession(sessionId);
+      const facts = rec && this.facts(rec, true);
+      // Re-verify on fresh facts: something may have happened to the session since the plan.
       const still = !!facts && facts.runnerId === runnerId && this.link.isOnline(runnerId) && (
-        kind === 'stop' ? canIdleStop({ ...facts, busy: false }, this.now(), this.idleStopMs)
-          : kind === 'slim' ? canSlim({ ...facts, busy: false })
-            : canEvict({ ...facts, busy: false }) || canPurgeLegacy({ ...facts, busy: false }));
-      if (!still || !facts) {
+        kind === 'stop' ? canIdleStop(facts, this.now(), this.policy.idleStopMs) : kind === 'slim' ? canSlim(facts) : canEvict(facts));
+      if (!still) {
         this.log.info(`skipped ${kind} of ${sessionId}: no longer applies`, { kind, sessionId, runnerId });
         return;
       }
-      const names = {
-        stop: ['session.stopping', 'session.stopped', 'session.stop_failed', 'session.stop'],
-        slim: ['session.slimming', 'session.slimmed', 'session.slim_failed', 'session.slim'],
-        evict: ['session.evicting', 'session.evicted', 'session.evict_failed', 'session.purge'],
-      } as const;
-      const [intent, done, failed, method] = names[kind];
-      this.event(intent, { runnerId, sessionId, detail: { reason: action.reason, expectFreedBytes: action.expectFreedBytes, bytes: facts.bytes, lastActiveAt: facts.lastActiveAt, kitConfirmedAt: facts.kitConfirmedAt ?? null } });
-      const opKinds = { stop: 'session.stop', slim: 'session.slim', evict: 'session.evict' } as const;
-      const stepOp = { kind: opKinds[kind], runnerId, sessionId, reason: action.reason, startedAtMs: this.now(), ...(facts.envKey ? { envKey: facts.envKey } : {}) };
-      let result: { freedBytes?: number; stopped?: boolean };
+      // A failure is recorded and retried after a pause.
+      await this.step(kind, facts, reason).catch(() => undefined);
+    });
+  }
+
+  /**
+   * One step on a session, under its lock, once the caller found that it may run.
+   * Rejects with what the runner answered. The save file is left for the desktop
+   * unless forced. A purge of a session whose runner is offline, and which has
+   * nothing there any more, is only recorded.
+   */
+  private async step(kind: keyof typeof STEPS, facts: SessionFacts, reason: string, opts: { force?: boolean; startedAtMs?: number } = {}): Promise<StoredSession> {
+    const { sessionId, runnerId } = facts;
+    const { method, op: opKind, state, events: [intent, done, failed] } = STEPS[kind];
+    const space = sessionSpace(kind, facts, !!this.store.getRunner(runnerId)?.store);
+    const op = { kind: opKind, runnerId, sessionId, reason, startedAtMs: opts.startedAtMs ?? this.now(), ...(facts.envKey ? { envKey: facts.envKey } : {}) };
+    const keepSave = method === 'session.purge' && !opts.force && !!facts.save;
+    this.event(intent, { runnerId, sessionId, detail: { reason, state: facts.state, work: facts.work, bytes: facts.bytes, expectFreedBytes: space.store + space.system, lastActiveAt: facts.lastActiveAt, ...(keepSave ? { keepSave } : {}) } });
+    let freedBytes = 0;
+    if (this.link.isOnline(runnerId)) {
+      this.freeing.set(sessionId, { runnerId, space });
       try {
-        result = (await this.link.call(runnerId, method, { sessionId }, this.opTimeoutMs)) as { freedBytes?: number; stopped?: boolean };
+        const result = await this.link.call(runnerId, method, { sessionId, ...(keepSave ? { keepSave } : {}) }, this.opTimeoutMs);
+        freedBytes = (result as { freedBytes?: number }).freedBytes ?? 0;
+        this.stepRetries.delete(sessionId);
       } catch (err) {
         const error = toControlError(err);
         this.patch(sessionId, (r) => {
           r.lastError = `${method}: ${error.message}`;
         });
-        this.event(failed, { runnerId, sessionId, detail: { code: error.code, message: error.message } });
-        this.recordOperation({ ...stepOp, outcome: outcomeOf(error.code), error });
+        this.noteFailure(this.stepRetries, sessionId);
+        this.event(failed, { runnerId, sessionId, detail: { reason, code: error.code, message: error.message } });
+        this.recordOperation({ ...op, outcome: outcomeOf(error.code), error });
+        throw error;
+      } finally {
+        this.freeing.delete(sessionId);
+        if (kind !== 'stop') this.sizesChanged(runnerId);
+      }
+    }
+    const rec = this.patch(sessionId, (r) => {
+      delete r.lastError;
+      r.state = state;
+      if (kind === 'slim') {
+        r.slimmedAt = this.iso();
+        r.bytes = { ...r.bytes, docker: 0 };
         return;
       }
-      this.runtimeFor(runnerId).lastActionAt = this.now();
-      this.patch(sessionId, (r) => {
-        delete r.lastError;
-        if (kind === 'stop') {
-          r.state = 'stopped';
-          r.stoppedAt = this.iso();
-          r.processes = 0;
-        } else if (kind === 'slim') {
-          r.state = 'slim';
-          r.slimmedAt = this.iso();
-          r.bytes = { ...r.bytes, docker: 0 };
-        } else {
-          r.state = 'evicted';
-          r.evictedAt = this.iso();
-          r.bytes = { ws: 0, home: 0, docker: 0 };
-        }
-      });
-      this.event(done, { runnerId, sessionId, detail: { reason: action.reason, freedBytes: result.freedBytes ?? 0 } });
-      this.recordOperation({ ...stepOp, outcome: 'ok', bytes: result.freedBytes ?? 0 });
-      this.log.info(`${done} ${sessionId} on ${runnerId} (${action.reason})`, { event: done, sessionId, runnerId, reason: action.reason, freedBytes: result.freedBytes ?? 0 });
+      r.processes = 0;
+      if (kind === 'stop') {
+        r.stoppedAt = this.iso();
+        return;
+      }
+      r[kind === 'evict' ? 'evictedAt' : 'purgedAt'] = this.iso();
+      r.bytes = { ws: 0, home: 0, docker: 0 };
+      if (opts.force) {
+        delete r.save;
+        delete r.savedTurn;
+      }
     });
+    this.event(done, { runnerId, sessionId, detail: { reason, freedBytes } });
+    this.recordOperation({ ...op, outcome: 'ok', bytes: freedBytes });
+    this.log.info(`${done} ${sessionId} on ${runnerId} (${reason})`, { event: done, sessionId, runnerId, reason, freedBytes });
+    return rec;
   }
 
   // ---------- facts ----------
@@ -1200,20 +1490,31 @@ export class Lifecycle {
   private runtimeFor(runnerId: string): RunnerRuntime {
     let rt = this.runtime.get(runnerId);
     if (!rt) {
-      rt = { lastInventoryAt: 0, lastActionAt: 0 };
+      rt = { inventorySeq: 0, actionSeq: 0, cleaning: { store: false, budget: false } };
       this.runtime.set(runnerId, rt);
     }
     return rt;
   }
 
+  /** A destructive step ended, well or not: the sizes reported before are not acted on any more. */
+  private sizesChanged(runnerId: string): void {
+    this.runtimeFor(runnerId).actionSeq = ++this.seq;
+  }
+
   private runnerFacts(runnerId: string): RunnerFacts {
     const rt = this.runtimeFor(runnerId);
-    const store = this.store.getRunner(runnerId)?.store;
+    const { store, disk } = this.store.getRunner(runnerId) ?? {};
+    const freeing: Space = { store: 0, system: 0 };
+    for (const step of this.freeing.values()) {
+      if (step.runnerId !== runnerId) continue;
+      freeing.store += step.space.store;
+      freeing.system += step.space.system;
+    }
     const holding = this.store.listSessions({ runnerId }).filter((s) => holdsVolumes(s.state) && !isBuilderSession(s.sessionId));
     // Sizes from the records: they already reflect steps finished since the last inventory.
     // Rev 4: shared extents are in nobody's exclusive count, so the store's used bytes stand in for the disks.
     const nimBytes = store
-      ? store.used + holding.reduce((n, s) => n + s.bytes.home, 0)
+      ? store.used + holding.reduce((n, s) => n + (s.homeInStore ? 0 : s.bytes.home), 0)
       : holding.reduce((n, s) => n + totalBytes(s), 0);
     return {
       runnerId,
@@ -1221,22 +1522,41 @@ export class Lifecycle {
       budgetBytes: this.budgetFor(runnerId),
       nimBytes,
       ...(store ? { store: { total: store.total, free: store.free, used: store.used } } : {}),
-      inventoryFresh: rt.lastInventoryAt > 0 && rt.lastInventoryAt >= rt.lastActionAt,
-      busy: [...this.inflight.values()].includes(runnerId),
+      ...(disk ? { disk } : {}),
+      inventoryFresh: rt.inventorySeq > rt.actionSeq,
+      freeing,
+      cleaning: rt.cleaning,
+      saving: [...this.saves.values()].some((s) => s.runnerId === runnerId),
+      ...(rt.outdated ? { outdated: true } : {}),
+      ...(rt.pausedForSpace ? { pausedForSpace: true } : {}),
     };
   }
 
   private sessionFacts(): SessionFacts[] {
-    return this.store.listSessions()
-      .filter((s) => !isBuilderSession(s.sessionId))
-      .map((s) => ({ ...s, openChannels: this.link.openChannels(s.sessionId), busy: this.inflight.has(s.sessionId), ...(this.legacy.has(s.sessionId) ? { legacy: true } : {}) }));
+    return this.store.listSessions().filter((s) => !isBuilderSession(s.sessionId)).map((s) => this.facts(s));
+  }
+
+  /** locked: the caller holds the session's lock, which then does not make it busy. */
+  private facts(rec: StoredSession, locked = false): SessionFacts {
+    const { sessionId } = rec;
+    const saveRetryAt = this.saveRetries.get(sessionId)?.at;
+    const stepRetryAt = this.stepRetries.get(sessionId)?.at;
+    return {
+      ...this.view(rec),
+      openChannels: this.link.openChannels(sessionId).filter((op) => op !== 'save.fetch').length,
+      busy: this.saves.has(sessionId) || (!locked && this.locks.has(sessionId)),
+      ...(this.missingSaves.has(sessionId) ? { saveMissing: true } : {}),
+      ...(this.absent.has(sessionId) ? { absentCount: this.absent.get(sessionId) } : {}),
+      ...(saveRetryAt !== undefined ? { saveRetryAt } : {}),
+      ...(stepRetryAt !== undefined ? { stepRetryAt } : {}),
+    };
   }
 
   private baseFacts(): BaseFacts[] {
     return this.store.listBases().map((b) => ({ ...b, busy: (this.basePins.get(b.baseId) ?? 0) > 0 || this.baseOps.has(b.baseId) || this.prebuildActive(b.baseId) }));
   }
 
-  private async withLock<T>(sessionId: string, runnerId: string, fn: () => Promise<T>): Promise<T> {
+  private async withLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(sessionId) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((resolve) => {
@@ -1245,11 +1565,9 @@ export class Lifecycle {
     const tail = prev.then(() => mine);
     this.locks.set(sessionId, tail);
     await prev;
-    this.inflight.set(sessionId, runnerId);
     try {
       return await fn();
     } finally {
-      this.inflight.delete(sessionId);
       release();
       if (this.locks.get(sessionId) === tail) this.locks.delete(sessionId);
     }
@@ -1259,7 +1577,7 @@ export class Lifecycle {
 export function toControlError(err: unknown): ControlError {
   if (err instanceof ControlError) return err;
   const e = err as { code?: unknown; message?: unknown };
-  const codes: RpcError['code'][] = ['not_found', 'runner_offline', 'runner_full', 'unauthorized', 'bad_request', 'timeout', 'internal'];
+  const codes: RpcError['code'][] = ['not_found', 'runner_offline', 'runner_full', 'save_pending', 'unauthorized', 'bad_request', 'timeout', 'internal'];
   const code = codes.includes(e?.code as RpcError['code']) ? (e.code as RpcError['code']) : 'internal';
   return new ControlError(code, typeof e?.message === 'string' ? e.message : String(err));
 }

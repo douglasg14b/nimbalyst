@@ -25,6 +25,9 @@ export interface ControlConnectionOptions {
   pongTimeoutMs?: number;
 }
 
+/** Leaves the connection within the pong timeout even at 15 kB/s. */
+const CONGESTED_BYTES = 512 * 1024;
+
 /** Accepts a base URL (ws://host:8787) or a full one; an empty path becomes /v1/connect. */
 export function connectUrl(url: string): string {
   const parsed = new URL(url);
@@ -58,6 +61,11 @@ export class ControlConnection {
   /** True between a welcome and the socket closing. */
   get connected(): boolean {
     return this.ready && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /** Much of what was sent still waits here. Whoever reads a file into the connection waits too, so output and pings get through. */
+  get congested(): boolean {
+    return (this.ws?.bufferedAmount ?? 0) > CONGESTED_BYTES;
   }
 
   start(): void {

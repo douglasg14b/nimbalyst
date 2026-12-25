@@ -100,7 +100,7 @@ export const TOOLS_BIN_IN_CONTAINER = '/opt/nimbalyst/bin';
 
 /**
  * The sh line that gives the CLI, and so its hooks, their PATH in the dev
- * container. The config.import hook check runs under the same line, so a hook
+ * container. The config.apply hook check runs under the same line, so a hook
  * is checked against exactly the PATH it will run with.
  */
 export const CLI_PATH_PRELUDE = `export PATH="$PATH:${TOOLS_BIN_IN_CONTAINER}"; `;

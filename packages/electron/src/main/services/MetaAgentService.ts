@@ -50,6 +50,7 @@ import {
   resolveRequestedBranch,
   runnerSpawnWarnings,
   summarizeRunnerStart,
+  waitForParentTurn,
   type RunnerChildStart,
   type RunnerStartSummary,
 } from './runner/runnerChildStart';
@@ -827,7 +828,10 @@ export class MetaAgentService {
       // branch (as last fetched), and a local parent's is its HEAD (its Nimbalyst
       // worktree's when it has one). Uncommitted changes do not travel.
       let childStart: RunnerChildStart | undefined;
-      const parentRunnerSync = readRunnerIdFromMetadata(callerMetadata) ? readRunnerSyncState(callerMetadata) : null;
+      const startsFromRunnerParent = !!childRunnerId && !requestedStart && !!readRunnerIdFromMetadata(callerMetadata);
+      // The parent's last turn may still be on its way here, so its state is read again after the wait.
+      const parentWarnings = startsFromRunnerParent ? await waitForParentTurn(metaSessionId) : [];
+      const parentRunnerSync = startsFromRunnerParent ? readRunnerSyncState((await AISessionsRepository.get(metaSessionId))?.metadata) : null;
       if (requestedStart) {
         childStart = requestedStart;
       } else if (childRunnerId && parentRunnerSync && (parentRunnerSync.branchSha || parentRunnerSync.baseSha)) {
@@ -835,6 +839,7 @@ export class MetaAgentService {
           workspaceKey,
           (parentRunnerSync.branchSha ?? parentRunnerSync.baseSha)!,
           parentRunnerSync.branchSha ? parentRunnerSync.branch ?? null : null,
+          parentWarnings,
         );
       } else if (childRunnerId) {
         const baseCwd = worktreePath || parentSession?.worktreePath || workspaceKey;

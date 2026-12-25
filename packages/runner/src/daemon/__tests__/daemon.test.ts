@@ -15,15 +15,18 @@ import type { CommandRunner } from '../command.ts';
 import { registerRegistryCacheMetrics } from '../metrics.ts';
 import { planEviction, RegistryCache } from '../registryCache.ts';
 import { decodeDataFrame, encodeDataFrame, toBuffer } from '../../protocol/frames.ts';
-import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT, type ControlToRunner, type RunnerToControl } from '../../protocol/messages.ts';
-import { SESSION_STOPPED_EXIT } from '../../protocol/transfer.ts';
+import { PROTOCOL_VERSION, STREAM_STDIN, STREAM_STDOUT, type ControlToRunner, type RunnerToControl, type SessionUsage } from '../../protocol/messages.ts';
+import { CONFIG_STORED_LINE, SESSION_STOPPED_EXIT } from '../../protocol/transfer.ts';
 import { ControlConnection } from '../controlConnection.ts';
-import { RunnerDaemon } from '../daemon.ts';
+import { RunnerDaemon, type RunnerDaemonOptions } from '../daemon.ts';
 import { DockerOps } from '../ops.ts';
 import { DEVCONTAINER_CONFIG_SCRIPT } from '../transfer/store.ts';
 import { SKILL_DEPS_LIST_SCRIPT } from '../claudeConfig/skillDeps.ts';
-import { ProcessManager } from '../processManager.ts';
+import { ProcessManager, type ProcessManagerOptions } from '../processManager.ts';
 import { readReleaseVersion, StatusFile, type DaemonStatus } from '../status.ts';
+import { SessionSaver } from '../sessionSaver.ts';
+import { BlobStore } from '../transfer/blobs.ts';
+import { SaveFiles } from '../transfer/saveFiles.ts';
 import { FakeBackend, FakeOps, FakeStore, waitUntil } from './fakes.ts';
 
 type Received = { kind: 'msg'; msg: RunnerToControl } | { kind: 'data'; channelId: number; stream: number; text: string };
@@ -83,7 +86,16 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-async function startRig() {
+/** Where the daemon keeps saves and uploads. */
+function dataDirs(): { saves: SaveFiles; blobs: BlobStore } {
+  const dir = mkdtempSync(join(tmpdir(), 'nim-daemon-'));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const saves = new SaveFiles({ dir: join(dir, 'saves') });
+  saves.init();
+  return { saves, blobs: new BlobStore({ dir: join(dir, 'blobs') }) };
+}
+
+async function startRig(opts: { readUsage?: RunnerDaemonOptions['readUsage']; processes?: Partial<ProcessManagerOptions> } = {}) {
   const wss = new WebSocketServer({ port: 0 });
   await new Promise<void>(resolve => wss.once('listening', () => resolve()));
   const peers: RunnerPeer[] = [];
@@ -104,10 +116,16 @@ async function startRig() {
     },
     replayBufferBytes: 1024,
     detachedTtlMs: 60_000,
+    ...opts.processes,
   });
   const ops = new FakeOps();
   let changes = 0;
-  const daemon = new RunnerDaemon({ store, processes, ops, send: m => control?.send(m), name: 'test-runner', daemonVersion: '9.9.9', changed: () => changes++ });
+  const { saves } = dataDirs();
+  // Ends of turns are not wired to it here: sessionStorage.test.ts runs real saves.
+  const saver = new SessionSaver({
+    run: async () => ({ code: 0, stdout: '', stderr: '' }), files: saves, store, hasClaude: id => processes.hasClaude(id), send: m => control?.send(m),
+  });
+  const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send: m => control?.send(m), name: 'test-runner', daemonVersion: '9.9.9', changed: () => changes++, ...(opts.readUsage ? { readUsage: opts.readUsage } : {}) });
   control = new ControlConnection({
     url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}`,
     token: 'runner-token',
@@ -140,7 +158,7 @@ describe('daemon <-> control server', () => {
     const peer = await accept(0);
     expect(peer.authorization).toBe('Bearer runner-token');
     expect(peer.path).toBe('/v1/connect');
-    expect(await peer.next('hello')).toEqual({ type: 'hello', name: 'test-runner', daemonVersion: '9.9.9', transferVersion: 1, processes: [] });
+    expect(await peer.next('hello')).toEqual({ type: 'hello', name: 'test-runner', daemonVersion: '9.9.9', protocolVersion: PROTOCOL_VERSION, processes: [] });
   });
 
   it('answers session RPCs, including idempotent create and typed errors', async () => {
@@ -300,12 +318,12 @@ describe('daemon rev 3: lifecycle, ops and inventory', () => {
     const { accept, ops } = await startRig();
     const peer = await accept(0);
     await peer.rpc('c', 'session.create', { sessionId: 's1' });
-    peer.send({ type: 'open', channelId: 4, sessionId: 's1', op: 'git.export', opArgs: { since: ['a'.repeat(40)] }, args: ['ignored'], env: {} });
+    peer.send({ type: 'open', channelId: 4, sessionId: 's1', op: 'config.apply', opArgs: { storeId: 'd1', commit: 'a'.repeat(40) }, args: ['ignored'], env: {} });
     const opened = await peer.next('opened', m => m.channelId === 4);
-    expect(ops.started[0].req).toMatchObject({ op: 'git.export', sessionId: 's1', opArgs: { since: ['a'.repeat(40)] }, target: { hostId: 'ctr-s1' } });
+    expect(ops.started[0].req).toMatchObject({ op: 'config.apply', sessionId: 's1', opArgs: { storeId: 'd1', commit: 'a'.repeat(40) }, target: { hostId: 'ctr-s1' } });
     const h = ops.started[0].handle;
-    h.stdout.write('BUNDLE');
-    await waitUntil(() => peer.dataText(4) === 'BUNDLE');
+    h.stdout.write('REPORT');
+    await waitUntil(() => peer.dataText(4) === 'REPORT');
     h.exit(0);
     expect(await peer.next('exit', m => m.channelId === 4)).toMatchObject({ processId: opened.processId, code: 0 });
   });
@@ -315,7 +333,7 @@ describe('daemon rev 3: lifecycle, ops and inventory', () => {
     const peer = await accept(0);
     peer.send({ type: 'open', channelId: 1, sessionId: 's1', op: 'shell' as never, args: [], env: {} });
     expect(await peer.next('open_failed', m => m.channelId === 1)).toMatchObject({ error: { code: 'bad_request' } });
-    peer.send({ type: 'open', channelId: 2, sessionId: 's1', op: 'kit.export', args: [], env: {} });
+    peer.send({ type: 'open', channelId: 2, sessionId: 's1', op: 'conversation.restore', args: [], env: {} });
     expect(await peer.next('open_failed', m => m.channelId === 2)).toMatchObject({ error: { code: 'not_found' } });
   });
 
@@ -370,7 +388,51 @@ describe('daemon rev 3: lifecycle, ops and inventory', () => {
       ],
       store: { total: 2000, free: 1500, used: 500, reflink: true },
       bases: [],
+      system: { storeFile: 5, dockerImages: 4, imageCache: 3, projectHistory: 2, sessionHomes: 1, saves: 0 },
     });
+  });
+
+  it('gives a client that lost the end of a process its output and exit code after the reconnect', async () => {
+    const { accept, backend } = await startRig();
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    const { processId } = await peer.next('opened');
+    peer.socket.terminate();
+    const second = await accept(1);
+    expect(await second.next('hello')).toMatchObject({ processes: [{ processId }] });
+    backend.handle(processId).stdout.write('{"result":1}\n');
+    backend.handle(processId).exit(0);
+    await second.next('exit', m => m.channelId === null);
+
+    second.send({ type: 'open', channelId: 9, sessionId: 's1', args: [], env: {}, attachProcessId: processId, resumeFromOffset: 0 });
+    expect(await second.next('exit', m => m.channelId === 9)).toMatchObject({ processId, code: 0 });
+    expect(second.dataText(9)).toBe('{"result":1}\n');
+  });
+
+  it('session.stop answers when a process never ends, and counts it as ended', async () => {
+    const { accept, backend, store } = await startRig({ processes: { defaultGraceMs: 10, killWaitMs: 10 } });
+    backend.signal = async () => {}; // docker exec hangs on
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
+    await peer.next('opened');
+    peer.send({ type: 'rpc', id: 's', method: 'session.stop', params: { sessionId: 's1' } });
+    expect(await peer.next('exit')).toMatchObject({ channelId: 5, code: null });
+    expect(await peer.next('rpc_result', m => m.id === 's')).toMatchObject({ ok: true, result: { stopped: true } });
+    expect(store.lifecycle).toEqual(['stop:s1']);
+  });
+
+  it('session.usage answers for a stopped session with what was read before the stop', async () => {
+    const usage: SessionUsage = { at: '2026-12-25T00:00:00.000Z', folders: [{ part: 'ws', path: 'node_modules', bytes: 9 }] };
+    let reads = 0;
+    const { accept } = await startRig({ readUsage: async () => (reads++, usage) });
+    const peer = await accept(0);
+    expect(await peer.rpc('u0', 'session.usage', { sessionId: 's1' })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    await peer.rpc('s', 'session.stop', { sessionId: 's1' });
+    expect(await peer.rpc('u1', 'session.usage', { sessionId: 's1' })).toMatchObject({ ok: true, result: usage });
+    expect(reads).toBe(1);
   });
 });
 
@@ -514,7 +576,7 @@ describe('DockerOps.readDevcontainerConfig', () => {
   it('reads the mirror read-only without network, passing the repo spec as script arguments', async () => {
     const calls: string[][] = [];
     const outputs = ['{ "hostRequirements": { "cpus": 4 } }\n', '', ''];
-    const ops = new DockerOps({ run: async (_cmd, args) => (calls.push(args), { code: 0, stdout: outputs.shift()!, stderr: '' }), helperImage: async () => 'host:x' });
+    const ops = new DockerOps({ run: async (_cmd, args) => (calls.push(args), { code: 0, stdout: outputs.shift()!, stderr: '' }), helperImage: async () => 'host:x', ...dataDirs() });
     expect(await ops.readDevcontainerConfig({ ...repo, checkpointSha: sha('c') })).toBe('{ "hostRequirements": { "cpus": 4 } }\n');
     expect(calls[0]).toEqual(expect.arrayContaining(['--network', 'none', '--mount', 'type=volume,src=nim-mirrors,dst=/mirrors,readonly']));
     expect(calls[0].slice(calls[0].indexOf(DEVCONTAINER_CONFIG_SCRIPT) + 1)).toEqual(['sh', sha('a'), 'runner/s', sha('b'), sha('c')]);
@@ -525,7 +587,7 @@ describe('DockerOps.readDevcontainerConfig', () => {
 
   it('throws when the helper fails or the spec is malformed, without running anything for a bad spec', async () => {
     let runs = 0;
-    const ops = new DockerOps({ run: async () => (runs++, { code: 3, stdout: '', stderr: 'the mirror lacks bbbb' }), helperImage: async () => 'host:x' });
+    const ops = new DockerOps({ run: async () => (runs++, { code: 3, stdout: '', stderr: 'the mirror lacks bbbb' }), helperImage: async () => 'host:x', ...dataDirs() });
     await expect(ops.readDevcontainerConfig(repo)).rejects.toThrow(/exit 3\): the mirror lacks bbbb/);
     await expect(ops.readDevcontainerConfig({ ...repo, checkpointSha: '--upload-pack=x' })).rejects.toMatchObject({ code: 'bad_request' });
     expect(runs).toBe(1);
@@ -535,7 +597,7 @@ describe('DockerOps.readDevcontainerConfig', () => {
 describe('DockerOps repo.fetch', () => {
   it('takes only a GitHub repository, full commit ids and branch refs, and runs nothing for anything else', () => {
     let runs = 0;
-    const ops = new DockerOps({ run: async () => (runs++, { code: 0, stdout: '', stderr: '' }), helperImage: async () => 'host:x' });
+    const ops = new DockerOps({ run: async () => (runs++, { code: 0, stdout: '', stderr: '' }), helperImage: async () => 'host:x', ...dataDirs() });
     const good = { repoId: 'a'.repeat(40), url: 'https://github.com/acme/widget.git', shas: ['b'.repeat(40)] };
     for (const bad of [
       { url: 'https://github.com.evil.test/acme/widget.git' }, { url: 'https://token@github.com/acme/widget.git' }, { url: 'ext::sh -c id' }, { url: undefined },
@@ -548,15 +610,21 @@ describe('DockerOps repo.fetch', () => {
   });
 });
 
-describe('DockerOps config.import', () => {
-  // A docker that accepts anything: the import step's `docker exec` succeeds at once, and the
-  // hook check and the installs go through the fake runner below.
-  const anyDocker = (() => {
-    const r = spawnSync('sh', ['-c', 'p=$(which true) && { cygpath -w "$p" 2>/dev/null || echo "$p"; }'], { encoding: 'utf8', windowsHide: true });
-    return r.status === 0 ? r.stdout.trim() : '';
-  })();
+describe.skipIf(process.platform === 'win32')('DockerOps config.apply', () => {
+  /**
+   * A docker that accepts anything: the store's helper prints something for the config's
+   * tar and the import step's `docker exec` succeeds at once. The hook check and the
+   * installs go through the fake runner below.
+   */
+  function anyDocker(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'nim-docker-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'docker'), '#!/bin/sh\ncat >/dev/null\nif [ "$1" = run ]; then echo tar; fi\n', { mode: 0o755 });
+    return join(dir, 'docker');
+  }
+  const opArgs = { storeId: 'desktop-1', commit: 'c'.repeat(40) };
 
-  it.skipIf(!anyDocker)('runs one import per session at a time: a retried import waits for the running one', async () => {
+  it('runs one import per session at a time: a retried import waits for the running one', async () => {
     const calls: string[] = [];
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -571,11 +639,10 @@ describe('DockerOps config.import', () => {
       }
       return { code: 0, stdout: '', stderr: '' };
     };
-    const ops = new DockerOps({ run, docker: anyDocker, helperImage: async () => 'host:x' });
+    const ops = new DockerOps({ run, docker: anyDocker(), helperImage: async () => 'host:x', ...dataDirs() });
     const target = { hostId: 'host-1', containerId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project' };
     const start = () => {
-      const handle = ops.start({ op: 'config.import', sessionId: 's1', opArgs: {}, target });
-      handle.stdin.end();
+      const handle = ops.start({ op: 'config.apply', sessionId: 's1', opArgs, target });
       handle.stdout.resume();
       handle.stderr.resume();
       return handle.closed;
@@ -597,7 +664,7 @@ describe('DockerOps config.import', () => {
     expect(calls.filter((c) => c === 'list')).toHaveLength(2);
   });
 
-  it.skipIf(!anyDocker)('fails with its own exit code when the session VM stopped during the installs, not when an install only failed', async () => {
+  it('fails with its own exit code when the session VM stopped during the installs, not when an install only failed', async () => {
     const importWith = async (...inspects: { code: number; stdout: string; stderr: string }[]) => {
       const run: CommandRunner = async (_cmd, args) => {
         if (args[0] === 'inspect') return inspects.length > 1 ? inspects.shift()! : inspects[0];
@@ -606,22 +673,21 @@ describe('DockerOps config.import', () => {
         if (args.some((a) => a.includes('NIMDEP_COUNT'))) return { code: 255, stdout: '', stderr: '' };
         return { code: 0, stdout: '', stderr: '' };
       };
-      const ops = new DockerOps({ run, docker: anyDocker, helperImage: async () => 'host:x' });
+      const ops = new DockerOps({ run, docker: anyDocker(), helperImage: async () => 'host:x', ...dataDirs() });
       const target = { hostId: 'host-1', containerId: 'dev-1', user: 'node', workspaceDir: '/workspaces/project' };
-      const handle = ops.start({ op: 'config.import', sessionId: 's1', opArgs: {}, target });
-      handle.stdin.end();
+      const handle = ops.start({ op: 'config.apply', sessionId: 's1', opArgs, target });
       let stdout = '';
       handle.stdout.on('data', (chunk) => { stdout += String(chunk); });
       handle.stderr.resume();
       return { code: (await handle.closed).code, stdout };
     };
-    expect(await importWith({ code: 0, stdout: 'false\n', stderr: '' })).toEqual({ code: SESSION_STOPPED_EXIT, stdout: '' });
+    expect(await importWith({ code: 0, stdout: 'false\n', stderr: '' })).toEqual({ code: SESSION_STOPPED_EXIT, stdout: `${CONFIG_STORED_LINE}\n` });
     expect((await importWith({ code: 1, stdout: '', stderr: 'Error: No such object: host-1' })).code).toBe(SESSION_STOPPED_EXIT);
     // Docker may notice the VM's end only after the exec in it returned.
     expect((await importWith({ code: 0, stdout: 'true\n', stderr: '' }, { code: 0, stdout: 'false\n', stderr: '' })).code).toBe(SESSION_STOPPED_EXIT);
     const alive = await importWith({ code: 0, stdout: 'true\n', stderr: '' });
     expect(alive.code).toBe(0);
-    expect(JSON.parse(alive.stdout).skillDeps.error).toMatch(/^1 folder\(s\) were not installed/);
+    expect(JSON.parse(alive.stdout.slice(CONFIG_STORED_LINE.length)).skillDeps.error).toMatch(/^1 folder\(s\) were not installed/);
   });
 });
 

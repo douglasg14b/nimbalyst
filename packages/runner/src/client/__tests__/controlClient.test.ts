@@ -1,8 +1,9 @@
 // @vitest-environment node
 import { once } from 'node:events';
 import type { Readable } from 'node:stream';
+import { text } from 'node:stream/consumers';
 import { afterEach, describe, expect, it } from 'vitest';
-import { STREAM_STDERR, STREAM_STDOUT } from '../../protocol/messages.ts';
+import { PROTOCOL_VERSION, STREAM_STDERR, STREAM_STDOUT } from '../../protocol/messages.ts';
 import { ControlClient, STDIN_FRAME_BYTES } from '../controlClient.ts';
 import { ControlClientError, RunnerProcessError } from '../errors.ts';
 import { FakeControl, type FakeConnection } from './fakeControl.ts';
@@ -88,6 +89,49 @@ describe('ControlClient connection and RPC', () => {
     expect(request.params).toEqual({ sessionId: 'x' });
     conn2.send({ type: 'rpc_result', id: request.id, ok: true, result: null });
     await expect(later).resolves.toBeNull();
+  });
+
+  it('refuses a control server of another version, naming what to update, also when it changes under a live client', async () => {
+    const control = await FakeControl.start();
+    cleanups.push(() => control.stop());
+    control.protocolVersion = PROTOCOL_VERSION - 1;
+    await expect(new ControlClient().connect(control.url, 'good-token')).rejects.toMatchObject({ code: 'incompatible', message: expect.stringMatching(/Redeploy the control server/) });
+    control.protocolVersion = PROTOCOL_VERSION + 1;
+    await expect(new ControlClient().connect(control.url, 'good-token')).rejects.toMatchObject({ code: 'incompatible', message: expect.stringMatching(/Update Nimbalyst/) });
+
+    const { client, conn, control: live } = await setup();
+    const waiting = client.listRunners();
+    await conn.take('list_runners');
+    live.protocolVersion = PROTOCOL_VERSION - 1;
+    conn.drop();
+    await expect(waiting).rejects.toMatchObject({ code: 'disconnected' });
+    await expect(client.listRunners()).rejects.toMatchObject({ code: 'incompatible' });
+    // Redeployed: the same client works again.
+    live.protocolVersion = PROTOCOL_VERSION;
+    await once(client, 'connected');
+    const answered = client.listRunners();
+    for (let next = await live.nextConnection(); ; next = await live.nextConnection()) {
+      if (await next.roundTrip().then(() => true, () => false)) break;
+    }
+    await expect(answered).resolves.toEqual([]);
+  }, 20_000);
+
+  it('keeps a link on which any frame arrives, and says what a silent one still carried when it hangs up', async () => {
+    const control = await FakeControl.start();
+    const client = new ControlClient({ reconnectMinMs: 10, pingIntervalMs: 20, pongTimeoutMs: 150 });
+    cleanups.push(() => control.stop(), () => client.close());
+    const connected = client.connect(control.url, 'good-token');
+    const conn = await control.nextConnection();
+    await connected;
+    const reasons: unknown[] = [];
+    client.on('disconnected', (reason) => reasons.push(reason));
+    // Pings from the server alone, no answers to ours: still a live link.
+    conn.ws.pause();
+    const pings = setInterval(() => conn.ws.ping(), 20);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    clearInterval(pings);
+    expect(reasons).toEqual([]);
+    await expect.poll(() => reasons).toEqual([expect.stringMatching(/^no answer for \d+ s: 0 frames and 0 bytes arrived, \d+ bytes were waiting to be sent$/)]);
   });
 });
 
@@ -269,6 +313,29 @@ describe('RunnerProcess channel', () => {
     conn.send({ type: 'open_failed', id: reopen.id, error: { code: 'not_found', message: 'no such process' } });
     expect((await errored)[0]).toMatchObject({ code: 'process_gone' });
   });
+
+  it('gets the rest of the output and the exit of a process that ended while it was away', async () => {
+    const { client, conn, control } = await setup();
+    const { proc } = await openSpawned(client, conn, 1, 'proc-1');
+    let out = '';
+    proc.stdout.on('data', (chunk: Buffer) => (out += chunk.toString()));
+    conn.sendData(1, STREAM_STDOUT, '{"a":1}\n{"b":');
+    await expect.poll(() => out).toBe('{"a":1}\n');
+    proc.stdin.write('never read\n');
+    conn.drop();
+
+    const conn2 = await control.nextConnection();
+    const reopen = await conn2.take('open');
+    expect(reopen).toMatchObject({ attachProcessId: 'proc-1', resumeFromOffset: 13 });
+    const [exited, ended] = [once(proc, 'exit'), once(proc.stdout, 'end')];
+    // All three at once: nothing may be lost between them.
+    conn2.opened(reopen, 2, 'proc-1', { replayedBytes: 3 });
+    conn2.sendData(2, STREAM_STDOUT, '2}\n');
+    conn2.send({ type: 'exit', channelId: 2, processId: 'proc-1', code: 0, signal: null });
+    expect(await exited).toEqual([0, null]);
+    await ended;
+    expect(out).toBe('{"a":1}\n{"b":2}\n');
+  });
 });
 
 describe('stdout offsets and line gating (protocol rev 2)', () => {
@@ -347,9 +414,9 @@ describe('protocol rev 3 client additions', () => {
 
   it('opens an op channel with op and opArgs but no args or env, and passes binary stdout through without line gating', async () => {
     const { client, conn } = await setup();
-    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.export', opArgs: { since: ['abc'] }, args: ['ignored'], env: { SECRET: 'x' } });
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'save.fetch', opArgs: { saveId: 'abc', offset: 7 }, args: ['ignored'], env: { SECRET: 'x' } });
     const open = await conn.take('open');
-    expect(open).toMatchObject({ op: 'git.export', opArgs: { since: ['abc'] }, args: [], env: {} });
+    expect(open).toMatchObject({ op: 'save.fetch', opArgs: { saveId: 'abc', offset: 7 }, args: [], env: {} });
     conn.opened(open, 4, 'op-4');
     await once(proc, 'opened');
     const chunks: Buffer[] = [];
@@ -364,7 +431,7 @@ describe('protocol rev 3 client additions', () => {
 
   it('splits a large stdin write into frames of at most STDIN_FRAME_BYTES, in order', async () => {
     const { client, conn } = await setup();
-    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r' } });
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'blob.put', opArgs: { blobId: 'b' } });
     conn.opened(await conn.take('open'), 6, 'op-6');
     await once(proc, 'opened');
     const big = Buffer.alloc(STDIN_FRAME_BYTES * 2 + 10);
@@ -377,7 +444,7 @@ describe('protocol rev 3 client additions', () => {
 
   it('holds a stdin write until the socket has sent most of it, so pings are not stuck behind a whole upload', async () => {
     const { client, conn } = await setup();
-    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r' } });
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'blob.put', opArgs: { blobId: 'b' } });
     conn.opened(await conn.take('open'), 6, 'op-6');
     await once(proc, 'opened');
     conn.ws.pause(); // a slow uplink: the server stops reading, the client's send buffer fills
@@ -394,34 +461,38 @@ describe('protocol rev 3 client additions', () => {
     await expect.poll(() => acked).toBe(true);
   });
 
-  it('fails an op with stdin_lost, instead of reattaching, when the socket dropped after stdin was sent, and kills the orphan', async () => {
+  it('ends a transfer that resumes by offset when its channel drops, with all output that arrived, and leaves opening it again to the caller', async () => {
     const { client, conn, control } = await setup();
-    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r' } });
+    const fetch = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'save.fetch', opArgs: { saveId: 'a', offset: 0 } });
     conn.opened(await conn.take('open'), 1, 'op-1');
-    await once(proc, 'opened');
-    proc.stdin.write('first part of a bundle');
-    await conn.takeData(1);
-    const failed = once(proc, 'error');
-    conn.drop();
-    const [error] = await failed;
+    await once(fetch, 'opened');
+    conn.sendData(1, STREAM_STDOUT, 'the first part');
+    await expect.poll(() => fetch.stdoutBytesReceived).toBe(14);
+    const offline = once(fetch, 'error');
+    conn.send({ type: 'detached', channelId: 1, processId: 'op-1', reason: 'runner_offline' });
+    const [error] = await offline;
     expect(error).toBeInstanceOf(RunnerProcessError);
-    expect(error).toMatchObject({ code: 'stdin_lost' });
+    expect(error).toMatchObject({ code: 'interrupted' });
+    expect(await text(fetch.stdout)).toBe('the first part');
 
+    const put = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'blob.put', opArgs: { blobId: 'b' } });
+    conn.opened(await conn.take('open'), 2, 'op-2');
+    await once(put, 'opened');
+    const dropped = once(put, 'error');
+    conn.drop();
+    expect((await dropped)[0]).toMatchObject({ code: 'interrupted' });
     const conn2 = await control.nextConnection();
-    expect((await conn2.take('rpc'))).toMatchObject({ method: 'process.kill', params: { processId: 'op-1', signal: 'SIGKILL' } });
     const sync = client.listRunners();
     await conn2.roundTrip();
     await sync;
-    expect(conn2.sent('open')).toEqual([]);
+    expect(conn2.controls.all.map((m) => m.type)).toEqual(['list_runners']); // no reattach and no kill
   });
 
-  it('keeps an op that sent stdin waiting through runner_offline, so the runner coming back settles it', async () => {
+  it('keeps an op that reads an uploaded file waiting through runner_offline, so the runner coming back settles it', async () => {
     const { client, conn } = await setup();
-    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r' } });
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'git.push', opArgs: { repoId: 'r', blobId: 'b' } });
     conn.opened(await conn.take('open'), 1, 'op-1');
     await once(proc, 'opened');
-    proc.stdin.write('first part of a bundle');
-    await conn.takeData(1);
     const errors: unknown[] = [];
     proc.on('error', (error) => errors.push(error));
     conn.send({ type: 'detached', channelId: 1, processId: 'op-1', reason: 'runner_offline' });
@@ -449,11 +520,11 @@ describe('protocol rev 3 client additions', () => {
 
   it('fails an op with output_gap when a reattach lost part of its stdout', async () => {
     const { client, conn, control } = await setup();
-    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'kit.export' });
+    const proc = client.openProcess({ runnerId: 'runner-1', sessionId: 'sess-1', op: 'config.apply' });
     conn.opened(await conn.take('open'), 1, 'op-1');
     await once(proc, 'opened');
-    conn.sendData(1, STREAM_STDOUT, 'tar bytes');
-    await readUntil(proc.stdout, 'tar bytes');
+    conn.sendData(1, STREAM_STDOUT, 'a report ');
+    await readUntil(proc.stdout, 'a report ');
     conn.drop();
     const conn2 = await control.nextConnection();
     const reopen = await conn2.take('open');

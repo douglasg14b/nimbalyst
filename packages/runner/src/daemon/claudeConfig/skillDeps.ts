@@ -6,7 +6,7 @@
 //
 // State, all in the session's Claude home:
 // - <folder>/node_modules/SKILL_DEPS_MARKER: the lockfile's sha256, written only
-//   after a complete install. config.import moves a marked node_modules into the
+//   after a complete install. config.apply moves a marked node_modules into the
 //   new copy of its folder (importScript.ts), so an unchanged lockfile is kept.
 // - SKILL_DEPS_FAILED_FILE: `<sha256>\t<folder>` per install that failed or timed
 //   out. Outside the owned entries, so a re-import keeps it: that lockfile is not
@@ -58,7 +58,7 @@ if [ -f "${SKILL_DEPS_FAILED_FILE}" ]; then
 fi
 `;
 
-/** One folder whose dependencies config.import handles. */
+/** One folder whose dependencies config.apply handles. */
 export interface SkillDepsUnit {
   dir: string;
   tool: SkillDepsTool;

@@ -25,7 +25,7 @@ describe('runner metadata', () => {
   });
 
   it('drops main-owned sync state from renderer writes', () => {
-    expect(guardRunnerMetadataUpdate({}, { runnerSync: { kitSeq: 99 }, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
+    expect(guardRunnerMetadataUpdate({}, { runnerSync: { branch: 'main' }, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
   });
 
   // No disk or budget figure: the budget manages itself, and agents read it as a full disk and stopped using the runner.
@@ -34,6 +34,8 @@ describe('runner metadata', () => {
     const described = describeRunnersForAgent(state, { runner: { runnerId: 'sim-runner-1' } });
     expect(described.youRunOn).toBe('sim-runner-1');
     expect(described.runners).toEqual([{ runnerId: 'sim-runner-1', name: 'Sim', online: true }]);
+    const outdated = { ...state, runners: [{ ...state.runners[0], outdated: true }] };
+    expect(describeRunnersForAgent(outdated, null).runners).toMatchObject([{ updating: expect.stringContaining('updated itself') }]);
     expect(describeRunnersForAgent({ configured: false, runners: [] }, null)).toMatchObject({ configured: false, youRunOn: 'local', runners: [] });
   });
 

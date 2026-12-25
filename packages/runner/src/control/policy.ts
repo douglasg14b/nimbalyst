@@ -2,38 +2,54 @@
 // policy"). This path deletes session volumes, so every rule that protects
 // data lives here and is unit-tested:
 // - only stopped or slim sessions are slimmed or evicted, never one with a live
-//   process, an open channel or a lifecycle step in flight;
-// - eviction needs a confirmed kit (kitConfirmedAt >= lastActiveAt);
-// - nothing destructive is planned for a runner that is offline, busy, or whose
-//   inventory predates its last lifecycle step (its sizes could be stale);
-// - budget work stops at lowWater x budget.
+//   process, an open channel or a step in flight;
+// - eviction needs a work state of none, saved or copied (workState);
+// - nothing destructive is planned for a runner that is offline or whose
+//   inventory predates its last destructive step (its sizes could be stale).
+// Cleanup has three measures: the session storage, the budget, and the system
+// disk. It goes on until each one that was exceeded is back at its stop mark,
+// and only takes steps that help one of those.
 // Rev 4 adds bases: prebuild builder sessions (`pb-*`) are exempt from every
 // session rule; ready bases are deleted when unused, idle or superseded, and
-// under budget pressure only after sessions were slimmed and evicted; a
-// building base is never deleted.
-import type { ControlBaseRecord, ControlSessionRecord } from '../protocol/messages.ts';
+// for space only after sessions were slimmed and evicted; a building base is
+// never deleted.
+import type { ControlBaseRecord, ControlSessionRecord, WorkState } from '../protocol/messages.ts';
 
-export interface PolicyConfig {
-  idleStopMs: number;
-  /** A stopped session idle this long is slimmed regardless of the budget. 0 or omitted: only under budget pressure. */
-  slimAfterMs?: number;
-  /** Eviction stops once usage is at or below lowWater x budget. */
+/** Cleanup marks, as fractions. */
+export interface CleanupConfig {
+  /** A runner over its budget is cleaned up until usage is at or below lowWater x budget. */
   lowWater: number;
+  /** Keep at least this fraction of the disk store free: no new session starts below it. Default 0.1. */
+  storeFloor?: number;
+  /** Cleanup starts when more than this fraction of the disk store is used. Default 0.8. */
+  cleanupStart?: number;
+  /** ...and stops once no more than this fraction is. Default 0.7. */
+  cleanupStop?: number;
+}
+
+export interface PolicyConfig extends CleanupConfig {
+  idleStopMs: number;
+  /** A stopped session idle this long is slimmed whether or not space is short. 0 or omitted: only to make room. */
+  slimAfterMs?: number;
   /** A ready base never used this long after it became ready is deleted; also the grace of a superseded base. Default 24 h. */
   baseUnusedTtlMs?: number;
   /** A base whose last use is older than this is deleted. Default 7 days. */
   baseIdleTtlMs?: number;
-  /** Rev 4 runners: keep at least this fraction of the disk store free (admission and budget). Default 0.1. */
-  storeFloor?: number;
 }
 
 export const DEFAULT_BASE_UNUSED_TTL_MS = 24 * 60 * 60_000;
 export const DEFAULT_BASE_IDLE_TTL_MS = 7 * 24 * 60 * 60_000;
 export const DEFAULT_STORE_FLOOR = 0.1;
-/** Under budget pressure, a ready base not used for this long may be deleted (after every evictable session). */
-const BASE_BUDGET_IDLE_MS = 60 * 60_000;
+export const DEFAULT_CLEANUP_START = 0.8;
+export const DEFAULT_CLEANUP_STOP = 0.7;
+/** Claude files, project history and saves live on the runner's system disk: this fraction of it stays free. */
+const SYSTEM_FLOOR = 0.1;
+const RETRY_MIN_MS = 60_000;
+const RETRY_MAX_MS = 30 * 60_000;
+/** To make room, a ready base not used for this long may be deleted (after every evictable session). */
+const BASE_SPACE_IDLE_MS = 60 * 60_000;
 /** ...and only when that frees at least this share of it. The rest is shared with sessions and stays on disk, while the next prebuild costs all of it again. */
-const BASE_BUDGET_MIN_FREED = 0.5;
+const BASE_SPACE_MIN_FREED = 0.5;
 
 export interface RunnerFacts {
   runnerId: string;
@@ -43,19 +59,44 @@ export interface RunnerFacts {
   nimBytes: number;
   /** Rev 4: the disk store from the last inventory. Sparse disks overcommit it, hence the free-space floor. */
   store?: { total: number; free: number; used: number };
-  /** An inventory arrived after the runner's last lifecycle step finished. */
+  /** The system disk from the last inventory. */
+  disk?: { total: number; free: number };
+  /** An inventory arrived after the runner's last destructive step finished. */
   inventoryFresh: boolean;
-  /** A lifecycle step is in flight on this runner. */
-  busy: boolean;
+  /** What the slims, evictions and base deletions in flight will free: still in the sizes above. */
+  freeing?: Space;
+  /** Which measures were being cleaned up as of the last inventory. */
+  cleaning?: Cleaning;
+  /** A session.save is in flight on this runner. */
+  saving?: boolean;
+  outdated?: boolean;
+  pausedForSpace?: boolean;
+}
+
+/** Bytes by the disk they are on. */
+export interface Space {
+  store: number;
+  system: number;
+}
+
+/** Measures that passed their start mark and are not back at their stop mark. */
+export interface Cleaning {
+  store: boolean;
+  budget: boolean;
 }
 
 export interface SessionFacts extends ControlSessionRecord {
-  /** Channels the control server has open to this session right now. */
+  /** Channels the control server has open to this session right now, without save.fetch (it reads no disk of the session). */
   openChannels: number;
-  /** A lifecycle step (ensure, stop, slim, evict, purge) is in flight for it. */
+  /** A step (ensure, save, stop, slim, evict, purge) is in flight for it. */
   busy: boolean;
-  /** Rev 4 runner reports it in the rev 3 layout (absent, zero bytes): only its legacy volumes are left. */
-  legacy?: boolean;
+  /** The last inventory did not list the save on record: nothing may be freed on its word. */
+  saveMissing?: boolean;
+  /** Inventories in a row that had nothing of it. */
+  absentCount?: number;
+  /** After a failed save, or a failed stop, slim or evict: when to try again. */
+  saveRetryAt?: number;
+  stepRetryAt?: number;
 }
 
 export interface BaseFacts extends ControlBaseRecord {
@@ -63,14 +104,12 @@ export interface BaseFacts extends ControlBaseRecord {
   busy: boolean;
 }
 
-export type PolicyActionKind = 'stop' | 'slim' | 'evict' | 'deleteBase';
-
 export interface SessionAction {
-  kind: 'stop' | 'slim' | 'evict';
+  kind: 'save' | 'stop' | 'slim' | 'evict';
   runnerId: string;
   sessionId: string;
   reason: string;
-  /** Bytes the plan expects this step to free (0 for stop). */
+  /** Bytes the plan expects this step to free (0 for save and stop). */
   expectFreedBytes: number;
 }
 
@@ -80,8 +119,8 @@ export interface BaseAction {
   baseId: string;
   reason: string;
   expectFreedBytes: number;
-  /** Planned for the budget (not a TTL): re-verified with canDeleteBaseForBudget. */
-  budget?: true;
+  /** Planned to make room (not a TTL): re-verified with canDeleteBaseForSpace. */
+  forSpace?: true;
 }
 
 export type PolicyAction = SessionAction | BaseAction;
@@ -101,11 +140,18 @@ export function totalBytes(s: Pick<ControlSessionRecord, 'bytes'>): number {
   return s.bytes.ws + s.bytes.home + s.bytes.docker;
 }
 
-/** The desktop holds everything the session did: evictable. */
-export function isKitConfirmed(s: Pick<ControlSessionRecord, 'kitConfirmedAt' | 'lastActiveAt'>): boolean {
-  const confirmed = ms(s.kitConfirmedAt);
-  const active = ms(s.lastActiveAt);
-  return Number.isFinite(confirmed) && Number.isFinite(active) && confirmed >= active;
+/** Where the session's work is (messages.ts WorkState). none only for a turn count of exactly 0: an unknown one is unsaved. */
+export function workState(s: Pick<ControlSessionRecord, 'turn' | 'savedTurn' | 'copiedTurn' | 'processes'>, claudeOpen: boolean): WorkState {
+  if (s.turn === 0) return 'none';
+  if (s.processes > 0 || claudeOpen) return 'working';
+  if (!Number.isInteger(s.turn)) return 'unsaved';
+  if (s.copiedTurn === s.turn) return 'copied';
+  return s.savedTurn === s.turn ? 'saved' : 'unsaved';
+}
+
+/** How long to wait after this many failures in a row: 1 min, doubling to 30 min. */
+export function retryPauseMs(failures: number): number {
+  return Math.min(RETRY_MIN_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
 }
 
 /** No process, no channel, nothing in flight: safe to touch its volumes. */
@@ -122,8 +168,29 @@ export function canSlim(s: SessionFacts): boolean {
   return s.state === 'stopped' && quiet(s) && s.bytes.docker > 0;
 }
 
+/** Nothing would be lost: Claude never started, or the runner's save or the desktop holds its last turn. */
+export function canFree(s: SessionFacts): boolean {
+  if (s.busy || s.processes > 0) return false;
+  return s.work === 'none' || s.work === 'copied' || (s.work === 'saved' && !s.saveMissing);
+}
+
+/** Nothing of it is left on the runner besides its save file. One inventory without it may be older than the session's start. */
+export function isGone(s: SessionFacts): boolean {
+  return !holdsVolumes(s.state) || (s.work !== 'working' && (s.absentCount ?? 0) >= 2);
+}
+
+/** Archiving without force: loses nothing, or there is nothing left to lose. */
+export function canArchive(s: SessionFacts): boolean {
+  return canFree(s) || (!s.busy && isGone(s));
+}
+
 export function canEvict(s: SessionFacts): boolean {
-  return (s.state === 'stopped' || s.state === 'slim') && quiet(s) && isKitConfirmed(s) && totalBytes(s) > 0;
+  return (s.state === 'stopped' || s.state === 'slim') && quiet(s) && canFree(s) && totalBytes(s) > 0;
+}
+
+/** The runner saves by itself when Claude ends; this is for what it could not save. */
+export function canSave(s: SessionFacts): boolean {
+  return (s.state === 'running' || s.state === 'stopped' || s.state === 'slim') && quiet(s) && s.work === 'unsaved' && totalBytes(s) > 0;
 }
 
 /** Timed slim: a stopped session nobody has used for slimAfterMs. */
@@ -133,15 +200,6 @@ export function canSlimAfterIdle(s: SessionFacts, now: number, slimAfterMs: numb
 
 export function canIdleStop(s: SessionFacts, now: number, idleStopMs: number): boolean {
   return s.state === 'running' && quiet(s) && now - ms(s.lastActiveAt) > idleStopMs;
-}
-
-/**
- * A rev 3 session on a rev 4 runner: nothing usable is left, only legacy
- * volumes (about 700 MB). Purged once the desktop holds its kit; the next turn
- * rebuilds it. Its zero byte count is why canEvict does not cover it.
- */
-export function canPurgeLegacy(s: SessionFacts): boolean {
-  return !!s.legacy && (s.state === 'stopped' || s.state === 'slim') && quiet(s) && isKitConfirmed(s);
 }
 
 /** When a base was last useful: its last clone, else when it became ready. */
@@ -155,10 +213,10 @@ function isSuperseded(b: BaseFacts, bases: BaseFacts[]): boolean {
   return bases.some((o) => o.baseId !== b.baseId && o.runnerId === b.runnerId && o.repoId === b.repoId && o.state === 'ready' && ms(o.readyAt ?? o.createdAt) > readyAt);
 }
 
-/** Under budget pressure: ready, nothing about to clone from it, not used in the last hour, and deleting it frees most of it. */
-export function canDeleteBaseForBudget(b: BaseFacts, now: number): boolean {
-  return b.state === 'ready' && !b.busy && now - baseLastUse(b) > BASE_BUDGET_IDLE_MS
-    && b.exclusiveBytes > 0 && b.exclusiveBytes >= BASE_BUDGET_MIN_FREED * b.bytes;
+/** To make room: ready, nothing about to clone from it, not used in the last hour, and deleting it frees most of it. */
+export function canDeleteBaseForSpace(b: BaseFacts, now: number): boolean {
+  return b.state === 'ready' && !b.busy && now - baseLastUse(b) > BASE_SPACE_IDLE_MS
+    && b.exclusiveBytes > 0 && b.exclusiveBytes >= BASE_SPACE_MIN_FREED * b.bytes;
 }
 
 /**
@@ -179,103 +237,154 @@ export function baseExpiry(b: BaseFacts, now: number, config: Pick<PolicyConfig,
   return null;
 }
 
-type BudgetRunner = Pick<RunnerFacts, 'runnerId' | 'budgetBytes' | 'nimBytes' | 'store'>;
-interface BudgetOptions {
-  /** Ready bases may be deleted once no session is left to slim or evict. */
-  bases?: BaseFacts[];
-  now?: number;
-  storeFloor?: number;
-}
+type CleanupRunner = Omit<RunnerFacts, 'online' | 'inventoryFresh'>;
 
-function storeFloorBytes(runner: BudgetRunner, storeFloor: number | undefined): number {
-  return runner.store ? (storeFloor ?? DEFAULT_STORE_FLOOR) * runner.store.total : 0;
+/** Used bytes of the disk store at which cleanup starts and stops, and the free bytes a new session needs. */
+export function storeMarks(total: number, config: CleanupConfig): { startBytes: number; stopBytes: number; floorBytes: number } {
+  return {
+    startBytes: Math.round((config.cleanupStart ?? DEFAULT_CLEANUP_START) * total),
+    stopBytes: Math.round((config.cleanupStop ?? DEFAULT_CLEANUP_STOP) * total),
+    floorBytes: Math.round((config.storeFloor ?? DEFAULT_STORE_FLOOR) * total),
+  };
 }
 
 /**
- * Budget steps for one runner, until usage is at or below lowWater x budget and
- * the disk store is back above its free-space floor. Least recently used first
- * within each step:
- * 1. sessions marked complete: slim the stopped ones, then evict the
- *    kit-confirmed stopped or slim ones;
+ * Which measures cleanup works on, given those it worked on before: one that
+ * passed its start mark counts until it is back at its stop mark, also when a step
+ * freed less than expected.
+ */
+export function cleaningNow(runner: CleanupRunner, config: CleanupConfig): Cleaning {
+  const { store, nimBytes, budgetBytes, cleaning } = runner;
+  const marks = storeMarks(store?.total ?? 0, config);
+  return {
+    store: !!store && (store.used > marks.startBytes || store.free < marks.floorBytes || (!!cleaning?.store && store.used > marks.stopBytes)),
+    budget: nimBytes > budgetBytes || (!!cleaning?.budget && nimBytes > config.lowWater * budgetBytes),
+  };
+}
+
+const systemDeficit = ({ disk }: CleanupRunner): number => (disk ? Math.max(0, SYSTEM_FLOOR * disk.total - disk.free) : 0);
+
+export function needsCleanup(runner: CleanupRunner, config: CleanupConfig): boolean {
+  const cleaning = cleaningNow(runner, config);
+  return cleaning.store || cleaning.budget || systemDeficit(runner) > 0;
+}
+
+/** What a step on a session frees, by disk. Without a disk store everything is on the system disk. */
+export function sessionSpace(kind: SessionAction['kind'] | 'purge', s: Pick<ControlSessionRecord, 'bytes' | 'homeInStore'>, hasStore: boolean): Space {
+  if (kind === 'save' || kind === 'stop') return { store: 0, system: 0 };
+  const total = kind === 'slim' ? s.bytes.docker : totalBytes(s);
+  const store = !hasStore ? 0 : kind === 'slim' || s.homeInStore ? total : s.bytes.ws + s.bytes.docker;
+  return { store, system: total - store };
+}
+
+const lru = (a: SessionFacts, b: SessionFacts) => ms(a.lastActiveAt) - ms(b.lastActiveAt) || a.sessionId.localeCompare(b.sessionId);
+const isDue = (retryAt: number | undefined, now: number): boolean => retryAt === undefined || now >= retryAt;
+
+/**
+ * Cleanup steps for one runner, until every measure that was exceeded is back at
+ * its stop mark. A step that helps none of them is skipped. Least recently used
+ * first within each step:
+ * 1. sessions marked complete: slim the stopped ones, then evict those whose work
+ *    is on the desktop (or that have none), then those whose work is saved on the
+ *    runner only;
  * 2. the same for every other session;
- * 3. ready bases (rev 4, canDeleteBaseForBudget), superseded ones first. They
+ * 3. ready bases (rev 4, canDeleteBaseForSpace), superseded ones first. They
  *    come last because an evicted session is rebuilt from its base in seconds,
  *    while a deleted base has to be built again.
- * Returns the steps and the usage they would leave.
+ * Returns the steps and what they would free.
  */
-export function planBudget(runner: BudgetRunner, sessions: SessionFacts[], lowWater: number, opts: BudgetOptions = {}): { actions: PolicyAction[]; projectedBytes: number } {
-  let used = runner.nimBytes;
+export function planCleanup(runner: CleanupRunner, sessions: SessionFacts[], bases: BaseFacts[], now: number, config: CleanupConfig): { actions: PolicyAction[]; freed: Space } {
   const actions: PolicyAction[] = [];
-  const floorDeficit = runner.store ? Math.max(0, storeFloorBytes(runner, opts.storeFloor) - runner.store.free) : 0;
-  const overBudget = used > runner.budgetBytes;
-  if (!overBudget && floorDeficit <= 0) return { actions, projectedBytes: used };
-  const target = Math.min(overBudget ? lowWater * runner.budgetBytes : used, used - floorDeficit);
-  const mine = sessions.filter((s) => s.runnerId === runner.runnerId && !isBuilderSession(s.sessionId));
-  const lru = (a: SessionFacts, b: SessionFacts) => ms(a.lastActiveAt) - ms(b.lastActiveAt) || a.sessionId.localeCompare(b.sessionId);
+  const freed: Space = { store: 0, system: 0 };
+  const cleaning = cleaningNow(runner, config);
+  const pending = runner.freeing ?? { store: 0, system: 0 };
+  const { store } = runner;
+  const marks = storeMarks(store?.total ?? 0, config);
+  const need = {
+    store: store && cleaning.store ? Math.max(store.used - marks.stopBytes, marks.floorBytes - store.free) - pending.store : 0,
+    system: systemDeficit(runner) - pending.system,
+    budget: cleaning.budget ? runner.nimBytes - config.lowWater * runner.budgetBytes - pending.store - pending.system : 0,
+  };
+  const helps = (s: Space): boolean => (need.store > 0 && s.store > 0) || (need.system > 0 && s.system > 0) || (need.budget > 0 && s.store + s.system > 0);
+  const take = (s: Space): void => {
+    freed.store += s.store;
+    freed.system += s.system;
+    need.store -= s.store;
+    need.system -= s.system;
+    need.budget -= s.store + s.system;
+  };
+
+  const { runnerId } = runner;
+  const mine = sessions.filter((s) => s.runnerId === runnerId && !isBuilderSession(s.sessionId) && isDue(s.stepRetryAt, now)).sort(lru);
   const slimmed = new Map<string, PolicyAction>();
   for (const completed of [true, false]) {
-    const group = mine.filter((s) => !!s.completed === completed).sort(lru);
+    const group = mine.filter((s) => !!s.completed === completed);
     const which = completed ? 'completed' : 'least recently used';
     for (const s of group.filter(canSlim)) {
-      if (used <= target) break;
-      const action: PolicyAction = { kind: 'slim', runnerId: runner.runnerId, sessionId: s.sessionId, reason: `over budget: ${which} stopped session`, expectFreedBytes: s.bytes.docker };
+      const space = sessionSpace('slim', s, !!store);
+      if (!helps(space)) continue;
+      const action: PolicyAction = { kind: 'slim', runnerId, sessionId: s.sessionId, reason: `to make room: ${which} stopped session`, expectFreedBytes: s.bytes.docker };
       actions.push(action);
       slimmed.set(s.sessionId, action);
-      used -= s.bytes.docker;
+      take(space);
     }
-    for (const s of group.filter(canEvict)) {
-      if (used <= target) break;
+    const evictable = group.filter(canEvict);
+    for (const s of [...evictable.filter((s) => s.work !== 'saved'), ...evictable.filter((s) => s.work === 'saved')]) {
       const slim = slimmed.get(s.sessionId);
-      const rest = slim ? s.bytes.ws + s.bytes.home : totalBytes(s);
-      if (slim) {
-        // Evicting drops every volume; the slim step for it is redundant.
-        actions.splice(actions.indexOf(slim), 1);
-      }
-      actions.push({ kind: 'evict', runnerId: runner.runnerId, sessionId: s.sessionId, reason: `over budget after slimming: ${which} kit-confirmed session`, expectFreedBytes: totalBytes(s) });
-      used -= rest;
+      const space = sessionSpace('evict', slim ? { ...s, bytes: { ...s.bytes, docker: 0 } } : s, !!store);
+      if (!helps(space)) continue;
+      // Evicting drops every volume; the slim step for it is redundant.
+      if (slim) actions.splice(actions.indexOf(slim), 1);
+      actions.push({ kind: 'evict', runnerId, sessionId: s.sessionId, reason: `to make room after slimming: ${which} session, its work is ${s.work}`, expectFreedBytes: totalBytes(s) });
+      take(space);
     }
   }
-  if (opts.bases && opts.now !== undefined) {
-    const { bases, now } = opts;
-    const idle = bases
-      .filter((b) => b.runnerId === runner.runnerId && canDeleteBaseForBudget(b, now))
-      .map((b) => ({ b, superseded: isSuperseded(b, bases) }))
-      .sort((x, y) => Number(y.superseded) - Number(x.superseded) || baseLastUse(x.b) - baseLastUse(y.b) || x.b.baseId.localeCompare(y.b.baseId));
-    for (const { b, superseded } of idle) {
-      if (used <= target) break;
-      actions.push({ kind: 'deleteBase', runnerId: runner.runnerId, baseId: b.baseId, reason: `over budget after evicting: ${superseded ? 'superseded' : 'least recently used'} base`, expectFreedBytes: b.exclusiveBytes, budget: true });
-      used -= b.exclusiveBytes;
-    }
+  const idle = bases
+    .filter((b) => b.runnerId === runnerId && canDeleteBaseForSpace(b, now))
+    .map((b) => ({ b, superseded: isSuperseded(b, bases) }))
+    .sort((x, y) => Number(y.superseded) - Number(x.superseded) || baseLastUse(x.b) - baseLastUse(y.b) || x.b.baseId.localeCompare(y.b.baseId));
+  for (const { b, superseded } of idle) {
+    const space = { store: b.exclusiveBytes, system: 0 };
+    if (!helps(space)) continue;
+    actions.push({ kind: 'deleteBase', runnerId, baseId: b.baseId, reason: `to make room after evicting: ${superseded ? 'superseded' : 'least recently used'} base`, expectFreedBytes: b.exclusiveBytes, forSpace: true });
+    take(space);
   }
-  return { actions, projectedBytes: used };
+  return { actions, freed };
 }
 
 /** Every step the policy wants now, across runners. */
 export function planPolicy(now: number, config: PolicyConfig, runners: RunnerFacts[], allSessions: SessionFacts[], bases: BaseFacts[] = []): PolicyAction[] {
   const actions: PolicyAction[] = [];
-  const sessions = allSessions.filter((s) => !isBuilderSession(s.sessionId));
-  const online = new Map(runners.map((r) => [r.runnerId, r]));
-  for (const s of sessions) {
-    if (!online.get(s.runnerId)?.online) continue;
-    if (canIdleStop(s, now, config.idleStopMs)) {
-      actions.push({ kind: 'stop', runnerId: s.runnerId, sessionId: s.sessionId, reason: `idle for more than ${config.idleStopMs} ms`, expectFreedBytes: 0 });
-    }
-  }
   for (const runner of runners) {
     if (!runner.online) continue;
+    const { runnerId } = runner;
+    const sessions = allSessions.filter((s) => s.runnerId === runnerId && !isBuilderSession(s.sessionId));
     const planned = new Set<string>();
-    if (!runner.busy && runner.inventoryFresh) {
-      const budget = planBudget(runner, sessions, config.lowWater, { bases, now, ...(config.storeFloor !== undefined ? { storeFloor: config.storeFloor } : {}) }).actions;
-      actions.push(...budget);
-      for (const a of budget) planned.add(a.kind === 'deleteBase' ? a.baseId : a.sessionId);
+    const plan = (kind: SessionAction['kind'], s: SessionFacts, reason: string, expectFreedBytes = 0): void => {
+      actions.push({ kind, runnerId, sessionId: s.sessionId, reason, expectFreedBytes });
+      planned.add(s.sessionId);
+    };
+    if (runner.inventoryFresh) {
+      const cleanup = planCleanup(runner, sessions, bases, now, config).actions;
+      actions.push(...cleanup);
+      for (const a of cleanup) planned.add(a.kind === 'deleteBase' ? a.baseId : a.sessionId);
       for (const s of sessions) {
-        if (s.runnerId !== runner.runnerId || planned.has(s.sessionId)) continue;
-        if (config.slimAfterMs && canSlimAfterIdle(s, now, config.slimAfterMs)) {
-          actions.push({ kind: 'slim', runnerId: runner.runnerId, sessionId: s.sessionId, reason: `stopped and idle for more than ${config.slimAfterMs} ms`, expectFreedBytes: s.bytes.docker });
-        } else if (canPurgeLegacy(s)) {
-          actions.push({ kind: 'evict', runnerId: runner.runnerId, sessionId: s.sessionId, reason: 'rev 3 layout on a rev 4 runner: purge its legacy volumes', expectFreedBytes: 0 });
+        if (config.slimAfterMs && !planned.has(s.sessionId) && isDue(s.stepRetryAt, now) && canSlimAfterIdle(s, now, config.slimAfterMs)) {
+          plan('slim', s, `stopped and idle for more than ${config.slimAfterMs} ms`, s.bytes.docker);
         }
       }
+    }
+    // One at a time: a save may copy a lot, and may have to start the session's VM. Those that
+    // failed come after the rest, the longest due first, so none holds up the others.
+    if (!runner.outdated && !runner.pausedForSpace && !runner.saving) {
+      const next = sessions
+        .filter((s) => !planned.has(s.sessionId) && canSave(s) && isDue(s.saveRetryAt, now))
+        .sort((a, b) => (a.saveRetryAt ?? 0) - (b.saveRetryAt ?? 0) || lru(a, b))[0];
+      if (next) plan('save', next, 'its last turn is not saved');
+    }
+    // After the saves: a session about to be saved needs its VM.
+    for (const s of sessions) {
+      if (!planned.has(s.sessionId) && isDue(s.stepRetryAt, now) && canIdleStop(s, now, config.idleStopMs)) plan('stop', s, `idle for more than ${config.idleStopMs} ms`);
     }
     // Base TTLs need no fresh sizes: deleting a base never touches a session.
     const mine = bases.filter((b) => b.runnerId === runner.runnerId);
@@ -288,34 +397,43 @@ export function planPolicy(now: number, config: PolicyConfig, runners: RunnerFac
   return actions;
 }
 
+/** wait: too full now, but cleanup can make the room. refuse: it cannot. */
 export type Admission =
-  | { ok: true }
-  | { ok: false; usedBytes: number; projectedBytes: number; budgetBytes: number; unconfirmed: number; storeFreeBytes?: number; message: string };
+  | { verdict: 'ok' }
+  | { verdict: 'wait' | 'refuse'; usedBytes: number; projectedBytes: number; budgetBytes: number; working: number; unsaved: number; storeFreeBytes?: number; message: string };
 
 /**
- * Whether a new (or rebuilt) session may start on the runner: refused while
- * usage stays over budget, or (rev 4) the disk store stays below its free-space
- * floor, even after every possible slim, base deletion and eviction.
+ * Whether a new (or rebuilt) session may start on the runner now. It needs the
+ * disk store above its free-space floor, and usage that cleanup can bring under
+ * the budget. Cleanup counts everything it could still free, also sessions whose
+ * last step failed and is waiting to be retried.
  * Restarting an existing session is never refused.
  */
-export function checkAdmission(runner: BudgetRunner, sessions: SessionFacts[], lowWater: number, opts: BudgetOptions = {}): Admission {
-  const { projectedBytes } = planBudget(runner, sessions, lowWater, opts);
-  const floor = storeFloorBytes(runner, opts.storeFloor);
-  const storeFree = runner.store ? runner.store.free + (runner.nimBytes - projectedBytes) : undefined;
-  const storeOk = storeFree === undefined || storeFree >= floor;
-  if (projectedBytes <= runner.budgetBytes && storeOk) return { ok: true };
-  const unconfirmed = sessions.filter((s) => s.runnerId === runner.runnerId && !isBuilderSession(s.sessionId) && holdsVolumes(s.state) && !isKitConfirmed(s)).length;
-  const why = projectedBytes > runner.budgetBytes
-    ? `${formatBytes(runner.nimBytes)} used of a ${formatBytes(runner.budgetBytes)} budget, ${formatBytes(projectedBytes)} even after slimming and evicting`
-    : `its disk store would have ${formatBytes(storeFree!)} free of ${formatBytes(runner.store!.total)} even after slimming and evicting, under the ${formatBytes(floor)} floor`;
+export function checkAdmission(runner: CleanupRunner, allSessions: SessionFacts[], bases: BaseFacts[], now: number, config: CleanupConfig): Admission {
+  const sessions = allSessions.filter((s) => s.runnerId === runner.runnerId && !isBuilderSession(s.sessionId) && holdsVolumes(s.state));
+  const { freed } = planCleanup(runner, sessions.map(({ stepRetryAt: _paused, ...s }) => s), bases, now, config);
+  const pending = runner.freeing ?? { store: 0, system: 0 };
+  const projectedBytes = runner.nimBytes - freed.store - freed.system - pending.store - pending.system;
+  const { store } = runner;
+  const { floorBytes } = storeMarks(store?.total ?? 0, config);
+  const storeFree = store ? store.free + freed.store + pending.store : undefined;
+  const overBudget = projectedBytes > runner.budgetBytes;
+  const refuse = overBudget || (storeFree !== undefined && storeFree < floorBytes);
+  if (!refuse && (!store || store.free >= floorBytes)) return { verdict: 'ok' };
+  const working = sessions.filter((s) => s.work === 'working').length;
+  const unsaved = sessions.filter((s) => s.work === 'unsaved').length;
+  const why = overBudget
+    ? `${formatBytes(runner.nimBytes)} used of a ${formatBytes(runner.budgetBytes)} budget, ${formatBytes(projectedBytes)} even after cleanup`
+    : `its disk store has ${formatBytes(store!.free)} free of ${formatBytes(store!.total)}, ${formatBytes(storeFree!)} after cleanup, and a new session needs ${formatBytes(floorBytes)}`;
   return {
-    ok: false,
+    verdict: refuse ? 'refuse' : 'wait',
     usedBytes: runner.nimBytes,
     projectedBytes,
     budgetBytes: runner.budgetBytes,
-    unconfirmed,
+    working,
+    unsaved,
     ...(storeFree !== undefined ? { storeFreeBytes: storeFree } : {}),
-    message: `runner ${runner.runnerId} is full: ${why}; ${unconfirmed} session(s) hold state the desktop has not confirmed and cannot be evicted`,
+    message: `runner ${runner.runnerId} is full: ${why}; ${working} session(s) are working and ${unsaved} are not saved yet`,
   };
 }
 

@@ -1,12 +1,11 @@
-// The runner side of the user's Claude config (docs/CLAUDE_CONFIG.md). ops.ts
-// runs this script for the config.import channel op, in the session host as
-// root, on the Claude state volume.
+// The runner side of the user's Claude config (docs/CLAUDE_CONFIG.md). import.ts
+// runs this script for config.apply, in the session host as root, on the Claude
+// state volume.
 import type { HookCheckReport, SkillDepsReport } from '../../protocol/claudeConfig.ts';
 import { SKILL_DEPS_MARKER } from './skillDeps.ts';
 
 /**
- * config.import's one stdout line: the hook check and the skill dependency
- * installs. One line, so a desktop that reads only `hookCheck` still finds it.
+ * config.apply's report line: the hook check and the skill dependency installs.
  */
 export function configImportLine(hookCheck: HookCheckReport, skillDeps: SkillDepsReport): string {
   return `${JSON.stringify({ hookCheck, skillDeps })}\n`;
@@ -25,7 +24,7 @@ export function configImportLine(hookCheck: HookCheckReport, skillDeps: SkillDep
 export const CONFIG_IMPORT_SCRIPT = `set -e
 h="$1"; key="$2"; shift 2
 t="$(mktemp -d "$h/.config-import.XXXXXX")"
-if ! tar -C "$t" -xf -; then rm -rf "$t"; echo "config.import: the tar did not extract" >&2; exit 1; fi
+if ! tar -C "$t" -xf -; then rm -rf "$t"; echo "config.apply: the tar did not extract" >&2; exit 1; fi
 own="$(stat -c %u:%g "$h")"
 chown -R "$own" "$t"
 for n in "$@"; do

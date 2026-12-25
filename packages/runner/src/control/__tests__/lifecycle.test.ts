@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ControlOperationRecord, RunnerInventorySession, RunnerRpcMethod } from '../../protocol/messages.ts';
-import { ControlError, Lifecycle, type RunnerLink } from '../lifecycle.ts';
+import { DatabaseSync } from 'node:sqlite';
+import type { ChannelOp, ControlOperationRecord, RunnerInventorySession, RunnerRpcMethod, SaveInfo } from '../../protocol/messages.ts';
+import { ControlError, Lifecycle, type LifecycleOptions, type RunnerLink } from '../lifecycle.ts';
 import { parseSince, sanitizeTimings, startSource, summarizeOperations } from '../operations.ts';
-import { isKitConfirmed } from '../policy.ts';
 import { ControlStore } from '../store.ts';
 
 const GB = 1_000_000_000;
@@ -15,18 +15,20 @@ const SHA = 'a'.repeat(40);
 
 type Call = { runnerId: string; method: RunnerRpcMethod; params: any; eventsAtCall: string[] };
 
-function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?: number; baseUnusedTtlMs?: number } = {}) {
+function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?: number } & Pick<LifecycleOptions, 'baseUnusedTtlMs' | 'spaceWaitMs'> = {}) {
   let now = opts.startAt ?? Date.parse('2026-12-05T12:00:00.000Z');
   const store = new ControlStore(opts.path ?? ':memory:');
   const calls: Call[] = [];
   const online = new Set(opts.online === false ? [] : ['r1']);
-  const channels = new Map<string, number>();
+  const channels = new Map<string, ChannelOp[]>();
   const replies: Partial<Record<RunnerRpcMethod, (params: any) => unknown>> = {
     // Like the daemon: fromBase comes back only when a disk was cloned.
     'session.create': (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/workspaces/project', state: 'running', processes: [], freshWorkspace: true, ...(p.fromBase ? { fromBase: p.fromBase } : {}) }),
     'session.stop': () => ({ stopped: true }),
     'session.slim': () => ({ freedBytes: 2 * GB }),
     'session.purge': () => ({ freedBytes: 5 * GB }),
+    'session.save': (p) => ({ save: save(p.turn, p.sessionId) }),
+    'session.saveCopied': () => ({ dropped: true }),
     'base.snapshot': () => ({ bytes: 4 * GB }),
     'base.delete': () => ({ freedBytes: 3 * GB }),
   };
@@ -38,21 +40,43 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
       if (!reply) throw new ControlError('bad_request', `no fake for ${method}`);
       return reply(params) as never;
     },
-    openChannels: (sid) => channels.get(sid) ?? 0,
+    openChannels: (sid) => channels.get(sid) ?? [],
   };
   /** What the metrics hook saw, in order. */
   const ops: ControlOperationRecord[] = [];
   const lifecycle = new Lifecycle({
     store, link, now: () => now, defaultBudgetBytes: opts.budget ?? 10 * GB, idleStopMs: 15 * MIN, activityWriteMs: 2000,
     ...(opts.baseUnusedTtlMs !== undefined ? { baseUnusedTtlMs: opts.baseUnusedTtlMs } : {}),
+    ...(opts.spaceWaitMs !== undefined ? { spaceWaitMs: opts.spaceWaitMs } : {}),
     onOperation: (op) => ops.push(op),
   });
   lifecycle.start();
+  let channelId = 0;
   return {
     store, lifecycle, calls, online, channels, replies, ops,
+    /** Calls to the runner as method:id, without the saves unless asked. */
+    steps: (all = false) => calls.filter((c) => all || !c.method.startsWith('session.save')).map((c) => `${c.method}:${c.params.sessionId ?? c.params.baseId}`),
+    work: async (sessionId: string) => (await lifecycle.controlRpc('state.sessions', {})).find((s) => s.sessionId === sessionId)?.work,
+    /** A Claude process that ran and ended. */
+    turn: (sessionId: string): number => {
+      const started = lifecycle.turnStarting(++channelId, 'r1', sessionId)!;
+      lifecycle.turnAnswered('r1', channelId, true);
+      return started.turn;
+    },
+    /** The runner reports the session's last turn saved. */
+    saved: (sessionId: string): SaveInfo => {
+      const s = save(store.getSession(sessionId)!.turn, sessionId);
+      lifecycle.saveReported('r1', { type: 'save', sessionId, turn: s.turn, save: s });
+      return s;
+    },
+    /** The desktop holds the session's last turn. */
+    copied: (sessionId: string) => {
+      const { turn } = store.getSession(sessionId)!;
+      return lifecycle.controlRpc('session.copied', { sessionId, turn, saveId: save(turn, sessionId).saveId });
+    },
     advance: (ms: number) => { now += ms; },
     get now() { return now; },
-    hello: () => lifecycle.runnerOnline('r1', { name: 'one' }),
+    hello: (outdated = false) => lifecycle.runnerOnline('r1', { name: 'one', outdated }),
     inventory: (sessions: RunnerInventorySession[]) => lifecycle.inventory('r1', { type: 'inventory', disk: { total: 100 * GB, free: 50 * GB }, sessions }),
     /** A rev 4 inventory: a reflink store and its bases. */
     inventory4: (sessions: RunnerInventorySession[], extra: { bases?: { baseId: string; bytes: number }[]; store?: Partial<{ total: number; free: number; used: number; reflink: boolean }> } = {}) =>
@@ -64,6 +88,17 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
     kinds: (sessionId?: string) => store.listEvents({ limit: 1000, ...(sessionId ? { sessionId } : {}) }).map((e) => e.kind).reverse(),
     baseKinds: () => store.listEvents({ limit: 1000 }).filter((e) => e.kind.startsWith('base.')).map((e) => `${e.kind}:${String(e.detail?.baseId)}`).reverse(),
   };
+}
+
+/** A save of this turn; its id depends on the turn and the session, like the hash of a real one. */
+const save = (turn: number, sessionId = ''): SaveInfo => ({
+  saveId: Buffer.from(`${turn}-${sessionId}`).toString('hex').padEnd(64, '0').slice(0, 64), turn, bytes: 1000, at: '2026-12-05T12:00:00.000Z',
+});
+
+function statePath(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'nim-control-'));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, 'state.sqlite');
 }
 
 /** Lets fire-and-forget work (prebuilds, cleanup RPCs) run to completion against the synchronous fakes. */
@@ -116,7 +151,7 @@ describe('session.ensure', () => {
     expect(r.kinds('s1').at(-1)).toBe('session.rebuilt');
   });
 
-  it('keeps reporting rebuilt across a failed create and a retry until a kit.import exits 0', async () => {
+  it('keeps reporting rebuilt across a failed create and a retry until a conversation.restore exits 0', async () => {
     const r = rig();
     r.hello();
     await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1' });
@@ -127,11 +162,9 @@ describe('session.ensure', () => {
     r.replies['session.create'] = (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: false });
     expect((await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1' })).rebuilt).toBe(true);
     expect((await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1' })).rebuilt).toBe(true);
-    r.lifecycle.channelOpened(3, 's1', 'kit.import');
-    r.lifecycle.channelClosed(3, 's1', 'kit.import', 1); // a failed import does not count
+    r.lifecycle.channelClosed('s1', 'conversation.restore', 1); // a failed restore does not count
     expect((await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1' })).rebuilt).toBe(true);
-    r.lifecycle.channelOpened(4, 's1', 'kit.import');
-    r.lifecycle.channelClosed(4, 's1', 'kit.import', 0);
+    r.lifecycle.channelClosed('s1', 'conversation.restore', 0);
     expect((await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1' })).rebuilt).toBe(false);
   });
 
@@ -147,13 +180,13 @@ describe('session.ensure', () => {
     expect(r.kinds('s1')).toEqual(['session.adopted', 'session.started']);
   });
 
-  it('refuses a new session with runner_full when unconfirmed state fills the budget, without calling the runner', async () => {
+  it('refuses a new session with runner_full when unsaved work fills the budget, without calling the runner', async () => {
     const r = rig();
     r.hello();
-    r.inventory([inv('u1', 'stopped', { ws: 6 }), inv('u2', 'running', { ws: 6 })]);
+    r.inventory([inv('u1', 'stopped', { ws: 6 }), inv('u2', 'running', { ws: 6 }, 1)]);
     const error = await r.lifecycle.controlRpc('session.ensure', { sessionId: 'new', runnerId: 'r1' }).catch((e: unknown) => e);
     expect(error).toMatchObject({ code: 'runner_full' });
-    expect((error as Error).message).toMatch(/12\.0 GB used of a 10\.0 GB budget.*2 session/);
+    expect((error as Error).message).toMatch(/12\.0 GB used of a 10\.0 GB budget.*1 session\(s\) are working and 1 are not saved/);
     expect(r.calls).toEqual([]);
     expect(r.kinds()).toContain('admission.refused');
     expect(r.store.getSession('new')).toBeNull();
@@ -187,12 +220,14 @@ describe('session.ensure', () => {
 });
 
 describe('inventory reconciliation', () => {
-  it('adopts unknown sessions as unconfirmed, follows host state, and marks a session whose volumes vanished failed', () => {
+  it('adopts unknown sessions as unsaved, follows host state, and marks a session whose volumes vanished failed', async () => {
     const r = rig();
     r.hello();
-    r.inventory([inv('a', 'running', { ws: 1 }, 1), inv('b', 'absent', { ws: 1, docker: 0 })]);
-    expect(r.store.getSession('a')).toMatchObject({ state: 'running', processes: 1 });
-    expect(r.store.getSession('a')?.kitConfirmedAt).toBeUndefined();
+    r.inventory([inv('a', 'running', { ws: 1 }, 1), inv('b', 'absent', { ws: 1, docker: 0 }), inv('nothing-there', 'absent')]);
+    expect(r.store.getSession('a')).toMatchObject({ state: 'running', processes: 1, turn: 1 });
+    expect(await r.work('a')).toBe('working');
+    expect(await r.work('b')).toBe('unsaved');
+    expect(r.store.getSession('nothing-there')).toBeNull();
     expect(r.store.getSession('b')?.state).toBe('slim');
     r.inventory([inv('a', 'stopped', { ws: 1 })]);
     expect(r.store.getSession('a')?.state).toBe('stopped');
@@ -215,9 +250,12 @@ describe('policy tick', () => {
     const r = rig();
     r.hello();
     r.inventory([inv('a', 'running', { ws: 1 })]);
+    r.saved('a');
     r.advance(16 * MIN);
+    // A desktop fetching the save needs no VM.
+    r.channels.set('a', ['save.fetch']);
     await r.lifecycle.tick();
-    expect(r.calls.map((c) => `${c.method}:${c.params.sessionId}`)).toEqual(['session.stop:a']);
+    expect(r.steps(true)).toEqual(['session.stop:a']);
     expect(r.calls[0].eventsAtCall).toContain('session.stopping');
     expect(r.calls[0].eventsAtCall).not.toContain('session.stopped');
     expect(r.store.getSession('a')).toMatchObject({ state: 'stopped' });
@@ -228,7 +266,9 @@ describe('policy tick', () => {
     const r = rig();
     r.hello();
     r.inventory([inv('a', 'running', { ws: 1 }), inv('b', 'running', { ws: 1 })]);
-    r.channels.set('a', 1);
+    r.channels.set('a', ['port.forward']);
+    r.saved('a');
+    r.saved('b');
     r.advance(14 * MIN);
     r.lifecycle.channelTraffic('b', 'claude');
     r.advance(2 * MIN);
@@ -236,30 +276,27 @@ describe('policy tick', () => {
     expect(r.calls).toEqual([]);
   });
 
-  it('evicts a kit-confirmed stopped session over budget but never an unconfirmed one', async () => {
+  it('evicts a stopped session whose work is on the desktop over budget, but never an unsaved one', async () => {
     const r = rig();
     r.hello();
-    r.inventory([inv('old', 'stopped', { ws: 5 }), inv('confirmed', 'stopped', { ws: 5 }), inv('busy', 'running', { ws: 2 })]);
-    r.advance(1000);
-    await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'confirmed', kitSeq: 1 });
+    r.inventory([inv('old', 'stopped', { ws: 5 }), inv('done', 'stopped', { ws: 5 }), inv('busy', 'running', { ws: 2 }, 1)]);
+    await r.copied('done');
+    r.replies['session.save'] = () => { throw new ControlError('internal', 'no space left'); };
     await r.lifecycle.tick();
-    expect(r.calls.map((c) => `${c.method}:${c.params.sessionId}`)).toEqual(['session.purge:confirmed']);
-    expect(r.calls[0].eventsAtCall).toContain('session.evicting');
-    expect(r.store.getSession('confirmed')).toMatchObject({ state: 'evicted', bytes: { ws: 0, home: 0, docker: 0 } });
+    expect(r.steps()).toEqual(['session.purge:done']);
+    expect(r.calls.find((c) => c.method === 'session.purge')).toMatchObject({ params: { sessionId: 'done' }, eventsAtCall: expect.arrayContaining(['session.evicting']) });
+    expect(r.store.getSession('done')).toMatchObject({ state: 'evicted', bytes: { ws: 0, home: 0, docker: 0 } });
     expect(r.store.getSession('old')?.state).toBe('stopped');
   });
 
   it('evicts a session marked complete before one idle for longer, and remembers the mark across a restart', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'nim-control-'));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const path = join(dir, 'state.sqlite');
+    const path = statePath();
     const first = rig({ path });
     first.hello();
     first.inventory([inv('older', 'stopped', { ws: 5 })]);
     first.advance(60 * MIN);
     first.inventory([inv('older', 'stopped', { ws: 5 }), inv('done', 'stopped', { ws: 6 })]);
-    first.advance(1000);
-    for (const sessionId of ['older', 'done']) await first.lifecycle.controlRpc('session.kitConfirmed', { sessionId, kitSeq: 1 });
+    for (const sessionId of ['older', 'done']) await first.copied(sessionId);
     expect(first.store.getSession('done')?.completed).toBe(false);
     await first.lifecycle.controlRpc('session.setCompleted', { sessionId: 'done', completed: true });
     await first.lifecycle.controlRpc('session.setCompleted', { sessionId: 'done', completed: true });
@@ -279,8 +316,7 @@ describe('policy tick', () => {
     const r = rig();
     r.hello();
     r.inventory([inv('c', 'stopped', { ws: 20 })]);
-    r.advance(1000);
-    await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'c', kitSeq: 1 });
+    await r.copied('c');
     r.hello(); // reconnect: sizes may be stale
     await r.lifecycle.tick();
     expect(r.calls).toEqual([]);
@@ -293,75 +329,452 @@ describe('policy tick', () => {
     const r = rig();
     r.hello();
     r.inventory([inv('c', 'stopped', { ws: 20 })]);
-    r.advance(1000);
-    await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'c', kitSeq: 1 });
+    await r.copied('c');
     r.replies['session.purge'] = () => { throw new ControlError('internal', 'volume in use'); };
     await r.lifecycle.tick();
     expect(r.store.getSession('c')).toMatchObject({ state: 'stopped', lastError: 'session.purge: volume in use' });
     expect(r.kinds('c').slice(-2)).toEqual(['session.evicting', 'session.evict_failed']);
   });
+
+  it('retries a failed stop after 1 min, then 2, not on every pass', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'running', { ws: 1 })]);
+    await r.copied('a');
+    r.replies['session.stop'] = () => { throw new ControlError('internal', 'docker stop hung'); };
+    r.advance(16 * MIN);
+    const attemptsAfter = async (ms: number) => {
+      r.advance(ms);
+      await r.lifecycle.tick();
+      return r.calls.length;
+    };
+    expect([await attemptsAfter(0), await attemptsAfter(30_000), await attemptsAfter(30_000), await attemptsAfter(MIN), await attemptsAfter(MIN)]).toEqual([1, 1, 2, 2, 3]);
+    r.replies['session.stop'] = () => ({ stopped: true });
+    await attemptsAfter(4 * MIN);
+    expect(r.store.getSession('a')).toMatchObject({ state: 'stopped' });
+    expect(r.store.getSession('a')?.lastError).toBeUndefined();
+  });
+
+  it('one session that will not stop holds up neither the others nor the next pass', async () => {
+    const r = rig();
+    r.hello();
+    const hung = deferred();
+    r.replies['session.stop'] = (p) => (p.sessionId === 'hung' ? hung.promise : { stopped: true });
+    r.inventory([inv('hung', 'running', { ws: 1 }), inv('b', 'running', { ws: 1 })]);
+    for (const id of ['hung', 'b']) await r.copied(id);
+    r.advance(16 * MIN);
+    const pass = r.lifecycle.tick();
+    await settle();
+    expect(r.store.getSession('b')?.state).toBe('stopped');
+
+    r.inventory([inv('hung', 'running', { ws: 1 }), inv('b', 'stopped', { ws: 11 })]);
+    await r.lifecycle.tick();
+    expect(r.store.getSession('b')?.state).toBe('evicted');
+    expect(r.steps()).toEqual(['session.stop:hung', 'session.stop:b', 'session.purge:b']);
+    hung.resolve({ stopped: true });
+    await pass;
+    expect(r.store.getSession('hung')?.state).toBe('stopped');
+  });
+
+  it('cleans up while another session starts for half an hour', async () => {
+    const r = rig();
+    r.hello();
+    const slow = deferred();
+    r.replies['session.create'] = () => slow.promise;
+    const starting = r.lifecycle.controlRpc('session.ensure', { sessionId: 'starting', runnerId: 'r1' });
+    await settle();
+    r.advance(29 * MIN);
+    r.inventory([inv('full', 'stopped', { ws: 20 })]);
+    await r.copied('full');
+    await r.lifecycle.tick();
+    expect(r.store.getSession('full')?.state).toBe('evicted');
+    slow.resolve({ sessionId: 'starting', containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: true });
+    await starting;
+  });
+
+  it('counts what evictions in flight will free, and acts on no sizes from before the last one finished', async () => {
+    const r = rig({ budget: 1000 * GB });
+    r.hello();
+    const sessions = ['a', 'b', 'c', 'd'].map((id) => inv(id, 'stopped', { ws: 6 }));
+    r.inventory4(sessions);
+    for (const id of ['a', 'b', 'c', 'd']) await r.copied(id);
+    const gates = new Map(['a', 'b'].map((id) => [id, deferred()]));
+    r.replies['session.purge'] = (p) => gates.get(p.sessionId)!.promise;
+    const full = { store: { free: 18 * GB, used: 82 * GB } };
+    r.inventory4(sessions, full); // 12 GB over the 70% mark: two sessions
+    await settle();
+    r.inventory4(sessions, full);
+    await settle();
+    expect(r.steps()).toEqual(['session.purge:a', 'session.purge:b']);
+    gates.get('a')!.resolve({ freedBytes: 6 * GB });
+    await settle();
+    await r.lifecycle.tick(); // a's space is still in the reported size
+    expect(r.steps()).toHaveLength(2);
+    gates.get('b')!.resolve({ freedBytes: 6 * GB });
+    await settle();
+    r.inventory4(sessions.slice(2), { store: { free: 30 * GB, used: 70 * GB } });
+    await settle();
+    expect(r.steps()).toHaveLength(2);
+  });
 });
 
-describe('kit confirmation and activity', () => {
-  it('claude traffic after a confirmation un-confirms at once, even inside the write throttle', async () => {
-    const r = rig();
+describe('turns and saves', () => {
+  /** A session the control server created, with some bytes on the runner. */
+  async function started(r: ReturnType<typeof rig>, sessionId = 's1'): Promise<void> {
     r.hello();
-    r.inventory([inv('a', 'stopped', { ws: 20 })]);
-    r.advance(1000);
-    await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'a', kitSeq: 1 });
-    r.advance(10);
-    r.lifecycle.channelTraffic('a', 'claude');
-    const rec = r.store.getSession('a')!;
-    expect(Date.parse(rec.lastActiveAt)).toBe(r.now); // persisted without a flush
-    await r.lifecycle.tick();
-    expect(r.calls).toEqual([]);
+    await r.lifecycle.controlRpc('session.ensure', { sessionId, runnerId: 'r1', repo: { repoId: SHA, baseSha: C1, branch: 'b' } });
+    r.inventory([inv(sessionId, 'running', { ws: 1 })]);
+    r.calls.length = 0;
+  }
+
+  it('counts a turn before it is opened, names what the desktop has, and takes back one that did not start', async () => {
+    const r = rig();
+    await started(r);
+    expect(await r.work('s1')).toBe('none');
+    expect(r.lifecycle.turnStarting(1, 'r1', 's1')).toEqual({ turn: 1, have: [C1] });
+    r.lifecycle.turnAnswered('r1', 1, false);
+    expect(await r.work('s1')).toBe('none');
+
+    r.turn('s1');
+    r.saved('s1');
+    await r.lifecycle.controlRpc('session.copied', { sessionId: 's1', turn: 1, saveId: save(1, 's1').saveId, checkpointSha: C2 });
+    expect(await r.work('s1')).toBe('copied');
+    expect(r.lifecycle.turnStarting(2, 'r1', 's1')).toEqual({ turn: 2, have: [C1, C2] });
+    r.lifecycle.turnAnswered('r1', 2, false);
+    expect(await r.work('s1')).toBe('copied');
+    expect(r.lifecycle.turnStarting(3, 'r1', 'unknown')).toBeNull();
   });
 
-  it('a confirmation only vouches for activity before the kit.export it follows started', async () => {
+  it('keeps the turn when the runner drops before it answered: Claude may have started', async () => {
     const r = rig();
-    r.hello();
-    r.inventory([inv('a', 'stopped', { ws: 20 })]);
-    r.advance(1000);
-    r.lifecycle.channelOpened(7, 'a', 'kit.export');
-    r.advance(1000);
-    r.lifecycle.channelTraffic('a', 'claude'); // a new turn began during the export
-    r.advance(1000);
-    r.lifecycle.channelClosed(7, 'a', 'kit.export', 0);
-    r.advance(1000);
-    const { record } = await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'a', kitSeq: 1 });
-    expect(Date.parse(record.kitConfirmedAt!)).toBeLessThan(Date.parse(record.lastActiveAt));
-    await r.lifecycle.tick();
-    expect(r.calls).toEqual([]);
+    await started(r);
+    r.lifecycle.turnStarting(1, 'r1', 's1');
+    r.lifecycle.runnerOffline('r1');
+    r.lifecycle.turnAnswered('r1', 1, false);
+    expect(await r.work('s1')).toBe('unsaved');
   });
 
-  it('ignores an older kitSeq and rejects an unknown session', async () => {
+  it('claude traffic, a reattach and a reconnect change nothing about saved work; a new turn does', async () => {
+    const r = rig();
+    await started(r);
+    r.turn('s1');
+    r.channels.set('s1', ['claude']);
+    expect(await r.work('s1')).toBe('working');
+    r.channels.clear();
+    expect(await r.work('s1')).toBe('unsaved');
+    const s = r.saved('s1');
+    r.lifecycle.channelTraffic('s1', 'claude');
+    r.lifecycle.channelClosed('s1', 'claude', 0);
+    r.lifecycle.runnerOffline('r1');
+    r.hello();
+    r.inventory([{ ...inv('s1', 'running', { ws: 1 }), save: s }]);
+    expect(await r.work('s1')).toBe('saved');
+    r.turn('s1');
+    expect(await r.work('s1')).toBe('unsaved');
+  });
+
+  it('keeps saved work saved across a restart of the control server', async () => {
+    const path = statePath();
+    const first = rig({ path });
+    await started(first);
+    first.turn('s1');
+    first.saved('s1');
+    first.store.close();
+    const second = rig({ path, startAt: first.now + 60 * MIN });
+    expect((await second.lifecycle.controlRpc('state.sessions', {}))[0]).toMatchObject({ work: 'saved', turn: 1, savedTurn: 1, save: save(1, 's1') });
+    expect(second.store.getRunner('r1')?.online).toBe(false);
+    second.store.close();
+  });
+
+  it('drops a save only when a second inventory in a row does not list it, and frees nothing on its word until then', async () => {
+    const r = rig({ budget: GB });
+    r.hello();
+    const listed = inv('a', 'stopped', { ws: 20 });
+    r.inventory([listed]);
+    r.replies['session.save'] = () => { throw new ControlError('internal', 'disk gone'); };
+    r.saved('a');
+    r.inventory([listed]); // built before the save was written, or the save is gone
+    await settle();
+    expect(await r.work('a')).toBe('saved');
+    expect(r.steps()).toEqual([]);
+    r.inventory([listed]);
+    await settle();
+    expect(await r.work('a')).toBe('unsaved');
+    expect(r.kinds('a')).toContain('session.save_lost');
+    expect(r.steps()).toEqual([]);
+    // Listed again, it is there again.
+    r.inventory([{ ...listed, save: save(1, 'a') }]);
+    await settle();
+    expect(r.steps()).toEqual(['session.purge:a']);
+    expect(r.calls.at(-1)!.params).toEqual({ sessionId: 'a', keepSave: true });
+  });
+
+  it('records a save of an evicted session, or of one it never heard of, without giving it volumes', async () => {
     const r = rig();
     r.hello();
     r.inventory([inv('a', 'stopped', { ws: 1 })]);
-    await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'a', kitSeq: 5, checkpointSha: SHA });
-    const { record } = await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'a', kitSeq: 4 });
-    expect(record).toMatchObject({ kitSeq: 5, checkpointSha: SHA });
-    await expect(r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'zz', kitSeq: 1 })).rejects.toMatchObject({ code: 'not_found' });
+    r.store.putSession({ ...r.store.getSession('a')!, state: 'evicted' });
+    r.inventory([{ ...inv('a', 'absent'), save: save(1, 'a') }, { ...inv('b', 'absent'), save: save(7, 'b') }]);
+    expect(r.store.getSession('a')).toMatchObject({ state: 'evicted', savedTurn: 1 });
+    expect(r.store.getSession('b')).toMatchObject({ state: 'evicted', savedTurn: 7, turn: 7 });
+    expect(await r.work('b')).toBe('saved');
   });
 
-  it('a control server restart treats running sessions as active now, so an old confirmation no longer covers them', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'nim-control-'));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const path = join(dir, 'state.sqlite');
-    const first = rig({ path });
-    first.hello();
-    first.inventory([inv('a', 'running', { ws: 1 })]);
-    first.advance(1000);
-    await first.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'a', kitSeq: 1 });
-    expect(isKitConfirmed(first.store.getSession('a')!)).toBe(true);
-    first.store.close();
-    const second = rig({ path, startAt: first.now + MIN });
-    const rec = second.store.getSession('a')!;
-    expect(rec.kitSeq).toBe(1);
-    expect(rec.lastActiveAt).toBe(new Date(second.now).toISOString());
-    expect(isKitConfirmed(rec)).toBe(false);
-    expect(second.store.getRunner('r1')?.online).toBe(false);
-    second.store.close();
+  it('tells the runner that a save is copied, and again when an inventory still lists it', async () => {
+    const r = rig();
+    await started(r);
+    r.turn('s1');
+    const s = r.saved('s1');
+    r.replies['session.saveCopied'] = () => { throw new ControlError('runner_offline', 'gone'); };
+    const { record } = await r.lifecycle.controlRpc('session.copied', { sessionId: 's1', turn: 1, saveId: s.saveId });
+    expect(record).toMatchObject({ work: 'copied', copiedTurn: 1 });
+    expect(record).not.toHaveProperty('save');
+    expect(record).not.toHaveProperty('copiedSaveId');
+    await settle();
+    r.inventory([{ ...inv('s1', 'running', { ws: 1 }), save: s }]);
+    await settle();
+    r.inventory([inv('s1', 'running', { ws: 1 })]);
+    await settle();
+    expect(r.calls.map((c) => [c.method, c.params])).toEqual(Array(2).fill(['session.saveCopied', { sessionId: 's1', saveId: s.saveId }]));
+    expect(await r.work('s1')).toBe('copied');
+  });
+
+  it('ignores a late older copy and one of a save that was replaced, and refuses what cannot be', async () => {
+    const r = rig();
+    await started(r);
+    const copy = (turn: number, saveId = save(turn, 's1').saveId, sessionId = 's1') => r.lifecycle.controlRpc('session.copied', { sessionId, turn, saveId });
+    r.turn('s1');
+    r.saved('s1');
+    r.turn('s1');
+    r.saved('s1');
+    expect((await copy(2, save(2, 'another').saveId)).record).toMatchObject({ work: 'saved' });
+    expect((await copy(1)).record).toMatchObject({ work: 'saved', copiedTurn: 1 }); // the newer save stays
+    await copy(2);
+    expect((await copy(1)).record).toMatchObject({ work: 'copied', copiedTurn: 2 });
+    await expect(copy(3)).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(copy(2, 'not-a-hash')).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(copy(1, undefined, 'zz')).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('asks the runner for a save it did not make, with growing pauses after each failure, and records why', async () => {
+    const r = rig();
+    await started(r);
+    r.turn('s1');
+    r.lifecycle.saveReported('r1', { type: 'save', sessionId: 's1', turn: 1, error: 'no space left' });
+    expect((await r.lifecycle.controlRpc('state.sessions', {}))[0]).toMatchObject({ work: 'unsaved', saveError: 'no space left' });
+    r.replies['session.save'] = () => { throw new ControlError('internal', 'still no space'); };
+    const attemptsAfter = async (minutes: number) => {
+      r.advance(minutes * MIN);
+      await r.lifecycle.tick();
+      return r.calls.filter((c) => c.method === 'session.save').length;
+    };
+    // The runner's own failure counts: 1 min, then 2, then 4.
+    expect([await attemptsAfter(0), await attemptsAfter(1), await attemptsAfter(1), await attemptsAfter(1), await attemptsAfter(3), await attemptsAfter(1)]).toEqual([0, 1, 1, 2, 2, 3]);
+    expect(r.store.getSession('s1')?.saveError).toBe('still no space');
+    r.replies['session.save'] = (p) => ({ save: save(p.turn, p.sessionId) });
+    await attemptsAfter(8);
+    expect(r.calls.at(-1)).toMatchObject({ method: 'session.save', params: { sessionId: 's1', turn: 1, have: [C1] } });
+    expect(await r.work('s1')).toBe('saved');
+    expect(r.store.getSession('s1')?.saveError).toBeUndefined();
+    expect(r.store.listOperations({ kind: 'session.save' }).map((o) => o.outcome)).toEqual(['ok', 'failed', 'failed', 'failed']);
+  });
+
+  it('saves one session at a time, while a start of that session and steps on others go on', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'stopped', { ws: 1 }), inv('b', 'stopped', { ws: 1 }), inv('idle', 'running', { ws: 1 })]);
+    await r.copied('idle');
+    const gate = deferred();
+    r.replies['session.save'] = (p) => gate.promise.then(() => ({ save: save(p.turn, p.sessionId) }));
+    r.advance(16 * MIN);
+    void r.lifecycle.tick();
+    await r.lifecycle.tick();
+    expect(r.steps(true)).toEqual(['session.save:a', 'session.stop:idle']);
+    await expect(r.lifecycle.controlRpc('session.ensure', { sessionId: 'a', runnerId: 'r1' })).resolves.toBeDefined();
+    gate.resolve(undefined);
+    await settle();
+    expect(r.steps(true).slice(2)).toEqual(['session.create:a', 'session.save:b']);
+  });
+
+  it('session.save saves now, whatever the pause, and refuses a working session', async () => {
+    const r = rig();
+    await started(r);
+    r.turn('s1');
+    r.replies['session.save'] = () => { throw new ControlError('internal', 'no'); };
+    await expect(r.lifecycle.controlRpc('session.save', { sessionId: 's1' })).rejects.toMatchObject({ message: 'no' });
+    r.replies['session.save'] = (p) => ({ save: save(p.turn, p.sessionId) });
+    expect((await r.lifecycle.controlRpc('session.save', { sessionId: 's1' })).record.work).toBe('saved');
+    await r.lifecycle.controlRpc('session.save', { sessionId: 's1' }); // nothing left to do
+    expect(r.steps(true)).toHaveLength(2);
+    await r.lifecycle.controlRpc('session.save', { sessionId: 's1', full: true }); // the desktop cannot use that one
+    expect(r.calls.at(-1)).toMatchObject({ method: 'session.save', params: { full: true } });
+    r.channels.set('s1', ['claude']);
+    await expect(r.lifecycle.controlRpc('session.save', { sessionId: 's1' })).rejects.toMatchObject({ code: 'bad_request' });
+  });
+
+  it('session.free evicts now, also a running session, but only when nothing would be lost', async () => {
+    const r = rig();
+    await started(r);
+    r.turn('s1');
+    const free = () => r.lifecycle.controlRpc('session.free', { sessionId: 's1' });
+    await expect(free()).rejects.toMatchObject({ code: 'bad_request', message: expect.stringContaining('not saved') });
+    r.channels.set('s1', ['claude']);
+    await expect(free()).rejects.toMatchObject({ code: 'bad_request', message: expect.stringContaining('running') });
+    r.channels.clear();
+    expect(r.calls).toEqual([]);
+    r.saved('s1');
+    expect((await free()).record).toMatchObject({ state: 'evicted', work: 'saved' });
+    expect(r.calls.map((c) => [c.method, c.params])).toEqual([['session.purge', { sessionId: 's1', keepSave: true }]]);
+    await free();
+    expect(r.calls).toHaveLength(1);
+  });
+});
+
+describe('a state file from before turns', () => {
+  it('makes every session turn 1, copied only if the desktop had confirmed its last activity', async () => {
+    const path = statePath();
+    const old = new DatabaseSync(path);
+    old.exec(`CREATE TABLE sessions (
+      session_id TEXT PRIMARY KEY, runner_id TEXT NOT NULL, state TEXT NOT NULL, repo_id TEXT, base_sha TEXT, branch TEXT,
+      created_at TEXT NOT NULL, last_active_at TEXT NOT NULL, stopped_at TEXT, slimmed_at TEXT, evicted_at TEXT, purged_at TEXT,
+      kit_seq INTEGER, kit_confirmed_at TEXT, checkpoint_sha TEXT,
+      bytes_ws INTEGER NOT NULL DEFAULT 0, bytes_home INTEGER NOT NULL DEFAULT 0, bytes_docker INTEGER NOT NULL DEFAULT 0,
+      processes INTEGER NOT NULL DEFAULT 0, last_error TEXT, kit_import_pending INTEGER NOT NULL DEFAULT 0,
+      env_key TEXT, base_id TEXT, completed INTEGER NOT NULL DEFAULT 0)`);
+    const active = '2026-12-05T10:00:00.000Z';
+    const row = (id: string, state: string, confirmed: string | null) =>
+      old.prepare(`INSERT INTO sessions (session_id, runner_id, state, created_at, last_active_at, kit_seq, kit_confirmed_at, checkpoint_sha, bytes_ws) VALUES (?, 'r1', ?, ?, ?, 3, ?, ?, ?)`)
+        .run(id, state, active, active, confirmed, SHA, 5 * GB);
+    row('confirmed', 'stopped', '2026-12-05T10:00:00.000Z');
+    row('stale', 'stopped', '2026-12-05T09:59:59.999Z');
+    row('never', 'slim', null);
+    row('was-running', 'running', '2026-12-05T11:00:00.000Z');
+    row('evicted', 'evicted', '2026-12-05T10:00:00.000Z');
+    row('deleted', 'purged', null);
+    old.close();
+
+    for (let open = 0; open < 2; open++) { // opening it again changes nothing
+      const r = rig({ path, budget: GB });
+      const sessions = Object.fromEntries((await r.lifecycle.controlRpc('state.sessions', {})).map((s) => [s.sessionId, [s.work, s.turn, s.checkpointSha]]));
+      expect(sessions).toEqual({ confirmed: ['copied', 1, SHA], stale: ['unsaved', 1, SHA], never: ['unsaved', 1, SHA], 'was-running': ['unsaved', 1, SHA], evicted: ['copied', 1, SHA], deleted: ['unsaved', 1, SHA] });
+      if (open === 1) {
+        r.replies['session.save'] = () => { throw new ControlError('internal', 'no'); };
+        r.hello();
+        r.inventory(['confirmed', 'stale', 'never', 'was-running'].map((id) => inv(id, 'stopped', { ws: 5 })));
+        for (let i = 0; i < 4; i++) {
+          r.advance(31 * MIN);
+          await r.lifecycle.tick();
+        }
+        expect(r.steps()).toEqual(['session.purge:confirmed']);
+        // Nothing is left on the runner of the other two to save.
+        expect(new Set(r.steps(true))).toEqual(new Set(['session.purge:confirmed', 'session.save:stale', 'session.save:never', 'session.save:was-running']));
+      }
+      r.store.close();
+    }
+  });
+});
+
+describe('making room for a new session', () => {
+  const ensure = (r: ReturnType<typeof rig>) => r.lifecycle.controlRpc('session.ensure', { sessionId: 'new', runnerId: 'r1' });
+  const full = { store: { free: 8 * GB, used: 92 * GB } };
+
+  it('waits for the cleanup that makes it, then starts', async () => {
+    const r = rig({ budget: 1000 * GB });
+    r.hello();
+    const old = [inv('stuck', 'stopped', { ws: 12 }), inv('old', 'stopped', { ws: 15 })];
+    r.inventory4(old);
+    for (const id of ['stuck', 'old']) await r.copied(id);
+    const stuck = deferred();
+    const evicting = deferred();
+    r.replies['session.purge'] = (p) => (p.sessionId === 'stuck' ? stuck.promise : evicting.promise);
+    r.inventory4(old, full);
+    const starting = ensure(r);
+    await settle();
+    expect(r.steps().sort()).toEqual(['session.purge:old', 'session.purge:stuck']);
+    expect(r.store.getSession('new')).toBeNull();
+    evicting.resolve({ freedBytes: 15 * GB });
+    await settle();
+    expect(r.kinds('new')).toEqual(['session.waiting_for_space']);
+    r.inventory4(old.slice(0, 1), { store: { free: 23 * GB, used: 77 * GB } });
+    const { record } = await starting;
+    expect(record).toMatchObject({ state: 'running', work: 'none', turn: 0 });
+    expect(r.kinds('new')).toEqual(['session.waiting_for_space', 'session.waited_for_space', 'session.created']);
+    stuck.resolve({ freedBytes: 0 });
+  });
+
+  it('refuses at once when nothing is left to free, and after a bounded wait when cleanup does not get there', async () => {
+    const r = rig({ budget: 1000 * GB, spaceWaitMs: 30 });
+    r.hello();
+    r.inventory4([inv('a', 'stopped', { ws: 12 }), inv('busy', 'running', { ws: 12 }, 1)], full);
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'runner_full', message: expect.stringContaining('1 session(s) are working and 1 are not saved yet') });
+    expect(r.kinds('new')).toEqual(['admission.refused']);
+
+    await r.copied('a');
+    r.replies['session.purge'] = () => new Promise(() => {});
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'runner_full' });
+    expect(r.kinds('new')).toEqual(['admission.refused', 'session.waiting_for_space', 'session.waited_for_space', 'admission.refused']);
+    expect(r.store.getSession('new')).toBeNull();
+  });
+
+  it('does not refuse on sizes from before the last cleanup step', async () => {
+    const r = rig({ budget: 1000 * GB });
+    r.hello();
+    r.inventory4([inv('a', 'stopped', { ws: 30 })], full);
+    await r.copied('a');
+    await r.lifecycle.tick();
+    const starting = ensure(r); // nothing left to free, but the storage still looks full
+    await settle();
+    r.inventory4([], { store: { free: 38 * GB, used: 62 * GB } });
+    await expect(starting).resolves.toMatchObject({ record: { state: 'running' } });
+  });
+
+  it('keeps what was reported about an evicted session while its restart waited', async () => {
+    const r = rig({ budget: 1000 * GB });
+    r.hello();
+    r.inventory4([inv('new', 'stopped', { ws: 1 }), inv('a', 'stopped', { ws: 30 })]);
+    for (const id of ['new', 'a']) r.saved(id);
+    r.store.putSession({ ...r.store.getSession('new')!, state: 'evicted' });
+    r.inventory4([{ ...inv('new', 'absent'), save: save(1, 'new') }, { ...inv('a', 'stopped', { ws: 30 }), save: save(1, 'a') }], full);
+    await r.copied('new');
+    const starting = ensure(r);
+    await settle();
+    await r.lifecycle.controlRpc('session.setCompleted', { sessionId: 'new', completed: true });
+    r.inventory4([], { store: { free: 38 * GB, used: 62 * GB } });
+    expect((await starting).record).toMatchObject({ state: 'running', work: 'copied', completed: true });
+  });
+
+  it('does not rebuild a session over a save the desktop has not fetched', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('new', 'stopped', { ws: 1 })]);
+    r.saved('new');
+    r.store.putSession({ ...r.store.getSession('new')!, state: 'evicted' });
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'save_pending' });
+    expect(r.calls).toEqual([]);
+    await r.copied('new');
+    await expect(ensure(r)).resolves.toMatchObject({ rebuilt: true });
+  });
+});
+
+describe('a runner of another version', () => {
+  it('starts nothing, but is still stopped when idle, and its reports do not drop saves', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([inv('a', 'running', { ws: 1 })]);
+    r.saved('a');
+    r.hello(true);
+    for (let i = 0; i < 3; i++) r.inventory4([inv('a', 'running', { ws: 1 })]);
+    expect(await r.work('a')).toBe('saved');
+    expect((await r.lifecycle.controlRpc('state.runners', {}))[0]).toMatchObject({ outdated: true });
+    await expect(r.lifecycle.controlRpc('session.ensure', { sessionId: 'n', runnerId: 'r1' })).rejects.toMatchObject({ code: 'bad_request', message: expect.stringContaining('updates itself') });
+    await expect(observe(r)).rejects.toMatchObject({ code: 'bad_request' });
+    expect(r.calls).toEqual([]);
+    r.advance(16 * MIN);
+    await r.lifecycle.tick();
+    expect(r.steps(true)).toEqual(['session.stop:a']);
+    r.hello();
+    await expect(r.lifecycle.controlRpc('session.ensure', { sessionId: 'n', runnerId: 'r1' })).resolves.toBeDefined();
+    expect((await r.lifecycle.controlRpc('state.runners', {}))[0]).not.toHaveProperty('outdated');
   });
 });
 
@@ -370,6 +783,7 @@ describe('session.purge', () => {
     const r = rig();
     r.hello();
     r.inventory([inv('a', 'stopped', { ws: 1 })]);
+    await r.copied('a');
     const { record } = await r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'archived' });
     expect(r.calls[0]).toMatchObject({ method: 'session.purge', params: { sessionId: 'a' } });
     expect(r.calls[0].eventsAtCall).toContain('session.purging');
@@ -387,6 +801,70 @@ describe('session.purge', () => {
     await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'runner_offline' });
     await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'b', reason: 'deleted' })).resolves.toMatchObject({ record: { state: 'purged' } });
     expect(r.calls).toEqual([]);
+  });
+
+  const purge = (r: ReturnType<typeof rig>, extra: object = {}) => r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'archived', ...extra });
+
+  it('saves unsaved work first and leaves the save for the desktop', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'stopped', { ws: 1 })]);
+    expect((await purge(r)).record).toMatchObject({ state: 'purged', work: 'saved', save: save(1, 'a') });
+    expect(r.calls.map((c) => [c.method, c.params])).toEqual([['session.save', { sessionId: 'a', turn: 1, have: [] }], ['session.purge', { sessionId: 'a', keepSave: true }]]);
+    // Fetched later, it goes.
+    r.inventory([{ ...inv('a', 'absent'), save: save(1, 'a') }]);
+    expect((await r.copied('a')).record).toMatchObject({ state: 'purged', work: 'copied' });
+    expect(r.calls.at(-1)?.method).toBe('session.saveCopied');
+  });
+
+  it('removes nothing when that save fails, and works on the next try', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'running', { ws: 1 })]);
+    r.replies['session.save'] = () => { throw new ControlError('internal', 'no space left'); };
+    await expect(purge(r)).rejects.toMatchObject({ message: 'no space left' });
+    expect(r.steps()).toEqual([]);
+    expect(r.store.getSession('a')?.state).toBe('running');
+    r.replies['session.save'] = (p) => ({ save: save(p.turn, p.sessionId) });
+    await expect(purge(r)).resolves.toMatchObject({ record: { state: 'purged' } });
+  });
+
+  it('ends a turn that is running, then saves it and frees the session', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'running', { ws: 1 }, 1)]);
+    expect((await purge(r)).record).toMatchObject({ state: 'purged', work: 'saved' });
+    expect(r.steps(true)).toEqual(['session.stop:a', 'session.save:a', 'session.purge:a']);
+  });
+
+  it('with force removes everything at once, the save file of an archived session too', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'running', { ws: 1 }, 1)]);
+    await purge(r, { force: true });
+    expect(r.calls.map((c) => [c.method, c.params])).toEqual([['session.purge', { sessionId: 'a' }]]);
+    r.saved('a');
+    r.online.delete('r1');
+    await expect(purge(r, { force: true })).rejects.toMatchObject({ code: 'runner_offline' });
+    r.online.add('r1');
+    expect((await purge(r, { force: true })).record).not.toHaveProperty('save');
+    await purge(r, { force: true });
+    expect(r.calls).toHaveLength(2);
+  });
+
+  it('archives a session the runner has nothing of without asking for a save', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('a', 'stopped', { ws: 1 })]);
+    r.replies['session.save'] = () => { throw new ControlError('not_found', 'no running session'); };
+    r.inventory([]); // may be older than the session's start
+    await expect(purge(r)).rejects.toMatchObject({ code: 'not_found' });
+    r.inventory([]);
+    r.channels.set('a', ['claude']);
+    await expect(purge(r)).rejects.toMatchObject({ code: 'bad_request' });
+    r.channels.clear();
+    await expect(purge(r)).resolves.toMatchObject({ record: { state: 'purged' } });
+    expect(r.steps(true)).toEqual(['session.save:a', 'session.stop:a', 'session.purge:a']);
   });
 });
 
@@ -414,6 +892,18 @@ describe('env.observe and prebuilds (rev 4)', () => {
     const again = await observe(r, C2);
     expect(again.base).toMatchObject({ baseId: base!.baseId, state: 'ready' });
     expect(await r.lifecycle.controlRpc('state.bases', {})).toEqual([expect.objectContaining({ baseId: base!.baseId, state: 'ready' })]);
+  });
+
+  it('gives the builder the Claude config the desktop named for the environment, and refuses a malformed one', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory4([]);
+    const params = { runnerId: 'r1', repoId: REPO, envKey: ENV, commit: C1 };
+    await expect(r.lifecycle.controlRpc('env.observe', { ...params, config: { storeId: '../x', commit: C2 } })).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(r.lifecycle.controlRpc('env.observe', { ...params, config: { storeId: 'desk-1' } })).rejects.toMatchObject({ code: 'bad_request' });
+    await r.lifecycle.controlRpc('env.observe', { ...params, config: { storeId: 'desk-1', commit: C2 } });
+    await settle();
+    expect(r.calls[0]).toMatchObject({ method: 'session.create', params: { config: { storeId: 'desk-1', commit: C2 } } });
   });
 
   it('accepts and ignores the resources a desktop build 6 sends: the runner sizes the VM itself', async () => {
@@ -665,28 +1155,13 @@ describe('bases: reconciliation and purge (rev 4)', () => {
     expect(await r.lifecycle.controlRpc('state.bases', { includeDeleted: true })).toHaveLength(1);
   });
 
-  it('uses store.used plus home volumes as nimBytes on a rev 4 runner', () => {
+  it('uses store.used plus the home volumes outside it as nimBytes on a rev 4 runner, and reports the cleanup marks', async () => {
     const r = rig();
     r.hello();
-    r.inventory4([inv('a', 'stopped', { ws: 1, home: 2, docker: 3 })], { store: { used: 7 * GB } });
-    expect(r.store.getRunner('r1')).toMatchObject({ nimBytes: 9 * GB, store: { total: 100 * GB, free: 98 * GB, used: 7 * GB, reflink: true } });
-  });
-});
-
-describe('legacy (rev 3) sessions on a rev 4 runner', () => {
-  it('purges a kit-confirmed one through the tick and only reports an unconfirmed one', async () => {
-    const r = rig();
-    r.hello();
-    r.inventory([inv('old', 'stopped', { ws: 1 }), inv('kept', 'stopped', { ws: 1 })]);
-    r.advance(1000);
-    await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'old', kitSeq: 1 });
-    // The runner now runs rev 4: both are reported absent with zero bytes.
-    r.inventory4([inv('old', 'absent'), inv('kept', 'absent')]);
-    expect(r.kinds('kept')).toContain('session.legacy_unconfirmed');
-    await r.lifecycle.tick();
-    expect(r.calls.map((c) => `${c.method}:${c.params.sessionId}`)).toEqual(['session.purge:old']);
-    expect(r.store.getSession('old')?.state).toBe('evicted');
-    expect(r.store.getSession('kept')?.state).toBe('slim');
+    r.inventory4([inv('a', 'stopped', { ws: 1, home: 2, docker: 3 }), { ...inv('b', 'stopped', { ws: 1, home: 1 }), homeInStore: true }], { store: { used: 7 * GB } });
+    expect((await r.lifecycle.controlRpc('state.runners', {}))[0]).toMatchObject({
+      nimBytes: 9 * GB, store: { total: 100 * GB, free: 98 * GB, used: 7 * GB, reflink: true }, cleanup: { startBytes: 80 * GB, stopBytes: 70 * GB },
+    });
   });
 });
 
@@ -784,17 +1259,19 @@ describe('operations record', () => {
     const r = rig();
     r.hello();
     r.inventory([inv('a', 'running', { ws: 1 })]);
+    await r.copied('a');
     r.advance(16 * MIN);
     await r.lifecycle.tick();
     expect(opsOf(r, 'session.stop')).toEqual([expect.objectContaining({ sessionId: 'a', outcome: 'ok', bytes: 0, reason: expect.stringMatching(/^idle/) })]);
 
     r.inventory([inv('c', 'stopped', { ws: 20 })]);
-    r.advance(1000);
-    await r.lifecycle.controlRpc('session.kitConfirmed', { sessionId: 'c', kitSeq: 1 });
+    await r.copied('c');
     r.replies['session.purge'] = () => { throw new ControlError('internal', 'volume in use'); };
     await r.lifecycle.tick();
     expect(opsOf(r, 'session.evict')).toEqual([expect.objectContaining({ sessionId: 'c', outcome: 'failed', error: 'internal: volume in use' })]);
     r.replies['session.purge'] = () => ({ freedBytes: 5 * GB });
+    r.advance(MIN);
+    r.inventory([inv('c', 'stopped', { ws: 20 })]);
     await r.lifecycle.tick();
     expect(opsOf(r, 'session.evict').map((o) => [o.outcome, o.bytes])).toEqual([['failed', undefined], ['ok', 5 * GB]]);
 
@@ -812,6 +1289,7 @@ describe('operations record', () => {
     expect(opsOf(r, 'session.slim')).toEqual([expect.objectContaining({ sessionId: 's', outcome: 'ok', bytes: 2 * GB, reason: expect.stringMatching(/^stopped and idle/) })]);
 
     r.inventory([inv('s', 'absent', { ws: 1 }), inv('a', 'running', { ws: 1 })]);
+    await r.copied('a');
     r.advance(16 * MIN);
     r.replies['session.stop'] = () => { throw new ControlError('internal', 'docker stop hung'); };
     await r.lifecycle.tick();

@@ -5,7 +5,7 @@
 import { EventEmitter } from 'node:events';
 import { Readable, Writable } from 'node:stream';
 import { STREAM_STDERR, STREAM_STDOUT, type ChannelOp, type ChannelOpArgs, type RunnerInfo, type StreamTag } from '../protocol/messages.ts';
-import { isPackedOp, takesEnv } from '../protocol/transfer.ts';
+import { isPackedOp, isTransferOp, takesEnv, TRANSFERS } from '../protocol/transfer.ts';
 import { ControlClientError, RunnerProcessError, type RunnerProcessErrorCode } from './errors.ts';
 import type { ChannelSink, ControlClient, OpenedInfo, OpenRequest } from './controlClient.ts';
 
@@ -14,10 +14,10 @@ export interface OpenProcessOptions {
   sessionId: string;
   /**
    * What the channel runs (default `claude`). Other ops ignore args/env, stream
-   * raw bytes (no line gating), succeed with exit code 0, fail with
-   * `output_gap` if a reattach lost part of their stdout, and fail with
-   * `stdin_lost` instead of reattaching if the channel drops after stdin was sent
-   * (except when the runner went offline: the daemon kills such an op itself).
+   * raw bytes (no line gating), succeed with exit code 0, and fail with
+   * `output_gap` if a reattach lost part of their stdout. The ones that resume by
+   * offset (TRANSFERS) fail with `interrupted` when the channel drops, instead of
+   * reattaching.
    */
   op?: ChannelOp;
   opArgs?: ChannelOpArgs;
@@ -83,8 +83,6 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
   private heldWrite: { chunk: Buffer; callback: (error?: Error | null) => void } | null = null;
   /** stdin.end() arrived while the channel was down; eof goes out after reattach. */
   private heldFinal: ((error?: Error | null) => void) | null = null;
-  /** Stdin bytes went out on a channel. A non-claude op then fails with `stdin_lost` if the channel drops. */
-  private stdinSent = false;
 
   constructor(client: ControlClient, options: OpenProcessOptions) {
     super();
@@ -169,7 +167,7 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
     }
     const isReattach = this.hasOpened;
     if (info.gap && isReattach && this.op !== 'claude') {
-      // A tar or bundle with a hole in it is worthless; there is no reinitialize() for bytes.
+      // Output with a hole in it is worthless; there is no reinitialize() for bytes.
       this.client._unbindChannel(info.channelId, this);
       return this.fail('output_gap', `${this.op} output between offsets ${this.stdoutOffset} and ${info.replayFromOffset} was lost during a reattach`);
     }
@@ -204,12 +202,12 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
       return this.fail(error.code, `open failed: ${error.message}`);
     }
     // Attaching is idempotent, so transient failures just wait for the next chance.
-    if (error.code === 'disconnected' || error.code === 'runner_offline') {
+    if (error.code === 'disconnected' || error.code === 'runner_offline' || error.code === 'incompatible') {
       this.state = 'detached';
       if (error.code === 'runner_offline' || !this.client.isConnected) return;
       return this.reattach();
     }
-    if (error.code === 'not_found') return this.fail('process_gone', `process ${this.currentProcessId} is gone (exited or reaped while detached)`);
+    if (error.code === 'not_found') return this.fail('process_gone', `process ${this.currentProcessId} is gone (its VM or the runner went down while detached)`);
     this.fail(error.code, `reattach failed: ${error.message}`);
   }
 
@@ -247,9 +245,7 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
     if (reason === 'replaced') {
       return this.fail('replaced', `another client attached to process ${this.currentProcessId}`);
     }
-    // runner_offline: the daemon itself kills an op whose stdin had not ended, so waiting for the
-    // runner and reattaching settles it as process_gone, and the caller's retry runs with the runner back.
-    if (reason !== 'runner_offline' && this.failIfStdinLost()) return;
+    if (this.failIfResumable()) return;
     this.state = 'detached';
     this.emit('detached', { reason });
     // We never send `detach`, so 'requested' means the control server released us while the runner is up.
@@ -265,7 +261,7 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
   private readonly onDisconnected = (): void => {
     if (this.state !== 'attached') return; // opening/reattaching settle through _onOpenFailed
     this.currentChannelId = null;
-    if (this.failIfStdinLost()) return;
+    if (this.failIfResumable()) return;
     this.state = 'detached';
     this.emit('detached', { reason: 'disconnected' });
   };
@@ -297,24 +293,19 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
   }
 
   /**
-   * A non-claude op's stdin (a bundle, a tar) is not replayed after a reattach, and
-   * bytes in flight on the lost channel may never have arrived, so the op would wait
-   * forever on a truncated input. Fail it so the caller re-runs it with fresh input,
-   * and kill the orphan. The kill goes out on reconnect; if the runner is offline it
-   * is refused and the runner reaps the detached process itself.
+   * The runner ends a transfer that resumes by offset when its channel drops, and
+   * keeps what it has. The caller opens it again from there, so waiting to reattach
+   * would only delay that. (port.forward handles `detached` itself.)
    */
-  private failIfStdinLost(): boolean {
-    // port.forward handles `detached` itself: it closes its mux and kills the op.
-    if (this.op === 'claude' || this.op === 'port.forward' || !this.stdinSent) return false;
-    if (this.currentProcessId !== null) this.sendKill(this.currentProcessId, 'SIGKILL');
-    this.fail('stdin_lost', `${this.op} lost its channel after stdin was sent; its input may be incomplete`);
+  private failIfResumable(): boolean {
+    if (!isTransferOp(this.op) || !TRANSFERS[this.op].resumes) return false;
+    this.fail('interrupted', `${this.op} lost its channel`);
     return true;
   }
 
   private writeStdin(chunk: Buffer, callback: (error?: Error | null) => void): void {
     if (this.isFinished()) return callback(); // like writing to a dead child: dropped
     if (this.state === 'attached' && this.currentChannelId !== null && this.client._sendStdin(this.currentChannelId, chunk, !isPackedOp(this.op))) {
-      this.stdinSent = true;
       // Backpressure: the Writable sends its next chunk only once the socket has caught up.
       return this.client._whenDrained(callback);
     }
@@ -336,7 +327,6 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
     if (held) {
       if (!this.client._sendStdin(channelId, held.chunk, !isPackedOp(this.op))) return;
       this.heldWrite = null;
-      this.stdinSent = true;
       this.client._whenDrained(held.callback); // the Writable then feeds its buffered chunks straight through writeStdin
     }
     const final = this.heldFinal;

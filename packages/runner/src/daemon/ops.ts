@@ -9,17 +9,28 @@ import type { CommandRunner } from './command.ts';
 import { DaemonError } from './errors.ts';
 import type { ExecHandle, ExecTarget } from './exec.ts';
 import { listListeningPorts, startPortForwardOp } from './ports.ts';
+import type { BlobStore } from './transfer/blobs.ts';
 import { Transfers } from './transfer/index.ts';
+import type { SaveFiles } from './transfer/saveFiles.ts';
+import type { RepoStore } from './transfer/store.ts';
 
 export type DataOp = Exclude<ChannelOp, 'claude'>;
 export const DATA_OPS: readonly DataOp[] = CHANNEL_OPS.filter((op) => op !== 'claude');
+/** Ops that work on the runner's own files. They need no session, so the end of one does not end them. */
+const RUNNER_OPS: readonly ChannelOp[] = ['save.fetch', 'blob.put', 'repo.fetch', 'git.push'];
+
+/** Whether the process lives in the session's VM. */
+export function runsInSession(op: ChannelOp): boolean {
+  return !RUNNER_OPS.includes(op);
+}
+
 /**
- * Ops whose input is stdin: a detach may have lost bytes, so they are killed, not
- * resumed. A port forward is a live TCP stream with nothing to replay, so it is too.
+ * Ops that end with their channel. A transfer that resumes is started again at an
+ * offset, and a port forward is a live TCP stream with nothing to replay.
  */
-export const STDIN_OPS: readonly DataOp[] = DATA_OPS.filter((op) => !isTransferOp(op) || TRANSFERS[op].stdin);
-/** Ops that never resume keep only a small replay buffer (it is never read). */
-export const SMALL_REPLAY_BYTES = 64 * 1024;
+export function endsWithChannel(op: ChannelOp): boolean {
+  return op === 'port.forward' || (isTransferOp(op) && TRANSFERS[op].resumes);
+}
 
 export interface OpRequest {
   op: DataOp;
@@ -36,6 +47,8 @@ export interface OpRunner {
   start(req: OpRequest): ExecHandle;
   /** Which of `shas` the runner's store for repoId lacks. */
   mirrorHas(repoId: string, shas: string[]): Promise<string[]>;
+  /** How many bytes of an uploaded file the runner holds. */
+  blobHas(blobId: unknown): Promise<number>;
   /** The TCP ports listening in a running session's dev container. */
   listPorts(target: ExecTarget): Promise<ListeningPort[]>;
 }
@@ -44,6 +57,10 @@ export interface DockerOpsOptions {
   run: CommandRunner;
   /** Resolves to the session host image (built if missing); helper containers use it. */
   helperImage: () => Promise<string>;
+  blobs: BlobStore;
+  saves: SaveFiles;
+  /** A conversation.restore finished: the desktop holds this commit. */
+  onConversationRestored?: (sessionId: string, commit: string) => void;
   docker?: string;
   logger?: Logger;
 }
@@ -51,12 +68,19 @@ export interface DockerOpsOptions {
 export class DockerOps implements OpRunner {
   private readonly run: CommandRunner;
   private readonly docker: string;
+  private readonly blobs: BlobStore;
   private readonly transfers: Transfers;
 
   constructor(opts: DockerOpsOptions) {
     this.run = opts.run;
     this.docker = opts.docker ?? 'docker';
+    this.blobs = opts.blobs;
     this.transfers = new Transfers({ ...opts, docker: this.docker });
+  }
+
+  /** The runner's git stores, which a save feeds too. */
+  get repos(): RepoStore {
+    return this.transfers.store;
   }
 
   start(req: OpRequest): ExecHandle {
@@ -69,6 +93,10 @@ export class DockerOps implements OpRunner {
 
   mirrorHas(repoId: string, shas: string[]): Promise<string[]> {
     return this.transfers.store.missing(repoId, shas);
+  }
+
+  blobHas(blobId: unknown): Promise<number> {
+    return this.blobs.have(blobId);
   }
 
   readDevcontainerConfig(repo: SessionRepoSpec): Promise<string | null> {

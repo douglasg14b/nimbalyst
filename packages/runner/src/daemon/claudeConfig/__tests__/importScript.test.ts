@@ -12,10 +12,10 @@ import {
   installSkillDeps, planSkillDeps, SKILL_DEPS_FAILED_FILE, SKILL_DEPS_INSTALL_SCRIPT, SKILL_DEPS_LIST_SCRIPT, SKILL_DEPS_MARKER, type SkillDepsIO,
 } from '../skillDeps.ts';
 
-describe('config.import script', () => {
+describe('config.apply script', () => {
   const hasShell = spawnSync('sh', ['-c', 'command -v tar mktemp stat chown >/dev/null'], { windowsHide: true }).status === 0;
 
-  it.skipIf(!hasShell)('config.import replaces the owned entries, removes absent ones, merges memory in and leaves the CLI state', () => {
+  it.skipIf(!hasShell)('replaces the owned entries, removes absent ones, merges memory in and leaves the CLI state', () => {
     const root = mkdtempSync(join(tmpdir(), 'nim-config-'));
     try {
       const src = join(root, 'src');

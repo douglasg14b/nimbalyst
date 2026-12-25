@@ -63,7 +63,7 @@ afterEach(async () => {
 });
 
 interface HarnessOptions {
-  hosts?: Record<string, { state: 'running' | 'exited'; layout?: string }>;
+  hosts?: Record<string, { state: 'running' | 'exited' | 'paused'; layout?: string }>;
   volumes?: string[];
   stuckVolumes?: string[];
   reflink?: boolean;
@@ -79,6 +79,19 @@ interface HarnessOptions {
   onProgress?: (sessionId: string, step: string) => void;
   /** Runs while the setup script does, before its result. */
   runSetup?: (onStderr: ((chunk: string) => void) | undefined) => Promise<void>;
+  /** Holds up a docker command before it does anything. */
+  before?: (args: string[]) => Promise<void> | undefined;
+  /** Holds up the answer of a docker command that is done. */
+  after?: (args: string[]) => Promise<void> | undefined;
+  /** Holds up a copy-on-write clone. */
+  beforeClone?: () => Promise<void> | undefined;
+}
+
+/** Something to wait for, and what ends the wait. */
+function hold(): { until: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const until = new Promise<void>((resolve) => { release = resolve; });
+  return { until, release };
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -90,6 +103,12 @@ async function harness(opts: HarnessOptions = {}) {
   const setupSpecs: Record<string, unknown>[] = [];
   const run: CommandRunner = async (cmd, args, options) => {
     calls.push([cmd, ...args]);
+    await opts.before?.(args);
+    const result = await answer(cmd, args, options);
+    await opts.after?.(args);
+    return result;
+  };
+  const answer: CommandRunner = async (cmd, args, options) => {
     if (cmd === 'filefrag') {
       const file = args.at(-1)!;
       return ok(filefrag(file, file.endsWith('docker.img') ? 3000 : 1000, 5000));
@@ -99,7 +118,22 @@ async function harness(opts: HarnessOptions = {}) {
     const [a0, a1, a2] = args;
     const line = args.join(' ');
     if (a0 === 'ps') return ok([...hosts].map(([sid, h]) => `${h.id}\t${sid}\t${h.state}\t${h.layout}`).join('\n'));
-    if (a0 === 'system' && a1 === 'df') return ok(JSON.stringify({ Volumes: [...volumes].map((Name) => ({ Name, Size: '2MB' })) }));
+    // As the strictest Docker version does: only `unpause` works on a paused container.
+    const target = [...hosts.values()].find((host) => ['exec', 'start', 'stop', 'pause', 'unpause', 'rm'].includes(a0) && args.includes(host.id));
+    if (target && (target.state === 'paused') !== (a0 === 'unpause')) {
+      if (target.state === 'paused' || a0 === 'unpause') return fail(`container ${target.id} is ${target.state}`);
+    }
+    if (target && (a0 === 'pause' || a0 === 'unpause')) {
+      if (target.state === 'exited') return fail('container is not running');
+      target.state = a0 === 'pause' ? 'paused' : 'running';
+      return ok();
+    }
+    if (a0 === 'system' && a1 === 'df') {
+      return ok(JSON.stringify({
+        Volumes: [...volumes].map((Name) => ({ Name, Size: '2MB' })),
+        Images: [{ UniqueSize: '3MB', SharedSize: '1MB' }, { UniqueSize: '2MB', SharedSize: '1MB' }],
+      }));
+    }
     if (a0 === 'volume' && a1 === 'ls') return ok([...volumes].join('\n'));
     if (a0 === 'volume' && a1 === 'inspect') return volumes.has(args.at(-1)!) ? ok(args.at(-1)) : fail();
     if (a0 === 'volume' && a1 === 'create') return (volumes.add(args.at(-1)!), ok());
@@ -131,6 +165,7 @@ async function harness(opts: HarnessOptions = {}) {
       return opts.setup ? opts.setup(spec) : ok('progress line\n{"devId":"dev-1","user":"node","workspaceDir":"/workspaces/project"}\n');
     }
     if (a0 === 'exec' && line.includes('docker ps -a') && line.includes('label=nimbalyst.devcontainer=1')) return ok(opts.devContainers ?? '');
+    if (a0 === 'exec' && line.includes('stat -c %U')) return ok('node\n');
     return ok();
   };
   const disks = new DiskStore({
@@ -138,7 +173,10 @@ async function harness(opts: HarnessOptions = {}) {
     dockerDiskBytes: 4096,
     wsDiskBytes: 2048,
     run,
-    clone: opts.reflink === false ? async () => { throw new Error('EOPNOTSUPP'); } : (src, dst) => copyFile(src, dst),
+    clone: opts.reflink === false ? async () => { throw new Error('EOPNOTSUPP'); } : async (src, dst) => {
+      await opts.beforeClone?.();
+      await copyFile(src, dst);
+    },
   });
   await disks.init();
   const manager = new ContainerManager({
@@ -899,6 +937,120 @@ describe('stop, slim, purge', () => {
     await expect(h.manager.purge('s1')).rejects.toThrow(/nim-home-s1 could not be removed: volume is in use/);
     expect(h.calls.filter((c) => c[1] === 'volume' && c[2] === 'rm' && c[3] === 'nim-home-s1').length).toBe(5);
   });
+
+  it('a session that will not stop holds up neither the stop and purge of others nor an inventory', async () => {
+    const stuck = hold();
+    const h = await harness({
+      hosts: { s1: { state: 'running' }, s2: { state: 'running' }, s3: { state: 'exited' } },
+      before: (args) => (args[0] === 'stop' && args.at(-1) === 'host-s1' ? stuck.until : undefined),
+    });
+    let stopped = false;
+    const stop = h.manager.stop('s1').then(() => { stopped = true; });
+    await vi.waitFor(() => expect(h.calls).toContainEqual(['docker', 'stop', '-t', '30', 'host-s1']));
+    expect(h.manager.host('s1')).toBeNull(); // nothing new starts in it
+    await h.manager.stop('s2');
+    await h.manager.purge('s3');
+    expect((await h.manager.inventory()).sessions.map((s) => [s.sessionId, s.hostState])).toEqual([['s1', 'running'], ['s2', 'stopped']]);
+    expect(stopped).toBe(false);
+    stuck.release();
+    await stop;
+    expect((await h.manager.get('s1'))?.state).toBe('stopped');
+  });
+
+  it('restarts a running host with its dev container, and leaves a stopped one alone', async () => {
+    const h = await harness({ hosts: { s1: { state: 'running' }, s2: { state: 'exited' } }, devContainers: 'dev-1\texited' });
+    expect(await h.manager.restart('s1')).toBe(true);
+    expect(h.index((c) => c[1] === 'stop')).toBeLessThan(h.index((c) => c[1] === 'start'));
+    expect(h.manager.execTarget('s1')).toMatchObject({ hostId: 'host-s1', containerId: 'dev-1', user: 'node' });
+    expect(await h.manager.restart('s2')).toBe(false);
+    expect(h.hosts.get('s2')!.state).toBe('exited');
+  });
+
+  it('a listing Docker answered before a stop or a purge does not bring the old state back', async () => {
+    for (const step of ['stop', 'purge'] as const) {
+      const late = hold();
+      let first = true;
+      const h = await harness({
+        hosts: { s1: { state: 'running' } },
+        after: (args) => {
+          if (args[0] !== 'ps' || !first) return undefined;
+          first = false;
+          return late.until;
+        },
+      });
+      const listing = h.manager.list();
+      await h.manager[step]('s1');
+      late.release();
+      expect((await listing).map((rec) => rec.state)).toEqual(step === 'stop' ? ['stopped'] : []);
+      expect(h.manager.runningHosts()).toBe(0);
+    }
+  });
+});
+
+describe('paused session hosts', () => {
+  const both = { s1: { state: 'running' }, s2: { state: 'running' }, s3: { state: 'exited' } } as const;
+
+  it('are running to the inventory and to a client that reattaches, run nothing new, and resume', async () => {
+    const h = await harness({ hosts: both, devContainers: 'dev-1\trunning' });
+    await h.manager.rediscover();
+    await h.manager.pauseRunning((sessionId) => sessionId === 's2');
+    expect([...h.hosts.values()].map((host) => host.state)).toEqual(['paused', 'running', 'exited']);
+    expect(h.manager.paused()).toEqual(['s1']);
+    expect(h.manager.execTarget('s1')).toBeNull();
+    expect((await h.manager.inventory()).sessions.map((s) => s.hostState)).toEqual(['running', 'running', 'stopped']);
+    expect(await h.manager.create({ sessionId: 's1' })).toMatchObject({ containerId: 'host-s1', devId: 'dev-1', state: 'running' });
+    expect(h.hosts.get('s1')!.state).toBe('paused');
+
+    await h.manager.resumePaused();
+    expect(h.hosts.get('s1')!.state).toBe('running');
+    expect(h.manager.paused()).toEqual([]);
+    expect(h.manager.execTarget('s1')).toMatchObject({ containerId: 'dev-1' });
+  });
+
+  it('can be stopped, purged and started', async () => {
+    const h = await harness({ hosts: { s1: { state: 'running' }, s2: { state: 'running' }, s3: { state: 'running' } }, devContainers: 'dev-1\trunning' });
+    await h.manager.pauseRunning(() => false);
+    expect(h.manager.paused()).toHaveLength(3);
+    expect(await h.manager.stop('s1')).toBe(true);
+    await h.manager.purge('s2');
+    expect(await h.manager.start('s3')).toBe(true);
+    expect([...h.hosts].map(([sid, host]) => [sid, host.state])).toEqual([['s1', 'exited'], ['s3', 'running']]);
+    expect(h.manager.paused()).toEqual([]);
+  });
+
+  it('are found by a restarted daemon, which learns their dev container when it resumes them', async () => {
+    const h = await harness({ hosts: { s1: { state: 'paused' } }, devContainers: 'dev-1\trunning' });
+    await h.manager.rediscover();
+    expect(h.manager.paused()).toEqual(['s1']);
+    expect(h.calls.some((c) => c[1] === 'exec')).toBe(false);
+    await h.manager.resumePaused();
+    expect(h.manager.execTarget('s1')).toMatchObject({ hostId: 'host-s1', containerId: 'dev-1' });
+  });
+
+  it('include one that is still being set up, without waiting for its setup', async () => {
+    const setup = hold();
+    const h = await harness({ runSetup: () => setup.until });
+    const create = h.manager.create({ sessionId: 's1' });
+    await vi.waitFor(() => expect(h.setupSpecs).toHaveLength(1));
+    await h.manager.pauseRunning(() => false);
+    expect(h.hosts.get('s1')!.state).toBe('paused');
+    await h.manager.resumePaused();
+    expect(h.hosts.get('s1')!.state).toBe('running');
+    setup.release();
+    expect(await create).toMatchObject({ state: 'running', devId: 'dev-1' });
+  });
+
+  it('include one whose dev container is being made again', async () => {
+    const setup = hold();
+    const h = await harness({ hosts: { s1: { state: 'running' } }, runSetup: () => setup.until });
+    const create = h.manager.create({ sessionId: 's1' });
+    await vi.waitFor(() => expect(h.setupSpecs).toHaveLength(1));
+    await h.manager.pauseRunning(() => false);
+    expect(h.manager.paused()).toEqual(['s1']);
+    await h.manager.resumePaused();
+    setup.release();
+    await create;
+  });
 });
 
 describe('bases', () => {
@@ -916,7 +1068,7 @@ describe('bases', () => {
     expect(bytes).toBeGreaterThan(0);
     expect(await readFile(h.baseFile('b1', 'ws.img'), 'utf8')).toBe('session-ws');
     expect(JSON.parse(await readFile(h.baseFile('b1', 'meta.json'), 'utf8'))).toMatchObject({ baseId: 'b1', fromSessionId: 's1' });
-    const inv = await h.manager.inventory(() => 0);
+    const inv = await h.manager.inventory();
     expect(inv.bases).toEqual([{ baseId: 'b1', createdAt: expect.any(String), bytes: 4000 }]);
     await expect(h.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/already exists/) });
 
@@ -958,21 +1110,41 @@ describe('bases', () => {
     await h.manager.slim('s1');
     await expect(h.manager.snapshot('s1', 'b1')).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/no docker.img/) });
   });
+
+  it('a base is not deleted while a session clones it; another base is', async () => {
+    const clone = hold();
+    let cloning = false;
+    const h = await harness({ beforeClone: () => (cloning ? clone.until : undefined) });
+    await h.makeBase('b1');
+    await h.makeBase('b2');
+    cloning = true;
+    const create = h.manager.create({ sessionId: 's1', fromBase: 'b1' });
+    await vi.waitFor(() => expect(existsSync(posix.join(h.dir, 'sessions', 's1'))).toBe(true));
+    const deleted = h.manager.deleteBase('b1');
+    expect(await h.manager.deleteBase('b2')).toBe(4000);
+    expect(existsSync(h.baseFile('b1', 'ws.img'))).toBe(true);
+    clone.release();
+    expect(await create).toMatchObject({ fromBase: 'b1' });
+    expect(await deleted).toBe(4000);
+    expect(existsSync(posix.join(h.dir, 'bases', 'b1'))).toBe(false);
+  });
 });
 
 describe('inventory', () => {
   it('reports the store, session disks by exclusive bytes, home volumes, and rev 3 sessions as absent with zero bytes', async () => {
     const h = await harness({ hosts: { old: { state: 'running', layout: '' } }, volumes: ['nim-ws-gone', 'nim-home-gone', 'nim-home-orphan'] });
     await h.manager.create({ sessionId: 's1' });
-    const inv = await h.manager.inventory((sid) => (sid === 's1' ? 2 : 0));
+    const inv = await h.manager.inventory();
     expect(inv.store).toMatchObject({ reflink: true });
     expect(inv.store!.total).toBeGreaterThan(0);
     expect(inv.sessions).toEqual([
-      { sessionId: 'gone', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 },
-      { sessionId: 'old', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 },
-      { sessionId: 'orphan', hostState: 'absent', bytes: { ws: 0, home: 2_000_000, docker: 0 }, processes: 0 },
-      { sessionId: 's1', hostState: 'running', bytes: { ws: 1000, home: 2_000_000, docker: 3000 }, processes: 2 },
+      { sessionId: 'gone', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 } },
+      { sessionId: 'old', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 } },
+      { sessionId: 'orphan', hostState: 'absent', bytes: { ws: 0, home: 2_000_000, docker: 0 } },
+      { sessionId: 's1', hostState: 'running', bytes: { ws: 1000, home: 2_000_000, docker: 3000 } },
     ]);
+    // Three homes and the mirrors at 2 MB; layers two images share count once.
+    expect(inv.system).toEqual({ storeFile: 0, dockerImages: 6_000_000, imageCache: 0, projectHistory: 2_000_000, sessionHomes: 6_000_000 });
   });
 
   it('builds sessions from disks, hosts and volumes', () => {
@@ -982,12 +1154,11 @@ describe('inventory', () => {
       disks: new Map([['a', { ws: 1, docker: 2 }]]),
       hosts: new Map([['a', 'stopped'], ['c', 'running']]),
       legacyHosts: new Set(),
-      processes: (id) => (id === 'c' ? 1 : 0),
     });
     expect(sessions).toEqual([
-      { sessionId: 'a', hostState: 'stopped', bytes: { ws: 1, home: 7, docker: 2 }, processes: 0 },
-      { sessionId: 'b', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 },
-      { sessionId: 'c', hostState: 'running', bytes: { ws: 0, home: 0, docker: 0 }, processes: 1 },
+      { sessionId: 'a', hostState: 'stopped', bytes: { ws: 1, home: 7, docker: 2 } },
+      { sessionId: 'b', hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 } },
+      { sessionId: 'c', hostState: 'running', bytes: { ws: 0, home: 0, docker: 0 } },
     ]);
   });
 });

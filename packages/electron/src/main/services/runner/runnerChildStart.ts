@@ -192,8 +192,31 @@ export async function assertCheckoutPushed(start: RunnerChildStart, git: GitExec
 }
 
 /** The start of a runner child of a runner parent: the parent's session branch as last fetched. */
-export async function describeRunnerParentStart(repoCwd: string, sha: string, branch: string | null, git: GitExec = execGit): Promise<RunnerChildStart> {
-  return { sha, branch, subject: await subjectOf(git, repoCwd, sha), from: 'runner-parent', warnings: [] };
+export async function describeRunnerParentStart(
+  repoCwd: string, sha: string, branch: string | null, warnings: string[] = [], git: GitExec = execGit,
+): Promise<RunnerChildStart> {
+  return { sha, branch, subject: await subjectOf(git, repoCwd, sha), from: 'runner-parent', warnings };
+}
+
+/** Registered by the runner IPC registration: whether the work of a runner session's last ended turn is on this computer. */
+let lastTurnCheck: ((sessionId: string, waitMs: number) => Promise<boolean>) | null = null;
+
+export function setRunnerLastTurnCheck(check: typeof lastTurnCheck): void {
+  lastTurnCheck = check;
+}
+
+/** How long a spawn waits for the parent's last ended turn to be copied here. */
+const PARENT_TURN_WAIT_MS = 20_000;
+
+/** Gives the copy of a runner parent's last ended turn a moment to finish; a warning when it did not. Never throws. */
+export async function waitForParentTurn(sessionId: string, waitMs = PARENT_TURN_WAIT_MS): Promise<string[]> {
+  if (!lastTurnCheck) return [];
+  try {
+    if (await lastTurnCheck(sessionId, waitMs)) return [];
+    return ['The work of your last completed turn is not on this computer yet, so the child starts from the turn before it. If it needs that work, stop it and spawn it again later, or push your branch and pass branch.'];
+  } catch (error) {
+    return [`Could not check whether the work of your last completed turn is on this computer, so the child may start from an earlier one: ${errorText(error)}`];
+  }
 }
 
 /** The `runnerStart` of a spawn result: the caller's only sign of which commit its runner child got. */

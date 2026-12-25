@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { app, BrowserWindow, safeStorage } from 'electron';
 import { ControlClient } from '@nimbalyst/runner/client';
+import { AgentMessagesRepository } from '@nimbalyst/runtime/storage/repositories/AgentMessagesRepository';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import type {
   RunnerExecution,
@@ -26,6 +27,7 @@ import { RunnerKitStore } from './runnerKitStore';
 import { RunnerPorts } from './runnerPorts';
 import { RunnerUsageGate, type RememberedUsageLimits } from './runnerUsageGate';
 import { claudeUsageService } from '../ClaudeUsageService';
+import { broadcastMessageLogged } from '../ai/claudeCliUserPromptLog';
 import { connectDockerEngine, dockerEndpoints, type DockerEnginePort } from './local/dockerEngine';
 import { LocalRunnerManager } from './local/localRunner';
 import { LOCAL_RUNNER_SETTING, localRunnerOptions, type LocalRunnerSettingsStorePort } from './local/localRunnerSettings';
@@ -158,6 +160,18 @@ export function getRunnerService(): RunnerService {
             [sessionIds],
           );
           return new Map(rows.map((row) => [row.id, row.phase]));
+        },
+        // The shape of the CLI's own notices, which the transcript shows as a plain line.
+        addNotice: async (sessionId, text) => {
+          await AgentMessagesRepository.create({
+            sessionId,
+            source: 'claude-code',
+            direction: 'output',
+            content: JSON.stringify({ type: 'system', subtype: 'informational', level: 'notice', content: text }),
+            hidden: false,
+            createdAt: new Date(),
+          });
+          broadcastMessageLogged(sessionId, (await runnerSessionRecord(sessionId))?.workspacePath ?? '');
         },
       },
       git: new RunnerGit(),

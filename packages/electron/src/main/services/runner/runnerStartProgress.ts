@@ -3,7 +3,8 @@
  * lines for its transcript. A new project's dev container can take many minutes
  * to build, and the RPC says nothing until it is done.
  *
- * Read from the control server's events: `session.waiting_for_base` names the
+ * Read from the control server's events: `session.waiting_for_space` says that
+ * the runner's storage is full; `session.waiting_for_base` names the
  * prebuild the session waits for, whose own events are under the builder session
  * `pb-<baseId>`; the runner sends the step a build is at as `setup.progress`.
  * A runner from before that event gives the first and last line only.
@@ -79,6 +80,11 @@ export class RunnerStartProgress {
       const all = await this.deps.events(this.sessionId);
       const after = this.after ??= all.find((e) => START_ENDED.has(e.kind))?.id ?? 0;
       const own = all.filter((e) => e.id > after);
+      const space = own.find((e) => e.kind === 'session.waiting_for_space');
+      const spaceWaited = own.find((e) => e.kind === 'session.waited_for_space' && e.id > (space?.id ?? 0));
+      if (space && !spaceWaited) {
+        this.say("The runner's storage is full, so it is making room. The session starts when there is space.");
+      }
       const waiting = own.find((e) => e.kind === 'session.waiting_for_base');
       const waited = own.find((e) => e.kind === 'session.waited_for_base' && e.id > (waiting?.id ?? 0));
       const build = waiting ? await this.deps.events(`pb-${String(waiting.detail?.baseId)}`) : [];

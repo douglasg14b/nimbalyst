@@ -30,9 +30,22 @@ fi
 mount_disk() {
   img="/nim/disks/$1"; dir="$2"
   [ -f "$img" ] || { echo "[session-host] $img is missing" >&2; exit 1; }
-  if [ "$(blkid -p -o value -s TYPE "$img" 2>/dev/null || true)" != ext4 ]; then
+  if [ "$(blkid -p -o value -s TYPE "$img" 2>/dev/null || true)" = ext4 ]; then
+    # A disk that went read-only on a full store, or whose VM was killed, is put right here.
+    code=0
+    e2fsck -p "$img" || code=$?
+    [ "$code" -le 2 ] || echo "[session-host] e2fsck could not repair $img (exit $code); mounting it as it is" >&2
+  elif [ "$(stat -c %b "$img")" = 0 ]; then
     echo "[session-host] formatting $img"
-    mkfs.ext4 -q -F "$img"
+    # Made beside it: an image is either never written or complete. The journal is
+    # rewritten in circles, so none of it stays shared with a base; 64 MB is plenty.
+    rm -f "$img.new"
+    truncate -s "$(stat -c %s "$img")" "$img.new"
+    mkfs.ext4 -q -F -J size=64 "$img.new"
+    mv -f "$img.new" "$img"
+  else
+    echo "[session-host] $img holds data but no ext4 file system can be read from it; it is left as it is" >&2
+    exit 1
   fi
   mkdir -p "$dir"
   mount -o loop,discard "$img" "$dir"

@@ -10,11 +10,14 @@ import { LABEL_MANAGED } from '../containers.ts';
 import type { ExecHandle, ExitStatus } from '../exec.ts';
 
 export interface OpIO {
-  stdin: Readable;
+  stdin: PassThrough;
   stdout: Writable;
   stderr: Writable;
   signal: AbortSignal;
 }
+
+/** An op's io with an uploaded file, if it was given one, in place of the channel's input. */
+export type BlobIO = Omit<OpIO, 'stdin'> & { stdin?: Readable };
 
 /**
  * An ExecHandle around an async body. `closed` settles after the body returned

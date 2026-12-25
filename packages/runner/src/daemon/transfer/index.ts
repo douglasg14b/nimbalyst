@@ -8,9 +8,11 @@ import { ClaudeConfigImport } from '../claudeConfig/import.ts';
 import type { CommandRunner } from '../command.ts';
 import { DaemonError } from '../errors.ts';
 import type { ExecHandle, ExecTarget } from '../exec.ts';
-import { exportKit, importKit, restoreConversation, saveConversation } from './conversation.ts';
-import { RepoStore, validateConfigCommit, validateShas } from './store.ts';
-import { exportWorkspace } from './workspace.ts';
+import type { BlobStore } from './blobs.ts';
+import { restoreConversation } from './conversation.ts';
+import { opHandle, type BlobIO } from './helper.ts';
+import type { SaveFiles } from './saveFiles.ts';
+import { RepoStore, validateConfigCommit, validateRepoId, validateShas } from './store.ts';
 
 export interface TransferRequest {
   op: TransferOp;
@@ -26,6 +28,9 @@ export interface TransfersOptions {
   run: CommandRunner;
   docker: string;
   helperImage: () => Promise<string>;
+  blobs: BlobStore;
+  saves: SaveFiles;
+  onConversationRestored?: (sessionId: string, commit: string) => void;
   logger?: Logger;
 }
 
@@ -42,30 +47,48 @@ export class Transfers {
 
   /** Validates and starts a transfer. Throws a DaemonError for a bad request or a session that is not running. */
   start({ op, sessionId, opArgs, env, target }: TransferRequest): ExecHandle {
-    const { docker, run } = this.opts;
+    const { docker, blobs, saves } = this.opts;
     switch (op) {
+      case 'save.fetch':
+        return saves.fetch(sessionId, opArgs.saveId, opArgs.offset);
+      case 'blob.put':
+        return blobs.put(opArgs.blobId, opArgs.offset, opArgs.size);
       case 'repo.fetch':
         return this.store.fetchFromGithub(opArgs, env?.GH_TOKEN, sessionId);
-      case 'git.push':
-        return this.store.receive(opArgs.repoId, sessionId);
-      case 'git.export':
-        return exportWorkspace(
-          docker, run, running(target, sessionId), sessionId, validateShas(opArgs.since, 'opArgs.since'),
-          (bundle, signal) => this.store.keep(opArgs.repoId, sessionId, bundle, signal),
-        );
-      case 'conversation.save':
-        return saveConversation(docker, running(target, sessionId), validateShas(opArgs.since, 'opArgs.since')[0]);
-      case 'conversation.restore':
-        return restoreConversation(docker, running(target, sessionId), validateShas([opArgs.commit], 'opArgs.commit')[0]);
-      case 'kit.export':
-        return exportKit(docker, running(target, sessionId));
-      case 'kit.import':
-        return importKit(docker, running(target, sessionId));
-      case 'config.apply':
-        return this.config.apply(running(target, sessionId), sessionId, validateConfigCommit(opArgs));
-      case 'config.import':
-        return this.config.start(running(target, sessionId), sessionId);
+      case 'git.push': {
+        const repoId = validateRepoId(opArgs.repoId);
+        if (opArgs.blobId === undefined) throw new DaemonError('bad_request', 'opArgs.blobId is required');
+        return this.withBlob(opArgs.blobId, (io) => this.store.receive(repoId, sessionId, io));
+      }
+      case 'config.apply': {
+        const session = running(target, sessionId);
+        const commit = validateConfigCommit(opArgs);
+        return this.withBlob(opArgs.blobId, (io) => this.config.apply(session, sessionId, commit, io));
+      }
+      case 'conversation.restore': {
+        const session = running(target, sessionId);
+        const [commit] = validateShas([opArgs.commit], 'opArgs.commit');
+        return this.withBlob(opArgs.blobId, async (io) => {
+          const code = await restoreConversation(docker, session, commit, io);
+          if (code === 0) this.opts.onConversationRestored?.(sessionId, commit);
+          return code;
+        });
+      }
     }
+  }
+
+  /** Runs `body` with the uploaded file as its input, or with none. The file goes once it succeeded: until then a retry needs it. */
+  private withBlob(blobId: unknown, body: (io: BlobIO) => Promise<number>): ExecHandle {
+    const blob = blobId === undefined ? null : this.opts.blobs.open(blobId);
+    return opHandle(async (io) => {
+      try {
+        const code = await body({ ...io, stdin: blob?.stream });
+        if (code === 0) await blob?.remove();
+        return code;
+      } finally {
+        blob?.stream.destroy();
+      }
+    });
   }
 }
 

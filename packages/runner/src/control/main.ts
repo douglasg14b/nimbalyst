@@ -7,6 +7,7 @@
 // CONTROL_TICK_MS (tickIntervalMs), CONTROL_BUDGET_BYTES (defaultBudgetBytes),
 // CONTROL_LOW_WATER (lowWater), CONTROL_BASE_UNUSED_TTL_MS (baseUnusedTtlMs),
 // CONTROL_BASE_IDLE_TTL_MS (baseIdleTtlMs), CONTROL_STORE_FLOOR (storeFloor),
+// CONTROL_CLEANUP_START (cleanupStart), CONTROL_CLEANUP_STOP (cleanupStop),
 // CONTROL_TLS_CERT + CONTROL_TLS_KEY (tls).
 // Metrics: CONTROL_OTLP_METRICS_URL, CONTROL_OTLP_AUTH or CONTROL_OTLP_AUTH_FILE,
 // CONTROL_OTLP_METRICS_INTERVAL_MS (envConfig.ts).
@@ -76,7 +77,7 @@ if (tlsCert || tlsKey) {
   }
   overrides.tls = { cert: readFileSync(tlsCert, 'utf8'), key: readFileSync(tlsKey, 'utf8') };
 }
-type NumberKey = 'idleStopMs' | 'slimAfterMs' | 'tickIntervalMs' | 'defaultBudgetBytes' | 'lowWater' | 'baseUnusedTtlMs' | 'baseIdleTtlMs' | 'storeFloor';
+type NumberKey = 'idleStopMs' | 'slimAfterMs' | 'tickIntervalMs' | 'defaultBudgetBytes' | 'lowWater' | 'baseUnusedTtlMs' | 'baseIdleTtlMs' | 'storeFloor' | 'cleanupStart' | 'cleanupStop';
 const envNumbers: [string, NumberKey][] = [
   ['CONTROL_IDLE_STOP_MS', 'idleStopMs'],
   ['CONTROL_SLIM_AFTER_MS', 'slimAfterMs'],
@@ -86,6 +87,8 @@ const envNumbers: [string, NumberKey][] = [
   ['CONTROL_BASE_UNUSED_TTL_MS', 'baseUnusedTtlMs'],
   ['CONTROL_BASE_IDLE_TTL_MS', 'baseIdleTtlMs'],
   ['CONTROL_STORE_FLOOR', 'storeFloor'],
+  ['CONTROL_CLEANUP_START', 'cleanupStart'],
+  ['CONTROL_CLEANUP_STOP', 'cleanupStop'],
 ];
 for (const [name, key] of envNumbers) {
   const value = numberFromEnv(name);

@@ -27,6 +27,15 @@ export const RUNNER_VM_STATE_LABELS: Record<string, string> = {
   failed: 'failed',
 };
 
+/** Where a runner session's work is, as people read it. */
+export const RUNNER_WORK_LABELS: Record<RunnerSessionRecord['work'], string> = {
+  none: 'Nothing to save',
+  working: 'Working',
+  unsaved: 'Not saved yet',
+  saved: 'On the runner only',
+  copied: 'On this computer',
+};
+
 /** User-facing state of a prebuilt environment. */
 export const RUNNER_BASE_STATE_LABELS: Record<string, string> = {
   building: 'Building',

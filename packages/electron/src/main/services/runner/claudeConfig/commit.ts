@@ -3,8 +3,9 @@
 // stays in the tree, so switching between projects sends nothing; a session only
 // gets its own project's.
 import { createHash } from 'crypto';
-import type { ConfigCopy } from './collect';
-import { readConfigFile } from './tar';
+import * as fs from 'fs/promises';
+import type { ClaudeConfigEntry, ConfigCopy } from './collect';
+import { rewriteSettingsFile, SETTINGS_FILES } from './settings';
 
 /** The folder of a project's memory in the tree; undefined when there is none. */
 export function memoryKey(copy: ConfigCopy): string | undefined {
@@ -25,12 +26,25 @@ export async function* configImportStream(copy: ConfigCopy, ref: string, parent:
     const isMemory = entry.archivePath.startsWith('memory/');
     if (isMemory && !memory) continue;
     const treePath = isMemory ? `memory/${memory}/${entry.archivePath.slice('memory/'.length)}` : `config/${entry.archivePath}`;
-    yield `M ${file.executable ? '100755' : '100644'} inline ${quote(treePath)}\ndata ${file.data.length}\n`;
+    yield `M ${file.executable ? '100755' : '100644'} inline ${importPath(treePath)}\ndata ${file.data.length}\n`;
     yield file.data;
     yield '\n';
   }
 }
 
-function quote(treePath: string): string {
+/** A file as the runner gets it: settings rewritten for it, or null to leave the file out. */
+async function readConfigFile(entry: ClaudeConfigEntry, configDir: string): Promise<{ data: Buffer; executable: boolean } | null> {
+  let data: Buffer = await fs.readFile(entry.source);
+  if (SETTINGS_FILES.has(entry.archivePath)) {
+    const rewritten = rewriteSettingsFile(data, configDir);
+    if (!rewritten) return null;
+    data = rewritten;
+  }
+  // The file's own executable bit where the platform has one; on Windows, a `#!` line.
+  return { data, executable: entry.executable ?? data.subarray(0, 2).toString('latin1') === '#!' };
+}
+
+/** A path as `git fast-import` reads it. */
+export function importPath(treePath: string): string {
   return `"${treePath.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\n')}"`;
 }

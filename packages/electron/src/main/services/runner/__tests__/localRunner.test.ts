@@ -151,12 +151,13 @@ describe('LocalRunnerManager', () => {
     const { engine, manager, control } = make();
     await manager.setUp();
     control.sessions = [
-      { sessionId: 's-copied', state: 'stopped', lastActiveAt: '2026-12-09T10:00:00Z', kitConfirmedAt: '2026-12-09T10:00:00Z' },
-      { sessionId: 's-pending', state: 'running', lastActiveAt: '2026-12-09T11:00:00Z', kitConfirmedAt: '2026-12-09T10:00:00Z' },
-      { sessionId: 's-gone', state: 'evicted', lastActiveAt: '2026-12-09T11:00:00Z' },
+      { sessionId: 's-copied', state: 'stopped', work: 'copied' },
+      { sessionId: 's-pending', state: 'running', work: 'unsaved' },
+      { sessionId: 's-archived', state: 'purged', work: 'saved' },
+      { sessionId: 's-gone', state: 'evicted', work: 'unsaved' },
     ];
 
-    expect(await manager.remove({ deleteData: true })).toEqual({ removed: false, unconfirmedSessions: ['s-pending'] });
+    expect(await manager.remove({ deleteData: true })).toEqual({ removed: false, unconfirmedSessions: ['s-pending', 's-archived'] });
     expect(engine.containers.size).toBe(2);
 
     expect(await manager.remove({ deleteData: true, force: true })).toEqual({ removed: true });

@@ -1,23 +1,31 @@
-// Live CLI processes on this runner and their binding to control server channels.
+// CLI processes on this runner and their binding to control server channels.
 //
 // The disconnect rule (README): `eof` closes the process's stdin; `detach` (or a
 // lost control server connection) unbinds the channel but keeps the process running;
-// `kill` signals it. A process detached for longer than the TTL is killed.
+// `kill` signals it. A process detached for longer than the TTL is killed. Ops
+// that end with their channel (ops.ts) are killed by a detach.
 // Recent stdout is retained by offset at all times, so an attach can resume
-// exactly where a client left off (README "Replay and resume").
+// exactly where a client left off (README "Replay and resume"). That also holds
+// after a process ended: its output and exit status wait to be collected.
+//
+// Whether a process lives is decided by its session's VM, not by `docker exec`,
+// which may never return once the VM is gone: endLost() and killSession() end an
+// entry without waiting for it.
 import { randomUUID } from 'node:crypto';
 
 import { STREAM_STDERR, STREAM_STDOUT, type ChannelOp, type ProcessInfo, type ReplayInfo, type RunnerToControl, type StreamTag } from '../protocol/messages.ts';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { DaemonError } from './errors.ts';
 import type { ExecBackend, ExecHandle, ExecTarget, ExitStatus, KillSignal } from './exec.ts';
-import { SMALL_REPLAY_BYTES, STDIN_OPS, type DataOp } from './ops.ts';
+import { endsWithChannel, runsInSession, type DataOp } from './ops.ts';
 import { ReplayBuffer } from './replayBuffer.ts';
 
 /** Where the process manager sends control messages and stdout/stderr bytes. */
 export interface ProcessSink {
   send(msg: RunnerToControl): void;
   sendData(channelId: number, stream: StreamTag, payload: Buffer): void;
+  /** True while much of what was sent still waits on the connection. */
+  congested?(): boolean;
 }
 
 export interface ProcessManagerOptions {
@@ -26,12 +34,28 @@ export interface ProcessManagerOptions {
   replayBufferBytes: number;
   detachedTtlMs: number;
   defaultGraceMs?: number;
+  /** How long after its SIGKILL a session's process may take to end before it counts as ended. Default 10 s. */
+  killWaitMs?: number;
+  /** Limits on what is kept of ended processes. */
+  results?: ResultLimits;
   /** A process started or exited (the inventory's process counts changed). */
   onChange?: () => void;
+  /** A Claude process of the session ended, however it did. Called before killSession() resolves. */
+  onClaudeExit?: (sessionId: string) => void;
   logger?: Logger;
 }
 
-/** A channel op (kit/git) that is already running; see ops.ts. */
+export interface ResultLimits {
+  /** Nobody was attached at the end. */
+  uncollectedMs: number;
+  /** Someone was, but the connection may have dropped before the exit arrived. */
+  collectedMs: number;
+  /** Replay bytes of all results together; the oldest go first. */
+  totalBytes: number;
+}
+const DEFAULT_RESULT_LIMITS: ResultLimits = { uncollectedMs: 24 * 60 * 60_000, collectedMs: 10 * 60_000, totalBytes: 128 * 1024 * 1024 };
+
+/** A channel op that is already running; see ops.ts. */
 export interface OpSpawnRequest {
   channelId: number;
   sessionId: string;
@@ -55,7 +79,7 @@ interface ProcessEntry {
   /** The CLI's dev container; null for an op, which is stopped by killing its local handle. */
   target: ExecTarget | null;
   handle: ExecHandle;
-  startedAt: string;
+  startedAt: number;
   channelId: number | null;
   buffer: ReplayBuffer;
   /** Stdout offset at the last detach; null while attached. */
@@ -67,16 +91,28 @@ interface ProcessEntry {
   killTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/** What is kept of an ended process. */
+interface ProcessResult extends Pick<ProcessEntry, 'processId' | 'sessionId' | 'buffer' | 'detachedAtOffset'> {
+  exit: ExitStatus;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /** Replay is sent in slices so one frame never carries the whole buffer. */
 const REPLAY_SLICE_BYTES = 256 * 1024;
+/** How long a transfer waits before it looks at a congested connection again. */
+const CONGESTED_WAIT_MS = 50;
 
 export class ProcessManager {
   private readonly processes = new Map<string, ProcessEntry>();
+  /** Oldest first. */
+  private readonly results = new Map<string, ProcessResult>();
   private readonly channels = new Map<number, string>();
   private readonly opts: Required<ProcessManagerOptions>;
 
   constructor(opts: ProcessManagerOptions) {
-    this.opts = { defaultGraceMs: 5000, onChange: () => {}, logger: noopLogger, ...opts };
+    this.opts = {
+      defaultGraceMs: 5000, killWaitMs: 10_000, results: DEFAULT_RESULT_LIMITS, onChange: () => {}, onClaudeExit: () => {}, logger: noopLogger, ...opts,
+    };
   }
 
   /** Starts a process bound to `channelId` and sends `opened` before any of its output. */
@@ -103,16 +139,15 @@ export class ProcessManager {
   }
 
   private register(processId: string, channelId: number, sessionId: string, op: ChannelOp, target: ExecTarget | null, handle: ExecHandle): string {
-    const req = { channelId, sessionId };
     const entry: ProcessEntry = {
       processId,
       sessionId,
       op,
       target,
       handle,
-      startedAt: new Date().toISOString(),
-      channelId: req.channelId,
-      buffer: new ReplayBuffer((STDIN_OPS as readonly string[]).includes(op) ? Math.min(SMALL_REPLAY_BYTES, this.opts.replayBufferBytes) : this.opts.replayBufferBytes),
+      startedAt: Date.now(),
+      channelId,
+      buffer: new ReplayBuffer(this.opts.replayBufferBytes),
       detachedAtOffset: null,
       stdinEnded: false,
       exited: false,
@@ -121,10 +156,10 @@ export class ProcessManager {
       killTimer: null,
     };
     this.processes.set(processId, entry);
-    this.channels.set(req.channelId, processId);
-    this.opts.sink.send({ type: 'opened', channelId: req.channelId, processId, replayFromOffset: 0, replayedBytes: 0, gap: false });
+    this.channels.set(channelId, processId);
+    this.opts.sink.send({ type: 'opened', channelId, processId, replayFromOffset: 0, replayedBytes: 0, gap: false });
     this.wire(entry);
-    this.opts.logger.info(`spawned ${processId} ${op}`, { processId, op, sessionId: req.sessionId, channelId: req.channelId });
+    this.opts.logger.info(`spawned ${processId} ${op}`, { processId, op, sessionId, channelId });
     this.opts.onChange();
     return processId;
   }
@@ -132,7 +167,8 @@ export class ProcessManager {
   /**
    * Binds `channelId` to a live process and sends `opened`, then the replay,
    * then live output. A channel already bound to the process is silently
-   * unbound; the control server infers the replacement from `opened`.
+   * unbound; the control server infers the replacement from `opened`. For a
+   * process that ended, `exit` follows the replay instead.
    *
    * With `resumeFromOffset` the replay continues exactly from that offset, or,
    * if it was evicted, from the oldest retained line with `gap: true`. Without
@@ -140,42 +176,30 @@ export class ProcessManager {
    * line in progress at that moment.
    */
   attach(channelId: number, processId: string, sessionId?: string, resumeFromOffset?: number): ReplayInfo {
-    const entry = this.processes.get(processId);
-    if (!entry || entry.exited || (sessionId !== undefined && entry.sessionId !== sessionId)) {
-      throw new DaemonError('not_found', `no live process ${processId}`);
-    }
+    const live = this.processes.get(processId);
+    const result = this.results.get(processId);
+    const from = live ?? result;
+    if (!from || (sessionId !== undefined && from.sessionId !== sessionId)) throw new DaemonError('not_found', `no process ${processId}`);
     const bound = this.channels.get(channelId);
     if (bound !== undefined && bound !== processId) throw new DaemonError('bad_request', `channel ${channelId} is already open`);
-    const { buffer } = entry;
-    if (resumeFromOffset !== undefined && (!Number.isSafeInteger(resumeFromOffset) || resumeFromOffset < 0 || resumeFromOffset > buffer.endOffset)) {
-      throw new DaemonError('bad_request', `resumeFromOffset ${resumeFromOffset} is outside 0..${buffer.endOffset}`);
-    }
+    const { info, replay } = planReplay(from.buffer, from.detachedAtOffset, resumeFromOffset);
 
-    let from: number | null;
-    if (resumeFromOffset !== undefined && resumeFromOffset >= buffer.startOffset) {
-      from = resumeFromOffset;
-    } else {
-      const since = entry.detachedAtOffset ?? buffer.endOffset;
-      from = resumeFromOffset === undefined && since >= buffer.startOffset ? buffer.lineStartAtOrBefore(since) : null;
+    if (live) {
+      if (live.channelId !== null && live.channelId !== channelId) this.channels.delete(live.channelId);
+      this.clearTtl(live);
+      live.channelId = channelId;
+      live.detachedAtOffset = null;
+      this.channels.set(channelId, processId);
     }
-    // Wanted output was evicted: start at the oldest retained line start and say so.
-    // The client drops its partial line on a gap, so a gap replay never starts mid-line;
-    // only while the sole retained data is the tail of one over-cap line is there no line start.
-    const gap = from === null;
-    if (from === null) from = buffer.firstLineStart() ?? buffer.startOffset;
-
-    if (entry.channelId !== null && entry.channelId !== channelId) this.channels.delete(entry.channelId);
-    this.clearTtl(entry);
-    entry.channelId = channelId;
-    entry.detachedAtOffset = null;
-    this.channels.set(channelId, processId);
-    const replay = buffer.readFrom(from);
-    const info: ReplayInfo = { replayFromOffset: from, replayedBytes: replay.length, gap };
     this.opts.sink.send({ type: 'opened', channelId, processId, ...info });
     for (let off = 0; off < replay.length; off += REPLAY_SLICE_BYTES) {
       this.opts.sink.sendData(channelId, STREAM_STDOUT, replay.subarray(off, off + REPLAY_SLICE_BYTES));
     }
-    this.opts.logger.info(`attached ${processId}`, { processId, channelId, from, replayedBytes: replay.length, gap });
+    if (result) {
+      this.opts.sink.send({ type: 'exit', channelId, processId, ...result.exit });
+      this.keepFor(result, this.opts.results.collectedMs);
+    }
+    this.opts.logger.info(`attached ${processId}${result ? ', which had ended' : ''}`, { processId, channelId, from: info.replayFromOffset, replayedBytes: replay.length, gap: info.gap });
     return info;
   }
 
@@ -203,7 +227,7 @@ export class ProcessManager {
 
   /** The control server connection dropped; every channel is gone, every process keeps running. */
   detachAll(): void {
-    for (const entry of this.processes.values()) {
+    for (const entry of [...this.processes.values()]) {
       if (entry.channelId !== null) this.unbind(entry);
     }
   }
@@ -235,20 +259,49 @@ export class ProcessManager {
     return true;
   }
 
-  /** Kills every process of a session and waits until they have exited. */
+  /**
+   * Kills every process in the session's VM and waits until they have exited, but
+   * no longer than killWaitMs after their SIGKILL: what is left then counts as ended.
+   */
   async killSession(sessionId: string, graceMs = this.opts.defaultGraceMs): Promise<void> {
-    const entries = [...this.processes.values()].filter(e => e.sessionId === sessionId);
+    const entries = this.inSession(sessionId);
+    if (entries.length === 0) return;
     for (const entry of entries) this.kill(entry.processId, 'SIGTERM', graceMs);
-    await Promise.all(entries.map(e => e.handle.closed));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, graceMs + this.opts.killWaitMs);
+    });
+    await Promise.race([Promise.all(entries.map(e => e.handle.closed)), limit]);
+    clearTimeout(timer);
+    for (const entry of entries) this.forceEnd(entry, 'it did not end after SIGKILL');
   }
 
-  list(sessionId?: string): ProcessInfo[] {
-    const out: ProcessInfo[] = [];
-    for (const e of this.processes.values()) {
-      if (sessionId !== undefined && e.sessionId !== sessionId) continue;
-      out.push({ processId: e.processId, sessionId: e.sessionId, attached: e.channelId !== null, startedAt: e.startedAt });
+  /** Ends every process started up to `asOf` whose session's VM was not running then. */
+  endLost(isRunning: (sessionId: string) => boolean, asOf = Date.now()): void {
+    for (const entry of this.inSession()) {
+      if (entry.startedAt <= asOf && !isRunning(entry.sessionId)) this.forceEnd(entry, "its session's VM is gone");
     }
-    return out;
+  }
+
+  /** The live processes in session VMs, of one session or of all. */
+  list(sessionId?: string): ProcessInfo[] {
+    return this.inSession(sessionId).map((e) => ({
+      processId: e.processId, sessionId: e.sessionId, attached: e.channelId !== null, startedAt: new Date(e.startedAt).toISOString(),
+    }));
+  }
+
+  /** Whether a Claude process of the session is alive. */
+  hasClaude(sessionId: string): boolean {
+    return this.inSession(sessionId).some((e) => e.op === 'claude');
+  }
+
+  /** Everything that runs, transfers that need no session included: the updater waits for all of it. */
+  get running(): number {
+    return this.processes.size;
+  }
+
+  private inSession(sessionId?: string): ProcessEntry[] {
+    return [...this.processes.values()].filter((e) => runsInSession(e.op) && (sessionId === undefined || e.sessionId === sessionId));
   }
 
   private byChannel(channelId: number): ProcessEntry | undefined {
@@ -261,9 +314,7 @@ export class ProcessManager {
     entry.channelId = null;
     entry.detachedAtOffset = entry.buffer.endOffset;
     this.clearTtl(entry);
-    if (!entry.stdinEnded && (STDIN_OPS as readonly string[]).includes(entry.op)) {
-      // Stdin has no resume: input may have been lost in flight, so the op cannot finish correctly.
-      this.opts.logger.warn(`${entry.op} ${entry.processId} detached before its input ended; killing it`, { processId: entry.processId, op: entry.op });
+    if (endsWithChannel(entry.op)) {
       this.kill(entry.processId);
       return;
     }
@@ -292,39 +343,107 @@ export class ProcessManager {
     });
   }
 
+  private forceEnd(entry: ProcessEntry, reason: string): void {
+    if (entry.exited) return;
+    this.opts.logger.warn(`${entry.op} ${entry.processId} counts as ended: ${reason}`, { processId: entry.processId, op: entry.op, sessionId: entry.sessionId, reason });
+    entry.handle.killLocal();
+    this.onExit(entry, { code: null, signal: 'SIGKILL' });
+  }
+
   private wire(entry: ProcessEntry): void {
     const { handle } = entry;
+    const { sink } = this.opts;
     const logErr = (what: string) => (err: Error) => this.opts.logger.warn(`${what} error for ${entry.processId}: ${err.message}`, { processId: entry.processId, stream: what, err: err.message });
     // EPIPE on stdin after the process exited must not take the daemon down.
     handle.stdin.on('error', logErr('stdin'));
     handle.stdout.on('error', logErr('stdout'));
     handle.stderr.on('error', logErr('stderr'));
+    // A file is read much faster than a connection carries it. Queued whole, it would
+    // hold up every session's output and the pings behind it.
+    const pace = (): void => {
+      if (entry.channelId === null || !sink.congested?.()) return void handle.stdout.resume();
+      setTimeout(pace, CONGESTED_WAIT_MS);
+    };
     handle.stdout.on('data', (chunk: Buffer) => {
-      entry.buffer.append(chunk);
-      if (entry.channelId !== null) this.opts.sink.sendData(entry.channelId, STREAM_STDOUT, chunk);
+      if (entry.exited) return;
+      if (entry.channelId !== null) sink.sendData(entry.channelId, STREAM_STDOUT, chunk);
+      if (!endsWithChannel(entry.op)) {
+        entry.buffer.append(chunk);
+      } else if (sink.congested?.()) {
+        handle.stdout.pause();
+        pace();
+      }
     });
     handle.stderr.on('data', (chunk: Buffer) => {
       // Stderr is not buffered while detached.
-      if (entry.channelId !== null) this.opts.sink.sendData(entry.channelId, STREAM_STDERR, chunk);
+      if (entry.channelId !== null && !entry.exited) sink.sendData(entry.channelId, STREAM_STDERR, chunk);
     });
-    handle.closed.then(status => this.onExit(entry, status));
+    handle.closed.then(status => {
+      if (entry.exited) return;
+      this.onExit(entry, translateExit(status, entry.killRequested));
+      if (entry.target) this.opts.backend.cleanup(entry.target, entry.processId);
+    });
   }
 
-  private onExit(entry: ProcessEntry, status: ExitStatus): void {
-    if (entry.exited) return;
+  private onExit(entry: ProcessEntry, exit: ExitStatus): void {
     entry.exited = true;
     this.clearTtl(entry);
     if (entry.killTimer) clearTimeout(entry.killTimer);
     entry.killTimer = null;
-    const { code, signal } = translateExit(status, entry.killRequested);
-    const channelId = entry.channelId;
+    const { channelId, processId, op } = entry;
     if (channelId !== null) this.channels.delete(channelId);
-    this.processes.delete(entry.processId);
-    this.opts.sink.send({ type: 'exit', channelId, processId: entry.processId, code, signal });
-    if (entry.target) this.opts.backend.cleanup(entry.target, entry.processId);
-    this.opts.logger.info(`exited ${entry.processId} ${entry.op}`, { processId: entry.processId, op: entry.op, code, signal });
+    this.processes.delete(processId);
+    this.opts.sink.send({ type: 'exit', channelId, processId, ...exit });
+    this.opts.logger.info(`exited ${processId} ${op}`, { processId, op, ...exit });
+    if (!endsWithChannel(op)) this.keepResult(entry, exit);
+    if (op === 'claude') this.opts.onClaudeExit(entry.sessionId);
     this.opts.onChange();
   }
+
+  private keepResult(entry: ProcessEntry, exit: ExitStatus): void {
+    const { processId, sessionId, buffer, detachedAtOffset } = entry;
+    const { uncollectedMs, collectedMs, totalBytes } = this.opts.results;
+    this.keepFor({ processId, sessionId, buffer, detachedAtOffset, exit, timer: undefined as never }, entry.channelId === null ? uncollectedMs : collectedMs);
+    let bytes = [...this.results.values()].reduce((n, r) => n + r.buffer.size, 0);
+    for (const oldest of this.results.values()) {
+      if (bytes <= totalBytes) break;
+      bytes -= oldest.buffer.size;
+      this.dropResult(oldest);
+    }
+  }
+
+  private keepFor(result: ProcessResult, ms: number): void {
+    clearTimeout(result.timer);
+    result.timer = setTimeout(() => this.dropResult(result), ms);
+    result.timer.unref?.();
+    this.results.set(result.processId, result);
+  }
+
+  private dropResult(result: ProcessResult): void {
+    clearTimeout(result.timer);
+    this.results.delete(result.processId);
+  }
+}
+
+/** What to resend for an attach; see ProcessManager.attach(). Throws for an offset the process never reached. */
+function planReplay(buffer: ReplayBuffer, detachedAtOffset: number | null, resumeFromOffset?: number): { info: ReplayInfo; replay: Buffer } {
+  if (resumeFromOffset !== undefined && (!Number.isSafeInteger(resumeFromOffset) || resumeFromOffset < 0 || resumeFromOffset > buffer.endOffset)) {
+    throw new DaemonError('bad_request', `resumeFromOffset ${resumeFromOffset} is outside 0..${buffer.endOffset}`);
+  }
+  let from: number | null;
+  if (resumeFromOffset !== undefined && resumeFromOffset >= buffer.startOffset) {
+    from = resumeFromOffset;
+  } else {
+    const since = detachedAtOffset ?? buffer.endOffset;
+    from = resumeFromOffset === undefined && since >= buffer.startOffset ? buffer.lineStartAtOrBefore(since) : null;
+  }
+  // Wanted output was evicted: start at the oldest retained line start and say so.
+  // The client drops its partial line on a gap, so a gap replay never starts mid-line;
+  // only while the sole retained data is the tail of one over-cap line is there no line start.
+  const gap = from === null;
+  if (from === null) from = buffer.firstLineStart() ?? buffer.startOffset;
+  const replay = buffer.readFrom(from);
+  return { info: { replayFromOffset: from, replayedBytes: replay.length, gap }, replay };
 }
 
 /**

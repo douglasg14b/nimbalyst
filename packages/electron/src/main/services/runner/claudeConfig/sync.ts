@@ -40,9 +40,9 @@ export interface ClaudeConfigSyncResult {
   plugins: string[];
   /** The Claude settings env variables the runner CLI gets. */
   settingsEnvNames: string[];
-  /** The runner's hook check of the session's current copy; empty when a runner older than the check took it. */
+  /** The runner's hook check of the session's current copy. */
   hooks: HookCheckResult[];
-  /** The runner's skill dependency installs for the session's current copy; empty from an older runner. */
+  /** The runner's skill dependency installs for the session's current copy. */
   skillDeps: SkillDepsResult[];
   /** One line per problem this session has not been told about yet, for its transcript. */
   notices: string[];
@@ -60,11 +60,10 @@ function message(error: unknown): string {
 }
 
 /**
- * The reports in config.import's one stdout line. hookCheck is null for an older
- * runner's empty output or anything unreadable; skillDeps is null from a runner
- * older than the installs.
+ * The reports in config.apply's last stdout line; null for one that is missing or
+ * unreadable.
  */
-function parseConfigImport(stdout: string): { hookCheck: HookCheckReport | null; skillDeps: SkillDepsReport | null } {
+function parseReport(stdout: string): { hookCheck: HookCheckReport | null; skillDeps: SkillDepsReport | null } {
   const line = stdout.trim().split('\n').pop() ?? '';
   let parsed: { hookCheck?: HookCheckReport; skillDeps?: SkillDepsReport } | null;
   try {
@@ -144,7 +143,7 @@ export class ClaudeConfigSync {
       if (scan.bytes > MAX_CLAUDE_CONFIG_BYTES) {
         throw new Error(`it is ${Math.round(scan.bytes / 1024 / 1024)} MB, over the ${MAX_CLAUDE_CONFIG_BYTES / 1024 / 1024} MB limit`);
       }
-      const { hookCheck: report, skillDeps: depsReport } = parseConfigImport(await send({ scan, configDir: source.configDir, memoryDir: source.memoryDir }));
+      const { hookCheck: report, skillDeps: depsReport } = parseReport(await send({ scan, configDir: source.configDir, memoryDir: source.memoryDir }));
       const hooks = report?.hooks ?? [];
       const skillDeps = depsReport?.installs ?? [];
       this.copies.set(sessionId, { fingerprint: scan.fingerprint, plugins: scan.plugins, hooks, skillDeps });

@@ -7,15 +7,18 @@
  * (see runnerMetadata.ts). Such a session never falls back to local: every
  * failure before the CLI starts fails the turn.
  *
- * The desktop owns the state, the runner is a cache. This service decides when
- * something moves; transfer/ decides how (packages/runner/docs/TRANSFER.md):
+ * The desktop owns the state, the runner is a cache. When a turn ends, the runner
+ * saves the session's work in one file and keeps that until this computer has
+ * it, so no turn waits for a copy. This service decides when something moves;
+ * transfer/ decides how (packages/runner/docs/TRANSFER.md):
+ * - whenever a state read shows saves this computer lacks, they are fetched, the
+ *   session whose turn just ended first (saveQueue.ts), then `session.copied`;
  * - turn start: send the project's commits, `session.ensure`, and when the
- *   runner rebuilt the session, restore its conversation before the CLI starts;
- * - turn end: collect the conversation, the session branch and the checkpoint,
- *   then `session.kitConfirmed`;
- * - a turn that lost its CLI while this computer was away: the same, and the
- *   messages it missed go to the transcript;
- * - archive/delete: `session.purge`, retried on the next start when it fails.
+ *   runner rebuilt the session, restore its conversation before the CLI starts.
+ *   A session whose disks the runner has freed has its save fetched before that;
+ * - a turn whose CLI is gone because its VM went down while this computer was
+ *   away: its save is fetched and the messages it missed go to the transcript;
+ * - archive/delete: `session.purge`, retried on every connection until it works.
  *
  * Prebuilt environments (protocol rev 4): every ensure names the session's
  * dev-container config (`repo.envKey`), so the control server can clone the
@@ -32,7 +35,9 @@ import {
   type ControlClient,
   type RunnerProcess,
 } from '@nimbalyst/runner/client';
+import * as fs from 'fs';
 import {
+  MISSING_SAVE_EXIT,
   withGithubCredentialHelper,
   type ControlBaseRecord,
   type ControlBaseState,
@@ -40,6 +45,7 @@ import {
   type ControlRpcMethods,
   type ControlRunnerRecord,
   type ControlSessionRecord,
+  type RunnerInfo,
 } from '@nimbalyst/runner/protocol';
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type {
@@ -63,8 +69,11 @@ import { missedMessages } from './missedMessages';
 import { RunnerStartProgress, SETUP_PROGRESS_EVENT } from './runnerStartProgress';
 import { ClaudeConfigSync, isSessionStopped, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
+import { SaveQueue, type SaveJob, type SaveQueueDeps } from './saveQueue';
 import { RunnerTransfer } from './transfer';
+import { formatBytes } from './transfer/channel';
 import type { ProjectTarget } from './transfer/project';
+import { KeyedQueue } from './transfer/queue';
 
 export interface RunnerLog {
   info(message: string): void;
@@ -95,6 +104,8 @@ export interface RunnerSessionPort {
   storedMessageIds(sessionId: string): Promise<Set<string>>;
   /** The workflow phase (kanban column) of each of these sessions that is on this computer. */
   phases(sessionIds: string[]): Promise<Map<string, string | null>>;
+  /** Adds a line to the session's transcript while its turn runs. */
+  addNotice(sessionId: string, text: string): Promise<void>;
 }
 
 export interface PendingPurge {
@@ -140,8 +151,13 @@ export interface RunnerServiceDeps {
   /** The user's Claude config to copy into a session; none when absent or null. */
   claudeConfig?: (session: RunnerSessionRecord) => Promise<ClaudeConfigSource | null>;
   log: RunnerLog;
-  /** How long turn-end sync waits for the CLI to exit before copying anyway. */
+  /** How long after a turn the CLI may take to exit. */
   exitWaitMs?: number;
+  /** How a turn's end is watched until the runner has saved it; tests shorten it. */
+  saveWait?: { pollMs: number; turnEndMs: number; recoverMs: number };
+  /** See SaveQueueDeps and ResumeDeps; tests shorten them. */
+  retryPauseMs?: SaveQueueDeps['pauseMs'];
+  resumePausesMs?: readonly number[];
   /** How long the first connection to the control server may take. */
   connectTimeoutMs?: number;
   /** How often a start's progress is read; tests shorten it. */
@@ -186,6 +202,21 @@ export interface RunnerStateSnapshot {
 }
 
 const DEFAULT_EXIT_WAIT_MS = 15_000;
+/** What git says of a bundle whose base commits are not here. */
+const LACKS_COMMITS = /prerequisite commits/i;
+/** The runner may have to start the session's VM and copy everything it holds. */
+const FULL_SAVE_TIMEOUT_MS = 35 * 60_000;
+/**
+ * A save takes seconds, or minutes when the runner has to start the session's VM
+ * for it. After a turn, the regular state reads take over from there. A turn
+ * that lost its CLI has only this wait to get its messages.
+ */
+const SAVE_WAIT = { pollMs: 500, turnEndMs: 2 * 60_000, recoverMs: 5 * 60_000 };
+const SAVE_POLL_MAX_MS = 10_000;
+/** The purge reason of a deleted session (purgeSessions): nothing of it is kept, on either side. */
+const DELETED = 'deleted';
+/** An archive waits for the runner to save the session first. */
+const PURGE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 /**
  * session.ensure on a new environment may wait up to 30 minutes for its prebuild,
@@ -219,6 +250,19 @@ function runnerKey(runnerId: string): string {
   return runnerId.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 50) || 'runner';
 }
 
+/** The save the runner holds and this computer lacks, if any. */
+function missingSave(record: ControlSessionRecord | null | undefined): ControlSessionRecord['save'] {
+  return record?.save && (record.copiedTurn ?? 0) < record.save.turn ? record.save : undefined;
+}
+
+/** The runner holds nothing of the session but perhaps its save. A failed one without bytes was lost. */
+function hasNoDisks({ state, bytes }: ControlSessionRecord): boolean {
+  return state === 'evicted' || state === 'purged' || (state === 'failed' && bytes.ws + bytes.home + bytes.docker === 0);
+}
+
+const PAUSED_NOTICE ="Paused: the runner's storage is full. It continues when there is space.";
+const CONTINUED_NOTICE = 'The runner has space again. This session continues.';
+
 /** The synthetic record of a local runner that is set up but stopped: it starts on the next turn. */
 function stoppedLocalRunner(): ControlRunnerRecord {
   return { runnerId: LOCAL_RUNNER_ID, name: 'Local runner', online: false, lastSeenAt: new Date(0).toISOString(), nimBytes: 0, budgetBytes: 0 };
@@ -233,14 +277,27 @@ export class RunnerService {
   private readonly queries = new Map<string, Query>();
   /** Copies the user's Claude config into sessions; see claudeConfig/. */
   private readonly claudeConfig: ClaudeConfigSync;
-  /** The latest CLI process per session; turn-end sync waits for its exit. */
+  /** The latest CLI process per session. */
   private readonly processes = new Map<string, RunnerProcess>();
   /** How the latest CLI process of a session was lost; none while it runs or after it exited by itself. */
   private readonly lost = new Map<string, { code?: string; opened: boolean }>();
   /** Sessions whose turn is being retried because their VM had stopped; a CLI that starts clears it. */
   private readonly retried = new Set<string>();
-  /** Turn-end sync in flight per session; the next turn waits for it. */
-  private readonly pendingSync = new Map<string, Promise<void>>();
+  /** Per session, the end of its last turn until its save was tried to fetch; see whenSynced. */
+  private readonly turnEnds = new Map<string, Promise<void>>();
+  /** The saves this computer lacks. */
+  private readonly saves: SaveQueue;
+  private readonly saveListeners = new Set<(session: ControlSessionRecord) => void>();
+  /** Session -> the save for which a complete one was asked. */
+  private readonly fullSaveAsked = new Map<string, string>();
+  /** One copy at a time per session: the queue's and a turn start's can meet. */
+  private readonly copies = new KeyedQueue();
+  /** Session -> the save last copied. A state read from before that must not fetch it again. */
+  private readonly copied = new Map<string, string>();
+  /** Sessions whose transcript says they are paused. */
+  private readonly paused = new Set<string>();
+  /** Purges in flight, by session. */
+  private readonly purging = new Map<string, Promise<void>>();
   private readonly stateListeners = new Set<(state: RunnerStateSnapshot) => void>();
   private lastState: RunnerStateSnapshot | null = null;
   /** env.observe dedupe: key -> time of the last successful observe. */
@@ -252,7 +309,14 @@ export class RunnerService {
 
   constructor(private readonly deps: RunnerServiceDeps) {
     this.transfer = new RunnerTransfer({
-      git: deps.git, kits: deps.kits, configDir: deps.configDir, tempDir: deps.tempDir, log: deps.log,
+      git: deps.git, kits: deps.kits, configDir: deps.configDir, tempDir: deps.tempDir, log: deps.log, pausesMs: deps.resumePausesMs,
+    });
+    this.saves = new SaveQueue({
+      fetch: (job) => this.fetchSave(job),
+      onError: ({ sessionId, runnerId, save }, error, retryInMs) => deps.log.warn(
+        `[runner] session ${sessionId}: turn ${save.turn} could not be copied from runner ${runnerId}, which keeps it; next try in ${Math.round(retryInMs / 1000)} s: ${message(error)}`,
+      ),
+      pauseMs: deps.retryPauseMs,
     });
     this.claudeConfig = new ClaudeConfigSync({
       source: deps.claudeConfig, settingsEnv: deps.claudeSettingsEnv, log: deps.log,
@@ -275,14 +339,8 @@ export class RunnerService {
     }
   }
 
-  private async startTurn(first: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext): Promise<RunnerExecution> {
-    const sessionId = first.id;
-    // The previous turn's copy-back must finish first: a rebuild needs its kit.
-    const pending = this.pendingSync.get(sessionId);
-    if (pending) await pending.catch(() => {});
-    // Re-read after the sync: it moved the checkpoint and kitSeq.
-    const session = pending ? (await this.deps.sessions.get(sessionId)) ?? first : first;
-
+  private async startTurn(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext): Promise<RunnerExecution> {
+    const sessionId = session.id;
     const settings = this.deps.settings.get();
     if (!settings.claudeToken) {
       throw new Error('This is a runner session, but no Claude token for runner sessions is saved. Add it in Settings > Runners.');
@@ -311,8 +369,9 @@ export class RunnerService {
     }
     // A stopped local runner is started here.
     const client = await this.clientForConnection(this.connectionOf(runnerId), { start: true });
+    await this.assertUpToDate(client, runnerId);
     const repoCwd = session.worktreePath || session.workspacePath;
-    const repo = await this.prepareRepo(session, repoCwd);
+    let repo = await this.prepareRepo(session, repoCwd);
     const envKey = await this.envKeyOrNull(repoCwd, repo.baseSha, sessionId);
 
     const target: ProjectTarget = {
@@ -320,6 +379,11 @@ export class RunnerService {
       ...(ctx.onProgress ? { report: ctx.onProgress } : {}),
     };
     await this.transfer.sendProject(target, repo);
+    // Right before the start, since the runner may free the session during a long upload.
+    if (await this.fetchFreedSession(target)) {
+      repo = await this.prepareRepo((await this.deps.sessions.get(sessionId)) ?? session, repoCwd);
+      await this.transfer.sendProject(target, repo);
+    }
 
     // Working in the session again: a purge left over from an earlier archive must not run later.
     if (this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId)) this.setPending(sessionId, null);
@@ -371,7 +435,6 @@ export class RunnerService {
     );
     this.notifyStateSoon();
 
-    let recovering = false;
     const spawner = createRunnerSpawner({
       client: client as ControlClient,
       runnerId,
@@ -397,12 +460,10 @@ export class RunnerService {
           this.retried.add(sessionId);
           return { kind: 'retry' };
         }
-        if (lost?.code !== 'process_gone' || !claudeSessionId || target.transferVersion < 1) return null;
-        recovering = true;
-        return this.recoverTurn(target, ensureParams, claudeSessionId);
+        if (lost?.code !== 'process_gone' || !claudeSessionId) return null;
+        return this.recoverTurn(target, claudeSessionId);
       },
-      // A recovery has copied the state back already.
-      onTurnEnd: () => { if (!recovering) this.scheduleTurnEndSync(target, envKey); },
+      onTurnEnd: () => this.turnEnded(client, runnerId, sessionId),
       onUsageLimit: (limit) => this.deps.usageGate?.remember(claudeToken, limit),
     };
   }
@@ -502,9 +563,15 @@ export class RunnerService {
     const url = this.connectionOf(runnerId) === 'local' ? undefined : await this.deps.git.githubOrigin(repoCwd);
     return {
       client, runnerId, sessionId, repoCwd, repoId,
-      transferVersion: await this.transfer.versionOf(client, runnerId),
       ...(url ? { github: { url, token: this.deps.settings.get().githubToken } } : {}),
     };
+  }
+
+  private async assertUpToDate(client: RunnerControlPort, runnerId: string): Promise<void> {
+    const runner = (await client.listRunners()).find((r) => r.runnerId === runnerId);
+    if (runner?.outdated) {
+      throw new Error(`Runner ${runner.name || runnerId} runs another version than the control server. It updates itself once it is idle; try again in a few minutes.`);
+    }
   }
 
   // ---------------------------------------------------------------- prebuilt environments
@@ -533,6 +600,7 @@ export class RunnerService {
     return this.observeOnce(key, PREPARE_DEDUPE_MS, envKey, async () => {
       // Picking the local runner for a session starts it, so its prebuild can begin.
       const client = await this.clientForConnection(this.connectionOf(runnerId), { start: true });
+      await this.assertUpToDate(client, runnerId);
       const ref = runnerRefs.prepare(runnerKey(runnerId));
       // Git bundles named refs only; this one also keeps HEAD's history alive in the mirror.
       if (await git.resolveRef(workspacePath, ref) !== head) await git.updateRef(workspacePath, ref, head);
@@ -540,21 +608,30 @@ export class RunnerService {
         await this.projectTarget(client, runnerId, `prepare-${runnerKey(runnerId)}`, workspacePath, repoId),
         { ref, sha: head },
       );
-      const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: head });
+      const base = await this.observe(client, { runnerId, repoId, envKey, commit: head });
       log.info(`[runner] runner ${runnerId} prepared for ${envKey} at ${head.slice(0, 12)}: ${base ? `base ${base.baseId} ${base.state}` : 'no prebuilt environment'}`);
-      this.notifyStateSoon();
       return { status: 'observed', envKey, base: base ? { baseId: base.baseId, state: base.state } : null };
     });
   }
 
+  /** `env.observe`, with the Claude config the runner holds of this computer, so that a prebuild includes it. */
+  private async observe(client: RunnerControlPort, params: ControlRpcMethods['env.observe']['params']): Promise<ControlBaseRecord | null> {
+    const config = await this.transfer.storedConfig(params.runnerId).catch((error: unknown) => {
+      this.deps.log.warn(`[runner] cannot tell which Claude config runner ${params.runnerId} holds; prebuilding without it: ${message(error)}`);
+      return null;
+    });
+    const { base } = await client.controlRpc('env.observe', { ...params, ...(config ? { config } : {}) });
+    this.notifyStateSoon();
+    return base;
+  }
+
   /**
-   * After a turn: when the session branch's dev-container config is no longer
-   * the one the session started with (the agent changed it), send the branch
-   * to the mirror and observe the new environment, so the next session on it is
-   * fast. Logged, never thrown.
+   * After a turn: when the session branch's dev-container config is not the one
+   * the session started with (the agent changed it), send the branch to the
+   * mirror and observe the new environment, so the next session on it is fast.
    */
   private async observeChangedEnvironment(
-    target: ProjectTarget, sessionEnvKey: string | null, sync: RunnerSyncState, branchHead: string | undefined,
+    target: ProjectTarget, sessionEnvKey: string | undefined, sync: RunnerSyncState, branchHead: string | undefined,
   ): Promise<void> {
     const { client, runnerId, sessionId, repoCwd, repoId } = target;
     if (!sessionEnvKey || !branchHead || !sync.branch) return;
@@ -563,10 +640,9 @@ export class RunnerService {
     if (!envKey || envKey === sessionEnvKey) return;
     const key = `turn\n${runnerId}\n${repoId}\n${envKey}`;
     await this.observeOnce(key, TURN_ENV_DEDUPE_MS, envKey, async () => {
-      await this.transfer.sendProject({ ...target, report: undefined }, repo); // the turn is over: nobody waits for this
-      const { base } = await client.controlRpc('env.observe', { runnerId, repoId, envKey, commit: branchHead });
+      await this.transfer.sendProject(target, repo);
+      const base = await this.observe(client, { runnerId, repoId, envKey, commit: branchHead });
       this.deps.log.info(`[runner] session ${sessionId} changed its dev container (${sessionEnvKey} -> ${envKey}); observed it on runner ${runnerId}: ${base ? `base ${base.baseId} ${base.state}` : 'no prebuilt environment'}`);
-      this.notifyStateSoon();
       return { status: 'observed', envKey, base: base ? { baseId: base.baseId, state: base.state } : null };
     });
   }
@@ -594,78 +670,230 @@ export class RunnerService {
     return run;
   }
 
-  private scheduleTurnEndSync(target: ProjectTarget, envKey: string | null): void {
-    void this.trackSync(target, this.syncAfterTurn(target, envKey));
-  }
+  // ---------------------------------------------------------------- saves
 
-  /** Makes the next turn wait for `work`. Resolves to null when it fails, which is logged. Call it synchronously, so the next turn's resolve() cannot slip past. */
-  private trackSync<T>({ runnerId, sessionId }: ProjectTarget, work: Promise<T>): Promise<T | null> {
-    const run = work.catch((error) => {
-      this.deps.log.error(`[runner] session ${sessionId}: copying state back from runner ${runnerId} failed; the runner keeps it until the next turn: ${message(error)}`);
-      return null;
-    });
-    const settled = run.then(() => {});
-    this.pendingSync.set(sessionId, settled);
-    void settled.finally(() => {
-      if (this.pendingSync.get(sessionId) === settled) this.pendingSync.delete(sessionId);
+  /** Watches for the runner's save of the turn, to fetch it before the others. Never throws. */
+  private turnEnded(client: RunnerControlPort, runnerId: string, sessionId: string): void {
+    const end = (async () => {
+      await this.waitForCliExit(sessionId);
+      const record = await this.waitForSave(client, runnerId, sessionId, 'turnEndMs');
+      const save = missingSave(record);
+      if (save) await this.saves.first({ sessionId, runnerId, save, envKey: record!.envKey });
+    })().catch((error: unknown) => {
+      this.deps.log.warn(`[runner] session ${sessionId}: cannot tell whether runner ${runnerId} has saved the turn: ${message(error)}`);
+    }).finally(() => {
+      if (this.turnEnds.get(sessionId) === end) this.turnEnds.delete(sessionId);
       this.notifyStateSoon();
     });
-    return run;
+    this.turnEnds.set(sessionId, end);
+  }
+
+  /** Resolves when the save of the session's last turn was tried to fetch, or did not come in time. */
+  whenSynced(sessionId: string): Promise<void> {
+    return this.turnEnds.get(sessionId) ?? Promise.resolve();
   }
 
   /**
-   * The CLI ended on the runner while this computer was disconnected (it slept
-   * past the runner's limit): start the VM again, collect the turn's state, and
-   * find the messages that never arrived. Null when that fails.
+   * Whether this computer has the work of the session's last ended turn, after
+   * waiting up to `waitMs` for a copy under way. A child of the session starts
+   * from what is here, and a turn does not wait for the one before to be copied.
    */
-  private recoverTurn(
-    target: ProjectTarget, ensureParams: ControlRpcMethods['session.ensure']['params'], claudeSessionId: string,
-  ): Promise<RunnerRecovery | null> {
-    const { sessionId, runnerId } = target;
-    return this.trackSync(target, (async (): Promise<RunnerRecovery | null> => {
-      this.deps.log.info(`[runner] session ${sessionId}: its CLI on runner ${runnerId} ended while disconnected; copying back what it did`);
-      const { rebuilt } = await this.ensureSession({ ...target, report: undefined }, ensureParams, true);
-      if (rebuilt) return null; // the runner lost the turn; it has the last saved conversation again
-      await this.saveTurn(target);
+  async hasLastTurn(sessionId: string, waitMs: number): Promise<boolean> {
+    const runnerId = readRunnerIdFromMetadata((await this.deps.sessions.get(sessionId))?.metadata);
+    if (!runnerId) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.whenSynced(sessionId), new Promise((resolve) => { timer = setTimeout(resolve, waitMs); })]);
+    clearTimeout(timer);
+    const client = await this.clientForConnection(this.connectionOf(runnerId), { start: false });
+    const record = await this.sessionRecord(client, runnerId, sessionId);
+    return !record || (record.copiedTurn ?? 0) >= (record.work === 'working' ? record.turn - 1 : record.turn);
+  }
+
+  private async sessionRecord(client: RunnerControlPort, runnerId: string, sessionId: string): Promise<ControlSessionRecord | null> {
+    return (await client.controlRpc('state.sessions', { sessionId })).find((record) => record.runnerId === runnerId) ?? null;
+  }
+
+  /**
+   * The session's record once its last turn is saved, or as it is when the time
+   * is up. After a turn, one failed save ends the wait too: the runner tries
+   * again by itself, and the state reads show when it has worked.
+   */
+  private async waitForSave(
+    client: RunnerControlPort, runnerId: string, sessionId: string, limit: 'turnEndMs' | 'recoverMs',
+  ): Promise<ControlSessionRecord | null> {
+    const wait = this.deps.saveWait ?? SAVE_WAIT;
+    const until = Date.now() + wait[limit];
+    for (let pause = wait.pollMs; ; pause = Math.min(pause * 1.5, SAVE_POLL_MAX_MS)) {
+      const record = await this.sessionRecord(client, runnerId, sessionId).catch((error: unknown) => {
+        if (Date.now() + pause > until) throw error;
+        return undefined; // the connection dropped: the next read waits for it
+      });
+      if (record !== undefined) {
+        if (!record || (record.work !== 'working' && record.work !== 'unsaved') || hasNoDisks(record)) return record;
+        if (Date.now() + pause > until || (limit === 'turnEndMs' && record.saveError)) {
+          this.deps.log.warn(`[runner] session ${sessionId}: runner ${runnerId} has not saved the turn yet and keeps trying${record.saveError ? `: ${record.saveError}` : ''}`);
+          return record;
+        }
+      }
+      await this.savedOr(sessionId, pause);
+    }
+  }
+
+  /** Resolves when the control server announces a save of the session, at the latest after `ms`. */
+  private savedOr(sessionId: string, ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.saveListeners.delete(listener);
+        resolve();
+      };
+      const listener = (session: ControlSessionRecord) => { if (session.sessionId === sessionId) done(); };
+      const timer = setTimeout(done, ms);
+      this.saveListeners.add(listener);
+    });
+  }
+
+  /**
+   * The CLI is gone, not just out of reach: its VM or the runner went down while
+   * this computer was away. Fetches the runner's save of the turn and finds the
+   * messages that never arrived. Null when there is none.
+   */
+  private async recoverTurn(target: ProjectTarget, claudeSessionId: string): Promise<RunnerRecovery | null> {
+    const { client, sessionId, runnerId } = target;
+    try {
+      this.deps.log.info(`[runner] session ${sessionId}: its CLI on runner ${runnerId} ended while disconnected; fetching what it did`);
+      const record = await this.waitForSave(client, runnerId, sessionId, 'recoverMs');
+      if (record?.work !== 'saved' && record?.work !== 'copied') return null;
+      await this.copyMissing(target, record);
       const conversation = await this.transfer.readConversation(sessionId, claudeSessionId);
       if (conversation === null) return null;
       const missed = missedMessages(conversation, await this.deps.sessions.storedMessageIds(sessionId));
       this.deps.log.info(`[runner] session ${sessionId}: recovered ${missed.chunks.length} message(s); the turn ${missed.finished ? 'had finished' : 'was cut off'}`);
       return { kind: 'recovered', ...missed };
-    })());
-  }
-
-  /** Test hook: resolves when the session's turn-end sync (if any) is done. */
-  whenSynced(sessionId: string): Promise<void> {
-    return this.pendingSync.get(sessionId) ?? Promise.resolve();
-  }
-
-  private async syncAfterTurn(target: ProjectTarget, envKey: string | null): Promise<void> {
-    const { sync, runnerBranchHead } = await this.saveTurn(target);
-    // After the confirm, so a failure here never costs the turn its copy-back.
-    try {
-      await this.observeChangedEnvironment(target, envKey, sync, runnerBranchHead);
     } catch (error) {
-      this.deps.log.warn(`[runner] session ${target.sessionId}: checking its dev container after the turn failed: ${message(error)}`);
+      this.deps.log.error(`[runner] session ${sessionId}: cannot recover its turn from runner ${runnerId}: ${message(error)}`);
+      return null;
     }
   }
 
   /**
-   * Collect the turn's state, then kitConfirmed. Any failure confirms nothing,
-   * so the runner never evicts state this desktop does not hold.
+   * Before a start: when the runner has freed the session's disks, the save with
+   * its last turn must be here first, because the start rebuilds the session from
+   * this computer's copy. True when one was fetched.
    */
-  private async saveTurn(target: ProjectTarget): Promise<{ sync: RunnerSyncState; runnerBranchHead?: string }> {
-    const { client, sessionId } = target;
-    await this.waitForCliExit(sessionId);
-    const sync = readRunnerSyncState((await this.deps.sessions.get(sessionId))?.metadata);
-    const { branchSha, checkpointSha, runnerBranchHead, uncommitted, conversationBytes } = await this.transfer.collect(target, sync);
-    const kitSeq = (sync.kitSeq ?? 0) + 1;
-    await client.controlRpc('session.kitConfirmed', { sessionId, kitSeq, ...(checkpointSha ? { checkpointSha } : {}) });
-    await this.deps.sessions.mergeMetadata(sessionId, {
-      [RUNNER_SYNC_METADATA_KEY]: { ...sync, kitSeq, branchSha, checkpointSha, uncommitted },
+  private async fetchFreedSession(target: ProjectTarget): Promise<boolean> {
+    const { client, runnerId, sessionId, report } = target;
+    const record = await this.sessionRecord(client, runnerId, sessionId);
+    const save = missingSave(record);
+    if (!save || !hasNoDisks(record!)) return false;
+    report?.(`Fetching the last turn's work from the runner (${formatBytes(save.bytes)}) before the session starts again.`);
+    try {
+      await this.copyMissing(target, record!);
+      return true;
+    } catch (error) {
+      throw new Error(`This session's last turn is saved on runner ${runnerId} and could not be fetched: ${message(error)}. What arrived is kept: send your message again to continue there.`);
+    }
+  }
+
+  /** Copies the session's save now; when a newer one has replaced it, that one. */
+  private async copyMissing(target: ProjectTarget, record: ControlSessionRecord): Promise<void> {
+    const save = missingSave(record);
+    if (!save) return;
+    try {
+      await this.copySave(target, save);
+    } catch (error) {
+      if ((error as { exitCode?: unknown }).exitCode !== MISSING_SAVE_EXIT) throw error;
+      const newer = missingSave(await this.sessionRecord(target.client, target.runnerId, target.sessionId));
+      if (newer?.saveId === save.saveId) throw error;
+      if (newer) await this.copySave(target, newer);
+    }
+  }
+
+  /** The queue's work: a save into the project and the session's folder, then what follows from it. */
+  private async fetchSave({ sessionId, runnerId, save, envKey }: SaveJob): Promise<void> {
+    const session = await this.deps.sessions.get(sessionId);
+    if (!session) return; // deleted since the state was read
+    const client = await this.clientForConnection(this.connectionOf(runnerId), { start: false });
+    // An archived worktree is gone, but its branches are the project's.
+    const repoCwd = session.worktreePath && fs.existsSync(session.worktreePath) ? session.worktreePath : session.workspacePath;
+    const target = await this.projectTarget(client, runnerId, sessionId, repoCwd, await this.deps.git.repoId(repoCwd));
+    let copied;
+    try {
+      copied = await this.copySave(target, save);
+    } catch (error) {
+      // Replaced by a newer save: the state names that one, and the queue goes on with it.
+      if ((error as { exitCode?: unknown }).exitCode === MISSING_SAVE_EXIT) await this.refreshState();
+      else if (LACKS_COMMITS.test(message(error))) await this.askForFullSave(client, sessionId, save.saveId);
+      throw error;
+    }
+    if (!copied) return;
+    try {
+      await this.observeChangedEnvironment(target, envKey, copied.sync, copied.runnerBranchHead);
+    } catch (error) {
+      this.deps.log.warn(`[runner] session ${sessionId}: checking its dev container after the turn failed: ${message(error)}`);
+    }
+  }
+
+  /** This computer no longer has a commit the save builds on, so it can never use it: the runner writes a complete one. Asked once per save. */
+  private async askForFullSave(client: RunnerControlPort, sessionId: string, saveId: string): Promise<void> {
+    if (this.fullSaveAsked.get(sessionId) === saveId) return;
+    this.deps.log.warn(`[runner] session ${sessionId}: this computer lacks commits its save builds on; asking the runner for a complete one`);
+    await client.controlRpc('session.save', { sessionId, full: true }, { timeoutMs: FULL_SAVE_TIMEOUT_MS });
+    this.fullSaveAsked.set(sessionId, saveId);
+  }
+
+  /**
+   * Fetches a save, keeps its contents, and tells the control server, which then
+   * lets the runner delete it. Nothing is told before all of it is kept, and
+   * doing it again after a crash in between changes nothing. Null when it was
+   * copied already.
+   */
+  private copySave(target: ProjectTarget, save: NonNullable<ControlSessionRecord['save']>): Promise<{ sync: RunnerSyncState; runnerBranchHead?: string } | null> {
+    const { client, sessionId, runnerId } = target;
+    const readSync = async () => readRunnerSyncState((await this.deps.sessions.get(sessionId))?.metadata);
+    return this.copies.run(sessionId, async () => {
+      if (this.copied.get(sessionId) === save.saveId) return null;
+      const { branchSha, checkpointSha, runnerBranchHead, uncommitted } = await this.transfer.receiveSave(target, await readSync(), save);
+      // Read again: a turn may have started meanwhile.
+      const sync = { ...await readSync(), branchSha, checkpointSha, uncommitted };
+      await this.deps.sessions.mergeMetadata(sessionId, { [RUNNER_SYNC_METADATA_KEY]: sync });
+      await client.controlRpc('session.copied', { sessionId, turn: save.turn, saveId: save.saveId, ...(checkpointSha ? { checkpointSha } : {}) });
+      this.copied.set(sessionId, save.saveId);
+      this.transfer.dropSave(sessionId);
+      this.deps.log.info(`[runner] session ${sessionId}: turn ${save.turn} copied from runner ${runnerId} (${formatBytes(save.bytes)}), ${sync.branch} at ${branchSha ?? sync.baseSha}, checkpoint ${checkpointSha ?? 'none'}${uncommitted ? ' (uncommitted changes)' : ''}`);
+      this.notifyStateSoon();
+      return { sync, runnerBranchHead };
     });
-    this.deps.log.info(`[runner] session ${sessionId}: kit ${kitSeq} stored (${conversationBytes} bytes received), ${sync.branch} at ${branchSha ?? sync.baseSha}, checkpoint ${checkpointSha ?? 'none'}${uncommitted ? ' (uncommitted changes)' : ''}`);
-    return { sync, runnerBranchHead };
+  }
+
+  /** What a state read says about the sessions of this computer: saves to fetch, and sessions that are paused. Never throws. */
+  private async noteState(runners: ControlRunnerRecord[], records: ControlSessionRecord[]): Promise<void> {
+    for (const runner of runners) this.notePaused(runner);
+    try {
+      // The others get their turn when they are back, which brings a new state read.
+      const reachable = runners.filter((runner) => runner.online && !runner.outdated).map((runner) => runner.runnerId);
+      const missing = records.filter((r) => reachable.includes(r.runnerId) && missingSave(r) && this.copied.get(r.sessionId) !== r.save!.saveId);
+      // A session missing here belongs to another computer that uses the same control server.
+      const here = missing.length ? await this.deps.sessions.phases(missing.map((r) => r.sessionId)) : new Map();
+      this.saves.update(runners.map((runner) => runner.runnerId), missing.filter((r) => here.has(r.sessionId))
+        .map(({ sessionId, runnerId, save, envKey }) => ({ sessionId, runnerId, save: save!, envKey })));
+    } catch (error) {
+      this.deps.log.warn(`[runner] cannot tell which saves this computer lacks: ${message(error)}`);
+    }
+  }
+
+  /** Tells the running sessions of a runner, in their transcripts, that it paused them, and that they continue. */
+  private notePaused(runner: RunnerInfo): void {
+    if (!runner.online) return;
+    for (const [sessionId, process] of this.processes) {
+      if (process.runnerId !== runner.runnerId || process.exitCode !== null || process.signalCode !== null) continue;
+      if (this.paused.has(sessionId) === !!runner.pausedForSpace) continue;
+      if (runner.pausedForSpace) this.paused.add(sessionId);
+      else this.paused.delete(sessionId);
+      this.deps.sessions.addNotice(sessionId, runner.pausedForSpace ? PAUSED_NOTICE : CONTINUED_NOTICE).catch((error: unknown) => {
+        this.deps.log.warn(`[runner] session ${sessionId}: cannot add a line to its transcript: ${message(error)}`);
+      });
+    }
   }
 
   private waitForCliExit(sessionId: string): Promise<void> {
@@ -674,7 +902,7 @@ export class RunnerService {
     const waitMs = this.deps.exitWaitMs ?? DEFAULT_EXIT_WAIT_MS;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        this.deps.log.warn(`[runner] session ${sessionId}: CLI still running ${waitMs} ms after the turn; copying state anyway`);
+        this.deps.log.warn(`[runner] session ${sessionId}: CLI still running ${waitMs} ms after the turn; the runner saves the turn once it ends`);
         done();
       }, waitMs);
       const done = () => {
@@ -692,6 +920,7 @@ export class RunnerService {
     const { log } = this.deps;
     this.processes.set(sessionId, process);
     this.lost.delete(sessionId);
+    this.paused.delete(sessionId);
     let opened = false;
     process.on('opened', (o) => {
       opened = true;
@@ -703,7 +932,7 @@ export class RunnerService {
     process.on('error', (error) => {
       if (this.processes.get(sessionId) === process) {
         this.lost.set(sessionId, { code: (error as { code?: string }).code, opened });
-        this.processes.delete(sessionId); // no exit will follow: turn-end sync must not wait for one
+        this.processes.delete(sessionId); // no exit will follow: the turn's end must not wait for one
       }
       log.error(`[runner] session ${sessionId} process error: ${error.message}`);
     });
@@ -723,8 +952,10 @@ export class RunnerService {
   // ---------------------------------------------------------------- purge
 
   /**
-   * Archive or delete in Nimbalyst: free the runner's copy now. Never throws;
-   * failures are kept and retried by `retryPendingPurges` on the next start.
+   * Archive or delete in Nimbalyst: free the runner's space now. An archived
+   * session's work is saved first, and its save is still fetched afterwards; of a
+   * deleted one nothing is kept. Never throws; failures are kept and retried by
+   * `retryPendingPurges` on the next connection.
    */
   async purgeSessions(sessions: Array<{ id: string; metadata?: unknown }>, reason: string): Promise<void> {
     for (const session of sessions) {
@@ -733,11 +964,13 @@ export class RunnerService {
     }
   }
 
-  async retryPendingPurges(): Promise<void> {
-    const pending = this.deps.pendingPurges.load();
+  /** All of them, or those that go through one connection. */
+  async retryPendingPurges(connection?: RunnerConnection): Promise<void> {
+    const pending = this.deps.pendingPurges.load().filter((entry) => !connection || this.purgeConnection(entry.runnerId) === connection);
     if (pending.length === 0) return;
     this.deps.log.info(`[runner] retrying ${pending.length} runner purge(s)`);
-    for (const entry of pending) await this.purgeOne(entry.sessionId, entry.reason, entry.runnerId);
+    // Together: one can take minutes, while the runner saves its session.
+    await Promise.all(pending.map((entry) => this.purgeOne(entry.sessionId, entry.reason, entry.runnerId)));
   }
 
   /** Purge by session id, reading each binding first (archive paths that only hold ids). Never throws. */
@@ -762,7 +995,23 @@ export class RunnerService {
 
   private readonly purgeListeners = new Set<(sessionId: string) => void>();
 
-  private async purgeOne(sessionId: string, reason: string, runnerId?: string): Promise<void> {
+  /** Entries from before local runners name no runner: the remote control server. */
+  private purgeConnection(runnerId: string | undefined): RunnerConnection {
+    return runnerId ? this.connectionOf(runnerId) : 'remote';
+  }
+
+  /** One request at a time per session: a retry can meet the first one, which was waiting for the connection. */
+  private purgeOne(sessionId: string, reason: string, runnerId?: string): Promise<void> {
+    const running = this.purging.get(sessionId);
+    if (running && reason !== DELETED) return running;
+    const purge = this.purgeNow(sessionId, reason, runnerId).finally(() => {
+      if (this.purging.get(sessionId) === purge) this.purging.delete(sessionId);
+    });
+    this.purging.set(sessionId, purge);
+    return purge;
+  }
+
+  private async purgeNow(sessionId: string, reason: string, runnerId?: string): Promise<void> {
     for (const listener of this.purgeListeners) {
       try {
         listener(sessionId);
@@ -772,12 +1021,10 @@ export class RunnerService {
     }
     // Recorded first, so quitting mid-purge still retries it on the next start.
     this.setPending(sessionId, reason, runnerId);
-    // Archiving right after a turn: let the copy-back finish before the runner drops the session.
-    await this.pendingSync.get(sessionId)?.catch(() => {});
+    if (reason === DELETED) this.transfer.dropSave(sessionId);
     try {
-      // Entries from before local runners name no runner: the remote control server.
-      const client = await this.clientForConnection(runnerId ? this.connectionOf(runnerId) : 'remote', { start: true });
-      await client.controlRpc('session.purge', { sessionId, reason });
+      const client = await this.clientForConnection(this.purgeConnection(runnerId), { start: true });
+      await client.controlRpc('session.purge', { sessionId, reason, ...(reason === DELETED ? { force: true } : {}) }, { timeoutMs: PURGE_TIMEOUT_MS });
       this.setPending(sessionId, null);
       this.deps.log.info(`[runner] session ${sessionId} purged on its runner (${reason})`);
       this.notifyStateSoon();
@@ -786,7 +1033,7 @@ export class RunnerService {
         this.setPending(sessionId, null);
         return;
       }
-      this.deps.log.error(`[runner] session ${sessionId}: purge (${reason}) failed, will retry on next start: ${message(error)}`);
+      this.deps.log.error(`[runner] session ${sessionId}: purge (${reason}) failed, will retry on the next connection: ${message(error)}`);
     }
   }
 
@@ -830,6 +1077,7 @@ export class RunnerService {
         part = await this.readState(connection);
         this.lastStates.set(connection, part);
         void this.reportCompleted(connection, part.sessions);
+        void this.noteState(part.runners, part.sessions);
       } catch (error) {
         errors[connection] = message(error);
       }
@@ -924,11 +1172,12 @@ export class RunnerService {
 
   private notifyTimer: ReturnType<typeof setTimeout> | null = null;
   private notifyStateSoon(): void {
-    if (this.stateListeners.size === 0 || this.notifyTimer) return;
+    if (this.notifyTimer) return;
     this.notifyTimer = setTimeout(() => {
       this.notifyTimer = null;
       void this.refreshState();
     }, 500);
+    this.notifyTimer.unref?.();
   }
 
   // ---------------------------------------------------------------- connection
@@ -992,8 +1241,22 @@ export class RunnerService {
 
     const label = connection === 'local' ? `the local runner's control server (${target.url})` : `the control server at ${target.url}`;
     const client = this.deps.createClient();
-    client.on('connected', () => this.deps.log.info(`[runner] connected to ${label}`));
-    client.on('disconnected', () => this.deps.log.warn(`[runner] disconnected from ${label}`));
+    client.on('connected', () => {
+      this.deps.log.info(`[runner] connected to ${label}`);
+      // Whatever could not be done while it was away: purges, then saves, the known ones at once.
+      void this.retryPendingPurges(connection);
+      this.saves.retryNow();
+      this.notifyStateSoon();
+    });
+    client.on('disconnected', (reason) => this.deps.log.warn(`[runner] disconnected from ${label}${reason ? ` (${reason})` : ''}`));
+    client.on('session_saved', (session) => {
+      for (const listener of [...this.saveListeners]) listener(session);
+      this.notifyStateSoon();
+    });
+    client.on('runner_status', (runner) => {
+      this.notePaused(runner);
+      if (runner.online) this.notifyStateSoon();
+    });
     // The client retries an unreachable server forever; a turn must fail instead of hanging.
     const timeoutMs = this.deps.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;

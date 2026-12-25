@@ -7,7 +7,7 @@ import { WebSocket } from 'ws';
 
 import { startControlServer, type ControlServerConfig } from '../../control/server.ts';
 import { decodeDataFrame, encodeDataFrame } from '../../protocol/frames.ts';
-import { STREAM_STDOUT, type ChannelOp } from '../../protocol/messages.ts';
+import { PROTOCOL_VERSION, STREAM_STDOUT, type ChannelOp } from '../../protocol/messages.ts';
 import { ControlClient, type ControlClientOptions } from '../controlClient.ts';
 import type { RunnerProcess } from '../runnerProcess.ts';
 import { meteredLink, type MeteredLink } from './meteredLink.ts';
@@ -49,7 +49,7 @@ async function setup(
     onOpen(message.channelId);
   });
   await new Promise((resolve) => runner.once('open', resolve));
-  runner.send(JSON.stringify({ type: 'hello', name: 'Runner One', daemonVersion: '1', processes: [] }));
+  runner.send(JSON.stringify({ type: 'hello', name: 'Runner One', daemonVersion: '1', protocolVersion: PROTOCOL_VERSION, processes: [] }));
 
   const client = new ControlClient(options.client);
   cleanups.push(() => client.close());
@@ -110,8 +110,8 @@ describe('bytes on the desktop link', () => {
       await expect.poll(received).toBe(data.length);
       return link.up() - before;
     };
-    expect(await sent('config.import')).toBeLessThan(data.length * 0.4);
-    expect(await sent('git.push')).toBeGreaterThanOrEqual(data.length);
+    expect(await sent('port.forward')).toBeLessThan(data.length * 0.4);
+    expect(await sent('blob.put')).toBeGreaterThanOrEqual(data.length);
   });
 
   it('keeps the desktop connected through a large upload on a slow link', async () => {
@@ -122,7 +122,7 @@ describe('bytes on the desktop link', () => {
     });
     const drops: string[] = [];
     client.on('disconnected', () => drops.push('disconnected'));
-    const { proc, received } = await open('config.import');
+    const { proc, received } = await open('blob.put');
     // Random bytes stay the same size compressed, so the link is busy throughout.
     const upload = randomBytes(8 * 1024 * 1024);
     proc.stdin.write(upload);

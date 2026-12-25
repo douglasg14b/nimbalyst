@@ -9,6 +9,8 @@ import {
   describeCheckout,
   resolveRequestedBranch,
   runnerSpawnWarnings,
+  setRunnerLastTurnCheck,
+  waitForParentTurn,
   setRunnerSpawnStatusProvider,
   summarizeRunnerStart,
 } from '../runnerChildStart';
@@ -152,6 +154,16 @@ describe('runner spawn warnings', () => {
     setRunnerSpawnStatusProvider(() => new Promise(() => {}));
     expect(await runnerSpawnWarnings('r1', 20)).toEqual(['Could not check runner r1: no answer within 0 s']);
     setRunnerSpawnStatusProvider(null);
+  });
+
+  it('warns a runner parent whose last turn is not here, or cannot be checked', async () => {
+    setRunnerLastTurnCheck(async () => true);
+    expect(await waitForParentTurn('s-1')).toEqual([]);
+    setRunnerLastTurnCheck(async () => false);
+    expect(await waitForParentTurn('s-1')).toEqual([expect.stringMatching(/last completed turn is not on this computer yet/)]);
+    setRunnerLastTurnCheck(async () => { throw new Error('not connected'); });
+    expect(await waitForParentTurn('s-1')).toEqual([expect.stringMatching(/may start from an earlier one: not connected/)]);
+    setRunnerLastTurnCheck(null);
   });
 
   it('puts the start, the note and every warning in the summary', () => {

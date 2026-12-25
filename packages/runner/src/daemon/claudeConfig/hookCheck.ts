@@ -1,4 +1,4 @@
-// The config.import hook check (docs/CLAUDE_CONFIG.md, "Hooks"). After the user's
+// The config.apply hook check (docs/CLAUDE_CONFIG.md, "Hooks"). After the user's
 // Claude config is unpacked, every user-level command hook in the copied
 // settings files is checked once inside the dev container, as the session user,
 // with the CLI's PATH. A hook that cannot start is removed from the session's

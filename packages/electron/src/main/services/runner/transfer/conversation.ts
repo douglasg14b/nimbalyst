@@ -7,32 +7,23 @@
  *   on the previous save leaves that one reachable under refs/kept/.
  * - A save counts only when complete (git checks every file) and kept by the caller.
  *
- * The current copy is SAVED_REF when it exists, else the kit (a tar) from a
- * runner that sends the whole conversation. Either kind can be restored to
- * either kind of runner.
+ * The current copy is SAVED_REF. A session that last ran when conversations were
+ * saved as tars has a kit instead, which becomes a commit when it is restored.
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { pipeline } from 'stream/promises';
 import type { RunnerLog } from '../RunnerService';
-import type { KitReceipt, RunnerKitStore } from '../runnerKitStore';
-import type { TransferChannel } from './channel';
+import type { RunnerKitStore } from '../runnerKitStore';
 import type { TransferTarget } from './index';
+import { kitImportStream } from './kitTar';
 import { PrivateRepo } from './privateRepo';
+import type { FileUpload } from './resume';
 
 const SAVED_REF = 'refs/heads/saved';
-
-/** A received conversation that is not the current copy yet. */
-export interface ConversationReceipt {
-  /** Bytes as received. */
-  bytes: number;
-  keep(): Promise<void>;
-  /** The current copy stays as it was. */
-  discard(): void;
-}
+const KIT_REF = 'refs/heads/kit';
 
 export interface ConversationTransferDeps {
-  channel: TransferChannel;
+  uploads: FileUpload;
   kits: RunnerKitStore;
   tempFile: (sessionId: string, name: string) => string;
   log: RunnerLog;
@@ -45,7 +36,7 @@ export class ConversationTransfer {
     return this.deps.kits.has(sessionId) || (await this.saved(sessionId)) !== null;
   }
 
-  /** A conversation file as last saved; null when there is none, or only a tar from an older runner. */
+  /** A conversation file as last saved; null when there is none, or only a kit. */
   async read(sessionId: string, conversationId: string): Promise<string | null> {
     const saved = await this.saved(sessionId);
     if (!saved) return null;
@@ -55,35 +46,23 @@ export class ConversationTransfer {
     return file ? repo.git(['show', `${saved}:${file}`]) : null;
   }
 
-  /** The conversation as of now, not kept until the caller says so. */
-  receive(target: TransferTarget): Promise<ConversationReceipt> {
-    return target.transferVersion >= 1 ? this.receiveCommit(target) : this.receiveKit(target);
-  }
-
-  private async receiveCommit(target: TransferTarget): Promise<ConversationReceipt> {
-    const { sessionId } = target;
+  /**
+   * Takes `commit` from a save's bundle, or finds it here when the save has none.
+   * It is the current copy once the returned function ran; until then nothing changed.
+   */
+  async receive(sessionId: string, commit: string | undefined, bundle: string | null): Promise<() => Promise<void>> {
+    if (!commit) return async () => {}; // Claude wrote no conversation
     const repo = this.repo(sessionId);
     await repo.open();
-    const since = await this.saved(sessionId);
-    const file = this.deps.tempFile(sessionId, 'conversation.bundle');
-    try {
-      await this.deps.channel.run({
-        ...target, op: 'conversation.save', opArgs: { since: since ? [since] : [] },
-        consume: (stdout) => pipeline(stdout, fs.createWriteStream(file)),
-      });
-      const bytes = fs.statSync(file).size;
-      if (bytes === 0) {
-        if (!since) throw new Error('conversation.save sent nothing, and no earlier save is held');
-        return { bytes, keep: async () => {}, discard: () => {} };
-      }
-      const commit = await repo.receive(file);
-      return { bytes, keep: () => this.keep(sessionId, repo, since, commit), discard: () => {} };
-    } finally {
-      fs.rmSync(file, { force: true });
+    if (bundle) await repo.receive(bundle);
+    if (!(await repo.resolve(`${commit}^{commit}`))) {
+      throw new Error(`the save builds on conversation ${commit}, which this computer does not have`);
     }
+    return async () => this.keep(sessionId, repo, await this.saved(sessionId), commit);
   }
 
   private async keep(sessionId: string, repo: PrivateRepo, previous: string | null, commit: string): Promise<void> {
+    if (previous === commit) return;
     if (previous) {
       const removed = await repo.git(['diff', '--name-only', '--find-renames', '--diff-filter=D', previous, commit]);
       if (removed) {
@@ -94,59 +73,24 @@ export class ConversationTransfer {
     await repo.setRef(SAVED_REF, commit);
   }
 
-  private async receiveKit({ client, runnerId, sessionId }: TransferTarget): Promise<ConversationReceipt> {
-    const { channel, kits } = this.deps;
-    const received: { kit?: KitReceipt } = {};
-    try {
-      await channel.run({
-        client, runnerId, sessionId, op: 'kit.export',
-        consume: async (stdout) => {
-          received.kit?.discard(); // a re-run replaces an earlier attempt's partial kit
-          received.kit = await kits.receive(sessionId, stdout);
-        },
-      });
-    } catch (error) {
-      received.kit?.discard();
-      throw error;
-    }
-    const kit = received.kit;
-    if (!kit) throw new Error('kit.export produced no kit');
-    return {
-      bytes: kit.bytes,
-      keep: async () => {
-        kit.commit();
-        // The kit is the newer copy now: the runner, or its control server, went back to an older version.
-        const saved = await this.saved(sessionId);
-        if (!saved) return;
-        const repo = this.repo(sessionId);
-        await repo.setRef(`refs/kept/${saved}`, saved);
-        await repo.git(['update-ref', '-d', SAVED_REF, saved]);
-      },
-      discard: () => kit.discard(),
-    };
+  /** The kit as the session's first saved commit. The tar stays where it is. */
+  private async saveKit(sessionId: string, repo: PrivateRepo): Promise<string> {
+    await repo.git(['fast-import', '--quiet', '--force', '--date-format=raw'], { input: kitImportStream(this.deps.kits.kitPath(sessionId), KIT_REF) });
+    const commit = await repo.git(['rev-parse', '--verify', KIT_REF]);
+    await repo.setRef(SAVED_REF, commit);
+    return commit;
   }
 
   /** Gives a rebuilt session its conversation back, without the history of earlier saves. */
-  async restore(target: TransferTarget): Promise<void> {
-    const { client, runnerId, sessionId, transferVersion } = target;
-    const { channel, kits } = this.deps;
-    const saved = await this.saved(sessionId);
-    if (!saved) {
-      await channel.run({ client, runnerId, sessionId, op: 'kit.import', input: () => kits.openRead(sessionId) });
-      return;
-    }
+  async restore({ client, runnerId, sessionId, report }: TransferTarget): Promise<void> {
     const repo = this.repo(sessionId);
     await repo.open();
+    const saved = await this.saved(sessionId) ?? await this.saveKit(sessionId, repo);
     const file = this.deps.tempFile(sessionId, 'conversation.restore');
     try {
-      if (transferVersion < 1) {
-        await repo.git(['-c', 'tar.umask=0077', 'archive', '--format=tar', '-o', file, `${saved}^{tree}`]);
-        await channel.run({ client, runnerId, sessionId, op: 'kit.import', input: () => fs.createReadStream(file) });
-        return;
-      }
       const commit = (await repo.resolve(`${saved}^`)) ? await repo.commit(await repo.git(['rev-parse', `${saved}^{tree}`]), null) : saved;
       await repo.bundle(file, commit, null);
-      await channel.run({ client, runnerId, sessionId, op: 'conversation.restore', opArgs: { commit }, input: () => fs.createReadStream(file) });
+      await this.deps.uploads.run({ client, runnerId, sessionId, report, op: 'conversation.restore', opArgs: { commit } }, file);
       // The next save builds on what the runner has now.
       if (commit !== saved) await this.keep(sessionId, repo, saved, commit);
     } finally {

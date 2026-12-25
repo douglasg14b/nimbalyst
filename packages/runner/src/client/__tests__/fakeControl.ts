@@ -102,6 +102,8 @@ export class FakeConnection {
 
 export class FakeControl {
   readonly url: string;
+  /** What the next connections are welcomed with. */
+  protocolVersion = PROTOCOL_VERSION;
   private readonly server: WebSocketServer;
   private readonly connectionInbox = new Inbox<FakeConnection>();
 
@@ -121,7 +123,7 @@ export class FakeControl {
     const control = new FakeControl(server);
     server.on('connection', (ws, req) => {
       const connection = new FakeConnection(ws, req.headers.authorization);
-      ws.send(JSON.stringify({ type: 'welcome', protocolVersion: PROTOCOL_VERSION, role: 'client' } satisfies ControlToClient));
+      ws.send(JSON.stringify({ type: 'welcome', protocolVersion: control.protocolVersion, role: 'client' } satisfies ControlToClient));
       control.connectionInbox.push(connection);
     });
     return control;

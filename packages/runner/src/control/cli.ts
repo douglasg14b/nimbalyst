@@ -44,12 +44,12 @@ const ago = (iso: string | undefined, now: number): string => {
 export function formatSessions(sessions: ControlSessionRecord[], now = Date.now()): string {
   if (sessions.length === 0) return '(no sessions)';
   return table([
-    ['SESSION', 'RUNNER', 'STATE', 'IDLE', 'PROCS', 'WS', 'HOME', 'DOCKER', 'KIT', 'ERROR'],
+    ['SESSION', 'RUNNER', 'STATE', 'IDLE', 'PROCS', 'WS', 'HOME', 'DOCKER', 'WORK', 'ERROR'],
     ...sessions.map((s) => [
       s.sessionId, s.runnerId, s.state, ago(s.lastActiveAt, now), String(s.processes),
       formatBytes(s.bytes.ws), formatBytes(s.bytes.home), formatBytes(s.bytes.docker),
-      s.kitConfirmedAt ? (Date.parse(s.kitConfirmedAt) >= Date.parse(s.lastActiveAt) ? `confirmed #${s.kitSeq ?? '?'}` : `stale #${s.kitSeq ?? '?'}`) : 'none',
-      s.lastError ?? '',
+      s.work === 'none' ? 'none' : `${s.work} #${s.turn}`,
+      [s.lastError, s.work === 'unsaved' ? s.saveError : undefined].filter(Boolean).join('; '),
     ]),
   ]);
 }
@@ -59,7 +59,7 @@ export function formatRunners(runners: ControlRunnerRecord[]): string {
   return table([
     ['RUNNER', 'NAME', 'VERSION', 'ONLINE', 'SESSIONS DISK', 'BUDGET', 'DISK FREE', 'STORE FREE'],
     ...runners.map((r) => [
-      r.runnerId, r.name, r.daemonVersion ?? '-', r.online ? 'yes' : 'no', formatBytes(r.nimBytes), formatBytes(r.budgetBytes),
+      r.runnerId, r.name, r.daemonVersion ?? '-', `${r.online ? 'yes' : 'no'}${r.outdated ? ', outdated' : ''}${r.pausedForSpace ? ', paused: full' : ''}`, formatBytes(r.nimBytes), formatBytes(r.budgetBytes),
       r.disk ? `${formatBytes(r.disk.free)} of ${formatBytes(r.disk.total)}` : '-',
       r.store ? `${formatBytes(r.store.free)} of ${formatBytes(r.store.total)}${r.store.reflink ? '' : ' (no reflink)'}` : '-',
     ]),

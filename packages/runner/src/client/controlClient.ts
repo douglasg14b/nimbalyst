@@ -2,13 +2,16 @@
 // RPCs, runner status and the byte channels of every RunnerProcess.
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import type { Socket } from 'node:net';
 import WebSocket from 'ws';
 import { decodeDataFrame, encodeDataFrame, parseControl, toBuffer } from '../protocol/frames.ts';
 import {
+  PROTOCOL_VERSION,
   STREAM_STDIN,
   type ClientToControl,
   type ControlRpcMethod,
   type ControlRpcMethods,
+  type ControlSessionRecord,
   type ControlToClient,
   type ReplayInfo,
   type RunnerInfo,
@@ -16,7 +19,7 @@ import {
   type RunnerRpcMethods,
   type StreamTag,
 } from '../protocol/messages.ts';
-import { ControlClientError } from './errors.ts';
+import { ControlClientError, type ControlClientErrorCode } from './errors.ts';
 import { RunnerProcess, type OpenProcessOptions } from './runnerProcess.ts';
 
 export interface ControlClientOptions {
@@ -26,7 +29,7 @@ export interface ControlClientOptions {
   reconnectMaxMs?: number;
   /** WebSocket ping interval. Default 15 s. */
   pingIntervalMs?: number;
-  /** Drop the socket (and reconnect) when no pong arrived for this long. Default 45 s. */
+  /** Drop the socket (and reconnect) when no frame of any kind arrived for this long. Default 45 s. */
   pongTimeoutMs?: number;
   /** Client-side bound on rpc/list_runners/open, including time spent waiting for a connection. Default 130 s. */
   requestTimeoutMs?: number;
@@ -35,9 +38,14 @@ export interface ControlClientOptions {
 export interface ControlClientEvents {
   /** The control server sent `welcome` (first connect and every reconnect). */
   connected: [];
-  /** The socket closed after having been connected. Reconnect is already scheduled unless close() was called. */
-  disconnected: [];
+  /**
+   * The socket closed after having been connected. Reconnect is already scheduled unless close() was called.
+   * `reason` is set when this side hung up because nothing came: what the link still carried.
+   */
+  disconnected: [reason?: string];
   runner_status: [runner: RunnerInfo];
+  /** A session's save was written on its runner, or failed. */
+  session_saved: [session: ControlSessionRecord];
   /** close() was called. */
   closed: [];
   /** Connection-level problems (refused upgrade, socket errors). Only emitted when someone listens. */
@@ -95,7 +103,13 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
   private backoffMs: number;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
-  private lastPongAt = 0;
+  private lastFrameAt = 0;
+  /** The socket under the WebSocket, and its byte count at the last frame: what a silent link still carried. */
+  private socket: Socket | null = null;
+  private bytesAtLastFrame = 0;
+  private hangupReason: string | undefined;
+  /** Set while the control server speaks another version: requests fail with it instead of waiting. */
+  private incompatible: ControlClientError | null = null;
   private firstConnect: { resolve(): void; reject(error: Error): void } | null = null;
   private readonly pending = new Map<string, PendingEntry>();
   private readonly channels = new Map<number, ChannelSink>();
@@ -119,7 +133,9 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
    * Dial the control server and keep the connection up until close(). `url` is the control server's
    * base ws(s) URL; `/v1/connect` is appended unless already present. Resolves on
    * the first `welcome`. Rejects (and stops) only if that first attempt is refused
-   * with HTTP 401; any other failure is retried with backoff.
+   * with HTTP 401 or by a control server of another protocol version; any other
+   * failure is retried with backoff. A control server that changes version later is
+   * retried too: requests fail with `incompatible` until the versions match again.
    */
   connect(url: string, token: string): Promise<void> {
     if (this.url !== null) throw new Error('ControlClient.connect() was already called');
@@ -171,7 +187,7 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
 
   /**
    * Call a method the control server answers itself (state, session.ensure,
-   * session.kitConfirmed, session.purge). Waits for the connection like rpc().
+   * session.copied, session.purge). Waits for the connection like rpc().
    * `timeoutMs` overrides requestTimeoutMs for this call: session.ensure can
    * build a dev container for many minutes (the control server allows 30).
    */
@@ -181,7 +197,7 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
 
   /**
    * Spawn `claude <args>` in the session's container (or run a channel `op` such
-   * as kit.export), or attach to a live process with `attachProcessId`. Returns at
+   * as save.fetch), or attach to a live process with `attachProcessId`. Returns at
    * once; stdin writes queue until the channel opens.
    */
   openProcess(options: OpenProcessOptions): RunnerProcess {
@@ -211,7 +227,7 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
 
   /**
    * @internal Returns false when the socket is not usable; the caller keeps the bytes.
-   * Large writes (a kit tar, a git bundle) go out as frames of at most STDIN_FRAME_BYTES,
+   * Large writes go out as frames of at most STDIN_FRAME_BYTES,
    * all queued at once, so the payload never exceeds a peer's maximum message size.
    * `compress: false` is for bytes that are compressed already.
    */
@@ -251,14 +267,21 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
     const ws = new WebSocket(this.url, { headers: { Authorization: `Bearer ${this.token}` } });
     ws.binaryType = 'nodebuffer';
     this.ws = ws;
+    this.socket = null;
+    this.hangupReason = undefined;
+    ws.on('upgrade', (response) => {
+      if (ws === this.ws) this.socket = response.socket;
+    });
     ws.on('message', (data, isBinary) => {
       if (ws !== this.ws) return;
-      this.lastPongAt = Date.now(); // any inbound frame proves the server is alive
+      this.frameArrived();
       this.onMessage(data as Buffer | ArrayBuffer | Buffer[], isBinary);
     });
-    ws.on('pong', () => {
-      this.lastPongAt = Date.now();
-    });
+    for (const event of ['ping', 'pong'] as const) {
+      ws.on(event, () => {
+        if (ws === this.ws) this.frameArrived();
+      });
+    }
     ws.on('error', (error) => {
       if (ws !== this.ws) return;
       const status = /Unexpected server response: (\d+)/.exec(error.message)?.[1];
@@ -284,7 +307,7 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
     this.channels.clear();
     // Requests already on the wire are lost; unsent ones wait for the next connection.
     this.failPending((entry) => entry.sent, 'disconnected', 'control server connection lost');
-    if (wasConnected) this.emit('disconnected');
+    if (wasConnected) this.emit('disconnected', this.hangupReason);
     if (this.closed) return;
     const delay = this.backoffMs;
     this.backoffMs = Math.min(this.backoffMs * 2, this.reconnectMaxMs);
@@ -294,7 +317,22 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
     }, delay);
   }
 
-  private onWelcome(): void {
+  private onWelcome(protocolVersion: number): void {
+    if (protocolVersion !== PROTOCOL_VERSION) {
+      const older = !(protocolVersion > PROTOCOL_VERSION);
+      this.incompatible = new ControlClientError('incompatible', older
+        ? `The control server is older than this Nimbalyst (protocol ${protocolVersion}, needed ${PROTOCOL_VERSION}). Redeploy the control server.`
+        : `The control server is newer than this Nimbalyst (protocol ${protocolVersion}, this app has ${PROTOCOL_VERSION}). Update Nimbalyst.`);
+      const first = this.firstConnect;
+      this.firstConnect = null;
+      this.failPending(() => true, this.incompatible.code, this.incompatible.message);
+      if (first) {
+        void this.close();
+        first.reject(this.incompatible);
+      } else this.ws?.terminate(); // dialed again with backoff, until one of the two was updated
+      return;
+    }
+    this.incompatible = null;
     this.connected = true;
     this.backoffMs = this.reconnectMinMs;
     this.startPing();
@@ -307,12 +345,20 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
     this.emit('connected');
   }
 
+  private frameArrived(): void {
+    this.lastFrameAt = Date.now();
+    this.bytesAtLastFrame = this.socket?.bytesRead ?? 0;
+  }
+
   private startPing(): void {
-    this.lastPongAt = Date.now();
+    this.frameArrived();
     this.pingTimer = setInterval(() => {
       const ws = this.ws;
       if (!ws) return;
-      if (Date.now() - this.lastPongAt > this.pongTimeoutMs) {
+      const silentMs = Date.now() - this.lastFrameAt;
+      if (silentMs > this.pongTimeoutMs) {
+        // Bytes without a frame mean the link was slow, not dead.
+        this.hangupReason = `no answer for ${Math.round(silentMs / 1000)} s: 0 frames and ${(this.socket?.bytesRead ?? 0) - this.bytesAtLastFrame} bytes arrived, ${ws.bufferedAmount} bytes were waiting to be sent`;
         ws.terminate();
         return;
       }
@@ -336,10 +382,13 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
     if (!message) return;
     switch (message.type) {
       case 'welcome':
-        this.onWelcome();
+        this.onWelcome(message.protocolVersion);
         return;
       case 'runner_status':
         this.emit('runner_status', message.runner);
+        return;
+      case 'session_saved':
+        this.emit('session_saved', message.session);
         return;
       case 'runners':
       case 'rpc_result':
@@ -395,6 +444,10 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
       settle(new ControlClientError('closed', 'ControlClient closed'));
       return;
     }
+    if (this.incompatible) {
+      settle(this.incompatible);
+      return;
+    }
     const entry: PendingEntry = {
       message,
       sent: false,
@@ -423,7 +476,7 @@ export class ControlClient extends EventEmitter<ControlClientEvents> {
     return entry;
   }
 
-  private failPending(match: (entry: PendingEntry) => boolean, code: 'disconnected' | 'closed', message: string): void {
+  private failPending(match: (entry: PendingEntry) => boolean, code: ControlClientErrorCode, message: string): void {
     for (const [id, entry] of [...this.pending]) {
       if (!match(entry)) continue;
       this.pending.delete(id);

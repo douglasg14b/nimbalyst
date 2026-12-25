@@ -16,7 +16,14 @@ import type {
   ControlRunnerRecord,
   ControlSessionRecord,
   ControlSessionState,
+  SaveInfo,
 } from '../protocol/messages.ts';
+
+/** A session as stored: `work` is computed when a record leaves the control server (policy.ts workState). */
+export type StoredSession = Omit<ControlSessionRecord, 'work'> & {
+  /** The save the desktop last said it holds: the only one the runner may be told to delete. */
+  copiedSaveId?: string;
+};
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS runners (
@@ -48,12 +55,17 @@ CREATE TABLE IF NOT EXISTS sessions (
   slimmed_at TEXT,
   evicted_at TEXT,
   purged_at TEXT,
-  kit_seq INTEGER,
-  kit_confirmed_at TEXT,
+  turn INTEGER NOT NULL DEFAULT 1,
+  saved_turn INTEGER,
+  save_json TEXT,
+  save_error TEXT,
+  copied_turn INTEGER,
+  copied_save_id TEXT,
   checkpoint_sha TEXT,
   bytes_ws INTEGER NOT NULL DEFAULT 0,
   bytes_home INTEGER NOT NULL DEFAULT 0,
   bytes_docker INTEGER NOT NULL DEFAULT 0,
+  home_in_store INTEGER NOT NULL DEFAULT 0,
   processes INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
   kit_import_pending INTEGER NOT NULL DEFAULT 0,
@@ -124,21 +136,24 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
 const num = (v: unknown): number => (typeof v === 'number' ? v : typeof v === 'bigint' ? Number(v) : 0);
 const optNum = (v: unknown): number | undefined => (v === null || v === undefined ? undefined : num(v));
 
-function sessionFromRow(r: Row): ControlSessionRecord {
-  const rec: ControlSessionRecord = {
+function sessionFromRow(r: Row): StoredSession {
+  const rec: StoredSession = {
     sessionId: r.session_id as string,
     runnerId: r.runner_id as string,
     state: r.state as ControlSessionState,
     createdAt: r.created_at as string,
     lastActiveAt: r.last_active_at as string,
+    turn: num(r.turn),
     bytes: { ws: num(r.bytes_ws), home: num(r.bytes_home), docker: num(r.bytes_docker) },
+    homeInStore: num(r.home_in_store) === 1,
     processes: num(r.processes),
     completed: num(r.completed) === 1,
   };
-  const optional: [keyof ControlSessionRecord, unknown][] = [
+  const optional: [keyof StoredSession, unknown][] = [
     ['repoId', str(r.repo_id)], ['baseSha', str(r.base_sha)], ['branch', str(r.branch)],
     ['stoppedAt', str(r.stopped_at)], ['slimmedAt', str(r.slimmed_at)], ['evictedAt', str(r.evicted_at)], ['purgedAt', str(r.purged_at)],
-    ['kitSeq', optNum(r.kit_seq)], ['kitConfirmedAt', str(r.kit_confirmed_at)], ['checkpointSha', str(r.checkpoint_sha)],
+    ['savedTurn', optNum(r.saved_turn)], ['save', typeof r.save_json === 'string' ? JSON.parse(r.save_json) as SaveInfo : undefined], ['saveError', str(r.save_error)],
+    ['copiedTurn', optNum(r.copied_turn)], ['copiedSaveId', str(r.copied_save_id)], ['checkpointSha', str(r.checkpoint_sha)],
     ['lastError', str(r.last_error)], ['envKey', str(r.env_key)], ['baseId', str(r.base_id)],
   ];
   for (const [key, value] of optional) if (value !== undefined) (rec as unknown as Record<string, unknown>)[key] = value;
@@ -205,7 +220,11 @@ export class ControlStore {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.db.exec(SCHEMA);
-    // Additive columns for state files created by an earlier build.
+    this.addColumns();
+  }
+
+  /** Additive columns for state files created by an earlier build, all or none of them. */
+  private addColumns(): void {
     const added: [table: string, column: string, type: string][] = [
       ['sessions', 'kit_import_pending', 'INTEGER NOT NULL DEFAULT 0'],
       ['sessions', 'env_key', 'TEXT'],
@@ -215,11 +234,30 @@ export class ControlStore {
       ['runners', 'store_free', 'INTEGER'],
       ['runners', 'store_used', 'INTEGER'],
       ['runners', 'store_reflink', 'INTEGER'],
+      ['sessions', 'turn', 'INTEGER NOT NULL DEFAULT 1'],
+      ['sessions', 'saved_turn', 'INTEGER'],
+      ['sessions', 'save_json', 'TEXT'],
+      ['sessions', 'save_error', 'TEXT'],
+      ['sessions', 'copied_turn', 'INTEGER'],
+      ['sessions', 'copied_save_id', 'TEXT'],
+      ['sessions', 'home_in_store', 'INTEGER NOT NULL DEFAULT 0'],
     ];
-    const columns = new Map<string, Set<string>>();
-    for (const [table, column, type] of added) {
-      if (!columns.has(table)) columns.set(table, new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name as string)));
-      if (!columns.get(table)!.has(column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    const columnsOf = (table: string): Set<string> => new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name as string));
+    const columns: Record<string, Set<string>> = { sessions: columnsOf('sessions'), runners: columnsOf('runners') };
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [table, column, type] of added) {
+        if (!columns[table].has(column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      }
+      // A session from before turns is at turn 1. It is copied only if the desktop confirmed its state after the
+      // last activity, and not while its VM may be up: Claude may have worked on while no control server ran.
+      if (!columns.sessions.has('turn')) {
+        this.db.exec(`UPDATE sessions SET copied_turn = 1 WHERE kit_confirmed_at >= last_active_at AND state NOT IN ('running', 'creating')`);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
   }
 
@@ -254,35 +292,37 @@ export class ControlStore {
 
   // ---------- sessions ----------
 
-  putSession(s: ControlSessionRecord): void {
+  putSession(s: StoredSession): void {
     this.db.prepare(`INSERT INTO sessions (session_id, runner_id, state, repo_id, base_sha, branch, created_at, last_active_at,
-        stopped_at, slimmed_at, evicted_at, purged_at, kit_seq, kit_confirmed_at, checkpoint_sha, bytes_ws, bytes_home, bytes_docker, processes, last_error,
-        env_key, base_id, completed)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        stopped_at, slimmed_at, evicted_at, purged_at, turn, saved_turn, save_json, save_error, copied_turn, copied_save_id, checkpoint_sha,
+        bytes_ws, bytes_home, bytes_docker, home_in_store, processes, last_error, env_key, base_id, completed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (session_id) DO UPDATE SET runner_id = excluded.runner_id, state = excluded.state, repo_id = excluded.repo_id,
         base_sha = excluded.base_sha, branch = excluded.branch, created_at = excluded.created_at, last_active_at = excluded.last_active_at,
         stopped_at = excluded.stopped_at, slimmed_at = excluded.slimmed_at, evicted_at = excluded.evicted_at, purged_at = excluded.purged_at,
-        kit_seq = excluded.kit_seq, kit_confirmed_at = excluded.kit_confirmed_at, checkpoint_sha = excluded.checkpoint_sha,
-        bytes_ws = excluded.bytes_ws, bytes_home = excluded.bytes_home, bytes_docker = excluded.bytes_docker,
+        turn = excluded.turn, saved_turn = excluded.saved_turn, save_json = excluded.save_json, save_error = excluded.save_error,
+        copied_turn = excluded.copied_turn, copied_save_id = excluded.copied_save_id, checkpoint_sha = excluded.checkpoint_sha,
+        bytes_ws = excluded.bytes_ws, bytes_home = excluded.bytes_home, bytes_docker = excluded.bytes_docker, home_in_store = excluded.home_in_store,
         processes = excluded.processes, last_error = excluded.last_error, env_key = excluded.env_key, base_id = excluded.base_id,
         completed = excluded.completed`).run(
       s.sessionId, s.runnerId, s.state, orNull(s.repoId), orNull(s.baseSha), orNull(s.branch), s.createdAt, s.lastActiveAt,
-      orNull(s.stoppedAt), orNull(s.slimmedAt), orNull(s.evictedAt), orNull(s.purgedAt), orNull(s.kitSeq), orNull(s.kitConfirmedAt),
-      orNull(s.checkpointSha), s.bytes.ws, s.bytes.home, s.bytes.docker, s.processes, orNull(s.lastError), orNull(s.envKey), orNull(s.baseId),
+      orNull(s.stoppedAt), orNull(s.slimmedAt), orNull(s.evictedAt), orNull(s.purgedAt),
+      s.turn, orNull(s.savedTurn), s.save ? JSON.stringify(s.save) : null, orNull(s.saveError), orNull(s.copiedTurn), orNull(s.copiedSaveId), orNull(s.checkpointSha),
+      s.bytes.ws, s.bytes.home, s.bytes.docker, s.homeInStore ? 1 : 0, s.processes, orNull(s.lastError), orNull(s.envKey), orNull(s.baseId),
       s.completed ? 1 : 0,
     );
   }
 
   /**
    * Internal to the control server (not part of ControlSessionRecord): the session
-   * came back with fresh volumes and the desktop has not yet run a kit.import that
-   * exited 0. session.ensure keeps reporting `rebuilt: true` while it is set.
+   * came back with fresh volumes and the desktop has not yet run a conversation.restore
+   * that exited 0. session.ensure keeps reporting `rebuilt: true` while it is set.
    */
-  setKitImportPending(sessionId: string, pending: boolean): void {
+  setRestorePending(sessionId: string, pending: boolean): void {
     this.db.prepare('UPDATE sessions SET kit_import_pending = ? WHERE session_id = ?').run(pending ? 1 : 0, sessionId);
   }
 
-  isKitImportPending(sessionId: string): boolean {
+  isRestorePending(sessionId: string): boolean {
     const row = this.db.prepare('SELECT kit_import_pending FROM sessions WHERE session_id = ?').get(sessionId);
     return num(row?.kit_import_pending) === 1;
   }
@@ -292,12 +332,12 @@ export class ControlStore {
     this.db.prepare('UPDATE sessions SET last_active_at = ? WHERE session_id = ?').run(at, sessionId);
   }
 
-  getSession(sessionId: string): ControlSessionRecord | null {
+  getSession(sessionId: string): StoredSession | null {
     const row = this.db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(sessionId);
     return row ? sessionFromRow(row) : null;
   }
 
-  listSessions(filter: { runnerId?: string; state?: ControlSessionState } = {}): ControlSessionRecord[] {
+  listSessions(filter: { runnerId?: string; state?: ControlSessionState } = {}): StoredSession[] {
     const where: string[] = [];
     const params: string[] = [];
     if (filter.runnerId !== undefined) (where.push('runner_id = ?'), params.push(filter.runnerId));

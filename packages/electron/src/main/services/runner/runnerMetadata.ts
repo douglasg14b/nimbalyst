@@ -29,8 +29,6 @@ export interface RunnerSyncState {
   branch?: string;
   /** Commit the session branch starts from. Fixed at creation (child) or the first turn. */
   baseSha?: string;
-  /** Latest kit the desktop stored and the control server confirmed. */
-  kitSeq?: number;
   /** Session branch head as last fetched from the runner. */
   branchSha?: string;
   /** Last checkpoint fetched (uncommitted files of the runner workspace). */
@@ -58,11 +56,9 @@ export function readRunnerSyncState(metadata: unknown): RunnerSyncState {
   const sync = asObject(asObject(metadata)?.[RUNNER_SYNC_METADATA_KEY]);
   if (!sync) return {};
   const str = (key: string) => (typeof sync[key] === 'string' && sync[key] ? sync[key] as string : undefined);
-  const kitSeq = typeof sync.kitSeq === 'number' && Number.isInteger(sync.kitSeq) && sync.kitSeq >= 0 ? sync.kitSeq : undefined;
   return {
     branch: str('branch'),
     baseSha: str('baseSha'),
-    kitSeq,
     branchSha: str('branchSha'),
     checkpointSha: str('checkpointSha'),
     ...(sync.uncommitted === true ? { uncommitted: true } : {}),
@@ -114,10 +110,11 @@ export function runnerPatchForProviderChange(currentMetadata: unknown, nextProvi
  * param, and where the caller itself runs. No disk or budget figure: the budget
  * is where the runner starts clearing space by itself, going over it is normal,
  * and agents read it as a full disk. A runner that is really full refuses the
- * start with its own message.
+ * start with its own message. A runner that starts nothing until it has updated
+ * itself says so.
  */
 export function describeRunnersForAgent(
-  state: { configured: boolean; error?: string; runners: Array<{ runnerId: string; name: string; online: boolean }> },
+  state: { configured: boolean; error?: string; runners: Array<{ runnerId: string; name: string; online: boolean; outdated?: boolean }> },
   callerMetadata: unknown,
 ): Record<string, unknown> {
   const callerRunnerId = readRunnerIdFromMetadata(callerMetadata) ?? null;
@@ -129,6 +126,7 @@ export function describeRunnersForAgent(
       runnerId: r.runnerId,
       name: r.name,
       online: r.online,
+      ...(r.outdated ? { updating: 'It starts no sessions until it has updated itself, which it does once it is idle.' } : {}),
     })),
     usage: state.configured
       ? 'Pass a runnerId as the runner param of spawn_session or create_session to run that child on the runner; pass "local" to run it on this computer. Omitted, a child runs where you run.'

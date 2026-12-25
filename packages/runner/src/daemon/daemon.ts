@@ -1,26 +1,41 @@
-// Dispatches control server messages to the session store (RPCs) and the process
-// manager (channels). Holds no state of its own.
-import { noopLogger, type Logger } from '../log/logger.ts';
+// Dispatches control server messages to the session store (RPCs), the process
+// manager (channels) and the session saver, in the order a session's work needs:
+// its processes end, its work is saved, then its VM may go.
+import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { decodeDataFrame } from '../protocol/frames.ts';
 import {
+  PROTOCOL_VERSION,
   STREAM_STDIN,
   type ControlToRunner,
   type RunnerRpcMethod,
   type RunnerToControl,
   type SessionCreateParams,
   type SessionInfo,
+  type SessionUsage,
 } from '../protocol/messages.ts';
-import { takesEnv, TRANSFER_VERSION } from '../protocol/transfer.ts';
+import { takesEnv } from '../protocol/transfer.ts';
 import { validateBaseId, validateSessionId, type SessionRecord, type SessionStore } from './containers.ts';
 import { DaemonError, toRpcError } from './errors.ts';
 import type { Inventory } from './inventory.ts';
-import { DATA_OPS, type DataOp, type OpRunner } from './ops.ts';
+import { DATA_OPS, runsInSession, type DataOp, type OpRunner } from './ops.ts';
 import type { ProcessManager } from './processManager.ts';
+import type { SessionSaver } from './sessionSaver.ts';
+import type { SaveFiles } from './transfer/saveFiles.ts';
 import { validateRepoId, validateShas } from './transfer/store.ts';
 
 export interface RunnerDaemonOptions {
   store: SessionStore;
   processes: ProcessManager;
+  saver: SessionSaver;
+  saves: SaveFiles;
+  /** Bytes of uploaded files, reported with the saves. */
+  uploadBytes?: () => Promise<number>;
+  /** Reads a running session's largest folders; without it session.usage has no answer. */
+  readUsage?: (host: SessionRecord) => Promise<SessionUsage>;
+  /** Repairs a session's read-only disks, if it has any and that is possible now. */
+  repair?: (sessionId: string) => Promise<void>;
+  /** The running sessions are paused because the storage is almost full. */
+  pausedForSpace?: () => boolean;
   /** Channel ops and the mirror; without it every non-claude op is refused. */
   ops?: OpRunner;
   send: (msg: RunnerToControl) => void;
@@ -45,6 +60,8 @@ export class RunnerDaemon {
   private readonly opts: RunnerDaemonOptions;
   private readonly log: Logger;
   private inflight = 0;
+  /** Sessions whose VM is about to go; see beforeVmEnds(). */
+  private readonly ending = new Set<string>();
 
   constructor(opts: RunnerDaemonOptions) {
     this.opts = opts;
@@ -61,7 +78,7 @@ export class RunnerDaemon {
       type: 'hello',
       name: this.opts.name,
       daemonVersion: this.opts.daemonVersion,
-      transferVersion: TRANSFER_VERSION,
+      protocolVersion: PROTOCOL_VERSION,
       capacity: this.opts.capacity?.(),
       processes: this.opts.processes.list(),
     };
@@ -92,10 +109,31 @@ export class RunnerDaemon {
     }
   }
 
-  /** What the control server is told on connect, every 60 s and after changes. */
+  /** A session that must not be paused now: it has to run to its end, or for its save. */
+  mustRun(sessionId: string): boolean {
+    return this.ending.has(sessionId) || this.opts.saver.isSaving(sessionId);
+  }
+
+  /**
+   * What the control server is told on connect, every 60 s and after changes.
+   * It also finds the VMs that ended by themselves, and ends their processes.
+   */
   async inventory(): Promise<Inventory> {
-    const { disk, sessions, store, bases } = await this.opts.store.inventory((sessionId) => this.opts.processes.list(sessionId).length);
-    return { type: 'inventory', disk, sessions, ...(store ? { store } : {}), ...(bases ? { bases } : {}) };
+    const { processes, saver, saves } = this.opts;
+    const asOf = Date.now();
+    const { disk, sessions, store, bases, system } = await this.opts.store.inventory();
+    const running = new Set(sessions.filter((s) => s.hostState === 'running').map((s) => s.sessionId));
+    processes.endLost((sessionId) => running.has(sessionId), asOf);
+    saver.endLost((sessionId) => running.has(sessionId) || this.opts.store.host(sessionId) !== null);
+    return {
+      type: 'inventory',
+      disk,
+      sessions: saver.inventory(sessions.map((s) => ({ ...s, processes: processes.list(s.sessionId).length }))),
+      ...(store ? { store } : {}),
+      ...(bases ? { bases } : {}),
+      ...(system ? { system: { ...system, saves: saves.bytes() + ((await this.opts.uploadBytes?.()) ?? 0) } } : {}),
+      ...(this.opts.pausedForSpace?.() ? { pausedForSpace: true } : {}),
+    };
   }
 
   /** Binary frames from the control server carry client stdin; anything else is dropped. */
@@ -122,6 +160,9 @@ export class RunnerDaemon {
         return;
       }
       const op = msg.op ?? 'claude';
+      if (runsInSession(op) && this.opts.store.paused().includes(sessionId)) {
+        throw new DaemonError('runner_full', "the runner's session storage is almost full; its sessions are paused until there is space");
+      }
       if (op !== 'claude') {
         if (!DATA_OPS.includes(op as DataOp)) throw new DaemonError('bad_request', `unknown op ${String(op)}`);
         if (!this.opts.ops) throw new DaemonError('bad_request', `this runner does not support ${op}`);
@@ -138,9 +179,12 @@ export class RunnerDaemon {
       if (msg.cwd !== undefined && (typeof msg.cwd !== 'string' || !msg.cwd.startsWith('/'))) {
         throw new DaemonError('bad_request', 'cwd must be an absolute path');
       }
+      if (msg.turn !== undefined && !Number.isSafeInteger(msg.turn)) throw new DaemonError('bad_request', 'turn must be an integer');
+      const have = validateShas(msg.have, 'have');
       const target = this.opts.store.execTarget(sessionId);
       if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.create first`);
       this.opts.processes.spawn({ channelId, sessionId, target, args, env, cwd: msg.cwd ?? target.workspaceDir });
+      this.opts.saver.started(sessionId, msg.turn, have);
     } catch (err) {
       const error = toRpcError(err);
       this.log.warn(`open on channel ${channelId} failed: ${error.code} ${error.message}`, { channelId, sessionId: msg.sessionId, code: error.code, err: error.message });
@@ -164,12 +208,47 @@ export class RunnerDaemon {
     }
   }
 
-  private async dispatch(method: RunnerRpcMethod, params: Record<string, unknown>): Promise<unknown> {
+  /**
+   * Runs `end`, which stops or removes the session's VM. A paused VM resumes for
+   * it: its processes cannot be told to end, nor its work be saved, while it is frozen.
+   */
+  private async beforeVmEnds<T>(sessionId: string, end: () => Promise<T>): Promise<T> {
     const { store, processes } = this.opts;
+    this.ending.add(sessionId);
+    try {
+      if (store.paused().includes(sessionId)) await store.start(sessionId).catch((err) => this.log.warn(`resuming session ${sessionId}: ${errorMessage(err)}`, { sessionId, err: errorMessage(err) }));
+      const out = await end();
+      processes.endLost((id) => id !== sessionId);
+      return out;
+    } finally {
+      this.ending.delete(sessionId);
+    }
+  }
+
+  /** Reads the session's largest folders and remembers them for when it is stopped. */
+  private async usage(sessionId: string): Promise<SessionUsage | undefined> {
+    const { store, saves, readUsage } = this.opts;
+    const host = store.host(sessionId);
+    if (host && readUsage) {
+      try {
+        const usage = await readUsage(host);
+        saves.update(sessionId, (state) => (state.usage = usage));
+      } catch (err) {
+        this.log.warn(`reading the folder sizes of session ${sessionId}: ${errorMessage(err)}`, { sessionId, err: errorMessage(err) });
+      }
+    }
+    return saves.get(sessionId)?.usage;
+  }
+
+  private async dispatch(method: RunnerRpcMethod, params: Record<string, unknown>): Promise<unknown> {
+    const { store, processes, saver } = this.opts;
     const changed = this.opts.changed ?? (() => {});
     switch (method) {
       case 'session.create': {
-        const rec = await store.create(params as unknown as SessionCreateParams);
+        const create = params as unknown as SessionCreateParams;
+        await this.opts.repair?.(validateSessionId(create.sessionId));
+        const rec = await store.create(create);
+        saver.created(rec.sessionId, create.setup?.repo);
         changed();
         return {
           ...this.info(rec),
@@ -195,24 +274,42 @@ export class RunnerDaemon {
       }
       case 'session.stop': {
         const sessionId = validateSessionId(params.sessionId);
-        await processes.killSession(sessionId);
-        const stopped = await store.stop(sessionId);
+        const stopped = await this.beforeVmEnds(sessionId, async () => {
+          await processes.killSession(sessionId);
+          await Promise.all([saver.settled(sessionId), this.usage(sessionId)]);
+          return store.stop(sessionId);
+        });
         changed();
         return { stopped };
       }
       case 'session.slim': {
         const sessionId = validateSessionId(params.sessionId);
         if (processes.list(sessionId).length > 0) throw new DaemonError('bad_request', `session ${sessionId} has live processes; stop it first`);
+        await saver.settled(sessionId);
         const freedBytes = await store.slim(sessionId);
         changed();
         return { freedBytes };
       }
       case 'session.purge': {
         const sessionId = validateSessionId(params.sessionId);
-        await processes.killSession(sessionId);
-        const freedBytes = await store.purge(sessionId);
+        const freedBytes = await this.beforeVmEnds(sessionId, () =>
+          saver.purge(sessionId, params.keepSave === true, () => processes.killSession(sessionId), () => store.purge(sessionId)));
         changed();
         return { freedBytes };
+      }
+      case 'session.save':
+        return { save: await saver.save(validateSessionId(params.sessionId), params.turn, params.have, params.full === true) };
+      case 'session.saveCopied':
+        return { dropped: saver.copied(validateSessionId(params.sessionId), params.saveId) };
+      case 'session.usage': {
+        const sessionId = validateSessionId(params.sessionId);
+        const usage = await this.usage(sessionId);
+        if (!usage) throw new DaemonError('not_found', `the folder sizes of session ${sessionId} were never read`);
+        return usage;
+      }
+      case 'blob.have': {
+        if (!this.opts.ops) throw new DaemonError('bad_request', 'this runner does not support blob.have');
+        return { bytes: await this.opts.ops.blobHas(params.blobId) };
       }
       case 'git.mirrorHas': {
         if (!this.opts.ops) throw new DaemonError('bad_request', 'this runner has no repo mirrors');
@@ -234,8 +331,11 @@ export class RunnerDaemon {
         return (await store.list()).map(rec => this.info(rec));
       case 'session.destroy': {
         const sessionId = validateSessionId(params.sessionId);
-        await processes.killSession(sessionId);
-        const destroyed = await store.destroy(sessionId);
+        const destroyed = await this.beforeVmEnds(sessionId, async () => {
+          await processes.killSession(sessionId);
+          await saver.settled(sessionId);
+          return store.destroy(sessionId);
+        });
         changed();
         return { destroyed };
       }

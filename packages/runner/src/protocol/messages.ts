@@ -4,7 +4,12 @@
 // JSON; binary frames carry process bytes (see frames.ts).
 import { TRANSFER_OPS, type TransferOp } from './transfer.ts';
 
-export const PROTOCOL_VERSION = 4;
+/**
+ * 5: turns, saves on the runner and files that resume in both directions. The
+ * control server starts no session on a runner of another version (`outdated`),
+ * and the desktop refuses a control server of another version.
+ */
+export const PROTOCOL_VERSION = 5;
 
 /** Stream tag inside a binary data frame. */
 export const STREAM_STDIN = 0;
@@ -24,9 +29,49 @@ export interface RunnerInfo {
   /** Free-form capacity hints from the runner (cpu count, memory, running sessions). */
   capacity?: Record<string, number>;
   daemonVersion?: string;
-  /** The transfers the runner supports (TRANSFER_VERSION in transfer.ts); absent from an older one. */
-  transferVersion?: number;
+  /** The runner speaks another PROTOCOL_VERSION: no session starts on it until it has updated itself. */
+  outdated?: boolean;
+  /** The session storage is almost full: the running sessions are paused until there is space. */
+  pausedForSpace?: boolean;
 }
+
+/** A session's work in one file on the runner's system disk (docs/TRANSFER.md). At most one per session. */
+export interface SaveInfo {
+  /** SHA-256 of the file, hex. */
+  saveId: string;
+  /** The turn whose end it holds. */
+  turn: number;
+  bytes: number;
+  /** ISO time it was written. */
+  at: string;
+}
+
+/**
+ * The first line of a save file, as JSON; the two git bundles follow it back to
+ * back. A bundle of 0 bytes means the desktop has all of that part already.
+ */
+export interface SaveManifest {
+  version: 1;
+  sessionId: string;
+  turn: number;
+  repoId?: string;
+  /** Heads of the session branch and its checkpoint, also when the bundle leaves them out. */
+  branch?: string;
+  branchSha?: string;
+  checkpointSha?: string;
+  /** The conversation's commit; absent when there is no conversation. */
+  conversationSha?: string;
+  workspaceBytes: number;
+  conversationBytes: number;
+}
+
+/**
+ * Where a session's work is. none: Claude never started. working: a Claude
+ * process is alive. unsaved: the turn ended and is saved nowhere yet. saved: in a
+ * save file on the runner only. copied: on the desktop. Only none, saved and
+ * copied may be freed.
+ */
+export type WorkState = 'none' | 'working' | 'unsaved' | 'saved' | 'copied';
 
 /** A live process on a runner. Survives client detach and control server disconnects. */
 export interface ProcessInfo {
@@ -100,6 +145,8 @@ export interface SessionCreateParams {
    * session cloned just now is retargeted to setup.repo.
    */
   fromBase?: string;
+  /** A prebuild: put this Claude config, with its skill dependencies, into the session, so that its clones share them. */
+  config?: PrebuildConfig;
 }
 export interface SessionInfo {
   sessionId: string;
@@ -156,8 +203,21 @@ export interface RunnerRpcMethods {
   'session.stop': { params: { sessionId: string }; result: { stopped: boolean } };
   /** VM must be stopped. Remove the docker disk only (images, dev container); workspace and home survive. */
   'session.slim': { params: { sessionId: string }; result: { freedBytes: number } };
-  /** Remove the VM, both disks and the session's volumes (rev 3 volumes too). */
-  'session.purge': { params: { sessionId: string }; result: { freedBytes: number } };
+  /** Remove the VM, the disks and the session's volumes. keepSave leaves its save file for the desktop to fetch. */
+  'session.purge': { params: { sessionId: string; keepSave?: boolean }; result: { freedBytes: number } };
+  /**
+   * Save the session's work now, starting its VM if it is stopped. Refused with
+   * bad_request while a Claude process is alive. `have`: commits the desktop holds
+   * besides those of the last save it confirmed. Returns the existing save when it is of this turn.
+   * full: the desktop lost commits it once confirmed. Write a new save that leaves out only `have`.
+   */
+  'session.save': { params: { sessionId: string; turn: number; have?: string[]; full?: boolean }; result: { save: SaveInfo } };
+  /** The desktop holds this save: delete the file and leave its commits out of the next one. */
+  'session.saveCopied': { params: { sessionId: string; saveId: string }; result: { dropped: boolean } };
+  /** The largest folders of a session: read now when its VM runs, else as of its last stop. `not_found` when never read. */
+  'session.usage': { params: { sessionId: string }; result: SessionUsage };
+  /** How many bytes of an uploaded file the runner holds (blob.put sends the rest). */
+  'blob.have': { params: { blobId: string }; result: { bytes: number } };
   /**
    * Rev 4: host stopped and clean, no live process. Copy-on-write snapshot of the
    * session's disks as base baseId (same id rule as sessions). bytes: allocated
@@ -184,12 +244,34 @@ export interface ListeningPort {
 }
 export type RunnerRpcMethod = keyof RunnerRpcMethods;
 
+export interface SessionUsage {
+  /** ISO time the sizes were read. */
+  at: string;
+  /** Largest first, at most 10. path is relative to the workspace, or a name for Docker images, volumes and Claude files. */
+  folders: Array<{ part: 'ws' | 'docker' | 'home'; path: string; bytes: number }>;
+}
+
+/** What fills the runner's system disk, besides the session storage's own image file. */
+export interface SystemUsage {
+  /** The session storage's file on this disk; 0 when it is on a device of its own. */
+  storeFile: number;
+  dockerImages: number;
+  /** Docker Hub cache. */
+  imageCache: number;
+  /** The git mirrors and the Claude config store. */
+  projectHistory: number;
+  /** Save files and unfinished uploads. */
+  saves: number;
+  /** Claude files volumes of sessions from before they were a disk in the session storage. */
+  sessionHomes: number;
+}
+
 // ---------- Control server state (rev 3; persisted in the control server's SQLite) ----------
 
 /**
  * running: VM up. stopped: VM down, all volumes kept. slim: VM down, docker
  * volume dropped. evicted: all volumes dropped by the budget policy; rebuildable
- * from the desktop's kit. purged: dropped on request (archive/delete). failed:
+ * from the desktop's copy. purged: dropped on request (archive/delete). failed:
  * last lifecycle step errored (see lastError).
  */
 export type ControlSessionState = 'creating' | 'running' | 'stopped' | 'slim' | 'evicted' | 'purged' | 'failed';
@@ -208,11 +290,21 @@ export interface ControlSessionRecord {
   slimmedAt?: string;
   evictedAt?: string;
   purgedAt?: string;
-  /** The desktop's latest confirmed kit; evictable only when kitConfirmedAt >= lastActiveAt. */
-  kitSeq?: number;
-  kitConfirmedAt?: string;
+  /** How many times Claude was started in it. Reattaching does not count. */
+  turn: number;
+  /** The turn the runner's save file holds, and the file while it is there. */
+  savedTurn?: number;
+  save?: SaveInfo;
+  /** Why the last attempt to save this turn failed. */
+  saveError?: string;
+  /** The turn the desktop holds, with its checkpoint. */
+  copiedTurn?: number;
   checkpointSha?: string;
+  /** Computed from the turns and processes; not stored. */
+  work: WorkState;
   bytes: { ws: number; home: number; docker: number };
+  /** bytes.home is in the session storage (a disk), not on the system disk (a volume). */
+  homeInStore?: boolean;
   /** Live processes on the runner (from the last inventory). */
   processes: number;
   lastError?: string;
@@ -235,6 +327,9 @@ export interface ControlRunnerRecord extends RunnerInfo {
   budgetBytes: number;
   /** Rev 4: the runner's disk store (statfs); reflink false means no bases there. */
   store?: { total: number; free: number; used: number; reflink: boolean };
+  system?: SystemUsage;
+  /** Used bytes of the session storage at which cleanup starts, and where it stops. */
+  cleanup?: { startBytes: number; stopBytes: number };
 }
 
 /** Rev 4: an environment the control server knows: a repo and its dev-container config. */
@@ -279,7 +374,7 @@ export interface ControlEvent {
   at: string;
   runnerId?: string;
   sessionId?: string;
-  /** e.g. session.created, session.stopped, session.slimmed, session.evicted, session.purged, kit.confirmed, admission.refused, runner.online, runner.offline. */
+  /** e.g. session.created, session.stopped, session.slimmed, session.evicted, session.purged, session.saved, session.copied, admission.refused, runner.online, runner.offline. */
   kind: string;
   detail?: Record<string, unknown>;
 }
@@ -291,6 +386,7 @@ export type ControlOperationKind =
   | 'session.slim'
   | 'session.evict'
   | 'session.purge'
+  | 'session.save'
   | 'base.build'
   | 'base.delete';
 
@@ -346,15 +442,21 @@ export interface ControlOperationSummaryRow {
   maxMs: number | null;
 }
 
+/** The desktop's Claude config, already in the runner's config store, for a prebuild to include with its skill dependencies. */
+export interface PrebuildConfig {
+  storeId: string;
+  commit: string;
+}
+
 /** Methods the control server answers itself (desktop -> control), never forwarded. */
 export interface ControlRpcMethods {
   'state.runners': { params: Record<string, never>; result: ControlRunnerRecord[] };
-  'state.sessions': { params: { runnerId?: string; state?: ControlSessionState }; result: ControlSessionRecord[] };
+  'state.sessions': { params: { runnerId?: string; state?: ControlSessionState; sessionId?: string }; result: ControlSessionRecord[] };
   'state.events': { params: { sessionId?: string; limit?: number }; result: ControlEvent[] };
   /**
    * Bring a session's VM up on runnerId: creates it (admission applies), restarts a
    * stopped/slim one, and reports `rebuilt: true` when the session was evicted or
-   * purged and came back with fresh volumes (the desktop must then kit.import).
+   * purged and came back with fresh volumes (the desktop must then send conversation.restore).
    * Rev 4: with `repo.envKey`, a new session is cloned from the runner's ready base
    * for that environment (waiting for a prebuild in progress, or starting one), and
    * a slim one gets its docker disk from it. `image` becomes `setup.defaultImage`.
@@ -373,23 +475,37 @@ export interface ControlRpcMethods {
    * already hold `commit`.
    */
   'env.observe': {
-    params: { runnerId: string; repoId: string; envKey: string; commit: string };
+    params: { runnerId: string; repoId: string; envKey: string; commit: string; config?: PrebuildConfig };
     result: { base: ControlBaseRecord | null };
   };
   'state.environments': { params: { repoId?: string }; result: ControlEnvironmentRecord[] };
   'state.bases': { params: { runnerId?: string; includeDeleted?: boolean }; result: ControlBaseRecord[] };
-  /** The desktop holds the kit for everything up to now; the session becomes evictable. */
-  'session.kitConfirmed': { params: { sessionId: string; kitSeq: number; checkpointSha?: string }; result: { record: ControlSessionRecord } };
+  /** The desktop holds this save. The runner then deletes the file. */
+  'session.copied': { params: { sessionId: string; turn: number; saveId: string; checkpointSha?: string }; result: { record: ControlSessionRecord } };
+  /**
+   * Settings "Save now": save on the runner, without waiting for the next retry. full: write a
+   * complete save, for a desktop that cannot use the current one because it lacks what that builds on.
+   */
+  'session.save': { params: { sessionId: string; full?: boolean }; result: { record: ControlSessionRecord } };
+  /** Settings "Free its space": evict now. bad_request unless its work state is none, saved or copied. */
+  'session.free': { params: { sessionId: string }; result: { record: ControlSessionRecord } };
   /** The session was marked complete in Nimbalyst, or no longer is. Only orders the disk budget's steps: nothing is freed now. */
   'session.setCompleted': { params: { sessionId: string; completed: boolean }; result: { record: ControlSessionRecord } };
-  /** Archive/delete in Nimbalyst: purge now. */
-  'session.purge': { params: { sessionId: string; reason: string }; result: { record: ControlSessionRecord } };
+  /**
+   * Archive in Nimbalyst: unsaved work is saved on the runner first, the session's
+   * space is freed, and the save stays until the desktop has it. force (delete in
+   * Nimbalyst, or "Delete from runner"): remove everything, the save too.
+   */
+  'session.purge': { params: { sessionId: string; reason: string; force?: boolean }; result: { record: ControlSessionRecord } };
 }
 export type ControlRpcMethod = keyof ControlRpcMethods;
 
 export interface RpcError {
-  /** runner_full: admission refused; message names bytes used, budget and unconfirmed sessions. */
-  code: 'not_found' | 'runner_offline' | 'runner_full' | 'unauthorized' | 'bad_request' | 'timeout' | 'internal';
+  /**
+   * runner_full: admission refused; the message names what is used and which sessions hold it.
+   * save_pending: rebuilding the session would replace a save the desktop has not fetched.
+   */
+  code: 'not_found' | 'runner_offline' | 'runner_full' | 'save_pending' | 'unauthorized' | 'bad_request' | 'timeout' | 'internal';
   message: string;
 }
 
@@ -404,8 +520,14 @@ export type ChannelOp = 'claude' | 'port.forward' | TransferOp;
 export const CHANNEL_OPS: readonly ChannelOp[] = ['claude', 'port.forward', ...TRANSFER_OPS];
 export interface ChannelOpArgs {
   repoId?: string;
-  /** git.export, conversation.save: commits the desktop already has. */
-  since?: string[];
+  /** save.fetch: the save to send. */
+  saveId?: string;
+  /** blob.put: the file's SHA-256, hex. git.push, config.apply, conversation.restore: the uploaded file to read. */
+  blobId?: string;
+  /** save.fetch, blob.put: the first byte to send. */
+  offset?: number;
+  /** blob.put: the whole file's size. */
+  size?: number;
   /** config.apply, conversation.restore: the commit to use. */
   commit?: string;
   /** config.apply: which desktop's config this is. */
@@ -468,7 +590,9 @@ export type ControlToClient =
   | { type: 'exit'; channelId: number; processId: string; code: number | null; signal: string | null }
   /** The channel is gone; the process may still be alive (reattach by processId). */
   | { type: 'detached'; channelId: number; processId: string; reason: 'runner_offline' | 'replaced' | 'requested' }
-  | { type: 'runner_status'; runner: RunnerInfo };
+  | { type: 'runner_status'; runner: RunnerInfo }
+  /** A session's save was written, or failed. To every client, so none has to ask. */
+  | { type: 'session_saved'; session: ControlSessionRecord };
 
 // ---------- Runner <-> control server ----------
 
@@ -480,11 +604,15 @@ export interface RunnerInventorySession {
    * home the nim-home volume; a rev 3 session is absent with zeros. Rev 3: volume sizes.
    */
   bytes: { ws: number; home: number; docker: number };
+  homeInStore?: boolean;
   processes: number;
+  /** The session's save file, if one is waiting to be fetched. Also reported for a session that is otherwise gone. */
+  save?: SaveInfo;
+  saveError?: { turn: number; message: string };
 }
 
 export type RunnerToControl =
-  | { type: 'hello'; name: string; daemonVersion: string; transferVersion?: number; capacity?: Record<string, number>; processes: ProcessInfo[] }
+  | { type: 'hello'; name: string; daemonVersion: string; /** Absent from a runner before version 5. */ protocolVersion?: number; capacity?: Record<string, number>; processes: ProcessInfo[] }
   /** On connect, every 60 s, and after any lifecycle change (rev 3). Rev 4 adds the disk store and its bases. */
   | {
       type: 'inventory';
@@ -492,7 +620,11 @@ export type RunnerToControl =
       sessions: RunnerInventorySession[];
       store?: { total: number; free: number; used: number; reflink: boolean };
       bases?: RunnerBaseInfo[];
+      system?: SystemUsage;
+      pausedForSpace?: boolean;
     }
+  /** At once when a turn's save was written or failed; the inventory repeats it. */
+  | { type: 'save'; sessionId: string; turn: number; save?: SaveInfo; error?: string }
   | { type: 'event'; sessionId?: string; kind: string; detail?: Record<string, unknown> }
   | { type: 'rpc_result'; id: string; ok: true; result: unknown }
   | { type: 'rpc_result'; id: string; ok: false; error: RpcError }
@@ -514,6 +646,9 @@ export type ControlToRunner =
       cwd?: string;
       attachProcessId?: string;
       resumeFromOffset?: number;
+      /** A new Claude process: the turn it is, and commits the desktop holds (left out of the turn's save). */
+      turn?: number;
+      have?: string[];
     }
   | { type: 'eof'; channelId: number }
   /** Client went away or detached: keep the process, buffer its stdout. */

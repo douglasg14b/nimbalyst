@@ -36,11 +36,12 @@ import type { RunnerSettingsUpdate } from '../services/runner/runnerSettings';
 import { LOCAL_RUNNER_ID, describeRunnersForAgent } from '../services/runner/runnerMetadata';
 import { setForwardPortFn, setListRunnersFn } from '../mcp/metaAgentServer';
 import { systemShell } from '../utils/systemShell';
-import { setRunnerGithubTokenCheck, setRunnerSpawnStatusProvider } from '../services/runner/runnerChildStart';
+import { setRunnerGithubTokenCheck, setRunnerLastTurnCheck, setRunnerSpawnStatusProvider } from '../services/runner/runnerChildStart';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 
 const STATE_POLL_MS = 30_000;
-const PURGE_RETRY_DELAY_MS = 10_000;
+/** After the app's start, which this must not slow down. */
+const CATCH_UP_DELAY_MS = 10_000;
 
 let registered = false;
 
@@ -201,6 +202,7 @@ export function registerRunnerHandlers(): void {
   });
   // The same check the turn start makes: a token file that cannot be read counts as no token.
   setRunnerGithubTokenCheck(() => !!getRunnerSettingsStore().get().githubToken);
+  setRunnerLastTurnCheck((sessionId, waitMs) => service.hasLastTurn(sessionId, waitMs));
   setRunnerSpawnStatusProvider(async () => {
     const state = await service.refreshState();
     return {
@@ -218,7 +220,11 @@ export function registerRunnerHandlers(): void {
   const poll = setInterval(() => { void service.refreshState(); }, STATE_POLL_MS);
   poll.unref?.();
 
-  // Purges that failed last run (control server or Docker down while archiving); a no-op with none pending.
-  const retry = setTimeout(() => { void service.retryPendingPurges(); }, PURGE_RETRY_DELAY_MS);
-  retry.unref?.();
+  // What the last run left undone: the first state read connects and fetches the saves this computer
+  // lacks; purges that failed (control server or Docker down while archiving) start a stopped local runner too.
+  const catchUp = setTimeout(() => {
+    void service.refreshState();
+    void service.retryPendingPurges();
+  }, CATCH_UP_DELAY_MS);
+  catchUp.unref?.();
 }

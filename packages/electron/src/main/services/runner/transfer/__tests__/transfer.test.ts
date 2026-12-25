@@ -5,14 +5,16 @@
  * (packages/runner/src/daemon/__tests__/transferRig.ts).
  */
 import { execFileSync } from 'child_process';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { PassThrough } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ControlClient } from '@nimbalyst/runner/client';
+import { ControlClient, type RunnerProcess } from '@nimbalyst/runner/client';
+import { STREAM_STDOUT, type SaveInfo } from '@nimbalyst/runner/protocol';
+import { FakeControl } from '../../../../../../../runner/src/client/__tests__/fakeControl';
 import { startTransferRig, type TransferRig } from '../../../../../../../runner/src/daemon/__tests__/transferRig';
 import { scanClaudeConfig } from '../../claudeConfig/collect';
 import { RunnerGit } from '../../runnerGit';
@@ -21,6 +23,7 @@ import { RunnerService, type RunnerSessionRecord } from '../../RunnerService';
 import { TransferChannel } from '../channel';
 import { RunnerTransfer, type TransferTarget } from '../index';
 import type { ProjectTarget } from '../project';
+import { SaveFetcher } from '../save';
 
 const KB = 1024;
 
@@ -53,8 +56,8 @@ function makeTransfer(): RunnerTransfer {
   });
 }
 
-async function connect(options?: Parameters<typeof startTransferRig>[1]) {
-  rig = await startTransferRig(path.join(root, 'runner'), options);
+async function connect() {
+  rig = await startTransferRig(path.join(root, 'runner'));
   client = new ControlClient();
   await client.connect(rig.url, rig.clientToken);
 }
@@ -62,7 +65,16 @@ async function connect(options?: Parameters<typeof startTransferRig>[1]) {
 /** A running session on the runner. */
 async function session(sessionId: string): Promise<TransferTarget> {
   await client.controlRpc('session.ensure', { sessionId, runnerId: rig.runnerId });
-  return { client, runnerId: rig.runnerId, sessionId, transferVersion: await transfer.versionOf(client, rig.runnerId) };
+  return { client, runnerId: rig.runnerId, sessionId };
+}
+
+/** A Claude process of a session runs, does `work`, and ends. */
+async function runCli(cli: Pick<RunnerProcess, 'once' | 'kill'>, work: () => void): Promise<void> {
+  await new Promise((resolve) => cli.once('opened', resolve));
+  work();
+  const exited = new Promise((resolve) => cli.once('exit', resolve));
+  cli.kill('SIGKILL');
+  await exited;
 }
 
 beforeEach(async () => {
@@ -181,15 +193,6 @@ describe.skipIf(process.platform !== 'linux')('the Claude config', () => {
     expect(contents).not.toContain('edited\n');
     expect(contents).not.toContain('remove-me-please');
   });
-
-  it('goes as a tar to a runner from before config.apply', async () => {
-    await connect({ hello: (hello) => ({ ...hello, transferVersion: undefined }) as typeof hello });
-    const target = await session('s1');
-    expect(target.transferVersion).toBe(0);
-    await send(target);
-    expect(read(home(target, 'CLAUDE.md'))).toBe('global rules\n');
-    expect(fs.existsSync(rig.volume('nim-config'))).toBe(false);
-  });
 });
 
 describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
@@ -200,7 +203,6 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
   let service: RunnerService;
   let sessions: Map<string, RunnerSessionRecord>;
   let progress: string[];
-  let storedIds: Set<string>;
 
   const commit = (file: string, bytes: number) => {
     write(path.join(project, file), randomBytes(bytes));
@@ -228,15 +230,15 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     rig.serveGithub(GITHUB, github);
     sessions = new Map();
     progress = [];
-    storedIds = new Set();
     service = new RunnerService({
       settings: { get: () => ({ controlUrl: rig.url, clientToken: rig.clientToken, claudeToken: 'oauth-secret', githubToken: 'github-secret' }) },
       createClient: () => new ControlClient(),
       sessions: {
         get: async (id) => sessions.get(id) ?? null,
         mergeMetadata: async (id, patch) => { sessions.set(id, { ...sessions.get(id)!, metadata: { ...sessions.get(id)!.metadata, ...patch } }); },
-        storedMessageIds: async () => storedIds,
-        phases: async () => new Map(),
+        storedMessageIds: async () => new Set(),
+        phases: async (ids) => new Map(ids.filter((id) => sessions.has(id)).map((id) => [id, null])),
+        addNotice: async () => {},
       },
       git: new RunnerGit(), kits: new RunnerKitStore(() => path.join(root, 'kits')),
       configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'),
@@ -255,7 +257,11 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     if (!sessions.has(sessionId)) sessions.set(sessionId, { id: sessionId, title: 'Work', metadata: { runner: { runnerId: rig.runnerId } }, providerSessionId: null, workspacePath: project, worktreePath: null });
     return service.resolve({ sessionId, workspacePath: project, resumesConversation: false, onProgress: (text) => progress.push(text) });
   };
-  const end = async (sessionId: string, execution: Awaited<ReturnType<typeof start>>) => {
+  const spawnCli = (execution: Awaited<ReturnType<typeof start>>) =>
+    execution!.spawnClaudeCodeProcess({ command: 'claude', args: [], env: {}, signal: new AbortController().signal }) as unknown as RunnerProcess;
+  /** The turn: its CLI does `work` and ends, and the runner's save of that comes here. */
+  const end = async (sessionId: string, execution: Awaited<ReturnType<typeof start>>, work: () => void = () => {}) => {
+    await runCli(spawnCli(execution), work);
     execution!.onTurnEnd!();
     await service.whenSynced(sessionId);
   };
@@ -275,10 +281,11 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     expect(git(rig.workspace('s2'), 'rev-parse', 'HEAD')).toBe(git(project, 'rev-parse', 'HEAD'));
 
     // The end of a turn: the new part of the conversation and the commits.
-    const conversation = path.join(rig.home('s2'), 'projects', '-workspaces-s2', 'c.jsonl');
-    write(conversation, randomBytes(100 * KB).toString('hex'));
-    write(path.join(rig.workspace('s2'), 'agent.bin'), randomBytes(50 * KB));
-    expect(await metered(() => end('s2', execution))).toBeLessThan(200 * KB);
+    expect(await metered(() => end('s2', execution, () => {
+      write(path.join(rig.home('s2'), 'projects', '-workspaces-s2', 'c.jsonl'), randomBytes(100 * KB).toString('hex'));
+      write(path.join(rig.workspace('s2'), 'agent.bin'), randomBytes(50 * KB));
+    }))).toBeLessThan(200 * KB);
+    expect(sessions.get('s2')!.metadata!.runnerSync).toMatchObject({ uncommitted: true });
 
     // A follow-up turn with nothing changed.
     expect(await metered(async () => { execution = await start('s2'); })).toBeLessThan(20 * KB);
@@ -327,18 +334,33 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
   it('end without waiting for another upload of the same project', async () => {
     const execution = await start('s1');
     const ws = rig.workspace('s1');
-    write(path.join(ws, 'done.txt'), 'by the agent\n');
-    git(ws, 'add', '.');
-    git(ws, 'commit', '-q', '-m', 'agent work');
-    const upload = client.openProcess({ runnerId: rig.runnerId, sessionId: 's2', op: 'git.push', opArgs: { repoId: git(project, 'rev-list', '--max-parents=0', 'HEAD') }, args: [], env: {} });
+    const upload = client.openProcess({ runnerId: rig.runnerId, sessionId: 's2', op: 'blob.put', opArgs: { blobId: 'a'.repeat(64), offset: 0, size: 1000 }, args: [], env: {} });
     upload.on('error', () => {});
-    const before = rig.dockerCalls().length;
+    const opened = new Promise((resolve) => upload.once('opened', resolve));
     upload.stdin.write('the start of a long upload');
-    await vi.waitFor(() => expect(rig.dockerCalls().length).toBeGreaterThan(before), { timeout: 5000 });
-    await end('s1', execution);
+    await opened;
+    await end('s1', execution, () => {
+      write(path.join(ws, 'done.txt'), 'by the agent\n');
+      git(ws, 'add', '.');
+      git(ws, 'commit', '-q', '-m', 'agent work');
+    });
     expect(git(project, 'rev-parse', git(ws, 'config', 'nimbalyst.branch'))).toBe(git(ws, 'rev-parse', 'HEAD'));
     upload.kill('SIGKILL');
   }, 15_000);
+
+  it('continue an upload after the connection dropped, sending little of it twice', async () => {
+    commit('large.bin', 6000 * KB);
+    const up = rig.link.up();
+    const started = start('s1');
+    await vi.waitFor(() => expect(rig.link.up() - up).toBeGreaterThan(2000 * KB), { timeout: 10_000, interval: 1 });
+    const wake = rig.link.cut();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    wake();
+    await started;
+    expect(git(rig.workspace('s1'), 'rev-parse', 'HEAD')).toBe(git(project, 'rev-parse', 'HEAD'));
+    // What was under way when the link dropped is sent again.
+    expect(rig.link.up() - up).toBeLessThan(8500 * KB);
+  }, 60_000);
 
   it('upload a project that is not on GitHub', async () => {
     git(project, 'remote', 'set-url', 'origin', 'https://gitlab.com/acme/widget.git');
@@ -350,11 +372,12 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
   it('bring a rebuilt session back to its branch when the runner gets that branch from GitHub', async () => {
     const execution = await start('s1');
     const ws = rig.workspace('s1');
-    write(path.join(ws, 'done.txt'), 'by the agent\n');
-    git(ws, 'add', '.');
-    git(ws, 'commit', '-q', '-m', 'agent work');
-    write(path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'c.jsonl'), 'conversation\n');
-    await end('s1', execution);
+    await end('s1', execution, () => {
+      write(path.join(ws, 'done.txt'), 'by the agent\n');
+      git(ws, 'add', '.');
+      git(ws, 'commit', '-q', '-m', 'agent work');
+      write(path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'c.jsonl'), 'conversation\n');
+    });
     const tip = git(ws, 'rev-parse', 'HEAD');
     const branch = git(ws, 'config', 'nimbalyst.branch');
     git(project, 'push', '-q', 'origin', branch);
@@ -366,63 +389,67 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     expect(read(path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'c.jsonl'))).toBe('conversation\n');
   }, 30_000);
 
-  describe('recover a turn whose process ended while this computer slept', () => {
-    const entry = (uuid: string, type: 'user' | 'assistant', content: unknown, extra: object = {}) =>
-      `${JSON.stringify({ type, uuid, sessionId: 'conv', message: { role: type, content, ...extra } })}\n`;
-    const text = (value: string) => [{ type: 'text', text: value }];
-    const conversation = () => path.join(rig.home('s1'), 'projects', '-workspaces-s1', 'conv.jsonl');
-
-    /** Starts a turn, sleeps while the runner adds `missed` to the conversation and stops the session, and wakes up. */
-    async function sleepThrough(missed: string, whileAsleep: () => Promise<unknown> = async () => {}) {
-      const execution = (await start('s1'))!;
-      const cli = execution.spawnClaudeCodeProcess({ command: 'claude', args: [], env: {}, signal: new AbortController().signal }) as unknown as EventEmitter;
+  describe('whose end this computer slept through', () => {
+    /** Starts a turn, sleeps while it goes on and the session stops, and wakes up. Resolves with how the CLI ended. */
+    async function sleepThrough(sessionId: string, whileAsleep: () => Promise<unknown>) {
+      const execution = (await start(sessionId))!;
+      const cli = spawnCli(execution);
       await new Promise((resolve) => cli.once('opened', resolve));
-      write(conversation(), entry('u1', 'user', 'fix it') + entry('a1', 'assistant', [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }], { stop_reason: 'tool_use' }));
-      storedIds.add('a1');
-
-      const failed = new Promise<Error>((resolve) => cli.once('error', resolve));
+      const exited = new Promise<number | null>((resolve, reject) => { cli.once('exit', resolve); cli.once('error', reject); });
       const wake = rig.link.cut();
-      fs.appendFileSync(conversation(), missed);
-      write(path.join(rig.workspace('s1'), 'overnight.txt'), 'done while asleep\n');
-      await rig.stopSession('s1');
+      write(path.join(rig.workspace(sessionId), 'overnight.txt'), 'done while asleep\n');
+      write(path.join(rig.home(sessionId), 'projects', `-workspaces-${sessionId}`, 'c.jsonl'), 'all fixed\n');
       await whileAsleep();
       wake();
-      expect(await failed).toMatchObject({ code: 'process_gone' });
-      return execution;
+      const code = await exited;
+      execution.onTurnEnd!();
+      await service.whenSynced(sessionId);
+      return code;
     }
 
-    it('gives back what the runner did meanwhile, and saves it here', async () => {
-      const execution = await sleepThrough(
-        entry('r1', 'user', [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }])
-        + entry('p1', 'user', text('<task-notification>'))
-        + entry('a2', 'assistant', text('All fixed.'), { stop_reason: 'end_turn' }),
-      );
-
-      const recovery = await execution.recover!({ claudeSessionId: 'conv' });
-      expect(recovery).toMatchObject({ kind: 'recovered', finished: true });
-      expect((recovery as { chunks: Array<{ uuid: string }> }).chunks.map((chunk) => chunk.uuid)).toEqual(['r1', 'a2']);
-
-      execution.onTurnEnd!();
-      await service.whenSynced('s1');
-      const sync = sessions.get('s1')!.metadata!.runnerSync as { kitSeq: number; checkpointSha: string };
-      expect(sync.kitSeq).toBe(1); // once: the turn's end does not copy everything a second time
+    it('end here too on waking up, with their work', async () => {
+      expect(await sleepThrough('s1', () => rig.endTurn('s1').then(() => rig.stopSession('s1')))).toBe(0);
+      const sync = sessions.get('s1')!.metadata!.runnerSync as { checkpointSha: string };
       expect(git(project, 'show', `${sync.checkpointSha}:overnight.txt`)).toBe('done while asleep');
+      expect(git(path.join(root, 'kits', 's1', 'conversation.git'), 'show', 'refs/heads/saved:-workspaces-s1/c.jsonl')).toBe('all fixed');
+      expect(log.info.mock.calls.filter(([line]) => /copied from runner/.test(line))).toHaveLength(1);
     }, 30_000);
+  });
+});
 
-    it('says the turn was cut off when it did not reach its end', async () => {
-      const execution = await sleepThrough(entry('r1', 'user', [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }]));
-      expect(await execution.recover!({ claudeSessionId: 'conv' })).toMatchObject({ kind: 'recovered', finished: false, chunks: [{ uuid: 'r1' }] });
-    }, 30_000);
+describe('a fetch whose connection drops', () => {
+  it('asks for the rest on the next connection, and has every byte that arrived', async () => {
+    const control = await FakeControl.start();
+    client = new ControlClient({ reconnectMinMs: 5, reconnectMaxMs: 10 });
+    try {
+      const connecting = client.connect(control.url, 'good-token');
+      const first = await control.nextConnection();
+      await connecting;
+      const content = 'the first half, the second half';
+      const saveId = createHash('sha256').update(content).digest('hex');
+      const kits = new RunnerKitStore(() => path.join(root, 'kits'));
+      const saves = new SaveFetcher({ channel: new TransferChannel({ log }), kits, log, pausesMs: [5, 5], tempFile: () => '' });
+      const fetching = saves.fetch({ client, runnerId: 'r', sessionId: 's1' }, { saveId, turn: 1, bytes: content.length, at: '' });
 
-    it('never passes off the previous conversation as this turn when the runner lost the session', async () => {
-      const first = await start('s1');
-      write(conversation(), entry('a0', 'assistant', text('Earlier answer.'), { stop_reason: 'end_turn' }));
-      await end('s1', first);
-      const execution = await sleepThrough('', () => fs.promises.rm(rig.home('s1'), { recursive: true }).then(() => rig.forgetSession('s1')));
+      const open = await first.take('open');
+      expect(open).toMatchObject({ op: 'save.fetch', opArgs: { saveId, offset: 0 } });
+      first.opened(open, 1, 'p-1');
+      first.sendData(1, STREAM_STDOUT, content.slice(0, 15));
+      const file = path.join(kits.dir('s1'), `${saveId}.save`);
+      await vi.waitFor(() => expect(fs.statSync(file).size).toBe(15));
+      first.drop();
 
-      expect(await execution.recover!({ claudeSessionId: 'conv' })).toBeNull();
-      expect(read(conversation())).toContain('Earlier answer.'); // the runner has the saved copy again for the next turn
-    }, 30_000);
+      const second = await control.nextConnection();
+      const again = await second.take('open');
+      expect(again).toMatchObject({ op: 'save.fetch', opArgs: { saveId, offset: 15 } });
+      second.opened(again, 1, 'p-2');
+      second.sendData(1, STREAM_STDOUT, content.slice(15));
+      second.send({ type: 'exit', channelId: 1, processId: 'p-2', code: 0, signal: null });
+      expect(read(await fetching)).toBe(content);
+    } finally {
+      await client.close();
+      await control.stop();
+    }
   });
 });
 
@@ -472,7 +499,7 @@ describe.skipIf(process.platform !== 'linux')('the conversation', () => {
     base = git(project, 'rev-parse', 'HEAD');
     git(project, 'update-ref', 'refs/nimbalyst/bases/s1', base);
     await connect();
-    target = { client, runnerId: rig.runnerId, sessionId: 's1', transferVersion: 1, repoCwd: project, repoId: base };
+    target = { client, runnerId: rig.runnerId, sessionId: 's1', repoCwd: project, repoId: base };
     await start();
   });
 
@@ -484,31 +511,47 @@ describe.skipIf(process.platform !== 'linux')('the conversation', () => {
   const purge = () => client.controlRpc('session.purge', { sessionId: 's1', reason: 'test' });
   const projects = () => path.join(rig.home('s1'), 'projects');
   const log1 = () => path.join(projects(), '-workspaces-s1', 'conv.jsonl');
-  const collect = () => transfer.collect(target, { branch: BRANCH, baseSha: base });
-  /** What a CLI turn adds to its log. */
-  const turn = (bytes: number) => {
-    fs.mkdirSync(path.dirname(log1()), { recursive: true });
-    fs.appendFileSync(log1(), `${JSON.stringify({ type: 'assistant', text: randomBytes(bytes / 2).toString('hex') })}\n`);
-  };
+  /** A CLI turn that adds `bytes` to its log and does `work`; resolves with the runner's save of it. */
+  async function turn(bytes: number, work: () => void = () => {}): Promise<SaveInfo> {
+    await runCli(client.openProcess({ runnerId: rig.runnerId, sessionId: 's1', args: [], env: {} }), () => {
+      fs.mkdirSync(path.dirname(log1()), { recursive: true });
+      if (bytes) fs.appendFileSync(log1(), `${JSON.stringify({ type: 'assistant', text: randomBytes(bytes / 2).toString('hex') })}\n`);
+      work();
+    });
+    return vi.waitFor(async () => {
+      const [record] = await client.controlRpc('state.sessions', { runnerId: rig.runnerId });
+      expect(record).toMatchObject({ work: 'saved' });
+      return record.save!;
+    }, { timeout: 10_000 });
+  }
+  const fetchSave = (save: SaveInfo) => transfer.receiveSave(target, { branch: BRANCH, baseSha: base }, save);
+  /** The save is here, and the runner may forget it. */
+  async function collect(save: SaveInfo) {
+    const { checkpointSha } = await fetchSave(save);
+    await client.controlRpc('session.copied', { sessionId: 's1', turn: save.turn, saveId: save.saveId, checkpointSha });
+    transfer.dropSave('s1');
+  }
+  /** The conversation repository in the session's VM. */
+  const runnersRepo = () => path.join(rig.volume('host-ctr-s1'), 'conversation.git');
   const savedRepo = () => path.join(root, 'kits', 's1', 'conversation.git');
   const saved = (file: string, ref = 'refs/heads/saved') => execFileSync('git', ['--git-dir', savedRepo(), 'show', `${ref}:${file}`], { encoding: 'utf8', maxBuffer: 1e9 });
   const LOG = '-workspaces-s1/conv.jsonl';
 
   it('sends only what a turn added, keeps the runner\'s copy small, and gives a rebuilt session all of it', async () => {
-    turn(1000 * KB);
-    expect(await metered(collect)).toBeGreaterThan(400 * KB);
+    const first = await turn(1000 * KB);
+    expect(await metered(() => collect(first))).toBeGreaterThan(400 * KB);
     write(path.join(projects(), '-workspaces-s1', 'memory', '.gitignore'), '*\r\n');
     write(path.join(projects(), '-workspaces-s1', 'memory', 'note.md'), 'line\r\n');
     for (let i = 0; i < 3; i += 1) {
-      turn(10 * KB);
-      expect(await metered(collect)).toBeLessThan(15 * KB);
+      const save = await turn(10 * KB);
+      expect(await metered(() => collect(save))).toBeLessThan(15 * KB);
     }
     // Nothing new: the save still counts.
-    expect(await metered(collect)).toBeLessThan(5 * KB);
+    const unchanged = await turn(0);
+    expect(await metered(() => collect(unchanged))).toBeLessThan(5 * KB);
     expect(saved(LOG)).toBe(read(log1()));
 
-    const store = path.join(rig.home('s1'), '.nim-conversation.git');
-    expect(git(store, 'rev-list', '--count', 'refs/heads/newest')).toBe('1');
+    expect(git(runnersRepo(),'rev-list', '--count', 'refs/heads/newest')).toBe('1');
 
     const before = read(log1());
     await purge();
@@ -522,97 +565,67 @@ describe.skipIf(process.platform !== 'linux')('the conversation', () => {
     expect(read(path.join(projects(), '-workspaces-s1', 'memory', '.gitignore'))).toBe('*\r\n');
     expect(fs.statSync(log1()).mode & 0o777).toBe(0o600);
 
-    turn(10 * KB);
-    expect(await metered(collect)).toBeLessThan(15 * KB);
+    const next = await turn(10 * KB);
+    expect(await metered(() => collect(next))).toBeLessThan(15 * KB);
     expect(saved(LOG)).toBe(read(log1()));
-  }, 30_000);
+  }, 60_000);
 
-  it('keeps the previous save when a save is cut short or the commits cannot be fetched, and saves everything the next time', async () => {
-    turn(100 * KB);
-    await collect();
+  it('continues a fetch after the connection dropped, sending little of it twice, and keeps the previous save until all of it is here', async () => {
+    await collect(await turn(100 * KB));
     const first = saved(LOG);
 
-    turn(100 * KB);
-    const open = client.openProcess.bind(client);
-    const cut = vi.spyOn(client, 'openProcess').mockImplementation((options) => {
-      const proc = open(options);
-      if (options.op !== 'conversation.save') return proc;
-      const half = new PassThrough();
-      proc.stdout.once('data', (chunk: Buffer) => half.write(chunk.subarray(0, chunk.length / 2)));
-      proc.stdout.once('end', () => half.end());
-      return new Proxy(proc, {
-        get: (p, key) => {
-          if (key === 'stdout') return half;
-          const value = Reflect.get(p, key, p);
-          return typeof value === 'function' ? value.bind(p) : value;
-        },
-      });
-    });
-    await expect(collect()).rejects.toThrow();
+    const save = await turn(8000 * KB);
+    const down = rig.link.down();
+    const fetching = fetchSave(save);
+    await vi.waitFor(() => expect(rig.link.down() - down).toBeGreaterThan(save.bytes / 3), { timeout: 10_000, interval: 1 });
+    const wake = rig.link.cut();
     expect(saved(LOG)).toBe(first);
-    cut.mockRestore();
-
-    // The workspace is unusable, so its commits cannot come back.
-    fs.renameSync(path.join(rig.workspace('s1'), '.git'), path.join(rig.workspace('s1'), 'gone'));
-    await expect(collect()).rejects.toThrow(/git\.export/);
-    expect(saved(LOG)).toBe(first);
-    fs.renameSync(path.join(rig.workspace('s1'), 'gone'), path.join(rig.workspace('s1'), '.git'));
-
-    await collect();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    wake();
+    await fetching;
     expect(saved(LOG)).toBe(read(log1()));
-  }, 30_000);
+    expect(rig.link.down() - down).toBeLessThan(save.bytes * 1.5);
+  }, 60_000);
 
   it('never loses an earlier version: after files vanish, and after the runner lost its copy', async () => {
-    turn(10 * KB);
-    write(path.join(projects(), '-workspaces-s1', 'other.jsonl'), 'other conversation\n');
-    await collect();
+    const other = path.join(projects(), '-workspaces-s1', 'other.jsonl');
+    await collect(await turn(10 * KB, () => write(other, 'other conversation\n')));
     const first = git(savedRepo(), 'rev-parse', 'refs/heads/saved');
 
-    fs.rmSync(path.join(projects(), '-workspaces-s1', 'other.jsonl'));
-    await collect();
+    await collect(await turn(0, () => fs.rmSync(other)));
     expect(log.warn.mock.calls.join('\n')).toMatch(/no longer has -workspaces-s1\/other\.jsonl/);
     expect(saved('-workspaces-s1/other.jsonl', 'refs/heads/saved~1')).toBe('other conversation\n');
 
     // The runner's repository is gone, so the next save does not build on this one.
     const second = git(savedRepo(), 'rev-parse', 'refs/heads/saved');
-    fs.rmSync(path.join(rig.home('s1'), '.nim-conversation.git'), { recursive: true });
-    turn(10 * KB);
-    await collect();
+    fs.rmSync(runnersRepo(), { recursive: true });
+    await collect(await turn(10 * KB));
     expect(saved(LOG)).toBe(read(log1()));
     expect(git(savedRepo(), 'rev-parse', `refs/kept/${second}`)).toBe(second);
     expect(git(savedRepo(), 'merge-base', '--is-ancestor', first, second)).toBe('');
 
     // A repository git cannot read is not an empty one: nothing is replaced.
     write(path.join(savedRepo(), 'HEAD'), 'broken');
-    turn(10 * KB);
-    await expect(collect()).rejects.toThrow();
-  }, 30_000);
+    const last = await turn(10 * KB);
+    await expect(collect(last)).rejects.toThrow();
+  }, 60_000);
 
-  it('restores a conversation saved by either kind of runner to either kind, always the latest', async () => {
-    const rebuild = async (transferVersion: number) => {
-      await purge();
-      await start();
-      target.transferVersion = transferVersion;
-      await transfer.restoreConversation(target);
-      return read(log1());
-    };
-    // Saved as a tar before the update; restored, then saved as a commit, on an updated runner.
-    target.transferVersion = 0;
-    turn(KB);
-    await collect();
-    let content = read(log1());
-    expect(await rebuild(1)).toBe(content);
-    turn(KB);
-    await collect();
-    content = read(log1());
-    expect(saved(LOG)).toBe(content);
+  it('restores a conversation that was only saved as a tar, and builds the next saves on it', async () => {
+    const LONG = `-workspaces-s1/${'long name '.repeat(12)}.jsonl`;
+    const kit = path.join(root, 'old');
+    write(path.join(kit, LOG), 'saved as a tar\n');
+    write(path.join(kit, LONG), 'another\n');
+    fs.mkdirSync(path.join(root, 'kits', 's1'), { recursive: true });
+    execFileSync('tar', ['-C', kit, '-cf', path.join(root, 'kits', 's1', 'projects.tar'), '.']);
 
-    // The runner goes back to an older version: the commit reaches it as a tar, and its next save is the current one.
-    expect(await rebuild(0)).toBe(content);
-    turn(KB);
-    await collect();
-    content = read(log1());
-    expect(await rebuild(1)).toBe(content);
-    expect(await rebuild(0)).toBe(content);
-  }, 30_000);
+    expect(await transfer.hasConversation('s1')).toBe(true);
+    await transfer.restoreConversation(target);
+    expect(read(log1())).toBe('saved as a tar\n');
+    expect(read(path.join(projects(), LONG))).toBe('another\n');
+
+    await collect(await turn(KB));
+    expect(saved(LOG)).toBe(read(log1()));
+    expect(saved(LOG)).toMatch(/^saved as a tar\n/);
+    expect(saved(LOG, 'refs/heads/kit')).toBe('saved as a tar\n');
+  }, 60_000);
 });

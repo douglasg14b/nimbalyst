@@ -1,10 +1,11 @@
 // @vitest-environment node
 /**
  * RunnerService against real git repos in temp dirs and a fake control client
- * whose channel ops stream real bytes (tar stand-ins and git bundles).
+ * whose channel ops stream real bytes (git bundles and save files).
  */
 import { EventEmitter } from 'events';
 import { execFileSync } from 'child_process';
+import { createHash, randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -12,13 +13,17 @@ import { PassThrough, Writable } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunnerService, type PendingPurge, type RunnerServiceDeps, type RunnerSessionRecord } from '../RunnerService';
 import { DEFAULT_ENV_KEY, RUNTIME_KEY, RunnerGit, githubHttpsUrl, runtimeKey } from '../runnerGit';
-import { RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION, SESSION_STOPPED_EXIT, withGithubCredentialHelper } from '@nimbalyst/runner/protocol';
+import {
+  BAD_BLOB_EXIT, CONFIG_STORED_LINE, MISSING_SAVE_EXIT, NEWEST_REF, RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES, RUNNER_NODE_VERSION,
+  SESSION_STOPPED_EXIT, withGithubCredentialHelper, type SaveManifest,
+} from '@nimbalyst/runner/protocol';
 import { formatEnvKey } from '../../../../renderer/components/Runners/runnerFormat';
 import { RunnerKitStore } from '../runnerKitStore';
 import { RunnerRepoNames } from '../runnerRepoNames';
 import { LOCAL_RUNNER_ID } from '../runnerMetadata';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+const sha256 = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 
 function makeRepo(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
@@ -35,41 +40,72 @@ function makeRepo(dir: string): void {
 }
 
 class FakeProcess extends EventEmitter {
+  readonly runnerId = 'runner-1';
   readonly stdout = new PassThrough();
   readonly received: Buffer[] = [];
   readonly stdin: Writable;
   exitCode: number | null = null;
   signalCode: string | null = null;
   kill = vi.fn(() => true);
-  constructor(onStdinEnd: (data: Buffer) => void) {
+  /** With `cutAfter`, the link drops once that many bytes of input arrived; `onInput` gets those. */
+  constructor(onInput: (data: Buffer) => void, cutAfter = Infinity) {
     super();
+    let cut = false;
     this.stdin = new Writable({
-      write: (chunk, _enc, cb) => { this.received.push(Buffer.from(chunk)); cb(); },
-      final: (cb) => { cb(); onStdinEnd(Buffer.concat(this.received)); },
+      write: (chunk, _enc, cb) => {
+        this.received.push(Buffer.from(chunk));
+        const data = Buffer.concat(this.received);
+        if (!cut && data.length >= cutAfter) {
+          cut = true;
+          onInput(data.subarray(0, cutAfter));
+          this.lose('interrupted');
+        }
+        cb();
+      },
+      final: (cb) => { cb(); if (!cut) onInput(Buffer.concat(this.received)); },
     });
   }
   finish(code: number, output?: Buffer): void {
     this.stdout.end(output);
     setImmediate(() => { this.exitCode = code; this.emit('exit', code, null); });
   }
+  /** The channel is lost after `output` arrived. */
+  lose(code: string, output?: Buffer): void {
+    this.stdout.end(output);
+    setImmediate(() => this.emit('error', Object.assign(new Error(`channel lost (${code})`), { code })));
+  }
 }
 
 class FakeClient extends EventEmitter {
   connect = vi.fn(async (_url: string, _token: string) => {});
   close = vi.fn(async () => {});
-  /** No transferVersion: a runner that takes tars. transfer.test.ts covers the ones that take commits. */
-  listRunners = vi.fn(async () => [{ runnerId: 'runner-1', name: 'VM', online: true, lastSeenAt: '' }]);
+  listRunners = vi.fn(async (): Promise<any[]> => [{ runnerId: 'runner-1', name: 'VM', online: true, lastSeenAt: '' }]);
   rebuilt = false;
   mirror = new Set<string>();
-  kitBytes = Buffer.from('kit-v1');
-  exportBundle: Buffer | null = null;
   failOps = new Set<string>();
   purgeError: Error | null = null;
+  /** Uploaded files, as far as they arrived, by blobId; an op that used one deletes it. */
+  blobs = new Map<string, Buffer>();
+  /** Per upload attempt, the bytes after which the link drops. */
+  cutUploads: number[] = [];
+  uploaded = 0;
+  /** The save files this runner holds, by saveId. */
+  saves = new Map<string, Buffer>();
+  /** Per save.fetch attempt, the bytes after which the link drops. */
+  cutFetches: number[] = [];
+  /** Sessions whose saves never arrive. */
+  noLink = new Set<string>();
+  fetched = 0;
+  /** Fetches wait for it. */
+  fetchGate: Promise<void> | null = null;
+  fetching = 0;
+  mostFetching = 0;
   pushed: Buffer[] = [];
   /** Called after each successful git.push, e.g. to record what the mirror now has. */
   afterPush: (() => void) | null = null;
   imported: Buffer[] = [];
-  configs: Buffer[] = [];
+  /** The bundle of each config.apply; null for one the runner had already. */
+  configs: Array<Buffer | null> = [];
   /** How many of the next config copies end because the session's VM stopped. */
   stopVmDuringCopy = 0;
   opened: Array<{ options: any; process: FakeProcess }> = [];
@@ -88,9 +124,14 @@ class FakeClient extends EventEmitter {
       return { session: { sessionId: params.sessionId, workspaceDir: `/workspaces/${params.sessionId}`, ...this.sessionExtra }, record: {}, rebuilt: this.rebuilt };
     }
     if (method === 'session.purge' && this.purgeError) throw this.purgeError;
+    if (method === 'session.copied') {
+      const record = this.sessions.find((r) => r.sessionId === params.sessionId);
+      if (record) this.sessions[this.sessions.indexOf(record)] = { ...record, copiedTurn: params.turn, work: record.turn === params.turn ? 'copied' : record.work, save: undefined };
+      this.saves.delete(params.saveId);
+    }
     if (method === 'env.observe') return { base: { baseId: 'b-000000000001', state: 'building' } };
     if (method === 'state.runners') return this.runners;
-    if (method === 'state.sessions') return this.sessions;
+    if (method === 'state.sessions') return this.sessions.filter((s) => !params.sessionId || s.sessionId === params.sessionId);
     if (method === 'state.bases') {
       if (this.basesError) throw this.basesError;
       return this.bases;
@@ -99,6 +140,7 @@ class FakeClient extends EventEmitter {
   });
   rpc = vi.fn(async (_runnerId: string, method: string, params: any) => {
     if (method === 'git.mirrorHas') return { missing: params.shas.filter((s: string) => !this.mirror.has(s)) };
+    if (method === 'blob.have') return { bytes: this.blobs.get(params.blobId)?.length ?? 0 };
     throw new Error(`unexpected rpc ${method}`);
   });
   /** op -> process error code the next run of that op fails with (channel loss). */
@@ -111,31 +153,58 @@ class FakeClient extends EventEmitter {
       this.interruptOnce.delete(op);
       const lost = new FakeProcess(() => {});
       this.opened.push({ options, process: lost });
-      setImmediate(() => lost.emit('error', Object.assign(new Error(`channel lost (${interrupt})`), { code: interrupt })));
+      lost.lose(interrupt);
       return lost;
     }
+    const { blobId, offset, size, commit, saveId } = options.opArgs ?? {};
     const process: FakeProcess = new FakeProcess((data) => {
-      if (op === 'git.push') {
-        this.pushed.push(data);
-        if (!this.failOps.has(op)) this.afterPush?.();
-        process.finish(this.failOps.has(op) ? 1 : 0);
+      if (op === 'claude' || op === 'save.fetch') return;
+      if (op === 'blob.put') {
+        this.uploaded += data.length;
+        const held = this.blobs.get(blobId) ?? Buffer.alloc(0);
+        if (held.length !== offset) return process.finish(1);
+        const blob = Buffer.concat([held, data]);
+        this.blobs.set(blobId, blob);
+        if (blob.length === size) process.finish(sha256(blob) === blobId ? 0 : BAD_BLOB_EXIT);
+        return;
       }
-      if (op === 'kit.import') { this.imported.push(data); process.finish(this.failOps.has(op) ? 1 : 0); }
-      if (op === 'config.import') {
-        this.configs.push(data);
+      const blob = blobId ? this.blobs.get(blobId) : null;
+      if (blob === undefined || this.failOps.has(op)) return process.finish(1);
+      if (op === 'git.push') {
+        this.pushed.push(blob!);
+        this.afterPush?.();
+      }
+      if (op === 'conversation.restore') this.imported.push(blob!);
+      if (op === 'config.apply') {
+        this.configs.push(blob);
         if (this.stopVmDuringCopy > 0) {
           this.stopVmDuringCopy -= 1;
           this.rebuilt = false; // the disks survive, so the next ensure only starts the VM
-          process.finish(SESSION_STOPPED_EXIT);
-        } else process.finish(this.failOps.has(op) ? 1 : 0);
+          return process.finish(SESSION_STOPPED_EXIT);
+        }
       }
-    });
+      if (blobId) this.blobs.delete(blobId);
+      process.finish(0, op === 'config.apply' && commit ? Buffer.from(`${CONFIG_STORED_LINE}\n`) : undefined);
+    }, op === 'blob.put' ? this.cutUploads.shift() : undefined);
     this.opened.push({ options, process });
-    const fail = this.failOps.has(op);
-    if (op === 'kit.export') setImmediate(() => process.finish(fail ? 1 : 0, this.kitBytes));
-    if (op === 'git.export') setImmediate(() => process.finish(fail ? 1 : 0, this.exportBundle ?? Buffer.alloc(0)));
+    if (op === 'save.fetch') void this.serveSave(options.sessionId, saveId, offset, process);
     return process;
   });
+  private async serveSave(sessionId: string, saveId: string, offset: number, process: FakeProcess): Promise<void> {
+    this.fetching += 1;
+    this.mostFetching = Math.max(this.mostFetching, this.fetching);
+    process.once('exit', () => { this.fetching -= 1; });
+    process.once('error', () => { this.fetching -= 1; });
+    await this.fetchGate;
+    if (this.noLink.has(sessionId)) return process.lose('interrupted');
+    const rest = this.saves.get(saveId)?.subarray(offset);
+    if (!rest) return process.finish(MISSING_SAVE_EXIT);
+    const cut = this.cutFetches.shift();
+    const sent = rest.subarray(0, cut);
+    this.fetched += sent.length;
+    if (cut === undefined) process.finish(0, sent);
+    else process.lose('interrupted', sent);
+  }
   opsOf(op: string) { return this.opened.filter((o) => (o.options.op ?? 'claude') === op); }
 }
 
@@ -151,8 +220,13 @@ let clock: number;
 let claudeSettingsEnv: Record<string, string>;
 let claudeConfig: { configDir: string; memoryDir: string | null; pluginDirs: string[] } | null;
 let usageGate: RunnerServiceDeps['usageGate'];
+/** Lines added to transcripts. */
+let notices: Array<[string, string]>;
+let storedIds: Set<string>;
 
 beforeEach(() => {
+  notices = [];
+  storedIds = new Set();
   claudeSettingsEnv = {};
   claudeConfig = null;
   usageGate = undefined;
@@ -174,9 +248,11 @@ afterEach(() => {
 
 /** The deps every test service shares: the fake remote client, the sessions map, the temp repo. */
 function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceDeps {
+  const mine = client;
   return {
     now: () => clock,
-    settings: { get: () => settings },
+    // A service goes on fetching after its test: without a control server it leaves the next test's sessions alone.
+    settings: { get: () => (client === mine ? settings : { ...settings, controlUrl: '' }) },
     createClient: () => client as any,
     sessions: {
       get: async (id) => sessions.get(id) ?? null,
@@ -184,7 +260,8 @@ function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceD
         const s = sessions.get(id)!;
         sessions.set(id, { ...s, metadata: { ...(s.metadata ?? {}), ...patch } });
       },
-      storedMessageIds: async () => new Set(),
+      storedMessageIds: async () => storedIds,
+      addNotice: async (id, text) => { notices.push([id, text]); },
       phases: async (ids) => new Map(ids.filter((id) => sessions.has(id)).map((id) => [id, (sessions.get(id)!.metadata?.phase as string | undefined) ?? null])),
     },
     git: new RunnerGit(),
@@ -196,6 +273,9 @@ function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceD
     claudeConfig: async () => claudeConfig,
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     exitWaitMs: 50,
+    saveWait: { pollMs: 2, turnEndMs: 200, recoverMs: 200 },
+    retryPauseMs: { first: 5, max: 20 },
+    resumePausesMs: [1, 1],
     get usageGate() { return usageGate; },
     ...overrides,
   };
@@ -259,10 +339,80 @@ function bundleHeads(bundle: Buffer): string {
   return git(project, 'bundle', 'list-heads', file);
 }
 
-/** What the runner's git.export would send: the session branch with one commit, plus a checkpoint. */
-function makeRunnerExport(
-  sessionId: string, branch: string, base: string, uncommitted = false, devcontainer = false,
-): { bundle: Buffer; branchSha: string; checkpointSha: string } {
+const BRANCH = 'runner/fix-the-parser-s1';
+const LOG = '-workspaces/conv.jsonl';
+
+interface RunnerWork { bundle: Buffer; branch: string; branchSha: string; checkpointSha: string }
+
+/**
+ * The runner ends a turn of the session: its conversation is now `conversation`,
+ * and one save file holds that with the workspace's commits.
+ */
+function runnerSaves(sessionId: string, options: { conversation?: string; work?: RunnerWork; turn?: number; state?: string; manifest?: Partial<SaveManifest> } = {}) {
+  const { conversation, work, turn = 1, state = 'stopped' } = options;
+  const home = path.join(root, `runner-home-${sessionId}`);
+  let conversationBundle = Buffer.alloc(0);
+  if (conversation !== undefined) {
+    if (!fs.existsSync(home)) {
+      fs.mkdirSync(home);
+      git(home, 'init', '-q', '-b', 'newest');
+      git(home, 'config', 'user.email', 'runner@example.invalid');
+      git(home, 'config', 'user.name', 'Runner');
+    }
+    fs.mkdirSync(path.join(home, path.dirname(LOG)), { recursive: true });
+    fs.writeFileSync(path.join(home, LOG), conversation);
+    git(home, 'add', '.');
+    git(home, 'commit', '-q', '-m', 'saved');
+    const file = path.join(root, `${sessionId}-conversation.bundle`);
+    git(home, 'bundle', 'create', '-q', file, NEWEST_REF);
+    conversationBundle = fs.readFileSync(file);
+  }
+  const manifest: SaveManifest = {
+    version: 1, sessionId, turn,
+    ...(work ? { branch: work.branch, branchSha: work.branchSha, checkpointSha: work.checkpointSha } : {}),
+    ...(conversation !== undefined ? { conversationSha: git(home, 'rev-parse', 'HEAD') } : {}),
+    workspaceBytes: work?.bundle.length ?? 0, conversationBytes: conversationBundle.length,
+    ...options.manifest,
+  };
+  const data = Buffer.concat([Buffer.from(`${JSON.stringify(manifest)}\n`), work?.bundle ?? Buffer.alloc(0), conversationBundle]);
+  const save = { saveId: sha256(data), turn, bytes: data.length, at: `2026-12-24T10:00:${String(client.saves.size).padStart(2, '0')}Z` };
+  client.saves.set(save.saveId, data);
+  client.sessions = [
+    ...client.sessions.filter((r) => r.sessionId !== sessionId),
+    { ...client.sessions.find((r) => r.sessionId === sessionId), ...sessionRecord(sessionId, state), turn, savedTurn: turn, work: 'saved', save },
+  ];
+  return { save, data };
+}
+
+const sessionRecord = (sessionId: string, state = 'stopped') => ({
+  sessionId, runnerId: 'runner-1', state, turn: 1, work: 'unsaved', bytes: { ws: 1, home: 1, docker: 0 }, processes: 0, envKey: DEFAULT_ENV_KEY,
+});
+
+const savedRepo = (sessionId: string) => path.join(root, 'kits', sessionId, 'conversation.git');
+const savedConversation = (sessionId: string) => git(savedRepo(sessionId), 'show', `refs/heads/saved:${LOG}`);
+const copiedCalls = () => client.controlRpc.mock.calls.filter(([m]) => m === 'session.copied').map(([, p]) => p);
+const fetchOffsets = () => client.opsOf('save.fetch').map((o) => o.options.opArgs.offset);
+
+/** A file of what a config.apply or conversation.restore brought, whose bundle needs nothing before it. */
+function inBundle(bundle: Buffer, file: string): string {
+  const repo = fs.mkdtempSync(path.join(root, 'bundle-'));
+  git(repo, 'init', '-q', '--bare');
+  fs.writeFileSync(path.join(repo, 'b.bundle'), bundle);
+  git(repo, 'fetch', '-q', 'b.bundle', `${NEWEST_REF}:${NEWEST_REF}`);
+  return git(repo, 'show', `${NEWEST_REF}:${file}`);
+}
+
+/** The session's only copy is the tar of its conversation from before conversations were commits. */
+function storeKit(sessionId: string, conversation: string): void {
+  const dir = path.join(root, `kit-${sessionId}`);
+  fs.mkdirSync(path.join(dir, path.dirname(LOG)), { recursive: true });
+  fs.writeFileSync(path.join(dir, LOG), conversation);
+  fs.mkdirSync(kits.dir(sessionId), { recursive: true });
+  execFileSync('tar', ['-C', dir, '-cf', kits.kitPath(sessionId), '.']);
+}
+
+/** The session's work in a runner's workspace: its branch with one commit, plus a checkpoint. */
+function makeRunnerWork(sessionId: string, branch: string, base: string, uncommitted = false, devcontainer = false): RunnerWork {
   const runnerWs = path.join(root, `runner-${sessionId}`);
   git(root, 'clone', '-q', '-c', 'core.autocrlf=false', project, runnerWs);
   git(runnerWs, 'config', 'user.email', 'runner@example.invalid');
@@ -283,9 +433,9 @@ function makeRunnerExport(
   const tree = git(runnerWs, 'write-tree');
   const checkpointSha = git(runnerWs, 'commit-tree', tree, '-p', branchSha, '-m', 'checkpoint');
   git(runnerWs, 'update-ref', `refs/nimbalyst/checkpoints/${sessionId}`, checkpointSha);
-  const file = path.join(root, `${sessionId}-export.bundle`);
-  git(runnerWs, 'bundle', 'create', file, `refs/heads/${branch}`, `refs/nimbalyst/checkpoints/${sessionId}`, `^${base}`);
-  return { bundle: fs.readFileSync(file), branchSha, checkpointSha };
+  const file = path.join(root, `${sessionId}-workspace.bundle`);
+  git(runnerWs, 'bundle', 'create', '-q', file, `refs/heads/${branch}`, `refs/nimbalyst/checkpoints/${sessionId}`, `^${base}`);
+  return { bundle: fs.readFileSync(file), branch, branchSha, checkpointSha };
 }
 
 describe('RunnerService turn start', () => {
@@ -376,7 +526,7 @@ describe('RunnerService turn start', () => {
     expect(client.connect).toHaveBeenCalledWith('ws://control:8787', 'client-secret');
     expect(client.pushed).toHaveLength(1);
     expect(bundleHeads(client.pushed[0])).toContain(`${head} refs/nimbalyst/bases/s-1`);
-    expect(client.opsOf('git.push')[0].options.opArgs).toEqual({ repoId: rootCommit });
+    expect(client.opsOf('git.push')[0].options.opArgs).toEqual({ repoId: rootCommit, blobId: sha256(client.pushed[0]) });
     const ensure = client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')!;
     expect(ensure[1]).toEqual({
       sessionId: 's-1',
@@ -439,8 +589,8 @@ describe('RunnerService turn start', () => {
     addSession('s-cfg');
 
     const first = await service.resolve(ctx('s-cfg'));
-    expect(client.timeline.slice(-1)).toEqual(['config.import']);
-    expect(client.configs[0].includes(Buffer.from('skills/a/SKILL.md'))).toBe(true);
+    expect(client.timeline.slice(-1)).toEqual(['config.apply']);
+    expect(inBundle(client.configs[0]!, 'config/skills/a/SKILL.md')).toBe('skill');
     expect(first!.plugins).toEqual([{ type: 'local', path: '/opt/nimbalyst/claude-home/nimbalyst-plugins/planning' }]);
 
     // Unchanged: not sent again, same plugins.
@@ -452,13 +602,19 @@ describe('RunnerService turn start', () => {
     await service.resolve(ctx('s-cfg'));
     expect(client.configs).toHaveLength(2);
 
-    // A rebuilt session lost its home volume: sent again, after the conversation is restored.
+    // A rebuilt session lost its home volume: applied again from the runner's copy, after the conversation is restored.
     client.rebuilt = true;
-    (await kits.receive('s-cfg', PassThrough.from([Buffer.from('kit')]) as any)).commit();
+    storeKit('s-cfg', 'hello\n');
     client.timeline.length = 0;
     await service.resolve(ctx('s-cfg'));
     expect(client.configs).toHaveLength(3);
-    expect(client.timeline.filter((t) => t === 'kit.import' || t === 'config.import')).toEqual(['kit.import', 'config.import']);
+    expect(client.configs[2]).toBeNull();
+    expect(client.timeline.filter((t) => t === 'conversation.restore' || t === 'config.apply')).toEqual(['conversation.restore', 'config.apply']);
+
+    // A prebuild includes the copy the runner holds.
+    await service.prepareEnvironment(project, 'runner-1');
+    const observed = client.controlRpc.mock.calls.find(([m]) => m === 'env.observe')![1];
+    expect(observed.config).toEqual({ storeId: expect.any(String), commit: client.opsOf('config.apply').at(-1)!.options.opArgs.commit });
   });
 
   it('starts the turn when the control server refuses the Claude config op or the copy fails', async () => {
@@ -466,15 +622,14 @@ describe('RunnerService turn start', () => {
     fs.mkdirSync(configDir, { recursive: true });
     fs.writeFileSync(path.join(configDir, 'CLAUDE.md'), 'rules\n');
     claudeConfig = { configDir, memoryDir: null, pluginDirs: [] };
-    // A control server older than config.import refuses the open with bad_request.
-    client.interruptOnce.set('config.import', 'bad_request');
-    addSession('s-old-server');
-    const refused = await service.resolve(ctx('s-old-server'));
-    expect(refused?.cwd).toBe('/workspaces/s-old-server');
+    client.interruptOnce.set('config.apply', 'bad_request');
+    addSession('s-refused');
+    const refused = await service.resolve(ctx('s-refused'));
+    expect(refused?.cwd).toBe('/workspaces/s-refused');
     expect(refused!.plugins).toEqual([]);
-    expect(client.opsOf('config.import')).toHaveLength(1); // not retried
+    expect(client.opsOf('config.apply')).toHaveLength(1); // not retried
 
-    client.failOps.add('config.import');
+    client.failOps.add('config.apply');
     addSession('s-failed-copy');
     // The failure, and a dev container built without the runner's Features, show once in the session.
     client.sessionExtra = { featuresMissing: ['ghcr.io/devcontainers/features/node@sha256:' + 'd'.repeat(64)] };
@@ -495,14 +650,14 @@ describe('RunnerService turn start', () => {
     addSession('s-1');
     await service.resolve(ctx('s-1'));
 
-    // Rebuilt, so the unchanged config is sent again. The second ensure only starts the VM: the cut-off copy must not count.
+    // Rebuilt, so the unchanged config is applied again. The second ensure only starts the VM: the cut-off copy must not count.
     client.timeline.length = 0;
     client.rebuilt = true;
-    (await kits.receive('s-1', PassThrough.from([Buffer.from('kit')]) as any)).commit();
+    storeKit('s-1', 'hello\n');
     client.stopVmDuringCopy = 1;
     const execution = await service.resolve(ctx('s-1'));
-    expect(client.timeline.filter((t) => t === 'session.ensure' || t === 'config.import'))
-      .toEqual(['session.ensure', 'config.import', 'session.ensure', 'config.import']);
+    expect(client.timeline.filter((t) => t === 'session.ensure' || t === 'config.apply'))
+      .toEqual(['session.ensure', 'config.apply', 'session.ensure', 'config.apply']);
     expect(execution!.notices).toBeUndefined();
 
     client.stopVmDuringCopy = 2;
@@ -618,6 +773,16 @@ describe('RunnerService turn start', () => {
       expect(lines[3]).toBe('Dev container ready after 4 min 12 s. Starting the session.');
     });
 
+    it('says that the runner makes room first', async () => {
+      add('s-1', 'session.waiting_for_space', { usedBytes: 5 });
+      const turn = start();
+      await said("The runner's storage is full, so it is making room.");
+      add('s-1', 'session.waited_for_space', { admitted: true, seconds: 40 });
+      release();
+      await turn;
+      expect(lines).toHaveLength(1);
+    });
+
     it('reports the build inside the session when there was no prebuild to use', async () => {
       add('s-1', 'session.waiting_for_base', { baseId: 'b-1' });
       add('s-1', 'session.waited_for_base', { baseId: 'b-1', state: 'failed', seconds: 9 });
@@ -668,12 +833,33 @@ describe('RunnerService turn start', () => {
     expect(client.rpc.mock.calls.filter(([, method]) => method === 'git.mirrorHas')).toHaveLength(2);
   });
 
-  it('re-sends the bundle from the start when the push lost stdin with its channel', async () => {
+  it('continues an upload the link dropped where it stopped, in the same start and in the next one', async () => {
+    fs.writeFileSync(path.join(project, 'large.bin'), randomBytes(6 * 1024 * 1024));
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'large');
     addSession('s-1');
-    client.interruptOnce.set('git.push', 'stdin_lost');
-    await service.resolve(ctx('s-1'));
-    expect(client.opsOf('git.push')).toHaveLength(2);
+    const lines: string[] = [];
+    const start = () => service.resolve({ ...ctx('s-1'), onProgress: (text) => { lines.push(text); } });
+    const MB = 1024 * 1024;
+
+    // Two parts arrive, then the link carries nothing until the start gives up.
+    client.cutUploads = [2 * MB, 2 * MB, 0, 0, 0, 0];
+    await expect(start()).rejects.toThrow(/dropped during an upload of 6\.\d MB.*The runner keeps what arrived/s);
+    expect(client.timeline).not.toContain('session.ensure');
+    expect(lines).toContain(`The upload was cut off and continues at 2.0 MB of 6.0 MB.`);
+
+    client.cutUploads = [MB];
+    await start();
+    expect(client.uploaded).toBe(client.pushed[0].length);
+    expect(client.pushed).toHaveLength(1);
     expect(bundleHeads(client.pushed[0])).toContain(`${git(project, 'rev-parse', 'HEAD')} refs/nimbalyst/bases/s-1`);
+  });
+
+  it('starts nothing on a runner that has yet to update, saying that it does so by itself', async () => {
+    addSession('s-1');
+    client.listRunners.mockResolvedValue([{ runnerId: 'runner-1', name: 'VM', online: true, lastSeenAt: '', outdated: true }]);
+    await expect(service.resolve(ctx('s-1'))).rejects.toThrow(/Runner VM .*updates itself once it is idle/);
+    expect(client.timeline).toEqual([]);
   });
 
   it('keeps a recorded base instead of the current HEAD (a child starts from its parent commit)', async () => {
@@ -687,15 +873,15 @@ describe('RunnerService turn start', () => {
 
   it('restores the stored conversation before the CLI starts when the runner rebuilt the session', async () => {
     addSession('s-1');
-    const stored = await kits.receive('s-1', PassThrough.from([Buffer.from('saved-kit')]) as any);
-    stored.commit();
+    storeKit('s-1', 'saved as a tar\n');
     client.rebuilt = true;
 
     const execution = await service.resolve(ctx('s-1', true));
 
     expect(execution).not.toBeNull();
-    expect(client.imported.map(String)).toEqual(['saved-kit']);
+    expect(client.imported.map((bundle) => inBundle(bundle, LOG))).toEqual(['saved as a tar']);
     expect(client.opsOf('claude')).toHaveLength(0);
+    expect(fs.existsSync(kits.kitPath('s-1'))).toBe(true);
   });
 
   it('fails the turn when a rebuilt session must resume but no conversation copy exists', async () => {
@@ -734,164 +920,382 @@ describe('RunnerService turn that lost its CLI', () => {
     spawnCli(execution).emit('opened', { processId: 'p-1' });
     expect(await execution!.recover!({ claudeSessionId: 'conv' })).toBeNull();
   });
+
+  describe('because its VM went down while this computer was away', () => {
+    const entry = (uuid: string, type: 'user' | 'assistant', content: unknown, extra: object = {}) =>
+      `${JSON.stringify({ type, uuid, sessionId: 'conv', message: { role: type, content, ...extra } })}\n`;
+    const earlier = entry('u1', 'user', 'fix it') + entry('a1', 'assistant', [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }]);
+    async function loseCli() {
+      storedIds.add('a1');
+      addSession('s-1');
+      const execution = await service.resolve(ctx('s-1'));
+      const cli = spawnCli(execution);
+      cli.emit('opened', { processId: 'p-1' });
+      fail(cli, 'process_gone');
+      return execution!;
+    }
+
+    it('waits for the save of the turn and gives back the messages that never arrived, without a new start', async () => {
+      const execution = await loseCli();
+      client.sessions = [{ ...sessionRecord('s-1'), saveError: 'the VM is being repaired' }];
+      const recovery = execution.recover!({ claudeSessionId: 'conv' });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      runnerSaves('s-1', { conversation: earlier + entry('r1', 'user', [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }]) + entry('a2', 'assistant', 'Done.', { stop_reason: 'end_turn' }) });
+
+      const recovered = await recovery;
+      expect(recovered).toMatchObject({ kind: 'recovered', finished: true });
+      expect((recovered as { chunks: Array<{ uuid: string }> }).chunks.map((chunk) => chunk.uuid)).toEqual(['r1', 'a2']);
+      expect(client.timeline.filter((t) => t === 'session.ensure')).toHaveLength(1);
+      expect(copiedCalls()).toHaveLength(1);
+
+      // The turn's end finds nothing left to fetch.
+      execution.onTurnEnd!();
+      await service.whenSynced('s-1');
+      expect(client.opsOf('save.fetch')).toHaveLength(1);
+    });
+
+    it('never passes off the conversation held here as this turn when the runner lost the session', async () => {
+      runnerSaves('s-1', { conversation: earlier });
+      addSession('s-1', { runner: { runnerId: 'runner-1' }, runnerSync: { branch: BRANCH, baseSha: git(project, 'rev-parse', 'HEAD') } });
+      client.runners = [{ runnerId: 'runner-1', online: true }];
+      await service.refreshState();
+      await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+
+      const execution = await loseCli();
+      client.sessions = [{ ...sessionRecord('s-1', 'failed'), turn: 2, bytes: { ws: 0, home: 0, docker: 0 } }];
+      expect(await execution.recover!({ claudeSessionId: 'conv' })).toBeNull();
+    });
+  });
 });
 
 describe('RunnerService turn end', () => {
-  it('stores the kit, fetches the branch and checkpoint, confirms kitSeq 1, and the next turn waits for it', async () => {
-    addSession('s-1');
-    const base = git(project, 'rev-parse', 'HEAD');
-    const runnerExport = makeRunnerExport('s-1', 'runner/fix-the-parser-s1', base);
-    client.exportBundle = runnerExport.bundle;
-    client.kitBytes = Buffer.from('kit-after-turn-1');
-
+  /** Runs a turn that ends with this work saved on the runner, until the save was tried to fetch. */
+  async function turn(options: Parameters<typeof runnerSaves>[1] = {}) {
+    if (!sessions.has('s-1')) addSession('s-1');
     const execution = await service.resolve(ctx('s-1'));
+    const saved = runnerSaves('s-1', options);
     execution!.onTurnEnd!();
-    const next = service.resolve(ctx('s-1', true));
     await service.whenSynced('s-1');
-    await next;
+    return saved;
+  }
 
-    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-after-turn-1');
-    expect(git(project, 'rev-parse', 'refs/heads/runner/fix-the-parser-s1')).toBe(runnerExport.branchSha);
-    expect(git(project, 'rev-parse', 'refs/nimbalyst/checkpoints/s-1')).toBe(runnerExport.checkpointSha);
-    expect(client.opsOf('git.export')[0].options.opArgs).toEqual({ repoId: expect.any(String), since: [base] });
-    const confirms = client.controlRpc.mock.calls.filter(([m]) => m === 'session.kitConfirmed');
-    expect(confirms).toEqual([['session.kitConfirmed', { sessionId: 's-1', kitSeq: 1, checkpointSha: runnerExport.checkpointSha }]]);
-    expect(sessions.get('s-1')!.metadata!.runnerSync).toMatchObject({
-      kitSeq: 1, branchSha: runnerExport.branchSha, checkpointSha: runnerExport.checkpointSha, uncommitted: false,
-    });
-    // The second turn's ensure came after the sync and carries the checkpoint it fetched.
-    const order = client.controlRpc.mock.calls.map(([m]) => m);
-    expect(order.lastIndexOf('session.ensure')).toBeGreaterThan(order.indexOf('session.kitConfirmed'));
+  it('copies the runner\'s save of the turn: the conversation, the branch and the checkpoint, then says so', async () => {
+    const work = makeRunnerWork('s-1', BRANCH, git(project, 'rev-parse', 'HEAD'));
+    const { save } = await turn({ conversation: 'after turn 1\n', work });
+
+    expect(savedConversation('s-1')).toBe('after turn 1');
+    expect(git(project, 'rev-parse', `refs/heads/${BRANCH}`)).toBe(work.branchSha);
+    expect(git(project, 'rev-parse', 'refs/nimbalyst/checkpoints/s-1')).toBe(work.checkpointSha);
+    expect(copiedCalls()).toEqual([{ sessionId: 's-1', turn: 1, saveId: save.saveId, checkpointSha: work.checkpointSha }]);
+    expect(sessions.get('s-1')!.metadata!.runnerSync).toMatchObject({ branchSha: work.branchSha, checkpointSha: work.checkpointSha, uncommitted: false });
+    expect(fs.readdirSync(kits.dir('s-1'))).toEqual(['conversation.git']);
+
+    await service.resolve(ctx('s-1', true));
     const ensures = client.controlRpc.mock.calls.filter(([m]) => m === 'session.ensure');
-    expect(ensures[1][1].repo.checkpointSha).toBe(runnerExport.checkpointSha);
+    expect(ensures[1][1].repo.checkpointSha).toBe(work.checkpointSha);
     // The agent did not touch the dev container: nothing to prebuild.
     expect(client.timeline).not.toContain('env.observe');
   });
 
-  it('observes the new environment, after sending the branch to the mirror, when the agent changed the dev container', async () => {
-    addSession('s-1');
-    const base = git(project, 'rev-parse', 'HEAD');
-    const runnerExport = makeRunnerExport('s-1', 'runner/fix-the-parser-s1', base, false, true);
-    client.exportBundle = runnerExport.bundle;
-    client.mirror.add(base);
+  it('starts the next turn while the last one is still being copied', async () => {
+    let open!: () => void;
+    client.fetchGate = new Promise((resolve) => { open = resolve; });
+    const ended = turn({ conversation: 'after turn 1\n' });
+    await vi.waitFor(() => expect(client.fetching).toBe(1));
+    await service.resolve(ctx('s-1', true));
+    expect(copiedCalls()).toEqual([]);
+    // A child spawned by that turn would start from the turn before, so its spawn asks.
+    client.sessions = client.sessions.map((record) => ({ ...record, turn: 2, work: 'working' }));
+    expect(await service.hasLastTurn('s-1', 5)).toBe(false);
+    const waited = service.hasLastTurn('s-1', 5000);
+    open();
+    expect(await waited).toBe(true);
+    await ended;
+    expect(copiedCalls()).toHaveLength(1);
+  });
 
+  it('leaves a turn the runner cannot save yet to the runner, and copies it once a later state read shows its save', async () => {
+    addSession('s-1');
     const execution = await service.resolve(ctx('s-1'));
-    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo.envKey).toBe(DEFAULT_ENV_KEY);
+    client.sessions = [{ ...sessionRecord('s-1'), saveError: 'no space left' }];
+    client.runners = [{ runnerId: 'runner-1', online: true }];
     execution!.onTurnEnd!();
     await service.whenSynced('s-1');
+    expect(client.opsOf('save.fetch')).toEqual([]);
 
-    const tree = git(project, 'rev-parse', `${runnerExport.branchSha}:.devcontainer`);
+    runnerSaves('s-1', { conversation: 'late\n' });
+    await service.refreshState();
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    expect(savedConversation('s-1')).toBe('late');
+  });
+
+  it('observes the new environment, after sending the branch to the mirror, when the agent changed the dev container', async () => {
+    const base = git(project, 'rev-parse', 'HEAD');
+    const work = makeRunnerWork('s-1', BRANCH, base, false, true);
+    client.mirror.add(base);
+    await turn({ work });
+    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo.envKey).toBe(DEFAULT_ENV_KEY);
+
+    const tree = git(project, 'rev-parse', `${work.branchSha}:.devcontainer`);
     const observes = client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe').map(([, p]) => p);
-    expect(observes).toEqual([{ runnerId: 'runner-1', repoId: expect.any(String), envKey: `dc2:${tree}:${RUNTIME_KEY}`, commit: runnerExport.branchSha }]);
+    expect(observes).toEqual([{ runnerId: 'runner-1', repoId: expect.any(String), envKey: `dc2:${tree}:${RUNTIME_KEY}`, commit: work.branchSha }]);
     // The mirror must hold the commit before the control server builds from it.
-    expect(client.timeline.lastIndexOf('git.push')).toBeGreaterThan(client.timeline.indexOf('session.kitConfirmed'));
+    expect(client.timeline.lastIndexOf('git.push')).toBeGreaterThan(client.timeline.indexOf('session.copied'));
     expect(client.timeline.lastIndexOf('git.push')).toBeLessThan(client.timeline.indexOf('env.observe'));
-    expect(bundleHeads(client.pushed[client.pushed.length - 1])).toContain(`${runnerExport.branchSha} refs/heads/runner/fix-the-parser-s1`);
+    expect(bundleHeads(client.pushed[client.pushed.length - 1])).toContain(`${work.branchSha} refs/heads/${BRANCH}`);
 
     // The same environment on the next turn is not observed again.
-    const next = await service.resolve(ctx('s-1', true));
-    next!.onTurnEnd!();
-    await service.whenSynced('s-1');
+    await turn({ turn: 2, manifest: { branch: BRANCH, branchSha: work.branchSha, checkpointSha: work.checkpointSha } });
+    expect(copiedCalls()).toHaveLength(2);
     expect(client.controlRpc.mock.calls.filter(([m]) => m === 'env.observe')).toHaveLength(1);
   });
 
-  it('still stores and confirms the kit when the session branch is checked out locally, fetching the checkpoint alone', async () => {
-    addSession('s-1');
+  it('copies the rest when the session branch is checked out locally, which stays where it is', async () => {
     const base = git(project, 'rev-parse', 'HEAD');
-    const runnerExport = makeRunnerExport('s-1', 'runner/fix-the-parser-s1', base);
-    client.exportBundle = runnerExport.bundle;
-    git(project, 'checkout', '-q', '-b', 'runner/fix-the-parser-s1');
+    const work = makeRunnerWork('s-1', BRANCH, base);
+    git(project, 'checkout', '-q', '-b', BRANCH);
+    await turn({ conversation: 'one\n', work });
 
-    const execution = await service.resolve(ctx('s-1'));
-    execution!.onTurnEnd!();
-    await service.whenSynced('s-1');
-
-    expect(git(project, 'rev-parse', 'refs/heads/runner/fix-the-parser-s1')).toBe(base);
-    expect(git(project, 'rev-parse', 'refs/nimbalyst/checkpoints/s-1')).toBe(runnerExport.checkpointSha);
-    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.kitConfirmed').map(([, p]) => p))
-      .toEqual([{ sessionId: 's-1', kitSeq: 1, checkpointSha: runnerExport.checkpointSha }]);
-    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-v1');
+    expect(git(project, 'rev-parse', `refs/heads/${BRANCH}`)).toBe(base);
+    expect(git(project, 'rev-parse', 'refs/nimbalyst/checkpoints/s-1')).toBe(work.checkpointSha);
+    expect(copiedCalls()).toMatchObject([{ turn: 1, checkpointSha: work.checkpointSha }]);
+    expect(savedConversation('s-1')).toBe('one');
     // A child takes branchSha as its base, so it must never name a commit this desktop did not fetch.
     expect((sessions.get('s-1')!.metadata as any).runnerSync.branchSha).toBeUndefined();
   });
 
-  it('re-runs an op once when its channel is lost, but not after a clean failing exit', async () => {
-    addSession('s-1');
-    client.interruptOnce.set('kit.export', 'output_gap');
-    client.kitBytes = Buffer.from('kit-second-try');
-
-    const execution = await service.resolve(ctx('s-1'));
-    execution!.onTurnEnd!();
-    await service.whenSynced('s-1');
-
-    expect(client.opsOf('kit.export')).toHaveLength(2);
-    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-second-try');
-    expect(client.controlRpc.mock.calls.some(([m]) => m === 'session.kitConfirmed')).toBe(true);
-
-    client.failOps.add('kit.export');
-    const next = await service.resolve(ctx('s-1', true));
-    next!.onTurnEnd!();
-    await service.whenSynced('s-1');
-    expect(client.opsOf('kit.export')).toHaveLength(3);
-  });
-
-  it('confirms the checkpoint it already holds when the runner has nothing new to export', async () => {
+  it('copies a save without new commits, keeping the checkpoint it already holds', async () => {
     const base = git(project, 'rev-parse', 'HEAD');
-    addSession('s-1', {
-      runner: { runnerId: 'runner-1' },
-      runnerSync: { branch: 'runner/x-s1', baseSha: base, kitSeq: 4, checkpointSha: base },
-    });
-    client.exportBundle = Buffer.alloc(0);
-
-    const execution = await service.resolve(ctx('s-1', true));
-    execution!.onTurnEnd!();
-    await service.whenSynced('s-1');
-
-    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.kitConfirmed').map(([, p]) => p))
-      .toEqual([{ sessionId: 's-1', kitSeq: 5, checkpointSha: base }]);
-  });
-
-  it('still confirms the kit, without a checkpoint, when nothing is new and no checkpoint is held yet', async () => {
-    addSession('s-1');
-    client.exportBundle = Buffer.alloc(0);
-    client.kitBytes = Buffer.from('kit-no-change');
-
-    const execution = await service.resolve(ctx('s-1'));
-    execution!.onTurnEnd!();
-    await service.whenSynced('s-1');
-
-    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-no-change');
-    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.kitConfirmed').map(([, p]) => p))
-      .toEqual([{ sessionId: 's-1', kitSeq: 1 }]);
+    await turn({ conversation: 'one\n' });
+    expect(copiedCalls()).toEqual([{ sessionId: 's-1', turn: 1, saveId: expect.any(String) }]);
     // The session branch is visible from the first turn, at its base until the agent commits.
-    expect(git(project, 'rev-parse', 'refs/heads/runner/fix-the-parser-s1')).toBe(git(project, 'rev-parse', 'HEAD'));
+    expect(git(project, 'rev-parse', `refs/heads/${BRANCH}`)).toBe(base);
+
+    await turn({ turn: 2, conversation: 'two\n', manifest: { branch: BRANCH, branchSha: base, checkpointSha: base } });
+    expect(copiedCalls()[1]).toMatchObject({ turn: 2, checkpointSha: base });
+    expect(git(project, 'rev-parse', 'refs/nimbalyst/checkpoints/s-1')).toBe(base);
   });
 
   it('records uncommitted runner work when the checkpoint differs from the branch head', async () => {
-    addSession('s-1');
-    const base = git(project, 'rev-parse', 'HEAD');
-    client.exportBundle = makeRunnerExport('s-1', 'runner/fix-the-parser-s1', base, true).bundle;
-
-    const execution = await service.resolve(ctx('s-1'));
-    execution!.onTurnEnd!();
-    await service.whenSynced('s-1');
-
+    await turn({ work: makeRunnerWork('s-1', BRANCH, git(project, 'rev-parse', 'HEAD'), true) });
     expect((sessions.get('s-1')!.metadata as any).runnerSync.uncommitted).toBe(true);
   });
 
-  it('confirms nothing and keeps the previous kit when the git export fails', async () => {
-    addSession('s-1');
-    const previous = await kits.receive('s-1', PassThrough.from([Buffer.from('kit-v0')]) as any);
-    previous.commit();
-    client.failOps.add('git.export');
+  it('says nothing and keeps the previous conversation when a save needs commits that are not here', async () => {
+    await turn({ conversation: 'one\n' });
+    const missing = 'd'.repeat(40);
+    await turn({ turn: 2, conversation: 'two\n', manifest: { branch: BRANCH, branchSha: missing, checkpointSha: missing } });
+    expect(savedConversation('s-1')).toBe('one');
+    expect(copiedCalls()).toHaveLength(1);
+  });
+});
 
+describe('RunnerService saves', () => {
+  const branches = (id: string) => ({ runner: { runnerId: 'runner-1' }, runnerSync: { branch: `runner/${id}`, baseSha: git(project, 'rev-parse', 'HEAD') } });
+  const copied = (count: number) => vi.waitFor(() => expect(copiedCalls()).toHaveLength(count), { timeout: 5000 });
+  const failures = (s: RunnerService) => (s as any).deps.log.warn.mock.calls.filter(([m]: [string]) => /could not be copied/.test(m));
+
+  beforeEach(() => {
+    client.runners = [{ runnerId: 'runner-1', name: 'VM', online: true }];
+    addSession('s-1', branches('s-1'));
+  });
+
+  it('continues a fetch the link dropped where it stopped, sending no byte twice', async () => {
+    const { data } = runnerSaves('s-1', { conversation: `${randomBytes(400_000).toString('hex')}\n` });
+    client.cutFetches = [150_000, 0, 100_000];
+    await service.refreshState();
+    await copied(1);
+    expect(fetchOffsets()).toEqual([0, 150_000, 150_000, 250_000]);
+    expect(client.fetched).toBe(data.length);
+    expect(failures(service)).toEqual([]);
+  });
+
+  it('continues after an app restart with what the last run had fetched', async () => {
+    const { data } = runnerSaves('s-1', { conversation: `${randomBytes(400_000).toString('hex')}\n` });
+    client.cutFetches = [150_000, 0, 0, 0];
+    service = new RunnerService(serviceDeps({ retryPauseMs: { first: 60_000, max: 60_000 } }));
+    await service.refreshState();
+    await vi.waitFor(() => expect(failures(service)).toHaveLength(1));
+
+    service = new RunnerService(serviceDeps());
+    await service.refreshState();
+    await copied(1);
+    expect(fetchOffsets().at(-1)).toBe(150_000);
+    expect(client.fetched).toBe(data.length);
+  });
+
+  it('fetches a file that arrived damaged again from the start', async () => {
+    const { save } = runnerSaves('s-1', { conversation: 'one\n' });
+    fs.mkdirSync(kits.dir('s-1'), { recursive: true });
+    fs.writeFileSync(path.join(kits.dir('s-1'), `${save.saveId}.save`), 'x'.repeat(100));
+    await service.refreshState();
+    await copied(1);
+    expect(fetchOffsets()).toEqual([100, 0]);
+    expect(savedConversation('s-1')).toBe('one');
+  });
+
+  it('keeps a save twice without harm when the control server did not hear that it was copied', async () => {
+    const work = makeRunnerWork('s-1', 'runner/s-1', git(project, 'rev-parse', 'HEAD'));
+    runnerSaves('s-1', { conversation: 'one\n', work });
+    const answer = client.controlRpc.getMockImplementation()!;
+    let refuse = true;
+    client.controlRpc.mockImplementation(async (method, params, options) => {
+      if (method === 'session.copied' && refuse) {
+        refuse = false;
+        throw Object.assign(new Error('connection lost'), { code: 'disconnected' });
+      }
+      return answer(method, params, options);
+    });
+    await service.refreshState();
+    await copied(2);
+    expect(client.opsOf('save.fetch')).toHaveLength(1);
+    expect(git(savedRepo('s-1'), 'rev-list', '--count', 'refs/heads/saved')).toBe('1');
+    expect(git(project, 'rev-parse', 'refs/heads/runner/s-1')).toBe(work.branchSha);
+  });
+
+  it('fetches every session that is not here after a night offline, one at a time, whatever becomes of one of them', async () => {
+    for (const id of ['s-2', 's-3', 's-4']) addSession(id, branches(id));
+    // The oldest save never arrives. One belongs to another computer.
+    for (const id of ['s-1', 's-2', 's-3', 's-4', 'elsewhere']) runnerSaves(id, { conversation: `${id}\n` });
+    client.noLink.add('s-1');
+    const answer = client.controlRpc.getMockImplementation()!;
+    let offline = true;
+    client.controlRpc.mockImplementation(async (method, params, options) => {
+      if (offline) throw Object.assign(new Error('not connected'), { code: 'disconnected' });
+      return answer(method, params, options);
+    });
+    await service.refreshState();
+    expect(client.opsOf('save.fetch')).toEqual([]);
+
+    offline = false;
+    client.emit('connected');
+    await copied(3);
+    expect(copiedCalls().map((p) => p.sessionId)).toEqual(['s-2', 's-3', 's-4']);
+    for (const id of ['s-2', 's-3', 's-4']) expect(savedConversation(id)).toBe(id);
+    expect(client.mostFetching).toBe(1);
+
+    // The failing one goes on being tried, and arrives once its link works.
+    client.noLink.clear();
+    await copied(4);
+    expect(client.opsOf('save.fetch').some((o) => o.options.sessionId === 'elsewhere')).toBe(false);
+  });
+
+  it('fetches when a runner comes online, and nothing from one that is away', async () => {
+    client.runners = [{ runnerId: 'runner-1', name: 'VM', online: false }];
+    runnerSaves('s-1', { conversation: 'one\n' });
+    await service.refreshState();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(client.opsOf('save.fetch')).toEqual([]);
+
+    client.runners = [{ runnerId: 'runner-1', name: 'VM', online: true }];
+    client.emit('runner_status', client.runners[0]);
+    await copied(1);
+  });
+
+  it('fetches the session whose turn just ended before those that were waiting', async () => {
+    for (const id of ['s-2', 's-3']) addSession(id, branches(id));
+    let open!: () => void;
+    client.fetchGate = new Promise((resolve) => { open = resolve; });
     const execution = await service.resolve(ctx('s-1'));
+    for (const id of ['s-2', 's-3']) runnerSaves(id, { conversation: `${id}\n` });
+    await service.refreshState();
+    await vi.waitFor(() => expect(client.fetching).toBe(1));
+    runnerSaves('s-1', { conversation: 's-1\n' });
     execution!.onTurnEnd!();
-    await service.whenSynced('s-1');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    open();
+    await copied(3);
+    expect(copiedCalls().map((p) => p.sessionId)).toEqual(['s-2', 's-1', 's-3']);
+  });
 
-    expect(fs.readFileSync(kits.kitPath('s-1'), 'utf8')).toBe('kit-v0');
-    expect(client.controlRpc.mock.calls.some(([m]) => m === 'session.kitConfirmed')).toBe(false);
-    expect((sessions.get('s-1')!.metadata!.runnerSync as any).kitSeq).toBeUndefined();
+  it('asks once for a complete save when this computer lacks what the save builds on, and takes that one', async () => {
+    const real = service['transfer'].receiveSave.bind(service['transfer']);
+    const partial = runnerSaves('s-1', { conversation: 'one\n' });
+    vi.spyOn(service['transfer'], 'receiveSave').mockImplementation(async (target, sync, save) => {
+      if (save.saveId === partial.save.saveId) throw new Error('error: Repository lacks these prerequisite commits:\nerror: 1234');
+      return real(target, sync, save);
+    });
+    await service.refreshState();
+    const asked = () => client.controlRpc.mock.calls.filter(([m]) => m === 'session.save').map(([, p]) => p);
+    await vi.waitFor(() => expect(asked()).toEqual([{ sessionId: 's-1', full: true }]));
+    await service.refreshState();
+    runnerSaves('s-1', { conversation: 'one, whole\n' });
+    client.emit('session_saved', client.sessions.find((s) => s.sessionId === 's-1')!);
+    await copied(1);
+    expect(savedConversation('s-1')).toBe('one, whole');
+    expect(asked()).toHaveLength(1);
+  });
+
+  it('takes the newer save when it replaced the one it was fetching', async () => {
+    const old = runnerSaves('s-1', { conversation: `${randomBytes(100_000).toString('hex')}\n` });
+    client.cutFetches = [50_000];
+    let open!: () => void;
+    client.fetchGate = new Promise((resolve) => { open = resolve; });
+    await service.refreshState();
+    await vi.waitFor(() => expect(client.fetching).toBe(1));
+    client.saves.delete(old.save.saveId);
+    runnerSaves('s-1', { conversation: 'two\n', turn: 2 });
+    client.cutFetches = [];
+    open();
+    await copied(1);
+    expect(copiedCalls()[0]).toMatchObject({ turn: 2 });
+    expect(savedConversation('s-1')).toBe('two');
+    expect(fs.readdirSync(kits.dir('s-1'))).toEqual(['conversation.git']);
+  });
+
+  it('fetches the last turn before it rebuilds a session whose disks the runner has freed', async () => {
+    client.runners = []; // only the start itself fetches
+    const work = makeRunnerWork('s-1', 'runner/s-1', git(project, 'rev-parse', 'HEAD'));
+    runnerSaves('s-1', { conversation: 'last turn\n', work, state: 'evicted' });
+    client.rebuilt = true;
+    const lines: string[] = [];
+    await service.resolve({ ...ctx('s-1', true), onProgress: (text) => { lines.push(text); } });
+
+    expect(lines[0]).toMatch(/^Fetching the last turn's work from the runner/);
+    const order = client.timeline.filter((t) => ['save.fetch', 'session.ensure', 'conversation.restore'].includes(t));
+    expect(order).toEqual(['save.fetch', 'session.ensure', 'conversation.restore']);
+    expect(inBundle(client.imported[0], LOG)).toBe('last turn');
+    const ensure = client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1];
+    expect(ensure.repo.checkpointSha).toBe(work.checkpointSha);
+    expect(bundleHeads(client.pushed.at(-1)!)).toContain(work.branchSha);
+  });
+
+  it('fails the start, keeping what arrived, when that last turn cannot be fetched', async () => {
+    client.runners = [];
+    const { data } = runnerSaves('s-1', { conversation: `${randomBytes(100_000).toString('hex')}\n`, state: 'purged' });
+    client.cutFetches = [60_000, 0, 0, 0];
+    await expect(service.resolve(ctx('s-1', true))).rejects.toThrow(/last turn is saved on runner runner-1 and could not be fetched.*send your message again/s);
+    expect(client.timeline).not.toContain('session.ensure');
+
+    await service.resolve(ctx('s-1', true));
+    expect(client.fetched).toBe(data.length);
+    expect(client.timeline).toContain('session.ensure');
+  });
+});
+
+describe('RunnerService paused runner', () => {
+  it('tells the running sessions of that runner once that they are paused, and once that they continue', async () => {
+    addSession('s-1');
+    addSession('s-2');
+    for (const id of ['s-1', 's-2']) {
+      const execution = await service.resolve(ctx(id));
+      execution!.spawnClaudeCodeProcess({ command: 'claude', args: [], env: {}, signal: new AbortController().signal } as any);
+    }
+    client.opsOf('claude')[1].process.finish(0);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const status = (pausedForSpace: boolean, online = true) => client.emit('runner_status', { runnerId: 'runner-1', name: 'VM', online, pausedForSpace });
+    status(false);
+    expect(notices).toEqual([]);
+    status(true);
+    status(true);
+    client.emit('runner_status', { runnerId: 'runner-2', online: true, pausedForSpace: false });
+    status(false, false); // away: it cannot tell
+    status(false);
+    expect(notices).toEqual([
+      ['s-1', "Paused: the runner's storage is full. It continues when there is space."],
+      ['s-1', 'The runner has space again. This session continues.'],
+    ]);
   });
 });
 
@@ -1201,9 +1605,10 @@ describe('RunnerService purge', () => {
     expect(pending).toEqual([{ sessionId: 's-1', reason: 'archived', runnerId: 'runner-1' }]);
     expect(purging).toEqual(['s-1']);
 
+    // The next connection is when it can work again.
     client.purgeError = null;
-    await service.retryPendingPurges();
-    expect(pending).toEqual([]);
+    client.emit('connected');
+    await vi.waitFor(() => expect(pending).toEqual([]));
   });
 
   it('purges by id, reading each session to skip local ones', async () => {
@@ -1214,22 +1619,30 @@ describe('RunnerService purge', () => {
       .toEqual([{ sessionId: 's-1', reason: 'archived' }]);
   });
 
-  it('waits for the turn-end sync before purging, so the purge is the last word', async () => {
-    addSession('s-1');
-    const execution = await service.resolve(ctx('s-1'));
-    execution!.onTurnEnd!();
-    await service.purgeSessions([{ id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } }], 'archived');
+  it('still fetches the save of an archived session, and forces out a deleted one with what was fetched of it', async () => {
+    client.runners = [{ runnerId: 'runner-1', online: true }];
+    const metadata = { runner: { runnerId: 'runner-1' }, runnerSync: { branch: 'runner/x', baseSha: git(project, 'rev-parse', 'HEAD') } };
+    addSession('s-1', metadata);
+    runnerSaves('s-1', { conversation: 'before the archive\n' });
+    await service.purgeSessions([sessions.get('s-1')!], 'archived');
+    client.sessions = client.sessions.map((record) => ({ ...record, state: 'purged' }));
+    await service.refreshState();
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    expect(savedConversation('s-1')).toBe('before the archive');
 
-    const order = client.controlRpc.mock.calls.map(([m]) => m);
-    expect(order.indexOf('session.kitConfirmed')).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf('session.purge')).toBeGreaterThan(order.indexOf('session.kitConfirmed'));
+    const partial = path.join(kits.dir('s-1'), `${'a'.repeat(64)}.save`);
+    fs.writeFileSync(partial, 'half');
+    await service.purgeSessions([sessions.get('s-1')!], 'deleted');
+    expect(fs.existsSync(partial)).toBe(false);
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge').map(([, p]) => p))
+      .toEqual([{ sessionId: 's-1', reason: 'archived' }, { sessionId: 's-1', reason: 'deleted', force: true }]);
   });
 
   it('purges a local runner session through the local runner, and drops the purge once the local runner is gone', async () => {
     const local = localRunnerService({ running: true });
     await local.service.purgeSessions([{ id: 's-9', metadata: { runner: { runnerId: LOCAL_RUNNER_ID } } }], 'deleted');
     expect(local.client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge').map(([, p]) => p))
-      .toEqual([{ sessionId: 's-9', reason: 'deleted' }]);
+      .toEqual([{ sessionId: 's-9', reason: 'deleted', force: true }]);
     expect(client.controlRpc).not.toHaveBeenCalled();
 
     // Removed keeping its data: the purge waits for the local runner to be set up again on those volumes.

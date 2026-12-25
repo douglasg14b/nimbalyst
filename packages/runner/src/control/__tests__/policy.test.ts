@@ -1,33 +1,42 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { checkAdmission, isKitConfirmed, planPolicy, type BaseFacts, type PolicyAction, type PolicyConfig, type RunnerFacts, type SessionFacts } from '../policy.ts';
+import { canArchive, canFree, checkAdmission, cleaningNow, planPolicy, retryPauseMs, workState, type BaseFacts, type PolicyAction, type PolicyConfig, type RunnerFacts, type SessionFacts } from '../policy.ts';
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z');
 const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 const CONFIG: PolicyConfig = { idleStopMs: 15 * 60_000, lowWater: 0.85 };
 const GB = 1_000_000_000;
 
+/** A stopped session at turn 3 that nobody saved, unless `over` says otherwise. */
 function session(id: string, over: Partial<SessionFacts> = {}): SessionFacts {
-  return {
+  const s: SessionFacts = {
     sessionId: id,
     runnerId: 'r1',
     state: 'stopped',
     createdAt: ago(600),
     lastActiveAt: ago(60),
+    turn: 3,
+    work: 'unsaved',
     bytes: { ws: 1 * GB, home: 0.1 * GB, docker: 2 * GB },
     processes: 0,
     openChannels: 0,
     busy: false,
     ...over,
   };
+  return { ...s, work: over.work ?? workState(s, false) };
 }
-const confirmed = (minutesAgo: number, lastActiveMinutesAgo = minutesAgo + 1) => ({ lastActiveAt: ago(lastActiveMinutesAgo), kitConfirmedAt: ago(minutesAgo) });
+const COPIED = { copiedTurn: 3 };
+const SAVED = { savedTurn: 3 };
+const ws = (gb: number) => ({ bytes: { ws: gb * GB, home: 0, docker: 0 } });
 
 function runner(nimBytes: number, over: Partial<RunnerFacts> = {}): RunnerFacts {
-  return { runnerId: 'r1', online: true, budgetBytes: 10 * GB, nimBytes, inventoryFresh: true, busy: false, ...over };
+  return { runnerId: 'r1', online: true, budgetBytes: 10 * GB, nimBytes, inventoryFresh: true, ...over };
 }
 const sum = (sessions: SessionFacts[]) => sessions.reduce((n, s) => n + s.bytes.ws + s.bytes.home + s.bytes.docker, 0);
 const kinds = (actions: PolicyAction[]) => actions.map((a) => `${a.kind}:${a.kind === 'deleteBase' ? a.baseId : a.sessionId}`);
+/** Without the saves: they are planned next to any cleanup. */
+const plan = (runners: RunnerFacts[], sessions: SessionFacts[], bases: BaseFacts[] = [], config = CONFIG) =>
+  planPolicy(NOW, config, runners, sessions, bases).filter((a) => a.kind !== 'save');
 const HOUR = 60;
 function base(id: string, over: Partial<BaseFacts> = {}): BaseFacts {
   return {
@@ -36,27 +45,71 @@ function base(id: string, over: Partial<BaseFacts> = {}): BaseFacts {
     ...over,
   };
 }
-/** A rev 4 runner: nimBytes is store used plus homes. */
-function storeRunner(nimBytes: number, store: { total: number; free: number }, over: Partial<RunnerFacts> = {}): RunnerFacts {
-  return runner(nimBytes, { store: { ...store, used: store.total - store.free }, ...over });
+/** A runner with a 100 GB disk store and a budget that is out of the way. */
+function storeRunner(usedGb: number, over: Partial<RunnerFacts> = {}): RunnerFacts {
+  return runner(usedGb * GB, { budgetBytes: 1000 * GB, store: { total: 100 * GB, free: (100 - usedGb) * GB, used: usedGb * GB }, ...over });
 }
 
-describe('isKitConfirmed', () => {
-  it('is true only when the kit was confirmed at or after the last activity', () => {
-    expect(isKitConfirmed({ lastActiveAt: ago(5), kitConfirmedAt: ago(5) })).toBe(true);
-    expect(isKitConfirmed({ lastActiveAt: ago(5), kitConfirmedAt: ago(6) })).toBe(false);
-    expect(isKitConfirmed({ lastActiveAt: ago(5) })).toBe(false);
+describe('workState', () => {
+  const at = (turn: number, over: Partial<SessionFacts> = {}) => ({ turn, processes: 0, ...over });
+
+  it('compares the turn with the one the runner saved and the one the desktop copied', () => {
+    expect(workState(at(0), false)).toBe('none');
+    expect(workState(at(4), false)).toBe('unsaved');
+    expect(workState(at(4, { savedTurn: 3, copiedTurn: 3 }), false)).toBe('unsaved');
+    expect(workState(at(4, { savedTurn: 4, copiedTurn: 3 }), false)).toBe('saved');
+    expect(workState(at(4, { savedTurn: 4, copiedTurn: 4 }), false)).toBe('copied');
+  });
+
+  it('is working while a process lives or a claude channel is open, whatever is saved', () => {
+    expect(workState(at(4, { copiedTurn: 4, processes: 1 }), false)).toBe('working');
+    expect(workState(at(4, { copiedTurn: 4 }), true)).toBe('working');
+  });
+
+  it('never reads an unknown turn as nothing to lose', () => {
+    for (const turn of [undefined, null, Number.NaN]) expect(workState({ ...at(1), turn } as never, false)).toBe('unsaved');
+  });
+});
+
+describe('canFree', () => {
+  it('needs work that is saved, copied or never started, and nothing going on', () => {
+    expect(canFree(session('s'))).toBe(false);
+    expect(canFree(session('s', { turn: 0 }))).toBe(true);
+    expect(canFree(session('s', SAVED))).toBe(true);
+    expect(canFree(session('s', COPIED))).toBe(true);
+    expect(canFree(session('s', { ...COPIED, processes: 1 }))).toBe(false);
+    expect(canFree(session('s', { turn: 0, processes: 1 }))).toBe(false);
+    expect(canFree(session('s', { ...COPIED, busy: true }))).toBe(false);
+  });
+
+  it('does not trust a save the last inventory did not list, but a copy stands', () => {
+    expect(canFree(session('s', { ...SAVED, saveMissing: true }))).toBe(false);
+    expect(canFree(session('s', { ...SAVED, ...COPIED, saveMissing: true }))).toBe(true);
+  });
+});
+
+describe('canArchive', () => {
+  it('lets unsaved work go only when two inventories in a row had nothing of the session, and never a running Claude', () => {
+    expect(canArchive(session('s'))).toBe(false);
+    expect(canArchive(session('s', SAVED))).toBe(true);
+    expect(canArchive(session('s', { absentCount: 1 }))).toBe(false);
+    expect(canArchive(session('s', { absentCount: 2 }))).toBe(true);
+    expect(canArchive(session('s', { absentCount: 2, work: 'working' }))).toBe(false);
+    expect(canArchive(session('s', { absentCount: 2, busy: true }))).toBe(false);
+    expect(canArchive(session('s', { state: 'evicted' }))).toBe(true);
   });
 });
 
 describe('idle stop', () => {
   it('stops a running session idle past idleStopMs with no process and no channel, and nothing else', () => {
+    const running = { state: 'running' as const, lastActiveAt: ago(60), ...COPIED };
     const sessions = [
-      session('idle', { state: 'running', lastActiveAt: ago(16) }),
-      session('recent', { state: 'running', lastActiveAt: ago(14) }),
-      session('process', { state: 'running', lastActiveAt: ago(60), processes: 1 }),
-      session('channel', { state: 'running', lastActiveAt: ago(60), openChannels: 1 }),
-      session('busy', { state: 'running', lastActiveAt: ago(60), busy: true }),
+      session('idle', { ...running, lastActiveAt: ago(16) }),
+      session('recent', { ...running, lastActiveAt: ago(14) }),
+      session('process', { ...running, processes: 1 }),
+      session('channel', { ...running, openChannels: 1 }),
+      session('busy', { ...running, busy: true }),
+      session('failed-before', { ...running, stepRetryAt: NOW + 1 }),
     ];
     expect(kinds(planPolicy(NOW, CONFIG, [runner(0)], sessions))).toEqual(['stop:idle']);
   });
@@ -67,40 +120,85 @@ describe('idle stop', () => {
   });
 });
 
+describe('saves', () => {
+  it('asks for one unsaved quiet session per runner, least recently used first, and stops the others meanwhile', () => {
+    const sessions = [
+      session('newer', { state: 'running', lastActiveAt: ago(30) }),
+      session('older', { state: 'running', lastActiveAt: ago(90) }),
+      session('working', { state: 'running', lastActiveAt: ago(300), processes: 1 }),
+      session('saved', { lastActiveAt: ago(300), ...SAVED }),
+      session('gone', { state: 'evicted', lastActiveAt: ago(300) }),
+      session('paused', { lastActiveAt: ago(300), saveRetryAt: NOW + 1 }),
+      session('elsewhere', { runnerId: 'r2' }),
+    ];
+    expect(kinds(planPolicy(NOW, CONFIG, [runner(0), runner(0, { runnerId: 'r2' })], sessions))).toEqual(['save:older', 'stop:newer', 'save:elsewhere']);
+  });
+
+  it('waits while another save runs, while the storage is full, and until an outdated runner updated itself', () => {
+    const sessions = [session('a')];
+    for (const over of [{ saving: true }, { pausedForSpace: true }, { outdated: true }, { online: false }]) {
+      expect(planPolicy(NOW, CONFIG, [runner(0, over)], sessions)).toEqual([]);
+    }
+    expect(kinds(planPolicy(NOW, CONFIG, [runner(0)], [session('a', { saveRetryAt: NOW })]))).toEqual(['save:a']);
+  });
+
+  it('takes turns: a session whose save keeps failing does not hold up the others', () => {
+    const next = (...sessions: SessionFacts[]) => kinds(planPolicy(NOW, CONFIG, [runner(0)], sessions));
+    const failing = session('failing', { lastActiveAt: ago(900), saveRetryAt: NOW - 1 });
+    expect(next(failing, session('fresh'))).toEqual(['save:fresh']);
+    expect(next(failing, session('due-longer', { saveRetryAt: NOW - 2 }))).toEqual(['save:due-longer']);
+  });
+
+  it('retries after 1 min, doubling to 30', () => {
+    expect([1, 2, 3, 4, 5, 6, 20].map((n) => retryPauseMs(n) / 60_000)).toEqual([1, 2, 4, 8, 16, 30, 30]);
+  });
+});
+
 describe('budget', () => {
   it('does nothing at or under budget', () => {
-    const sessions = [session('a', confirmed(1, 90))];
-    expect(planPolicy(NOW, CONFIG, [runner(10 * GB)], sessions)).toEqual([]);
+    expect(plan([runner(10 * GB)], [session('a', COPIED)])).toEqual([]);
   });
 
   it('slims least recently used stopped sessions first and stops at the low water mark', () => {
     // 4 x 3.1 GB = 12.4 GB over a 10 GB budget; target 8.5 GB. Each slim frees 2 GB.
     const sessions = [session('newest', { lastActiveAt: ago(10) }), session('oldest', { lastActiveAt: ago(300) }), session('mid', { lastActiveAt: ago(100) }), session('old', { lastActiveAt: ago(200) })];
-    const actions = planPolicy(NOW, CONFIG, [runner(sum(sessions))], sessions);
+    const actions = plan([runner(sum(sessions))], sessions);
     expect(kinds(actions)).toEqual(['slim:oldest', 'slim:old']);
     expect(actions[0].expectFreedBytes).toBe(2 * GB);
   });
 
-  it('evicts kit-confirmed sessions LRU only after slimming is not enough, and never an unconfirmed one', () => {
+  it('evicts least recently used only after slimming is not enough, and never an unsaved session', () => {
     const sessions = [
-      session('unconfirmed-oldest', { state: 'slim', lastActiveAt: ago(900), bytes: { ws: 5 * GB, home: 0, docker: 0 } }),
-      session('confirmed-old', { state: 'slim', ...confirmed(400, 500), bytes: { ws: 3 * GB, home: 0, docker: 0 } }),
-      session('confirmed-new', { state: 'slim', ...confirmed(100, 200), bytes: { ws: 3 * GB, home: 0, docker: 0 } }),
+      session('unsaved-oldest', { state: 'slim', lastActiveAt: ago(900), ...ws(5) }),
+      session('old', { state: 'slim', lastActiveAt: ago(500), ...COPIED, ...ws(3) }),
+      session('new', { state: 'slim', lastActiveAt: ago(200), ...COPIED, ...ws(3) }),
     ];
-    // 11 GB over a 10 GB budget; target 8.5 GB: evicting confirmed-old (3 GB) reaches 8 GB.
-    expect(kinds(planPolicy(NOW, CONFIG, [runner(11 * GB)], sessions))).toEqual(['evict:confirmed-old']);
+    // 11 GB over a 10 GB budget; target 8.5 GB: evicting old (3 GB) reaches 8 GB.
+    expect(kinds(plan([runner(11 * GB)], sessions))).toEqual(['evict:old']);
+    expect(kinds(plan([runner(60 * GB)], sessions))).toEqual(['evict:old', 'evict:new']);
+  });
+
+  it('evicts what the desktop has, or what never ran, before what is saved on the runner only', () => {
+    const slim = { state: 'slim' as const, ...ws(3) };
+    const sessions = [
+      session('saved', { ...slim, ...SAVED, lastActiveAt: ago(900) }),
+      session('never-ran', { ...slim, turn: 0, lastActiveAt: ago(800) }),
+      session('copied', { ...slim, ...COPIED, lastActiveAt: ago(100) }),
+      session('completed-saved', { ...slim, ...SAVED, completed: true, lastActiveAt: ago(50) }),
+    ];
+    expect(kinds(plan([runner(60 * GB)], sessions))).toEqual(['evict:completed-saved', 'evict:never-ran', 'evict:copied', 'evict:saved']);
   });
 
   it('turns a planned slim into an eviction instead of doing both', () => {
     // Slimming frees 2 GB (12 -> 10), still above the 8.5 GB target.
-    const sessions = [session('a', { ...confirmed(100, 200), bytes: { ws: 10 * GB, home: 0, docker: 2 * GB } })];
-    const actions = planPolicy(NOW, CONFIG, [runner(12 * GB)], sessions);
+    const sessions = [session('a', { ...COPIED, bytes: { ws: 10 * GB, home: 0, docker: 2 * GB } })];
+    const actions = plan([runner(12 * GB)], sessions);
     expect(kinds(actions)).toEqual(['evict:a']);
     expect(actions[0].expectFreedBytes).toBe(12 * GB);
   });
 
   it('never slims or evicts a running, busy, channel-holding or process-holding session', () => {
-    const big = { bytes: { ws: 5 * GB, home: 0, docker: 5 * GB }, ...confirmed(1, 300) };
+    const big = { bytes: { ws: 5 * GB, home: 0, docker: 5 * GB }, ...COPIED };
     const sessions = [
       session('running', { ...big, state: 'running' }),
       session('busy', { ...big, busy: true }),
@@ -109,24 +207,66 @@ describe('budget', () => {
       session('failed', { ...big, state: 'failed' }),
       session('creating', { ...big, state: 'creating' }),
     ];
-    expect(planPolicy(NOW, CONFIG, [runner(60 * GB)], sessions).filter((a) => a.kind !== 'stop')).toEqual([]);
+    expect(plan([runner(60 * GB)], sessions).filter((a) => a.kind !== 'stop')).toEqual([]);
   });
 
-  it('treats activity after the confirmation as unconfirmed', () => {
-    const sessions = [session('a', { state: 'slim', lastActiveAt: ago(30), kitConfirmedAt: ago(31), bytes: { ws: 20 * GB, home: 0, docker: 0 } })];
-    expect(planPolicy(NOW, CONFIG, [runner(20 * GB)], sessions)).toEqual([]);
-  });
-
-  it('plans nothing destructive on a busy runner or one whose inventory predates its last step', () => {
-    const sessions = [session('a', confirmed(100, 200))];
-    expect(planPolicy(NOW, CONFIG, [runner(60 * GB, { busy: true })], sessions)).toEqual([]);
-    expect(planPolicy(NOW, CONFIG, [runner(60 * GB, { inventoryFresh: false })], sessions)).toEqual([]);
-    expect(planPolicy(NOW, CONFIG, [runner(60 * GB, { online: false })], sessions)).toEqual([]);
+  it('plans nothing destructive on a runner that is offline or whose inventory predates its last step', () => {
+    const sessions = [session('a', COPIED)];
+    expect(plan([runner(60 * GB, { inventoryFresh: false })], sessions)).toEqual([]);
+    expect(plan([runner(60 * GB, { online: false })], sessions)).toEqual([]);
   });
 
   it('only plans for sessions on the runner that is over budget', () => {
-    const sessions = [session('other', { runnerId: 'r2', ...confirmed(100, 200) })];
-    expect(planPolicy(NOW, CONFIG, [runner(60 * GB), runner(0, { runnerId: 'r2' })], sessions)).toEqual([]);
+    const sessions = [session('other', { runnerId: 'r2', ...COPIED })];
+    expect(plan([runner(60 * GB), runner(0, { runnerId: 'r2' })], sessions)).toEqual([]);
+  });
+
+  it('passes over a session whose last step failed until its pause is over', () => {
+    const sessions = [session('stuck', { ...COPIED, ...ws(5), state: 'slim', lastActiveAt: ago(900), stepRetryAt: NOW + 1 }), session('next', { ...COPIED, ...ws(5), state: 'slim' })];
+    expect(kinds(plan([runner(12 * GB)], sessions))).toEqual(['evict:next']);
+    sessions[0].stepRetryAt = NOW;
+    expect(kinds(plan([runner(12 * GB)], sessions))).toEqual(['evict:stuck']);
+  });
+});
+
+describe('cleanup by the size of the storage and the system disk', () => {
+  /** 5 GB in the storage and 2 GB of Claude files on the system disk each, least recently used first. */
+  const sessions = ['a', 'b', 'c', 'd'].map((id, i) => session(id, { state: 'slim', ...COPIED, lastActiveAt: ago(900 - i), bytes: { ws: 5 * GB, home: 2 * GB, docker: 0 } }));
+
+  it('starts above 80% of the storage, under budget or not, and goes on to 70%', () => {
+    expect(plan([storeRunner(80)], sessions)).toEqual([]);
+    // 81 -> 70 takes three sessions of 5 GB in the storage.
+    expect(kinds(plan([storeRunner(81)], sessions))).toEqual(['evict:a', 'evict:b', 'evict:c']);
+    expect(kinds(plan([storeRunner(61)], sessions, [], { ...CONFIG, cleanupStart: 0.6, cleanupStop: 0.55 }))).toEqual(['evict:a', 'evict:b']);
+  });
+
+  it('once started, goes on to the stop mark even when a step freed less than expected', () => {
+    expect(plan([storeRunner(75)], sessions)).toEqual([]);
+    expect(kinds(plan([storeRunner(75, { cleaning: { store: true, budget: false } })], sessions))).toEqual(['evict:a']);
+    expect(cleaningNow(storeRunner(75, { cleaning: { store: true, budget: true } }), CONFIG)).toEqual({ store: true, budget: false });
+    expect(cleaningNow(storeRunner(70, { cleaning: { store: true, budget: false } }), CONFIG).store).toBe(false);
+    expect(cleaningNow(runner(9 * GB, { cleaning: { store: false, budget: true } }), CONFIG).budget).toBe(true);
+    expect(cleaningNow(runner(8.5 * GB, { cleaning: { store: false, budget: true } }), CONFIG).budget).toBe(false);
+  });
+
+  it('counts what the steps in flight will free, so it does not plan too much', () => {
+    expect(kinds(plan([storeRunner(81, { freeing: { store: 5 * GB, system: 2 * GB } })], sessions.slice(1)))).toEqual(['evict:b', 'evict:c']);
+    expect(plan([storeRunner(81, { freeing: { store: 11 * GB, system: 0 } })], sessions)).toEqual([]);
+  });
+
+  it('frees the system disk only with steps that free something there', () => {
+    const disk = { total: 100 * GB, free: 7 * GB }; // 3 GB short of 10%
+    const inStore = session('home-in-store', { state: 'slim', ...COPIED, homeInStore: true, lastActiveAt: ago(999), bytes: { ws: 5 * GB, home: 2 * GB, docker: 0 } });
+    const slimmable = session('docker-only', { lastActiveAt: ago(998), bytes: { ws: GB, home: GB, docker: 9 * GB } });
+    const idleBase = base('idle', { useCount: 2, lastUsedAt: ago(5 * HOUR) });
+    expect(kinds(plan([storeRunner(50, { disk })], [inStore, slimmable, ...sessions], [idleBase]))).toEqual(['evict:a', 'evict:b']);
+    expect(plan([storeRunner(50, { disk: { total: 100 * GB, free: 10 * GB } })], sessions)).toEqual([]);
+  });
+
+  it('does not free Claude files on the system disk for the sake of the storage', () => {
+    const homeOnly = session('home-only', { state: 'slim', ...COPIED, lastActiveAt: ago(999), bytes: { ws: 0, home: 2 * GB, docker: 0 } });
+    const homeInStore = session('home-in-store', { state: 'slim', ...COPIED, homeInStore: true, lastActiveAt: ago(998), bytes: { ws: 0, home: 12 * GB, docker: 0 } });
+    expect(kinds(plan([storeRunner(81)], [homeOnly, homeInStore]))).toEqual(['evict:home-in-store']);
   });
 });
 
@@ -138,33 +278,33 @@ describe('timed slim', () => {
       session('old', { lastActiveAt: ago(25 * 60) }),
       session('recent', { lastActiveAt: ago(23 * 60) }),
       session('running', { state: 'running', lastActiveAt: ago(25 * 60), processes: 1 }),
-      session('slim', { state: 'slim', lastActiveAt: ago(25 * 60), bytes: { ws: GB, home: 0, docker: 0 } }),
+      session('slim', { state: 'slim', lastActiveAt: ago(25 * 60), ...ws(1) }),
     ];
-    expect(kinds(planPolicy(NOW, TIMED, [runner(GB)], sessions))).toEqual(['slim:old']);
-    expect(planPolicy(NOW, CONFIG, [runner(GB)], sessions)).toEqual([]);
+    expect(kinds(plan([runner(GB)], sessions, [], TIMED))).toEqual(['slim:old']);
+    expect(plan([runner(GB)], sessions)).toEqual([]);
   });
 
   it('does not plan a second step for a session the budget already acts on', () => {
     const sessions = [session('a', { lastActiveAt: ago(25 * 60) }), session('b', { lastActiveAt: ago(26 * 60) })];
     const actions = planPolicy(NOW, TIMED, [runner(sum(sessions) + 9 * GB)], sessions);
+    expect(actions.length).toBeGreaterThan(0);
     expect(new Set(kinds(actions).map((k) => k.split(':')[1])).size).toBe(actions.length);
   });
 });
 
 describe('prebuild builder sessions', () => {
-  it('are exempt from idle stop, timed slim, budget slim and eviction', () => {
+  it('are exempt from saves, idle stop, timed slim, budget slim and eviction', () => {
     const TIMED: PolicyConfig = { ...CONFIG, slimAfterMs: 60_000 };
     const sessions = [
       session('pb-b-000000000001', { state: 'running', lastActiveAt: ago(600) }),
-      session('pb-b-000000000002', { ...confirmed(100, 200), lastActiveAt: ago(600), kitConfirmedAt: ago(500), bytes: { ws: 20 * GB, home: 0, docker: 20 * GB } }),
+      session('pb-b-000000000002', { ...COPIED, lastActiveAt: ago(600), bytes: { ws: 20 * GB, home: 0, docker: 20 * GB } }),
     ];
     expect(planPolicy(NOW, TIMED, [runner(60 * GB)], sessions)).toEqual([]);
   });
 
-  it('do not count as unconfirmed sessions in an admission refusal', () => {
-    const sessions = [session('pb-b-000000000001', { state: 'running', bytes: { ws: 6 * GB, home: 0, docker: 6 * GB } }), session('u1', { state: 'running', bytes: { ws: 12 * GB, home: 0, docker: 0 } })];
-    const result = checkAdmission(runner(24 * GB), sessions, 0.85);
-    expect(result).toMatchObject({ ok: false, unconfirmed: 1 });
+  it('do not count as working or unsaved sessions in an admission refusal', () => {
+    const sessions = [session('pb-b-000000000001', { state: 'running', ...ws(12) }), session('u1', { state: 'running', ...ws(12) })];
+    expect(checkAdmission(runner(24 * GB), sessions, [], NOW, CONFIG)).toMatchObject({ verdict: 'refuse', working: 0, unsaved: 1 });
   });
 });
 
@@ -213,18 +353,18 @@ describe('base purge', () => {
   });
 });
 
-describe('budget with bases and the store floor (rev 4)', () => {
+describe('budget with bases (rev 4)', () => {
   it('slims, then evicts, and deletes bases only when that is not enough', () => {
     const sessions = [
       session('stopped', { lastActiveAt: ago(300), bytes: { ws: 1 * GB, home: 0, docker: 1 * GB } }),
-      session('confirmed', { state: 'slim', ...confirmed(400, 500), bytes: { ws: 3 * GB, home: 0, docker: 0 } }),
+      session('copied', { state: 'slim', lastActiveAt: ago(500), ...COPIED, ...ws(3) }),
     ];
     const bases = [base('idle', { useCount: 2, lastUsedAt: ago(5 * HOUR) })];
     // Target 8.5 GB: slim (1) + evict (3) turns 12 GB into 8, but 14 GB into 10.
-    expect(kinds(planPolicy(NOW, CONFIG, [runner(12 * GB)], sessions, bases))).toEqual(['slim:stopped', 'evict:confirmed']);
-    const actions = planPolicy(NOW, CONFIG, [runner(14 * GB)], sessions, bases);
-    expect(kinds(actions)).toEqual(['slim:stopped', 'evict:confirmed', 'deleteBase:idle']);
-    expect(actions[2]).toMatchObject({ budget: true, expectFreedBytes: 4 * GB });
+    expect(kinds(plan([runner(12 * GB)], sessions, bases))).toEqual(['slim:stopped', 'evict:copied']);
+    const actions = plan([runner(14 * GB)], sessions, bases);
+    expect(kinds(actions)).toEqual(['slim:stopped', 'evict:copied', 'deleteBase:idle']);
+    expect(actions[2]).toMatchObject({ forSpace: true, expectFreedBytes: 4 * GB });
   });
 
   it('deletes superseded bases first, then the least recently used, and none used in the last hour or mostly shared with sessions', () => {
@@ -235,69 +375,54 @@ describe('budget with bases and the store floor (rev 4)', () => {
       base('recent', { repoId: 'r3', useCount: 2, lastUsedAt: ago(30) }),
       base('mostly-shared', { repoId: 'r4', useCount: 2, lastUsedAt: ago(22 * HOUR), exclusiveBytes: 1 * GB }),
     ];
-    expect(kinds(planPolicy(NOW, CONFIG, [runner(60 * GB)], [], bases))).toEqual(['deleteBase:superseded', 'deleteBase:lru', 'deleteBase:newer']);
+    expect(kinds(plan([runner(60 * GB)], [], bases))).toEqual(['deleteBase:superseded', 'deleteBase:lru', 'deleteBase:newer']);
   });
 
-  it('slims and evicts completed sessions before touching any other, but never an unconfirmed one', () => {
+  it('slims and evicts completed sessions before touching any other, but never an unsaved one', () => {
     const sessions = [
-      session('old', { ...confirmed(800, 900) }),
-      session('done', { completed: true, ...confirmed(20, 30) }),
-      session('done-unconfirmed', { completed: true, lastActiveAt: ago(25) }),
-      session('done-running', { completed: true, state: 'running', processes: 1, ...confirmed(20, 30) }),
+      session('old', { ...COPIED, lastActiveAt: ago(900) }),
+      session('done', { completed: true, ...COPIED, lastActiveAt: ago(30) }),
+      session('done-unsaved', { completed: true, lastActiveAt: ago(25) }),
+      session('done-running', { completed: true, state: 'running', processes: 1, lastActiveAt: ago(30) }),
     ];
     // Each session holds 3.1 GB, 2 of them docker. Target 8.5 GB.
-    expect(kinds(planPolicy(NOW, CONFIG, [runner(10.5 * GB)], sessions))).toEqual(['slim:done']);
-    expect(kinds(planPolicy(NOW, CONFIG, [runner(13.6 * GB)], sessions))).toEqual(['slim:done-unconfirmed', 'evict:done']);
-    expect(kinds(planPolicy(NOW, CONFIG, [runner(15.6 * GB)], sessions))).toEqual(['slim:done-unconfirmed', 'evict:done', 'slim:old']);
-  });
-
-  it('frees space when the store is below its floor even under budget', () => {
-    const sessions = [session('stopped', { lastActiveAt: ago(300), bytes: { ws: 1 * GB, home: 0, docker: 3 * GB } })];
-    // 100 GB store, 5 GB free: 5 GB short of the 10% floor; the budget (10 GB) is not exceeded.
-    expect(kinds(planPolicy(NOW, CONFIG, [storeRunner(4 * GB, { total: 100 * GB, free: 5 * GB })], sessions))).toEqual(['slim:stopped']);
-    expect(planPolicy(NOW, CONFIG, [storeRunner(4 * GB, { total: 100 * GB, free: 50 * GB })], sessions)).toEqual([]);
-  });
-
-  it('admission refuses below the store floor unless slimming and evicting can lift it', () => {
-    const unconfirmed = [session('u1', { state: 'running', bytes: { ws: 2 * GB, home: 0, docker: 0 } })];
-    const refused = checkAdmission(storeRunner(2 * GB, { total: 100 * GB, free: 8 * GB }), unconfirmed, 0.85);
-    expect(refused).toMatchObject({ ok: false, storeFreeBytes: 8 * GB });
-    if (!refused.ok) expect(refused.message).toMatch(/disk store would have 8\.0 GB free of 100\.0 GB.*under the 10\.0 GB floor/);
-    const slimmable = [session('s1', { lastActiveAt: ago(300), bytes: { ws: 1 * GB, home: 0, docker: 3 * GB } })];
-    expect(checkAdmission(storeRunner(4 * GB, { total: 100 * GB, free: 8 * GB }), slimmable, 0.85)).toEqual({ ok: true });
-    expect(checkAdmission(storeRunner(2 * GB, { total: 100 * GB, free: 8 * GB }), unconfirmed, 0.85, { storeFloor: 0.05 })).toEqual({ ok: true });
-  });
-});
-
-describe('legacy (rev 3) sessions on a rev 4 runner', () => {
-  it('purges a kit-confirmed legacy session with zero bytes, never an unconfirmed one', () => {
-    const zero = { bytes: { ws: 0, home: 0, docker: 0 } };
-    const sessions = [
-      session('legacy-confirmed', { ...zero, state: 'slim', legacy: true, ...confirmed(100, 200) }),
-      session('legacy-unconfirmed', { ...zero, state: 'slim', legacy: true }),
-      session('not-legacy', { ...zero, state: 'slim', ...confirmed(100, 200) }),
-    ];
-    const actions = planPolicy(NOW, CONFIG, [runner(0)], sessions);
-    expect(kinds(actions)).toEqual(['evict:legacy-confirmed']);
-    expect(planPolicy(NOW, CONFIG, [runner(0, { inventoryFresh: false })], sessions)).toEqual([]);
+    expect(kinds(plan([runner(10.5 * GB)], sessions))).toEqual(['slim:done']);
+    expect(kinds(plan([runner(13.6 * GB)], sessions))).toEqual(['slim:done-unsaved', 'evict:done']);
+    expect(kinds(plan([runner(15.6 * GB)], sessions))).toEqual(['slim:done-unsaved', 'evict:done', 'slim:old']);
   });
 });
 
 describe('admission', () => {
+  const admit = (r: RunnerFacts, sessions: SessionFacts[], config = CONFIG) => checkAdmission(r, sessions, [], NOW, config);
+
   it('admits when under budget, or when eviction can bring usage under budget', () => {
-    expect(checkAdmission(runner(5 * GB), [], 0.85)).toEqual({ ok: true });
-    const sessions = [session('a', { ...confirmed(100, 200), bytes: { ws: 4 * GB, home: 0, docker: 0 }, state: 'slim' })];
-    expect(checkAdmission(runner(12 * GB), sessions, 0.85)).toEqual({ ok: true });
+    expect(admit(runner(5 * GB), [])).toEqual({ verdict: 'ok' });
+    expect(admit(runner(12 * GB), [session('a', { ...SAVED, ...ws(4), state: 'slim' })])).toEqual({ verdict: 'ok' });
   });
 
-  it('refuses with bytes used, budget and the unconfirmed count when nothing more can be freed', () => {
+  it('refuses with bytes used, budget and who holds the space when nothing more can be freed', () => {
     const sessions = [
-      session('u1', { state: 'running', bytes: { ws: 6 * GB, home: 0, docker: 0 } }),
-      session('u2', { state: 'slim', bytes: { ws: 6 * GB, home: 0, docker: 0 } }),
-      session('gone', { state: 'evicted', bytes: { ws: 0, home: 0, docker: 0 } }),
+      session('u1', { state: 'running', processes: 1, ...ws(6) }),
+      session('u2', { state: 'slim', ...ws(6) }),
+      session('gone', { state: 'evicted', ...ws(0) }),
     ];
-    const result = checkAdmission(runner(12 * GB), sessions, 0.85);
-    expect(result).toMatchObject({ ok: false, usedBytes: 12 * GB, budgetBytes: 10 * GB, unconfirmed: 2 });
-    if (!result.ok) expect(result.message).toMatch(/12\.0 GB used of a 10\.0 GB budget.*2 session/);
+    const result = admit(runner(12 * GB), sessions);
+    expect(result).toMatchObject({ verdict: 'refuse', usedBytes: 12 * GB, budgetBytes: 10 * GB, working: 1, unsaved: 1 });
+    if (result.verdict !== 'ok') expect(result.message).toMatch(/12\.0 GB used of a 10\.0 GB budget.*1 session\(s\) are working and 1 are not saved yet/);
+  });
+
+  it('below the store floor waits for cleanup that can lift it, and refuses otherwise', () => {
+    const unsaved = [session('u1', { state: 'running', ...ws(2) })];
+    const refused = admit(storeRunner(92), unsaved);
+    expect(refused).toMatchObject({ verdict: 'refuse', storeFreeBytes: 8 * GB });
+    if (refused.verdict !== 'ok') expect(refused.message).toMatch(/disk store has 8\.0 GB free of 100\.0 GB.*needs 10\.0 GB/);
+    const slimmable = [session('s1', { bytes: { ws: 1 * GB, home: 0, docker: 3 * GB } })];
+    expect(admit(storeRunner(92), slimmable)).toMatchObject({ verdict: 'wait', storeFreeBytes: 11 * GB });
+    // A session whose last step failed is still something to free; so is a step in flight.
+    expect(admit(storeRunner(92), [{ ...slimmable[0], stepRetryAt: NOW + 1 }])).toMatchObject({ verdict: 'wait' });
+    expect(admit(storeRunner(92, { freeing: { store: 3 * GB, system: 0 } }), unsaved)).toMatchObject({ verdict: 'wait' });
+    expect(admit(storeRunner(92), unsaved, { ...CONFIG, storeFloor: 0.05 })).toEqual({ verdict: 'ok' });
+    // Between the cleanup mark and the floor there is room to start at once.
+    expect(admit(storeRunner(85), unsaved)).toEqual({ verdict: 'ok' });
   });
 });

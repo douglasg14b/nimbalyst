@@ -10,7 +10,8 @@ import { DaemonError } from '../errors.ts';
 import type { CommandRunner } from '../command.ts';
 import { CREDENTIALS_STEP, DockerExecBackend, buildDockerExec, parseProcStats } from '../exec.ts';
 import { parseDockerSize } from '../inventory.ts';
-import { KIT_IMPORT_SCRIPT, cwdProjectKey } from '../transfer/conversation.ts';
+import { NEWEST_REF } from '../../protocol/transfer.ts';
+import { CONVERSATION_RESTORE_SCRIPT, cwdProjectKey } from '../transfer/conversation.ts';
 import { opHandle } from '../transfer/helper.ts';
 import { missingFrom, validateShas } from '../transfer/store.ts';
 import { ProcessManager } from '../processManager.ts';
@@ -238,6 +239,91 @@ describe('ProcessManager kill and the detached reaper', () => {
   });
 });
 
+describe('ProcessManager results and lost VMs', () => {
+  const run = (pm: ProcessManager, channelId: number, sessionId = 's1') =>
+    pm.spawn({ channelId, sessionId, target: TARGET, args: [], env: {}, cwd: '/' });
+
+  it('gives a client that comes back after the end the rest of the output, then the exit', async () => {
+    const { backend, sink, pm, spawn } = setup();
+    const pid = spawn(1);
+    const h = backend.handle(pid);
+    h.stdout.write('{"a":1}\n');
+    await flush();
+    pm.detachAll();
+    h.stdout.write('{"b":2}\n');
+    h.exit(3);
+    await waitUntil(() => sink.messages('exit').length === 1);
+    expect(pm.list()).toEqual([]);
+
+    expect(pm.attach(2, pid, 's1', 8)).toEqual({ replayFromOffset: 8, replayedBytes: 8, gap: false });
+    expect(sink.data(2).map(d => d.text)).toEqual(['{"b":2}\n']);
+    expect(sink.events.at(-1)).toEqual({ kind: 'msg', msg: { type: 'exit', channelId: 2, processId: pid, code: 3, signal: null } });
+    // The channel is free again, and a client that lost this answer too may ask once more.
+    pm.attach(2, pid, 's1', 8);
+    expect(sink.messages('exit')).toHaveLength(3);
+    expect(() => pm.attach(3, pid, 'other')).toThrow(expect.objectContaining({ code: 'not_found' }));
+  });
+
+  it('keeps a result for a day when nobody was there, for minutes when someone was, and the newest ones under the cap', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { backend, sink, pm, spawn } = setup();
+    const [away, attached] = [spawn(1), spawn(2)];
+    pm.detach(1);
+    for (const pid of [away, attached]) backend.handle(pid).exit(0);
+    await waitUntil(() => sink.messages('exit').length === 2);
+    vi.advanceTimersByTime(11 * 60_000);
+    expect(() => pm.attach(3, attached)).toThrow(expect.objectContaining({ code: 'not_found' }));
+    pm.attach(3, away);
+    vi.advanceTimersByTime(11 * 60_000); // collected
+    expect(() => pm.attach(3, away)).toThrow(expect.objectContaining({ code: 'not_found' }));
+
+    const capped = new ProcessManager({ backend, sink, replayBufferBytes: 1024, detachedTtlMs: 60_000, results: { uncollectedMs: 1000, collectedMs: 1000, totalBytes: 1500 } });
+    const pids = [1, 2].map((channel) => run(capped, channel));
+    for (const pid of pids) {
+      backend.handle(pid).stdout.write(`${'x'.repeat(999)}\n`);
+      backend.handle(pid).exit(0);
+      await waitUntil(() => capped.list().every((p) => p.processId !== pid));
+    }
+    expect(() => capped.attach(3, pids[0])).toThrow(expect.objectContaining({ code: 'not_found' }));
+    expect(capped.attach(3, pids[1], undefined, 0)).toMatchObject({ replayedBytes: 1000 });
+  });
+
+  it('killSession counts a process as ended when docker never says so, and ignores what comes later', async () => {
+    const backend = new FakeBackend();
+    backend.signal = async () => {}; // the VM is gone: nothing arrives, docker exec stays
+    const sink = new RecordingSink();
+    const ended: string[] = [];
+    const pm = new ProcessManager({ backend, sink, replayBufferBytes: 1024, detachedTtlMs: 60_000, killWaitMs: 20, onClaudeExit: (id) => ended.push(id) });
+    const pid = run(pm, 1);
+    await pm.killSession('s1', 10);
+    expect(sink.messages('exit')).toEqual([{ type: 'exit', channelId: 1, processId: pid, code: null, signal: 'SIGKILL' }]);
+    expect(backend.handle(pid).localKilled).toBe(true);
+    expect(ended).toEqual(['s1']);
+    backend.handle(pid).stdout.write('late');
+    backend.handle(pid).stderr.write('late');
+    backend.handle(pid).exit(0);
+    await flush();
+    await flush();
+    expect(sink.data()).toEqual([]);
+    expect(sink.messages('exit')).toHaveLength(1);
+  });
+
+  it('ends the processes of sessions whose VM is gone, but not the transfers that need no VM', () => {
+    const { sink, pm } = setup();
+    const lost = run(pm, 1, 's1');
+    const alive = run(pm, 2, 's2');
+    const upload = new FakeHandle({ target: TARGET, processId: 'op', args: [], env: {}, cwd: '/' });
+    pm.spawnOp({ channelId: 3, sessionId: 's1', op: 'git.push', handle: upload });
+    pm.endLost((id) => id === 's2', Date.now() - 1000); // listed before they started
+    expect(sink.messages('exit')).toEqual([]);
+    pm.endLost((id) => id === 's2');
+    expect(sink.messages('exit')).toEqual([expect.objectContaining({ processId: lost })]);
+    expect(pm.list().map((p) => p.processId)).toEqual([alive]);
+    expect(upload.localKilled).toBe(false);
+    expect(pm.running).toBe(2);
+  });
+});
+
 describe('docker exec invocation', () => {
   it('keeps env values off argv and never lets a client variable steer the docker CLI', () => {
     const { args, env } = buildDockerExec(
@@ -411,18 +497,17 @@ describe('killing the CLI process tree inside the container', () => {
 describe('channel ops in the process manager (rev 3)', () => {
   const opHandleFor = () => new FakeHandle({ target: TARGET, processId: 'op', args: [], env: {}, cwd: '/' });
 
-  it('kills a stdin op that detaches before its input ended, and keeps one whose input was complete', async () => {
+  it('a detach ends an op that the next attempt resumes, and keeps one that works on the runner alone', async () => {
     const { pm, sink, backend } = setup();
-    const partial = opHandleFor();
-    pm.spawnOp({ channelId: 1, sessionId: 's1', op: 'kit.import', handle: partial });
-    pm.stdin(1, Buffer.from('half a tar'));
-    pm.detach(1);
-    expect(partial.localKilled).toBe(true);
+    for (const op of ['blob.put', 'save.fetch'] as const) {
+      const resumable = opHandleFor();
+      pm.spawnOp({ channelId: 1, sessionId: 's1', op, handle: resumable });
+      pm.detach(1);
+      expect(resumable.localKilled).toBe(true);
+    }
 
     const complete = opHandleFor();
     pm.spawnOp({ channelId: 2, sessionId: 's1', op: 'git.push', handle: complete });
-    pm.stdin(2, Buffer.from('bundle'));
-    pm.eof(2);
     pm.detach(2);
     expect(complete.localKilled).toBe(false);
     expect(backend.signals).toEqual([]); // ops are never signalled inside a container
@@ -434,7 +519,7 @@ describe('channel ops in the process manager (rev 3)', () => {
   it('kill() on an op stops its local handle', () => {
     const { pm } = setup();
     const h = opHandleFor();
-    const id = pm.spawnOp({ channelId: 1, sessionId: 's1', op: 'kit.export', handle: h });
+    const id = pm.spawnOp({ channelId: 1, sessionId: 's1', op: 'config.apply', handle: h });
     expect(pm.kill(id, 'SIGTERM')).toBe(true);
     expect(h.localKilled).toBe(true);
   });
@@ -443,7 +528,7 @@ describe('channel ops in the process manager (rev 3)', () => {
     let changes = 0;
     const pm = new ProcessManager({ backend: new FakeBackend(), sink: new RecordingSink(), replayBufferBytes: 1024, detachedTtlMs: 60_000, onChange: () => changes++ });
     const h = opHandleFor();
-    pm.spawnOp({ channelId: 1, sessionId: 's1', op: 'kit.export', handle: h });
+    pm.spawnOp({ channelId: 1, sessionId: 's1', op: 'config.apply', handle: h });
     expect(changes).toBe(1);
     h.exit(0);
     await waitUntil(() => changes === 2);
@@ -483,20 +568,20 @@ describe('opHandle', () => {
   });
 });
 
-describe('kit.import re-keying', () => {
-  const hasShell = spawnSync('sh', ['-c', 'command -v tar mktemp stat chown >/dev/null'], { windowsHide: true }).status === 0;
+describe('conversation.restore re-keying', () => {
+  const hasShell = spawnSync('sh', ['-c', 'command -v git mktemp stat chown >/dev/null'], { windowsHide: true }).status === 0;
 
   it('keys a conversation folder by cwd the way the CLI does', () => {
     expect(cwdProjectKey('/workspaces/project')).toBe('-workspaces-project');
     expect(cwdProjectKey('/workspaces/e2e.gitkit_1')).toBe('-workspaces-e2e-gitkit-1');
   });
 
-  it.skipIf(!hasShell)('moves a kit made under another cwd into the session\'s folder and keeps the previous copy', () => {
+  it.skipIf(!hasShell)('moves a conversation made under another cwd into the session\'s folder and keeps the previous copy', () => {
     const root = mkdtempSync(join(tmpdir(), 'nim-kit-'));
     try {
       const src = join(root, 'src');
       const home = join(root, 'home');
-      // A rev 3 kit: the conversation lives under /workspaces/<sessionId>'s key.
+      // From a rev 3 session: the conversation lives under /workspaces/<sessionId>'s key.
       mkdirSync(join(src, '-workspaces-s1', 'conv-1', 'subagents'), { recursive: true });
       writeFileSync(join(src, '-workspaces-s1', 'conv-1.jsonl'), 'old cwd\n');
       writeFileSync(join(src, '-workspaces-s1', 'conv-1', 'subagents', 'a.jsonl'), 'sub\n');
@@ -504,10 +589,11 @@ describe('kit.import re-keying', () => {
       writeFileSync(join(home, 'projects', '-workspaces-project', 'before.jsonl'), 'before\n');
       const sh = (script: string, args: string[], input?: Buffer) => spawnSync('sh', ['-c', script, 'sh', ...args], { input, windowsHide: true });
       const posixPath = (p: string) => p.replace(/\\/g, '/');
-      const tar = sh('cd "$1" && tar -cf - .', [posixPath(src)]);
-      expect(tar.status).toBe(0);
+      const made = sh(`cd "$1" && git init -q && git add . && git -c user.name=a -c user.email=a@x.invalid commit -q -m c && git update-ref ${NEWEST_REF} HEAD && git rev-parse HEAD`, [posixPath(src)]);
+      expect(made.status).toBe(0);
+      const bundle = sh(`cd "$1" && git bundle create -q - ${NEWEST_REF}`, [posixPath(src)]);
 
-      const r = sh(KIT_IMPORT_SCRIPT, [posixPath(home), cwdProjectKey('/workspaces/project')], tar.stdout);
+      const r = sh(CONVERSATION_RESTORE_SCRIPT, [posixPath(home), cwdProjectKey('/workspaces/project'), made.stdout.toString().trim(), posixPath(join(root, 'store.git'))], bundle.stdout);
       expect(r.stderr.toString()).toBe('');
       expect(r.status).toBe(0);
       const key = join(home, 'projects', '-workspaces-project');

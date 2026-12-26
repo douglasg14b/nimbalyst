@@ -120,7 +120,7 @@ There are no acknowledgements, so a socket drop can lose stdout that was in flig
 | `session.get` / `session.list` | Report sessions and their processes. |
 | `session.stop` | Kill the session's processes, wait for a running save, then stop the VM. |
 | `session.slim` | Remove a stopped session's VM and Docker disk. |
-| `session.save { turn, have, full? }` | Save the session's last turn, starting its VM when needed. Returns the existing save when it is of that turn. `bad_request` while Claude runs. |
+| `session.save { turn, have, full? }` | Save the session's last turn, starting its VM when needed (a slimmed session gets one just for this). Returns the existing save when it is of that turn. `bad_request` while Claude runs. |
 | `session.saveCopied { saveId }` | The desktop has this save: delete it. |
 | `session.purge { keepSave? }` | Remove the session's VM and disks. With `keepSave` its save file stays, and it is refused while the last turn is not saved. |
 | `session.destroy` | Kill the session's processes, then remove its session host. Its disks stay unless the daemon runs with `DESTROY_VOLUMES=1`. |

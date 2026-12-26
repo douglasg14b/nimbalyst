@@ -991,6 +991,82 @@ describe('stop, slim, purge', () => {
     expect(h.index((c) => c[0] === 'docker' && c[1] === 'rm')).toBeLessThan(h.index((c) => c[0] === 'filefrag' && c.at(-1)!.endsWith('docker.img')));
   });
 
+  describe('a slimmed session that has to be saved', () => {
+    const slimmed = async (opts: HarnessOptions = {}) => {
+      const h = await harness(opts);
+      await h.manager.create({ sessionId: 's1' });
+      await h.manager.stop('s1');
+      await h.manager.slim('s1');
+      h.calls.length = 0;
+      return h;
+    };
+    const runArgs = (h: Awaited<ReturnType<typeof harness>>) => h.calls.find((c) => c[1] === 'run')!;
+
+    it('gets a host on the disks it kept, without a setup, and is slim again afterwards', async () => {
+      let present = (): boolean[] => [];
+      let disks: boolean[] = [];
+      const h = await slimmed({
+        before: (args) => {
+          if (args[0] === 'run') disks = present();
+          return undefined;
+        },
+      });
+      present = () => ['docker.img', 'ws.img', 'home.img'].map((img) => existsSync(h.sessionFile('s1', img)));
+      await writeFile(h.sessionFile('s1', 'ws.img'), 'work');
+      await writeFile(h.sessionFile('s1', 'home.img'), 'conversation');
+      expect(await h.manager.start('s1')).toBe(true);
+      expect(disks).toEqual([true, true, true]); // the session host does not start without all of them
+      expect(h.manager.host('s1')?.containerId).toBe('host-s1');
+      expect(h.setupSpecs).toHaveLength(1); // the one of its creation
+      // To the control server it stays slim: a start of it then still takes its Docker disk from a base.
+      expect((await h.manager.inventory()).sessions).toMatchObject([{ sessionId: 's1', hostState: 'absent', bytes: { docker: 0 } }]);
+
+      await h.manager.endSaveHost('s1');
+      expect(h.hosts.has('s1')).toBe(false);
+      expect(existsSync(h.sessionFile('s1', 'docker.img'))).toBe(false);
+      expect(await readFile(h.sessionFile('s1', 'ws.img'), 'utf8')).toBe('work');
+      expect(await readFile(h.sessionFile('s1', 'home.img'), 'utf8')).toBe('conversation');
+    });
+
+    it('gets its Claude files from the volume when they are in one, never an empty disk in front of it', async () => {
+      const h = await slimmed({ volumes: ['nim-home-s1'] });
+      await h.manager.start('s1');
+      expect(runArgs(h)).toContain('nim-home-s1:/nim/claude-home');
+      expect(existsSync(h.sessionFile('s1', 'home.img'))).toBe(false);
+    });
+
+    it('is set up as ever when it is started meanwhile, and that host stays', async () => {
+      const h = await slimmed();
+      await h.makeBase('b1');
+      await h.manager.start('s1');
+      expect(await h.manager.create({ sessionId: 's1', fromBase: 'b1' })).toMatchObject({ fromBase: 'b1', devId: 'dev-1' });
+      await h.manager.endSaveHost('s1');
+      expect(h.hosts.get('s1')?.state).toBe('running');
+      expect(await readFile(h.sessionFile('s1', 'docker.img'), 'utf8')).toBe('base-docker');
+    });
+
+    it('leaves nothing behind when its host does not start', async () => {
+      let broken = false;
+      const h = await slimmed({ answer: (args) => (broken && args[0] === 'run' ? fail('no VM') : undefined) });
+      broken = true;
+      await expect(h.manager.start('s1')).rejects.toThrow(/no VM/);
+      expect(existsSync(h.sessionFile('s1', 'docker.img'))).toBe(false);
+      expect(await h.manager.get('s1')).toBeNull();
+      expect(await h.manager.start('other')).toBe(false);
+      expect(existsSync(posix.join(h.dir, 'sessions', 'other'))).toBe(false);
+    });
+
+    it('keeps a Docker disk that is its own when only its host is gone', async () => {
+      const h = await harness();
+      await h.manager.create({ sessionId: 's1' });
+      await writeFile(h.sessionFile('s1', 'docker.img'), 'its images');
+      h.hosts.clear();
+      expect(await h.manager.start('s1')).toBe(true);
+      await h.manager.endSaveHost('s1');
+      expect(await readFile(h.sessionFile('s1', 'docker.img'), 'utf8')).toBe('its images');
+    });
+  });
+
   it('purge removes the host, its disks, nim-disk, nim-home and rev 3 volumes, and reports the bytes', async () => {
     const h = await harness({ volumes: ['nim-ws-s1', 'nim-docker-s1', 'nim-home-s1', 'nim-home-other'] });
     await h.manager.create({ sessionId: 's1' });

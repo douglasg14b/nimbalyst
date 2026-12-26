@@ -279,6 +279,24 @@ describe.skipIf(process.platform === 'win32')('saves', () => {
     await expect(s.rpc('session.save', { sessionId: 's1', turn: 3 })).rejects.toMatchObject({ code: 'bad_request' });
   }, 30_000);
 
+  it('saves a slimmed session, also after a failed try, and ends the host it started for that', async () => {
+    const s = await startSession();
+    renameSync(join(s.ws, '.git'), join(s.dir, 'hidden'));
+    await s.endTurn(await s.claude('s1', 1), 1);
+    await s.rpc('session.stop', { sessionId: 's1' });
+    await s.rpc('session.slim', { sessionId: 's1' });
+    s.store.lifecycle.length = 0;
+    await expect(s.rpc('session.save', { sessionId: 's1', turn: 1 })).rejects.toThrow(/no repository/);
+    renameSync(join(s.dir, 'hidden'), join(s.ws, '.git'));
+    const [{ save }, again] = await Promise.all([1, 1].map((turn) => s.rpc<{ save: SaveInfo }>('session.save', { sessionId: 's1', turn })));
+    expect(save.turn).toBe(1);
+    expect(again.save).toEqual(save);
+    expect(s.store.lifecycle.filter((step) => step.startsWith('endSaveHost'))).toHaveLength(2); // the failed try, and one for both saves
+    expect(s.store.host('s1')).toBeNull();
+    // Saved, so it may be freed.
+    await s.rpc('session.purge', { sessionId: 's1', keepSave: true });
+  }, 30_000);
+
   it('reports no failure for a turn whose work the running next turn will save', async () => {
     const s = await startSession();
     const first = await s.claude('s1', 1);

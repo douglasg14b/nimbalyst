@@ -74,7 +74,7 @@ A bundle of 0 bytes means that the desktop has all of that part. `saveId` is the
 
 **The runner's own copy.** After a save, the runner puts the workspace bundle into its store for the project, so the desktop never sends an agent's commits back.
 
-**When a save fails,** the runner reports the reason, the session stays `unsaved`, and the control server asks again (`session.save`) after 1 minute, doubling to 30 minutes, one session at a time per runner. `session.save` starts a stopped VM when it has to. A save may take 15 minutes. A turn that was not saved when the daemon restarted is saved the same way.
+**When a save fails,** the runner reports the reason, the session stays `unsaved`, and the control server asks again (`session.save`) after 1 minute, doubling to 30 minutes, one session at a time per runner. `session.save` starts a stopped VM when it has to. A slimmed session has no VM: it gets one without a dev container for the save, on the disks it kept and an empty Docker disk, and both are removed afterwards. To the control server it stays slim throughout, and a start of the session does not wait for such a save but replaces its VM. A save may take 15 minutes. A turn that was not saved when the daemon restarted is saved the same way.
 
 **When the daemon stops** (an update, a reboot), it ends the running turns itself, saves them and lists them as `interruptedTurn`, so the desktop can continue them. See the [README](../README.md), "Restarts and updates".
 

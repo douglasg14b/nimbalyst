@@ -176,6 +176,8 @@ export class FakeStore implements SessionStore {
     return this.records.delete(sessionId);
   }
 
+  /** Slimmed sessions: their work is still on the runner, their host is not. */
+  private readonly slimmed = new Map<string, SessionRecord>();
   /** Lifecycle calls in order, e.g. "stop:s1". */
   readonly lifecycle: string[] = [];
   /** Volume sizes the fake reports and frees: sessionId -> bytes. */
@@ -191,6 +193,8 @@ export class FakeStore implements SessionStore {
 
   async slim(sessionId: string): Promise<number> {
     this.lifecycle.push(`slim:${sessionId}`);
+    const rec = this.records.get(sessionId);
+    if (rec) this.slimmed.set(sessionId, rec);
     this.records.delete(sessionId);
     const v = this.volumes.get(sessionId);
     const freed = v?.docker ?? 0;
@@ -242,10 +246,18 @@ export class FakeStore implements SessionStore {
 
   async start(sessionId: string): Promise<boolean> {
     this.lifecycle.push(`start:${sessionId}`);
+    const slimmed = this.slimmed.get(sessionId);
+    if (slimmed && !this.records.has(sessionId)) this.records.set(sessionId, { ...slimmed, devId: '', forSave: true });
     const rec = this.records.get(sessionId);
     if (!rec) return false;
     Object.assign(rec, { state: 'running', paused: false });
     return true;
+  }
+
+  async endSaveHost(sessionId: string): Promise<void> {
+    if (!this.records.get(sessionId)?.forSave) return;
+    this.lifecycle.push(`endSaveHost:${sessionId}`);
+    this.records.delete(sessionId);
   }
 
   async restart(sessionId: string): Promise<boolean> {

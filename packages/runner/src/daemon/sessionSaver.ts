@@ -22,7 +22,7 @@ export interface SessionSaverOptions {
   run: CommandRunner;
   docker?: string;
   files: SaveFiles;
-  store: Pick<SessionStore, 'host' | 'start'>;
+  store: Pick<SessionStore, 'host' | 'start' | 'endSaveHost'>;
   /** Whether a Claude process of the session is alive. */
   hasClaude: (sessionId: string) => boolean;
   /** The runner's own git stores: a rebuilt session finds the commits there. */
@@ -125,21 +125,28 @@ export class SessionSaver {
     this.assertNoClaude(sessionId);
     const before = this.files.get(sessionId);
     if (!full && before?.save && !before.unsaved && before.save.turn >= (turn as number)) return saveInfo(before.save);
-    if (!this.opts.store.host(sessionId)) {
-      this.waking.add(sessionId);
-      try {
-        if (!(await this.opts.store.start(sessionId))) throw new DaemonError('not_found', `no session ${sessionId} on this runner`);
-      } finally {
-        this.waking.delete(sessionId);
+    try {
+      if (!this.opts.store.host(sessionId)) {
+        this.waking.add(sessionId);
+        try {
+          if (!(await this.opts.store.start(sessionId))) throw new DaemonError('not_found', `no session ${sessionId} on this runner`);
+        } finally {
+          this.waking.delete(sessionId);
+        }
+        this.assertNoClaude(sessionId);
       }
-      this.assertNoClaude(sessionId);
+      const state = this.files.update(sessionId, (s) => {
+        s.turn = Math.max(s.turn, turn as number);
+        s.unsaved = true;
+        s.have = full ? have : [...have, ...s.have];
+      });
+      return saveInfo(await this.start(sessionId, state.turn, full));
+    } finally {
+      // Another save of the session may be using the host; it ends it then.
+      if (!this.isSaving(sessionId)) {
+        await this.opts.store.endSaveHost(sessionId).catch((err) => this.log.warn(`session ${sessionId}: removing the VM it was saved in: ${errorMessage(err)}`, { sessionId, err: errorMessage(err) }));
+      }
     }
-    const state = this.files.update(sessionId, (s) => {
-      s.turn = Math.max(s.turn, turn as number);
-      s.unsaved = true;
-      s.have = full ? have : [...have, ...s.have];
-    });
-    return saveInfo(await this.start(sessionId, state.turn, full));
   }
 
   /** session.saveCopied: the desktop holds the save. False for one that a newer save replaced, whose file stays. */

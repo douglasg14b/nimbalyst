@@ -42,7 +42,7 @@ import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { RUNNER_CLAUDE_HOME, RUNNER_DEFAULT_DEV_DOCKERFILE, RUNNER_DEV_CONTAINER_FEATURES } from '../protocol/claudeConfig.ts';
 import type { RunnerBaseInfo, SessionCreateParams, SessionInfo, SessionRepoSpec, SessionSetupSpec, SystemUsage } from '../protocol/messages.ts';
 import { ensureOk, type CommandRunner, type CommandResult } from './command.ts';
-import { DOCKER_IMG, HOME_IMG, type DiskBytes, type DiskStore, type StoreTotals } from './diskStore.ts';
+import { DOCKER_IMG, HOME_IMG, WS_IMG, type DiskBytes, type DiskStore, type StoreTotals } from './diskStore.ts';
 import { DaemonError } from './errors.ts';
 import { inHost, TOOLS_BIN_IN_CONTAINER, type ExecTarget } from './exec.ts';
 import { parseHostRequirements, type SessionResources } from './hostRequirements.ts';
@@ -127,6 +127,12 @@ export interface SessionRecord {
   state: SessionInfo['state'];
   /** Frozen by `docker pause`, with everything that runs in it, because the storage is almost full. */
   paused?: boolean;
+  /**
+   * The host start() gave a slimmed session: no dev container, and its Docker disk is empty. The
+   * inventory leaves it out, so the session stays slim. A restarted daemon does not know it any
+   * more and reports an ordinary idle host, which the control server stops and slims.
+   */
+  forSave?: boolean;
   /** Non-root user the CLI runs as; empty until known. */
   user: string;
   /** Only on the record create() returns: that call created the workspace disk. */
@@ -157,8 +163,13 @@ export interface SessionStore {
   get(sessionId: string): Promise<SessionRecord | null>;
   list(): Promise<SessionRecord[]>;
   destroy(sessionId: string): Promise<boolean>;
-  /** Makes an existing session host run, resuming a paused one; no setup. False when there is none. */
+  /**
+   * Makes the session's host run, resuming a paused one; no setup. A slimmed session has no host
+   * and gets one to be saved in, until endSaveHost. False when nothing of the session is here.
+   */
   start(sessionId: string): Promise<boolean>;
+  /** Removes the host start() gave a slimmed session, unless the session was created again since. */
+  endSaveHost(sessionId: string): Promise<void>;
   /** Stops the session host; disks kept. False when there is none. */
   stop(sessionId: string): Promise<boolean>;
   /** Stops a running session host and starts it again, which mounts its disks anew. False when it does not run. */
@@ -551,13 +562,48 @@ export class ContainerManager implements SessionStore {
     await this.inflight.get(sessionId)?.catch(() => undefined);
     return this.sessionLocks.run(sessionId, async () => {
       await this.refresh();
-      const rec = this.records.get(sessionId);
+      const rec = this.records.get(sessionId) ?? (await this.newHostForSave(sessionId));
       if (!rec) return false;
       await this.unpause(rec);
       if (rec.state === 'stopped') await this.startHost(rec);
       if (!rec.devId) await this.locateDev(rec);
       return true;
     });
+  }
+
+  async endSaveHost(sessionId: string): Promise<void> {
+    return this.sessionLocks.run(sessionId, async () => {
+      const rec = this.records.get(sessionId);
+      if (rec?.forSave) await this.removeSaveHost(rec);
+    });
+  }
+
+  /** A host on the disks the session still has. Null when it has none. */
+  private async newHostForSave(sessionId: string): Promise<SessionRecord | null> {
+    if (!(await this.disks.hasImage(sessionId, WS_IMG))) return null;
+    await this.ensureSessionHostImage();
+    // With a Docker disk of its own, only its host was lost: the new one is an ordinary host.
+    const forSave = !(await this.disks.hasImage(sessionId, DOCKER_IMG));
+    const rec: SessionRecord = { sessionId, containerId: '', devId: '', workspaceDir: WORKSPACE_DIR, state: 'starting', user: '', forSave };
+    this.records.set(sessionId, rec);
+    try {
+      const homeVolume = await this.hasHomeVolume(sessionId);
+      await this.gate.change(() => this.disks.prepareSession(sessionId, undefined, homeVolume));
+      await this.runHost(rec, homeVolume, undefined);
+      this.setState(rec, 'running', rec.paused);
+      return rec;
+    } catch (err) {
+      this.records.delete(sessionId);
+      if (forSave) await this.gate.change(() => this.disks.dropImage(sessionId, DOCKER_IMG));
+      throw err;
+    }
+  }
+
+  /** Stopped first, so that its disks are unmounted cleanly. */
+  private async removeSaveHost(rec: SessionRecord): Promise<void> {
+    await this.stopHost(rec);
+    await this.removeHost(rec);
+    await this.gate.change(() => this.disks.dropImage(rec.sessionId, DOCKER_IMG));
   }
 
   async stop(sessionId: string): Promise<boolean> {
@@ -730,9 +776,13 @@ export class ContainerManager implements SessionStore {
       const volumes = listed.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
       const sizes = usage.volumes;
       const hosts = new Map<string, 'running' | 'stopped'>();
-      for (const rec of this.records.values()) hosts.set(rec.sessionId, rec.state === 'stopped' ? 'stopped' : 'running');
       const disks = new Map<string, DiskBytes>();
       for (const sessionId of await this.disks.sessionIds()) disks.set(sessionId, await this.disks.sessionBytes(sessionId, maxAgeMs));
+      for (const rec of this.records.values()) {
+        const bytes = disks.get(rec.sessionId);
+        if (!rec.forSave) hosts.set(rec.sessionId, rec.state === 'stopped' ? 'stopped' : 'running');
+        else if (bytes) bytes.docker = 0;
+      }
       let disk = { total: 0, free: 0 };
       try {
         const s = await statfs(this.opts.diskPath);
@@ -865,6 +915,9 @@ export class ContainerManager implements SessionStore {
     await this.refresh();
     // Milliseconds per phase, returned as SessionInfo.timings.
     const timings: Record<string, number> = {};
+    // A save in it is cut off, but loses nothing: the workspace disk stays, and the next turn's save has that work too.
+    const saveHost = this.records.get(sessionId);
+    if (saveHost?.forSave) await this.removeSaveHost(saveHost);
     const existing = this.records.get(sessionId);
     if (existing && existing.state !== 'starting') {
       // Its processes are alive, and a client may attach to one. It resumes with the others.
@@ -903,26 +956,8 @@ export class ContainerManager implements SessionStore {
       const prepare = () => this.disks.prepareSession(sessionId, fromBase, homeVolume);
       const prepared = await (fromBase ? this.changeBase(fromBase, prepare) : this.gate.change(prepare));
       timings[prepared.clonedFrom ? 'disk_clone' : 'disk_create'] = Date.now() - diskStart;
-      const vols = sessionVolumes(sessionId);
-      const labels = ['--label', `${LABEL_SESSION}=${sessionId}`, '--label', `${LABEL_MANAGED}=1`];
-      ensureOk(await this.docker(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${this.disks.sessionDir(sessionId)}`, ...labels, vols.disk]), 'docker volume create (disks)');
-      ensureOk(await this.docker(['volume', 'create', '--label', `${LABEL_MANAGED}=1`, MIRRORS_VOLUME]), 'docker volume create (mirrors)');
-      // A leftover without labels, or a rev 3 host of this session, would block the name. Rev 3 volumes stay until purge.
-      await this.docker(['rm', '-f', '-v', `nim-host-${sessionId}`]);
-      this.legacyHosts.delete(sessionId);
-      // Under runc no size is applied unless runcLimits (see sessionHostRunArgs); otherwise the repo is not read.
-      const size = this.opts.isolation === 'kata' || this.opts.runcLimits ? await this.vmSize(sessionId, setup.repo) : undefined;
-      const hostStart = Date.now();
-      rec.containerId = ensureOk(await this.docker(sessionHostRunArgs({
-        sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime, homeVolume,
-        ...(size ? { size, runcLimits: this.opts.runcLimits } : {}),
-        ...(this.opts.registryMirror ? { registryMirror: this.opts.registryMirror } : {}),
-      }), 5 * 60_000), 'docker run (session host)').stdout.trim();
+      timings.host_start = await this.runHost(rec, homeVolume, setup.repo);
       try {
-        // Until the session host's dockerd answers: under Kata, the microVM's boot.
-        await this.waitForHostDocker(rec.containerId);
-        timings.host_start = Date.now() - hostStart;
-        await this.assertHomeMounted(rec.containerId);
         const ran = await this.runSetup(rec, setup, prepared.retarget);
         Object.assign(timings, ran.timings);
         features = ran.features;
@@ -944,6 +979,37 @@ export class ContainerManager implements SessionStore {
       return { ...rec, freshWorkspace: prepared.freshWorkspace, ...(prepared.clonedFrom ? { fromBase: prepared.clonedFrom } : {}), timings, ...features };
     } catch (err) {
       this.records.delete(sessionId);
+      throw err;
+    }
+  }
+
+  /**
+   * Makes the session's host on its prepared disks and waits until its dockerd answers: under Kata,
+   * the microVM's boot. Returns how long that took. A host that fails is removed again.
+   */
+  private async runHost(rec: SessionRecord, homeVolume: boolean, repo: SessionRepoSpec | undefined): Promise<number> {
+    const { sessionId } = rec;
+    const labels = ['--label', `${LABEL_SESSION}=${sessionId}`, '--label', `${LABEL_MANAGED}=1`];
+    ensureOk(await this.docker(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${this.disks.sessionDir(sessionId)}`, ...labels, sessionVolumes(sessionId).disk]), 'docker volume create (disks)');
+    ensureOk(await this.docker(['volume', 'create', '--label', `${LABEL_MANAGED}=1`, MIRRORS_VOLUME]), 'docker volume create (mirrors)');
+    // A leftover without labels, or a rev 3 host of this session, would block the name. Rev 3 volumes stay until purge.
+    await this.docker(['rm', '-f', '-v', `nim-host-${sessionId}`]);
+    this.legacyHosts.delete(sessionId);
+    // Under runc no size is applied unless runcLimits (see sessionHostRunArgs); otherwise the repo is not read.
+    const size = this.opts.isolation === 'kata' || this.opts.runcLimits ? await this.vmSize(sessionId, repo) : undefined;
+    const started = Date.now();
+    rec.containerId = ensureOk(await this.docker(sessionHostRunArgs({
+      sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime, homeVolume,
+      ...(size ? { size, runcLimits: this.opts.runcLimits } : {}),
+      ...(this.opts.registryMirror ? { registryMirror: this.opts.registryMirror } : {}),
+    }), 5 * 60_000), 'docker run (session host)').stdout.trim();
+    try {
+      await this.waitForHostDocker(rec.containerId);
+      const elapsed = Date.now() - started;
+      await this.assertHomeMounted(rec.containerId);
+      return elapsed;
+    } catch (err) {
+      await this.removeHost(rec).catch(() => undefined);
       throw err;
     }
   }

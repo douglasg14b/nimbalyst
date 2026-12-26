@@ -15,9 +15,10 @@ export const LOCAL_RUNNER_SETTING = 'localRunner';
  * The runner release whose images this app version uses. Bump it with a runner
  * release that local runners should get; that release's `local-images.json`
  * asset (runner-release.yml) names the images' digests. An app update with a new
- * value recreates the local runner on its next start or idle turn.
+ * value recreates the local runner on its next start or idle turn. It has to speak
+ * this app's PROTOCOL_VERSION: the app connects to no control server of another one.
  */
-export const LOCAL_RUNNER_RELEASE = '0.1.10';
+export const LOCAL_RUNNER_RELEASE = '0.1.18';
 export const DEFAULT_LOCAL_RUNNER_IMAGES = {
   control: `ghcr.io/douglasg14b/nimbalyst-runner-control:${LOCAL_RUNNER_RELEASE}`,
   runner: `ghcr.io/douglasg14b/nimbalyst-runner:${LOCAL_RUNNER_RELEASE}`,

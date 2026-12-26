@@ -331,6 +331,26 @@ describe('AIService metadata publication outcomes', () => {
 });
 
 describe('AIService queued instructions', () => {
+  it('queues the prompt that continues a runner session\'s turn, and drives the queue with the session\'s project', async () => {
+    const service = Object.create(AIService.prototype);
+    const create = vi.fn(async (row: { id: string; prompt: string }) => ({ ...row, createdAt: 1 }));
+    vi.spyOn(stores, 'getQueuedPromptsStore').mockReturnValue({ create } as unknown as ReturnType<typeof stores.getQueuedPromptsStore>);
+    service.requestQueueDrive = vi.fn();
+    const get = vi.mocked(AISessionsRepository.get);
+    try {
+      get.mockResolvedValueOnce({ workspacePath: '/ws', worktreePath: '/ws/worktree' } as NonNullable<Awaited<ReturnType<typeof get>>>);
+      await service.continueRunnerSession('s1', 'Continue.');
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1', prompt: 'Continue.' }));
+      expect(service.requestQueueDrive.mock.calls).toEqual([['s1', '/ws', 'restart-continuation']]);
+
+      get.mockResolvedValueOnce(null);
+      await expect(service.continueRunnerSession('gone', 'Continue.')).rejects.toThrow('has no project');
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it.each(['archived', 'lookup failure'])('dispatches an instruction after %s without a report timer', async scenario => {
     const service = Object.create(AIService.prototype);
     const row = { id: 'instruction', prompt: 'continue work', documentContext: {

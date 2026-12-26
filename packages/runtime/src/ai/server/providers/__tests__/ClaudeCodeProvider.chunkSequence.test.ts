@@ -1289,14 +1289,14 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
     const gone = () => { throw new Error('Failed to spawn Claude Code process: process p-1 is gone (exited or reaped while detached)'); };
     const recovered = { type: 'assistant', uuid: 'a-2', session_id: 'sdk-session-1', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'All fixed.' }] } };
 
-    async function lostTurn(recover: () => Promise<unknown>, onChunk?: (provider: ClaudeCodeProvider) => void) {
+    async function lostTurn(recover: () => Promise<unknown>, onChunk?: (provider: ClaudeCodeProvider) => void, documentContext?: object) {
       const { provider, stubs } = await makeProvider();
       const runner = { cwd: '/workspaces/s-1', spawnClaudeCodeProcess: vi.fn() as never, describe: 'runner test', recover: vi.fn((_params: unknown) => recover()), onStop: vi.fn(), onTurnEnd: vi.fn() };
       ClaudeCodeProvider.setRunnerExecutionLoader(async () => runner as never);
       const nonBlocking = (provider as unknown as { logAgentMessageNonBlocking: ReturnType<typeof vi.fn> }).logAgentMessageNonBlocking;
       try {
         onChunk?.(provider);
-        const chunks = await runTurn(provider, 'fix it');
+        const chunks = await runTurn(provider, 'fix it', undefined, documentContext);
         const prompts = stubs.logAgentMessage.mock.calls.filter((c) => c[2] === 'input');
         return { chunks, stubs, runner, prompts, rows: nonBlocking.mock.calls };
       } finally {
@@ -1401,13 +1401,25 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
         }
       });
 
-      it('completes a turn once that had its answer', async () => {
-        for (const end of [[terminated], []]) {
-          queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, working, result, ...end]));
-          const { chunks, stubs } = await lostTurn(restarted);
-          expect(chunks.map((c) => c.type)).toEqual(['text', 'complete']);
-          expect(stubs.logError).not.toHaveBeenCalled();
+      it('completes a turn once that had its answer, also when the CLI ends while a prompt suggestion is awaited', async () => {
+        // Only a turn that waits for the suggestion still reads the CLI after its result, and a conversation's first turn has none.
+        const resumed = (provider: ClaudeCodeProvider) => {
+          (provider as unknown as { sessions: { getSessionId: () => string } }).sessions.getSessionId = () => 'sdk-session-1';
+        };
+        ClaudeCodeProvider.setPromptSuggestionsEnabledLoader(() => true);
+        try {
+          for (const end of [[terminated], []]) {
+            queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, working, result, ...end]));
+            const { chunks, stubs, runner } = await lostTurn(restarted, resumed, { mode: 'agent', promptProvenance: { actor: 'human' } });
+            expect(runner.recover.mock.calls).toEqual([[expect.objectContaining({ progress: 'answered' })]]);
+            expect(chunks.map((c) => c.type)).toEqual(['text', 'complete']);
+            expect(stubs.logError).not.toHaveBeenCalled();
+          }
+        } finally {
+          ClaudeCodeProvider.setPromptSuggestionsEnabledLoader(null);
         }
+        queryMock.mockImplementation(() => scriptQuery([INIT_CHUNK, working, result]));
+        expect((await lostTurn(restarted)).runner.recover).not.toHaveBeenCalled();
       });
 
       it('says that nothing of the turn had happened when the CLI had said nothing', async () => {

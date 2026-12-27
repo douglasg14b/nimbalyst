@@ -512,8 +512,8 @@
       <tr><td>Idle session is stopped</td><td>15 minutes</td><td><code>idleStopMs</code></td></tr>
       <tr><td>Idle session is stopped when a new one has no room</td><td>2 minutes</td><td>fixed</td></tr>
       <tr><td>Idle session is stopped when a new one has no memory</td><td>2 minutes</td><td>fixed</td></tr>
-      <tr><td>Claude process nobody ever used is ended</td><td>5 minutes</td><td>fixed</td></tr>
-      <tr><td>Claude process left behind after its turn, or in a completed session, is ended</td><td>15 minutes</td><td><code>idleStopMs</code></td></tr>
+      <tr><td>Claude process that nobody ever used, or that its session went on without, is ended</td><td>5 minutes</td><td>fixed</td></tr>
+      <tr><td>Claude process left behind after its turn, or waiting for an answer in a completed session, is ended</td><td>15 minutes</td><td><code>idleStopMs</code></td></tr>
       <tr><td>Stopped session is slimmed</td><td>24 hours</td><td><code>slimAfterMs</code></td></tr>
       <tr><td>Completed session is slimmed, wiped</td><td>at once, 1 hour</td><td>fixed</td></tr>
       <tr><td>Cleanup of the session storage starts, stops</td><td>80%, 70% used</td><td><code>cleanupStart</code>, <code>cleanupStop</code></td></tr>

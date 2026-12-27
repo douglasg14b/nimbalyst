@@ -1,4 +1,4 @@
-// Whether the CLI's turn is over, read from its stdout (stream-json, one message per line).
+// Whether the CLI's turn is over, or waits for its client, read from its stdout (stream-json, one message per line).
 // It is for processes nobody is attached to: the desktop decides this for its own.
 //
 // A turn is over after `result`, until something of a new turn appears, and only while no
@@ -18,6 +18,7 @@ const NEUTRAL_TYPES = new Set(['keep_alive', 'rate_limit_event', 'prompt_suggest
 
 export class TurnWatch {
   private ended = false;
+  private asked = false;
   private readonly tasks = new Set<string>();
   private line: Buffer[] = [];
   private lineBytes = 0;
@@ -25,6 +26,14 @@ export class TurnWatch {
   /** The turn that ran is over, and nothing is left that could start another. */
   get over(): boolean {
     return this.ended && this.tasks.size === 0;
+  }
+
+  /**
+   * It asked its client something and nothing came back. Only for certain once the client is gone:
+   * of two questions at once, the answer to one counts for both.
+   */
+  get waiting(): boolean {
+    return this.asked;
   }
 
   output(chunk: Buffer): void {
@@ -39,8 +48,9 @@ export class TurnWatch {
     this.keep(chunk.subarray(from));
   }
 
-  /** What the client wrote may be a prompt. */
+  /** What the client wrote may be a prompt, or the answer. */
   input(chunk: Buffer): void {
+    this.asked = false;
     if (chunk.includes('"type":"user"')) this.ended = false;
   }
 
@@ -74,6 +84,8 @@ export class TurnWatch {
       }
       type = typeof msg.type === 'string' ? msg.type : undefined;
     }
+    if (type === 'control_request') this.asked = true;
+    else if (type === 'control_cancel_request') this.asked = false;
     if (type === 'result') this.ended = true;
     else if (type === 'system') this.system(msg);
     else if (type === undefined || !NEUTRAL_TYPES.has(type)) this.ended = false;

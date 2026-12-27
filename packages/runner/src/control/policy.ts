@@ -58,8 +58,8 @@ const RETRY_MAX_MS = 30 * 60_000;
 export const COMPLETED_EVICT_MS = 60 * 60_000;
 /** When a session cannot start for lack of space, a running one idle for this long is stopped. */
 export const EARLY_STOP_IDLE_MS = 2 * 60_000;
-/** A process that no client is attached to and that never got any input is ended after this long. */
-export const UNUSED_PROCESS_MS = 5 * 60_000;
+/** A Claude process that lost its client is left alone for this long, whatever it does. */
+export const ABANDONED_PROCESS_MS = 5 * 60_000;
 /** To make room, a superseded base not used for this long may be deleted (after every evictable session). */
 const BASE_SPACE_IDLE_MS = 60 * 60_000;
 /** ...and only when that frees at least this share of it. The rest is shared with sessions and stays on disk, while the next prebuild costs all of it again. */
@@ -241,20 +241,23 @@ export function canStopEarly(s: SessionFacts, now: number): boolean {
 
 /**
  * Why a Claude process without a client should be ended now, or null:
- * 1. a step on the session is in flight: null, look again later;
- * 2. it never got any input for UNUSED_PROCESS_MS: its desktop never learned that it started;
- * 3. it wrote something, or had a client, within idleStopMs: null, someone may come back;
- * 4. its turn is over: end it. The desktop still gets its output, and its work is saved;
- * 5. the session was marked complete: end it, whatever it waits for;
- * 6. else null: it may be in the middle of its turn. The runner ends it after a day (DETACHED_TTL_MS).
- * A silent process alone proves nothing: a turn goes on while the desktop is closed.
+ * 1. a step on the session is in flight, or it had a client within ABANDONED_PROCESS_MS: null, look again later;
+ * 2. it never got any input: end it, its desktop never learned that it started;
+ * 3. the session went on with another process after this one lost its client, as Nimbalyst
+ *    does after a restart: end it, nobody comes back to it;
+ * 4. it had a client within idleStopMs: null;
+ * 5. its turn is over: end it. A desktop that comes back still gets its output;
+ * 6. it waits for an answer in a session marked complete: end it;
+ * 7. else null: it works, or waits for a desktop that is only asleep. The runner ends it after a day (DETACHED_TTL_MS).
+ * The runner saves the session's work once its last process ended.
  */
 export function leftoverReason(s: SessionFacts, p: LeftoverProcess, idleStopMs: number): string | null {
-  if (s.busy) return null;
-  if (!p.hadInput && p.idleMs > UNUSED_PROCESS_MS) return 'nobody ever used it';
-  if (p.idleMs <= idleStopMs) return null;
+  if (s.busy || p.unattachedMs <= ABANDONED_PROCESS_MS) return null;
+  if (!p.hadInput) return 'nobody ever used it';
+  if (p.superseded) return 'its session went on without it';
+  if (p.unattachedMs <= idleStopMs) return null;
   if (p.turnOver) return 'its turn is over and nobody is attached to it';
-  if (isCompleted(s)) return 'its session is marked complete and nobody is attached to it';
+  if (p.waiting && isCompleted(s)) return 'it waits for an answer in a session marked complete';
   return null;
 }
 

@@ -82,12 +82,16 @@ export type WorkState = 'none' | 'working' | 'unsaved' | 'saved' | 'copied';
  */
 export interface LeftoverProcess {
   processId: string;
-  /** How long it has had no client and written nothing, when this was reported. */
-  idleMs: number;
+  /** How long it has had no client, when this was reported. Its output says nothing: one that waits for an answer writes a heartbeat. */
+  unattachedMs: number;
   /** A client wrote to it; one without never got a prompt. */
   hadInput: boolean;
+  /** The session went on with another Claude process after this one had lost its client. */
+  superseded: boolean;
   /** Its turn ended and no background task of it runs. False when the runner cannot tell. */
   turnOver: boolean;
+  /** It asked its client something, such as whether it may use a tool, and got no answer. */
+  waiting: boolean;
 }
 
 /** A live process on a runner. Survives client detach and control server disconnects. */
@@ -246,7 +250,7 @@ export interface RunnerRpcMethods {
   /** Which of these commits the runner's mirror for repoId lacks. */
   'git.mirrorHas': { params: { repoId: string; shas: string[] }; result: { missing: string[] } };
   /** Kill one process (SIGTERM, then SIGKILL after graceMs). */
-  'process.kill': { params: { processId: string; signal?: 'SIGTERM' | 'SIGKILL'; graceMs?: number; /** Only while no client is attached and it was idle for at least this long (LeftoverProcess.idleMs); else killed is false. */ ifIdleMs?: number }; result: { killed: boolean } };
+  'process.kill': { params: { processId: string; signal?: 'SIGTERM' | 'SIGKILL'; graceMs?: number; /** Only when it has had no client for at least this long (LeftoverProcess.unattachedMs); else killed is false. */ ifUnattachedMs?: number }; result: { killed: boolean } };
   /** TCP ports listening in the session's dev container (README "Ports"). `not_found` unless the session's VM is running. */
   'session.ports': { params: { sessionId: string }; result: { ports: ListeningPort[] } };
   /**
@@ -661,7 +665,7 @@ export interface RunnerInventorySession {
   bytes: { ws: number; home: number; docker: number };
   homeInStore?: boolean;
   processes: number;
-  /** Absent when there are none, and from a runner before 0.1.20. */
+  /** Absent when there are none, and from a runner before 0.1.21. */
   leftovers?: LeftoverProcess[];
   /** The session's save file, if one is waiting to be fetched. Also reported for a session that is otherwise gone. */
   save?: SaveInfo;

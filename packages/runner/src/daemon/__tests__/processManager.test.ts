@@ -245,7 +245,11 @@ describe('ProcessManager leftovers', () => {
   const RESULT = line({ duration_api_ms: 0, stop_reason: 'end_turn', result: 'x'.repeat(500), type: 'result', subtype: 'success' });
   const system = (subtype: string, more: object = {}) => line({ type: 'system', subtype, ...more });
 
-  it('are the detached Claude processes: how long they are quiet, and whether they ever got input', async () => {
+  /** What the CLI writes when a PreToolUse hook waits for its client (2.1.358), and what it goes on writing. */
+  const QUESTION = line({ type: 'control_request', request_id: 'q1', request: { subtype: 'hook_callback', callback_id: 'hook_0' } });
+  const HEARTBEAT = line({ type: 'tool_progress', tool_use_id: 'hook-PreToolUse-toolu_1-heartbeat-0', tool_name: 'PreToolUse', elapsed_time_seconds: 30, heartbeat: true });
+
+  it('are the detached Claude processes, with how long they have had no client, whatever they write', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const { pm, spawn, backend } = setup();
     const orphan = spawn(1);
@@ -253,16 +257,33 @@ describe('ProcessManager leftovers', () => {
     pm.stdin(2, Buffer.from('{"type":"user"}\n'));
     expect(pm.leftovers('s1')).toEqual([]);
     pm.detachAll();
+    backend.handle(used).stdout.write(QUESTION);
     vi.setSystemTime(Date.now() + 60_000);
-    backend.handle(used).stdout.write(system('init'));
+    backend.handle(used).stdout.write(HEARTBEAT);
     await flush();
-    vi.setSystemTime(Date.now() + 5000);
     expect(pm.leftovers('s1')).toEqual([
-      { processId: orphan, idleMs: 65_000, hadInput: false, turnOver: false },
-      { processId: used, idleMs: 5000, hadInput: true, turnOver: false },
+      { processId: orphan, unattachedMs: 60_000, hadInput: false, superseded: false, turnOver: false, waiting: false },
+      { processId: used, unattachedMs: 60_000, hadInput: true, superseded: false, turnOver: false, waiting: true },
     ]);
     pm.attach(3, used);
     expect(pm.leftovers('s1').map((p) => p.processId)).toEqual([orphan]);
+    pm.stdin(3, Buffer.from('{"type":"control_response","response":{"request_id":"q1"}}\n'));
+    pm.detach(3);
+    expect(pm.leftovers('s1')[1]).toMatchObject({ unattachedMs: 0, waiting: false });
+  });
+
+  it('are superseded once the session starts another process without them, until a client comes back', () => {
+    const { pm, spawn } = setup();
+    const superseded = () => pm.leftovers('s1').map((p) => [p.processId, p.superseded]);
+    const old = spawn(1);
+    const parallel = spawn(2); // started while the first had its client: both may be in use
+    pm.detachAll();
+    expect(superseded()).toEqual([[old, false], [parallel, false]]);
+    spawn(3);
+    expect(superseded()).toEqual([[old, true], [parallel, true]]);
+    pm.attach(4, old);
+    pm.detach(4);
+    expect(superseded()).toEqual([[old, false], [parallel, true]]);
   });
 
   it('have their turn over after its result, also when that arrives in pieces, until something new starts', async () => {

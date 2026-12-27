@@ -234,9 +234,9 @@ export function observedState(current: ControlSessionState, host: RunnerInventor
 }
 
 function validLeftovers(raw: unknown): LeftoverProcess[] {
-  return (Array.isArray(raw) ? raw as Partial<LeftoverProcess>[] : []).flatMap((p) => (typeof p?.processId === 'string' && typeof p.idleMs === 'number' && p.idleMs >= 0
+  return (Array.isArray(raw) ? raw as Partial<LeftoverProcess>[] : []).flatMap((p) => (typeof p?.processId === 'string' && typeof p.unattachedMs === 'number' && p.unattachedMs >= 0
     // Unclear facts are read as those of a process that works.
-    ? [{ processId: p.processId, idleMs: p.idleMs, hadInput: p.hadInput !== false, turnOver: p.turnOver === true }] : []));
+    ? [{ processId: p.processId, unattachedMs: p.unattachedMs, hadInput: p.hadInput !== false, superseded: p.superseded === true, turnOver: p.turnOver === true, waiting: p.waiting === true }] : []));
 }
 
 function requireSessionId(value: unknown): string {
@@ -1662,8 +1662,8 @@ export class Lifecycle {
     // Not again before the next inventory still lists it.
     this.leftovers.set(sessionId, leftovers.filter((p) => p !== process));
     try {
-      const { killed } = await this.link.call(runnerId, 'process.kill', { processId, ifIdleMs: process.idleMs }, this.opTimeoutMs);
-      if (killed) this.event('session.leftover_ended', { runnerId, sessionId, detail: { processId, reason, idleMs: process.idleMs } });
+      const { killed } = await this.link.call(runnerId, 'process.kill', { processId, ifUnattachedMs: process.unattachedMs }, this.opTimeoutMs);
+      if (killed) this.event('session.leftover_ended', { runnerId, sessionId, detail: { processId, reason, unattachedMs: process.unattachedMs } });
     } catch (err) {
       this.log.warn(`ending the forgotten process ${processId} of ${sessionId} failed: ${errorMessage(err)}`, { sessionId, runnerId, processId, err: errorMessage(err) });
     }

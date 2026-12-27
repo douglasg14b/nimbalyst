@@ -865,7 +865,7 @@ describe('a runner without memory for the VM', () => {
 
 describe('forgotten Claude processes', () => {
   const HOUR = 60 * MIN;
-  const leftover = (processId: string, over = {}) => ({ processId, idleMs: HOUR, hadInput: true, turnOver: false, ...over });
+  const leftover = (processId: string, over = {}) => ({ processId, unattachedMs: HOUR, hadInput: true, superseded: false, turnOver: false, waiting: false, ...over });
 
   it('are ended on the runner; the completed session they kept working is then saved, stopped and slimmed', async () => {
     const r = rig();
@@ -874,11 +874,11 @@ describe('forgotten Claude processes', () => {
     r.turn('s1');
     await r.lifecycle.controlRpc('session.setCompleted', { sessionId: 's1', completed: true });
     r.replies['process.kill'] = () => ({ killed: true });
-    r.inventory([{ ...inv('s1', 'running', { ws: 1, docker: 1 }, 2), leftovers: [leftover('p1', { hadInput: false }), leftover('p2')] }]);
+    r.inventory([{ ...inv('s1', 'running', { ws: 1, docker: 1 }, 2), leftovers: [leftover('p1', { hadInput: false }), leftover('p2', { superseded: true, waiting: true })] }]);
     await r.lifecycle.tick();
     await r.lifecycle.tick();
     expect(r.calls.map((c) => [c.method, c.params])).toEqual([
-      ['process.kill', { processId: 'p1', ifIdleMs: HOUR }], ['process.kill', { processId: 'p2', ifIdleMs: HOUR }],
+      ['process.kill', { processId: 'p1', ifUnattachedMs: HOUR }], ['process.kill', { processId: 'p2', ifUnattachedMs: HOUR }],
     ]);
     expect(r.kinds('s1').filter((k) => k === 'session.leftover_ended')).toHaveLength(2);
     r.inventory([inv('s1', 'running', { ws: 1, docker: 1 })]);
@@ -890,8 +890,12 @@ describe('forgotten Claude processes', () => {
   it('are not touched while they may work, nor on a runner that does not report them', async () => {
     const r = rig();
     r.hello();
-    r.inventory([{ ...inv('s1', 'running', { ws: 1 }, 1), leftovers: [leftover('p1')] }, inv('s2', 'running', { ws: 1 }, 1)]);
-    await r.lifecycle.controlRpc('session.setCompleted', { sessionId: 's2', completed: true });
+    r.inventory([
+      { ...inv('s1', 'running', { ws: 1 }, 1), leftovers: [leftover('p1')] },
+      { ...inv('s2', 'running', { ws: 1 }, 1), leftovers: [{ processId: 'p2', idleMs: HOUR, hadInput: false, turnOver: true }] as never }, // from 0.1.20
+      inv('s3', 'running', { ws: 1 }, 1),
+    ]);
+    for (const sessionId of ['s2', 's3']) await r.lifecycle.controlRpc('session.setCompleted', { sessionId, completed: true });
     r.advance(20 * HOUR);
     await r.lifecycle.tick();
     expect(r.calls).toEqual([]);

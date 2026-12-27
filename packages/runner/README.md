@@ -108,15 +108,16 @@ There are no acknowledgements, so a socket drop can lose stdout that was in flig
 - **Kept results:** the runner keeps a process's replay buffer and exit status for 24 hours if nobody was attached when it ended, and for 10 minutes otherwise, at most 128 MB in all, the oldest going first. So a desktop that was away gets the end of the turn as if it had been there. Later than that, it takes the turn's work from the save and adds the messages it missed to the transcript.
 - **The VM decides whether a process lives.** When a session's VM is gone, its processes end with signal SIGKILL, even if their `docker exec` does not return. Waiting for a killed process takes at most `graceMs` plus 10 s.
 - **Detached reaper:** a process detached for longer than `DETACHED_TTL_MS` (default 24 hours, so a session keeps working while the desktop's computer sleeps overnight) is killed.
-- **Forgotten processes:** the daemon reports each detached Claude process in its inventory (`leftovers`): how long it is quiet, whether a client ever wrote to it, and whether its turn is over with no background task running (`daemon/turnWatch.ts`). The control server's policy tick decides which to end, with `process.kill { ifIdleMs }`, in one place (`leftoverReason` in `control/policy.ts`):
-  1. A step on the session is in flight: look again later.
-  2. It never got any input for 5 minutes: end it. This is an `open` whose client had stopped waiting for it.
-  3. It wrote something or had a client within `idleStopMs`: leave it.
-  4. Its turn is over: end it. A client that comes back still gets its output.
-  5. Its session is marked complete: end it.
-  6. Otherwise it may be in the middle of its turn: leave it to the detached reaper.
+- **Forgotten processes:** the daemon reports each detached Claude process in its inventory (`leftovers`): how long it has had no client, whether a client ever wrote to it, whether the session started another process since, whether its turn is over with no background task running, and whether it waits for an answer from its client (`daemon/turnWatch.ts`). Output is no sign of life: a CLI whose client is gone waits at the next tool call, because the desktop answers its `PreToolUse` hook, and writes a heartbeat every 30 s meanwhile. The control server's policy tick decides which to end, with `process.kill { ifUnattachedMs }`, in one place (`leftoverReason` in `control/policy.ts`):
+  1. A step on the session is in flight, or it had a client within 5 minutes: look again later.
+  2. It never got any input: end it. This is an `open` whose client had stopped waiting for it.
+  3. The session went on with another process after this one lost its client: end it. This is what a restart of Nimbalyst leaves behind.
+  4. It had a client within `idleStopMs`: leave it.
+  5. Its turn is over: end it. A client that comes back still gets its output.
+  6. It waits for an answer, and its session is marked complete: end it.
+  7. Otherwise it works, or waits for a desktop that is only asleep: leave it to the detached reaper.
 
-  The end of the last process saves the session, and the ordinary rules then stop and free it. Archiving ends and saves a session by itself, whatever runs in it. A runner before 0.1.20 reports no leftovers, so nothing is ended on it.
+  The end of the last process saves the session, and the ordinary rules then stop and free it. Archiving ends and saves a session by itself, whatever runs in it. A runner before 0.1.21 reports no leftovers, so nothing is ended on it.
 - **Killing:** the runner runs the CLI as `sh -c 'echo $$ > /tmp/nim-claude-<processId>.pid; exec claude "$@"' sh <args>` and kills that PID inside the container. Killing the local `docker exec` does not stop the process inside the container. This was measured: it kept running for over a minute.
 
 ## RPCs (client to control server to runner)
@@ -138,7 +139,7 @@ There are no acknowledgements, so a socket drop can lose stdout that was in flig
 | `git.mirrorHas { repoId, shas }` | Which commits the runner's store for the project lacks. |
 | `blob.have { blobId }` | How many bytes of an uploaded file the runner has. |
 | `base.snapshot`, `base.delete` | See "Prebuilt environments". |
-| `process.kill` | As in the table above. With `ifIdleMs`, only a detached process that was idle for at least that long (else `killed: false`). |
+| `process.kill` | As in the table above. With `ifUnattachedMs`, only a process that has had no client for at least that long (else `killed: false`). |
 | `runner.update { force? }` | Start the runner's updater. See "Restarts and updates". |
 
 ## State and lifecycle

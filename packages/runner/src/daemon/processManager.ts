@@ -85,8 +85,10 @@ interface ProcessEntry {
   buffer: ReplayBuffer;
   /** Stdout offset at the last detach; null while attached. */
   detachedAtOffset: number | null;
-  /** When it last had a client or wrote something. */
-  lastActiveAt: number;
+  /** When it lost its last client. */
+  detachedAt: number;
+  /** Another Claude process of the session started since then. */
+  superseded: boolean;
   /** A client wrote to it. */
   hadInput: boolean;
   turn: TurnWatch;
@@ -155,7 +157,8 @@ export class ProcessManager {
       channelId,
       buffer: new ReplayBuffer(this.opts.replayBufferBytes),
       detachedAtOffset: null,
-      lastActiveAt: Date.now(),
+      detachedAt: 0,
+      superseded: false,
       hadInput: false,
       turn: new TurnWatch(),
       stdinEnded: false,
@@ -164,6 +167,7 @@ export class ProcessManager {
       ttlTimer: null,
       killTimer: null,
     };
+    if (op === 'claude') for (const e of this.inSession(sessionId)) if (e.channelId === null) e.superseded = true;
     this.processes.set(processId, entry);
     this.channels.set(channelId, processId);
     this.opts.sink.send({ type: 'opened', channelId, processId, replayFromOffset: 0, replayedBytes: 0, gap: false });
@@ -198,6 +202,7 @@ export class ProcessManager {
       this.clearTtl(live);
       live.channelId = channelId;
       live.detachedAtOffset = null;
+      live.superseded = false;
       this.channels.set(channelId, processId);
     }
     this.opts.sink.send({ type: 'opened', channelId, processId, ...info });
@@ -304,7 +309,7 @@ export class ProcessManager {
   /** The Claude processes nobody is attached to, of one session or of all, and what tells a forgotten one from one that works. */
   leftovers(sessionId?: string): LeftoverProcess[] {
     return this.inSession(sessionId).filter((e) => e.op === 'claude' && e.channelId === null && !e.killRequested).map((e) => ({
-      processId: e.processId, idleMs: Math.max(0, Date.now() - e.lastActiveAt), hadInput: e.hadInput, turnOver: e.turn.over,
+      processId: e.processId, unattachedMs: Math.max(0, Date.now() - e.detachedAt), hadInput: e.hadInput, superseded: e.superseded, turnOver: e.turn.over, waiting: e.turn.waiting,
     }));
   }
 
@@ -336,7 +341,7 @@ export class ProcessManager {
     if (entry.channelId !== null) this.channels.delete(entry.channelId);
     entry.channelId = null;
     entry.detachedAtOffset = entry.buffer.endOffset;
-    entry.lastActiveAt = Date.now();
+    entry.detachedAt = Date.now();
     this.clearTtl(entry);
     if (endsWithChannel(entry.op)) {
       this.kill(entry.processId);
@@ -390,7 +395,6 @@ export class ProcessManager {
     };
     handle.stdout.on('data', (chunk: Buffer) => {
       if (entry.exited) return;
-      entry.lastActiveAt = Date.now();
       if (entry.op === 'claude') entry.turn.output(chunk);
       if (entry.channelId !== null) sink.sendData(entry.channelId, STREAM_STDOUT, chunk);
       if (!endsWithChannel(entry.op)) {

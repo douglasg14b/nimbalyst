@@ -56,20 +56,23 @@ function storeRunner(usedGb: number, over: Partial<RunnerFacts> = {}): RunnerFac
 
 describe('leftover processes', () => {
   const working = session('s', { state: 'running', processes: 1, work: 'working' });
-  const process = (over: Partial<LeftoverProcess> = {}): LeftoverProcess => ({ processId: 'p', idleMs: 60 * 60_000, hadInput: true, turnOver: false, ...over });
+  const process = (over: Partial<LeftoverProcess> = {}): LeftoverProcess => ({ processId: 'p', unattachedMs: 60 * 60_000, hadInput: true, superseded: false, turnOver: false, waiting: false, ...over });
   const reason = (p: Partial<LeftoverProcess>, s: Partial<SessionFacts> = {}) => leftoverReason({ ...working, ...s }, process(p), CONFIG.idleStopMs);
 
-  it('are ended when nobody ever used them, when their turn is over, or when the session is complete', () => {
-    expect(reason({ hadInput: false, idleMs: 6 * 60_000 })).toBe('nobody ever used it');
+  it('are ended when nobody ever used them, when the session went on without them, when their turn is over, or when a complete session waits for an answer', () => {
+    expect(reason({ hadInput: false, unattachedMs: 6 * 60_000 })).toBe('nobody ever used it');
+    expect(reason({ superseded: true, waiting: true, unattachedMs: 6 * 60_000 })).toBe('its session went on without it');
     expect(reason({ turnOver: true })).toContain('turn is over');
-    expect(reason({}, DONE)).toContain('marked complete');
+    expect(reason({ waiting: true }, DONE)).toContain('marked complete');
   });
 
   it('are left alone in the middle of a turn, however long, and while someone may still come back', () => {
-    expect(reason({ idleMs: 20 * 60 * 60_000 })).toBeNull();
-    expect(reason({}, { ...DONE, turn: 4 })).toBeNull(); // a new turn started after it was marked
-    expect(reason({ hadInput: false, idleMs: 60_000 })).toBeNull();
-    expect(reason({ turnOver: true, idleMs: 14 * 60_000 }, DONE)).toBeNull();
+    expect(reason({ unattachedMs: 20 * 60 * 60_000 })).toBeNull();
+    expect(reason({ unattachedMs: 20 * 60 * 60_000 }, DONE)).toBeNull(); // it works: an agent may mark its own session
+    expect(reason({ waiting: true })).toBeNull(); // the desktop may only be asleep
+    expect(reason({ waiting: true }, { ...DONE, turn: 4 })).toBeNull(); // a new turn started after it was marked
+    expect(reason({ hadInput: false, superseded: true, unattachedMs: 60_000 })).toBeNull();
+    expect(reason({ turnOver: true, waiting: true, unattachedMs: 14 * 60_000 }, DONE)).toBeNull();
     expect(reason({ turnOver: true }, { busy: true })).toBeNull();
   });
 

@@ -352,6 +352,7 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
           subtype: 'error_during_execution',
           is_error: true,
           result: 'upstream exploded',
+          modelUsage: { 'claude-opus': { inputTokens: 2, outputTokens: 9, costUSD: 0.1 } },
         },
       ]),
     );
@@ -360,9 +361,10 @@ describe('ClaudeCodeProvider.sendMessage chunk sequence', () => {
 
     // Exactly one `complete`. The chunk loop used to yield its own and leave
     // `completeEmitted` false, so the epilogue's fallback yielded a second.
+    // It says what the failed turn used, which was paid for too.
     expect(normalize(chunks)).toEqual([
       { type: 'error', error: 'upstream exploded' },
-      { type: 'complete', isComplete: true },
+      expect.objectContaining({ type: 'complete', isComplete: true, modelUsage: { 'claude-opus': { inputTokens: 2, outputTokens: 9, costUSD: 0.1 } } }),
     ]);
     expect(stubs.logError.mock.calls[0]?.[3]).toBe('result_chunk');
   });

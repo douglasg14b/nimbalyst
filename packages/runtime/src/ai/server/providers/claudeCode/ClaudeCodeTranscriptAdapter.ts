@@ -382,15 +382,16 @@ export class ClaudeCodeTranscriptAdapter {
     // Result chunks can arrive from sub-agent completions and would otherwise
     // overwrite the lead's session id (NIM-671 / #457).
 
+    // Before the error check: a turn that failed was paid for too.
+    if (chunk.usage || chunk.modelUsage) {
+      items.push({ kind: 'usage', usage: chunk.usage, modelUsage: chunk.modelUsage, isPerStep: false });
+    }
+
     if (chunk.is_error) {
       const msg = chunk.error?.message || chunk.error || 'Unknown error';
       const errorText = typeof msg === 'string' ? msg : JSON.stringify(msg);
       items.push({ kind: 'error', message: errorText, chunk });
       return items;
-    }
-
-    if (chunk.usage || chunk.modelUsage) {
-      items.push({ kind: 'usage', usage: chunk.usage, modelUsage: chunk.modelUsage, isPerStep: false });
     }
 
     // Slash command result text (non-error result with string content).

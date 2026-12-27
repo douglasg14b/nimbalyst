@@ -21,8 +21,12 @@
  * The `complete` chunk's usage follows Anthropic's shape: input_tokens is
  * uncached input, and cache_read_input_tokens / cache_creation_input_tokens are
  * separate. Protocols normalize to that; per provider:
- *   - claude-code, claude (chat): per-turn; Anthropic already reports this shape.
+ *   - claude (chat): per-turn; Anthropic already reports this shape.
  *     totalTokens = input + output (no cache).
+ *   - claude-code: counted from modelUsage, a running total of the conversation that
+ *     survives resume and includes subagents, compaction and turns that ended without
+ *     a result of their own. result.usage covers the main loop of one turn only, and
+ *     is the fallback (see accumulateClaudeCodeTurnUsage). totalTokens as for claude.
  *   - openai-codex (app-server): cumulative for the provider thread. Codex counts
  *     cached input inside input_tokens; CodexAppServerProtocol splits it out, and
  *     Codex reports no cache writes. Deltas are taken against cache-INCLUSIVE
@@ -37,7 +41,7 @@
  *   - No usage at all: copilot-cli, antigravity-gemini-agent. Extension agents
  *     report whatever their ProtocolEvent usage carries.
  */
-import type { SessionData, StreamChunk } from '@nimbalyst/runtime/ai/server/types';
+import type { ClaudeTokenTotals, SessionData, StreamChunk } from '@nimbalyst/runtime/ai/server/types';
 
 export type StoredTokenUsage = NonNullable<SessionData['tokenUsage']>;
 type ChunkUsage = NonNullable<StreamChunk['usage']>;
@@ -57,21 +61,77 @@ function withCache(current: StoredTokenUsage, cacheRead: number, cacheCreation: 
   };
 }
 
-/** The 5m/1h cache-write counters after one turn; absent until some turn reports one. */
-function withCacheWriteSplit(current: StoredTokenUsage, usage: ChunkUsage | undefined) {
-  const add = (stored: number | undefined, turn: number | undefined) =>
-    typeof turn === 'number' ? count(stored) + count(turn) : stored;
-  const fiveMin = add(current.cacheCreationEphemeral5mInputTokens, usage?.cache_creation_ephemeral_5m_input_tokens);
-  const oneHour = add(current.cacheCreationEphemeral1hInputTokens, usage?.cache_creation_ephemeral_1h_input_tokens);
+const NOTHING: ClaudeTokenTotals = {
+  inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0,
+};
+const TOTAL_KEYS = ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens', 'costUSD'] as const;
+const SPLIT_KEYS = ['cacheCreationEphemeral5mInputTokens', 'cacheCreationEphemeral1hInputTokens'] as const;
+
+/** `combine` applied per counter. A 5m/1h counter neither side has stays absent. */
+export function combineTotals(
+  a: ClaudeTokenTotals,
+  b: ClaudeTokenTotals,
+  combine: (a: number, b: number) => number
+): ClaudeTokenTotals {
+  const result = { ...NOTHING };
+  for (const key of TOTAL_KEYS) result[key] = combine(count(a[key]), count(b[key]));
+  for (const key of SPLIT_KEYS) {
+    if (a[key] !== undefined || b[key] !== undefined) (result as ClaudeTokenTotals)[key] = combine(count(a[key]), count(b[key]));
+  }
+  return result;
+}
+
+export const addTotals = (a: ClaudeTokenTotals, b: ClaudeTokenTotals) => combineTotals(a, b, (x, y) => x + y);
+
+/** The sum over all models; undefined when it has no tokens (a crashed CLI reports zeros). */
+export function modelUsageTotals(modelUsage: ModelUsage | undefined): ClaudeTokenTotals | undefined {
+  const total = Object.values(modelUsage ?? {}).reduce<ClaudeTokenTotals>(
+    (sum, model) => addTotals(sum, { ...NOTHING, ...model }), NOTHING);
+  return total.inputTokens + total.outputTokens + total.cacheReadInputTokens + total.cacheCreationInputTokens > 0 ? total : undefined;
+}
+
+/** The session's counters in the shape Claude's totals have. */
+export function storedTotals(stored: StoredTokenUsage | undefined): ClaudeTokenTotals {
+  return combineTotals({ ...NOTHING, ...stored }, NOTHING, (x) => x);
+}
+
+/** The stored counters with these values; everything else stays. */
+export function withTotals(base: StoredTokenUsage, total: ClaudeTokenTotals): StoredTokenUsage {
+  return { ...base, ...total, totalTokens: total.inputTokens + total.outputTokens };
+}
+
+/**
+ * What was spent since the last result. Claude's running total falls back when a
+ * CLI was killed before it saved it: the next one goes on from an older total, which
+ * says nothing about the difference. That turn then counts by its own usage, without
+ * cost. The same goes for a total that contains spend of before we counted: the
+ * parent's in a fork, or earlier turns of a session stored without a baseline.
+ */
+function claudeSpend(base: StoredTokenUsage, turn: ClaudeCodeTurnUsageInput, total: ClaudeTokenTotals | undefined): ClaudeTokenTotals {
+  const previous = base.claudeConversationTotal
+    ?? (base.inputTokens + base.outputTokens === 0 && !turn.isFork ? NOTHING : undefined);
+  if (total && previous && TOTAL_KEYS.every((key) => total[key] >= previous[key] - 1e-9)) {
+    return combineTotals(total, previous, (now, before) => Math.max(now - before, 0));
+  }
+  const { usage } = turn;
   return {
-    ...(fiveMin !== undefined ? { cacheCreationEphemeral5mInputTokens: fiveMin } : {}),
-    ...(oneHour !== undefined ? { cacheCreationEphemeral1hInputTokens: oneHour } : {}),
+    inputTokens: count(usage?.input_tokens),
+    outputTokens: count(usage?.output_tokens),
+    cacheReadInputTokens: count(usage?.cache_read_input_tokens),
+    cacheCreationInputTokens: count(usage?.cache_creation_input_tokens),
+    cacheCreationEphemeral5mInputTokens: usage?.cache_creation_ephemeral_5m_input_tokens,
+    cacheCreationEphemeral1hInputTokens: usage?.cache_creation_ephemeral_1h_input_tokens,
+    costUSD: 0,
   };
 }
 
 export interface ClaudeCodeTurnUsageInput {
+  /** The main loop of this turn only. */
   usage: ChunkUsage | undefined;
+  /** The conversation's running total, per model. */
   modelUsage: ModelUsage;
+  /** The session was forked from another, so its first running total includes that one's. */
+  isFork: boolean;
   contextFillTokens: number | undefined;
   contextCompacted: boolean;
   /** The parent model's window, already resolved by the caller. */
@@ -83,25 +143,11 @@ export function accumulateClaudeCodeTurnUsage(
   turn: ClaudeCodeTurnUsageInput
 ): StoredTokenUsage {
   const base = current ?? EMPTY_USAGE;
-  // Cumulative input/output come from result.usage (chunk.usage), which Anthropic
-  // deduplicates by message.id. Do NOT sum modelUsage tokens for these -- the SDK
-  // over-counts them from duplicated assistant events (each message is emitted 2-3x,
-  // one event per content block), inflating the tooltip totals. See NIM-689.
-  // Cost still derives from modelUsage (the only per-model cost source; not displayed).
-  const newInputTokens = count(turn.usage?.input_tokens);
-  const newOutputTokens = count(turn.usage?.output_tokens);
-  let newCostUSD = 0;
-  for (const modelName of Object.keys(turn.modelUsage)) {
-    newCostUSD += turn.modelUsage[modelName].costUSD || 0;
-  }
+  const total = modelUsageTotals(turn.modelUsage);
 
   return {
-    inputTokens: base.inputTokens + newInputTokens,
-    outputTokens: base.outputTokens + newOutputTokens,
-    totalTokens: base.totalTokens + newInputTokens + newOutputTokens,
-    ...withCache(base, count(turn.usage?.cache_read_input_tokens), count(turn.usage?.cache_creation_input_tokens)),
-    ...withCacheWriteSplit(base, turn.usage),
-    costUSD: (base.costUSD || 0) + newCostUSD,
+    ...withTotals(base, addTotals(storedTotals(base), claudeSpend(base, turn, total))),
+    ...(total ? { claudeConversationTotal: total } : {}),
     // Both figures go, not just the fill. The meter falls back to
     // cumulative `totalTokens` over whatever denominator survives,
     // so clearing the fill alone turns a stale 90% into a confident

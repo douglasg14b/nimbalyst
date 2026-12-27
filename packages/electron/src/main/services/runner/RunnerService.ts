@@ -110,6 +110,8 @@ export interface RunnerSessionPort {
   storedMessageIds(sessionId: string): Promise<Set<string>>;
   /** The workflow phase (kanban column) of each of these sessions that is on this computer. */
   phases(sessionIds: string[]): Promise<Map<string, string | null>>;
+  /** Brings the session's token totals up to what its complete Claude logs show. */
+  countLogs(sessionId: string, logs: string[]): Promise<void>;
   /** Adds a line to the session's transcript while its turn runs. */
   addNotice(sessionId: string, text: string): Promise<void>;
   /** The app has a turn of the session running. */
@@ -156,6 +158,8 @@ export interface RunnerServiceDeps {
   configDir: () => string;
   /** Scratch directory for bundles. */
   tempDir: () => string;
+  /** Where the logs of runner sessions are written as plain files (`~/.claude/projects`). */
+  logsDir: () => string;
   /** The `env` block of the user's Claude settings (~/.claude/settings.json). */
   claudeSettingsEnv: () => Promise<Record<string, string>>;
   /** The user's Claude config to copy into a session; none when absent or null. */
@@ -335,7 +339,7 @@ export class RunnerService {
 
   constructor(private readonly deps: RunnerServiceDeps) {
     this.transfer = new RunnerTransfer({
-      git: deps.git, kits: deps.kits, configDir: deps.configDir, tempDir: deps.tempDir, log: deps.log, pausesMs: deps.resumePausesMs,
+      git: deps.git, kits: deps.kits, configDir: deps.configDir, tempDir: deps.tempDir, logsDir: deps.logsDir, log: deps.log, pausesMs: deps.resumePausesMs,
     });
     this.interrupted = new InterruptedTurns({
       sessions: deps.sessions, readConversation: (...ids) => this.transfer.readConversation(...ids), log: deps.log,
@@ -933,8 +937,19 @@ export class RunnerService {
       this.transfer.dropSave(sessionId);
       this.deps.log.info(`[runner] session ${sessionId}: turn ${save.turn} copied from runner ${runnerId} (${formatBytes(save.bytes)}), ${sync.branch} at ${branchSha ?? sync.baseSha}, checkpoint ${checkpointSha ?? 'none'}${uncommitted ? ' (uncommitted changes)' : ''}`);
       this.notifyStateSoon();
+      await this.recordLogs(sessionId);
       return { sync, runnerBranchHead };
     });
+  }
+
+  /** Writes the session's saved logs as plain files and counts what they show. The save is good without either. */
+  async recordLogs(sessionId: string): Promise<void> {
+    try {
+      await this.deps.sessions.countLogs(sessionId, await this.transfer.conversationLogs(sessionId));
+      await this.transfer.exportLogs(sessionId);
+    } catch (error) {
+      this.deps.log.warn(`[runner] session ${sessionId}: its logs could not be counted or written to ${this.deps.logsDir()}: ${message(error)}`);
+    }
   }
 
   /** What a state read says about the sessions of this computer: saves to fetch, sessions that are paused, and turns to continue. Never throws. */

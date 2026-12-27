@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A runner session that waits for its dev container to be built says so in the transcript, with the current build step and how long the build took. The steps need an updated runner; an older one shows only that a build is running and when it is done.
 - Settings > Runners shows what fills a runner's disks and each session's size, largest folders and whether its work is saved, and lets you save a session, free its space or delete it from the runner.
 - Settings > Runners can update a runner now, and Force update does it even while sessions are running: their turns are stopped, saved and continued by themselves after the update. A runner of version 0.1.17 or older has to be updated by hand once.
+- The complete Claude Code logs of remote runner sessions are now also saved to `~/.claude/projects` on this computer after every turn, existing sessions included, so usage trackers that read that folder count them.
+- The context meter's popup shows what a Claude Agent session cost so far, at API list prices.
 
 ### Changed
 <!-- Changes to existing functionality go here -->
@@ -23,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- The input, output and cache token totals of a Claude Agent session no longer leave out subagents, helper models and turns that were stopped, failed or finished while a runner was disconnected. Existing sessions are recounted once after the update.
 - A runner whose storage fills up no longer damages running sessions or gets stuck refusing new ones: it cleans up earlier, a new session waits for the space it needs, and running sessions pause until there is space.
 - A runner can now save sessions whose virtual machine it had already removed to free space. Before, saving them failed every time, so their space was never freed and new sessions were refused. Needs an updated runner.
 - A `claude` command or Agent SDK script that an agent starts in a remote runner session is now signed in, instead of failing with "Not logged in". This makes the Claude token readable by everything that runs as the session's user, including the repository's scripts and dependencies, so run only repositories you trust on a runner. Needs an updated runner.

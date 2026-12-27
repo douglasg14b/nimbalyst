@@ -25,7 +25,8 @@ interface ContextUsageDisplayProps {
   // provider reports no split (see tokenUsageAccumulation.ts).
   cacheReadInputTokens?: number;
   cacheCreationInputTokens?: number;
-  totalTokens: number;       // Cumulative total tokens (fallback if no currentContext)
+  costUSD?: number;          // Cumulative, at API list prices; 0 when the provider reports none
+  totalTokens: number;      // Cumulative total tokens (fallback if no currentContext)
   contextWindow: number;     // Context window size (legacy, use currentContext)
   categories?: TokenUsageCategory[];  // Categories (legacy, use currentContext)
   // Current context snapshot for Claude Code (from /context command)
@@ -57,6 +58,7 @@ export function ContextUsageDisplay({
   outputTokens,
   cacheReadInputTokens = 0,
   cacheCreationInputTokens = 0,
+  costUSD = 0,
   totalTokens,
   contextWindow,
   categories,
@@ -346,6 +348,12 @@ export function ContextUsageDisplay({
                 <span className="tooltip-io-label text-[var(--nim-text-muted)]">Total:</span>
                 <span className="tooltip-io-value text-[var(--nim-text)] tabular-nums">{ioTotal.toLocaleString()}</span>
               </div>
+              {costUSD > 0 && (
+                <div className="tooltip-io-row tooltip-io-cost flex justify-between text-[11px]">
+                  <span className="tooltip-io-label text-[var(--nim-text-muted)]">Cost at API list prices:</span>
+                  <span className="tooltip-io-value text-[var(--nim-text)] tabular-nums">{costUSD < 0.01 ? '< $0.01' : `$${costUSD.toFixed(2)}`}</span>
+                </div>
+              )}
             </div>
           )}
 

@@ -14,14 +14,20 @@ const claudeTurn = (input: number, output: number, cacheRead: number, cacheCreat
     cache_read_input_tokens: cacheRead,
     cache_creation_input_tokens: cacheCreation,
   },
-  modelUsage: { 'claude-opus': { costUSD: 0.25 } },
+  modelUsage: {},
+  isFork: false,
   contextFillTokens: input + cacheRead + cacheCreation,
   contextCompacted: false,
   contextWindow: 200_000,
 });
 
+/** The conversation's running total, as every result of Claude Code carries it. */
+const running = (output: number, cacheRead: number, costUSD: number) => ({
+  'claude-opus': { inputTokens: 10, outputTokens: output, cacheReadInputTokens: cacheRead, cacheCreationInputTokens: 0, costUSD },
+});
+
 describe('accumulateClaudeCodeTurnUsage', () => {
-  it('accumulates cache reads/writes across turns and leaves totalTokens as input + output', () => {
+  it('accumulates turns that report no running total by their own usage, and leaves totalTokens as input + output', () => {
     const first = accumulateClaudeCodeTurnUsage(undefined, claudeTurn(14, 6_742, 118_000, 7_000));
     const second = accumulateClaudeCodeTurnUsage(first, claudeTurn(6, 300, 125_000, 1_200));
 
@@ -31,9 +37,42 @@ describe('accumulateClaudeCodeTurnUsage', () => {
       totalTokens: 7_062,
       cacheReadInputTokens: 243_000,
       cacheCreationInputTokens: 8_200,
-      costUSD: 0.5,
       currentContext: { tokens: 126_206, contextWindow: 200_000 },
     });
+  });
+
+  it('counts what the running total grew by, so subagents and unreported turns count and nothing counts twice', () => {
+    // The main loop's 100 output; a subagent on another model wrote 40 more.
+    const first = accumulateClaudeCodeTurnUsage(undefined, {
+      ...claudeTurn(10, 100, 1_000, 0),
+      modelUsage: { ...running(100, 1_000, 6.08), 'claude-haiku': { inputTokens: 5, outputTokens: 40, costUSD: 0.02 } },
+    });
+    expect(first).toMatchObject({ inputTokens: 15, outputTokens: 140, costUSD: 6.1 });
+
+    // This turn wrote 50; 60 more are from a turn in between that ended without a result.
+    const second = accumulateClaudeCodeTurnUsage(first, {
+      ...claudeTurn(0, 50, 500, 0),
+      modelUsage: { ...running(210, 2_500, 10.92), 'claude-haiku': { inputTokens: 5, outputTokens: 40, costUSD: 0.02 } },
+    });
+    expect(second).toMatchObject({ inputTokens: 15, outputTokens: 250, totalTokens: 265, cacheReadInputTokens: 2_500 });
+    expect(second.costUSD).toBeCloseTo(10.94);
+  });
+
+  it('counts a turn by its own usage when the running total fell back to an older one', () => {
+    const before = accumulateClaudeCodeTurnUsage(undefined, { ...claudeTurn(10, 500, 9_000, 0), modelUsage: running(500, 9_000, 5) });
+    const after = accumulateClaudeCodeTurnUsage(before, { ...claudeTurn(0, 20, 100, 0), modelUsage: running(320, 6_100, 3) });
+    expect(after).toMatchObject({ outputTokens: 520, cacheReadInputTokens: 9_100, costUSD: 5 });
+
+    // And goes on from the total it fell back to.
+    const next = accumulateClaudeCodeTurnUsage(after, { ...claudeTurn(0, 30, 200, 0), modelUsage: running(350, 6_300, 3.5) });
+    expect(next).toMatchObject({ outputTokens: 550, cacheReadInputTokens: 9_300, costUSD: 5.5 });
+  });
+
+  it('leaves out of a fork what its parent spent', () => {
+    const first = accumulateClaudeCodeTurnUsage(undefined, { ...claudeTurn(2, 20, 100, 0), modelUsage: running(8_020, 90_100, 40), isFork: true });
+    expect(first).toMatchObject({ outputTokens: 20, cacheReadInputTokens: 100, costUSD: 0 });
+    const second = accumulateClaudeCodeTurnUsage(first, { ...claudeTurn(0, 5, 100, 0), modelUsage: running(8_025, 90_200, 41), isFork: true });
+    expect(second).toMatchObject({ outputTokens: 25, cacheReadInputTokens: 200, costUSD: 1 });
   });
 
   it('reads a row stored before the cache fields existed as 0', () => {

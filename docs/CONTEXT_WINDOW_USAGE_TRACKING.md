@@ -35,14 +35,28 @@ The SDK has two kinds of usage data that look similar but mean very different th
 | Field | Scope | Use for |
 |---|---|---|
 | `chunk.message.usage` (on `assistant` chunks) | **Per-step** | Context fill display |
-| `result.usage` (on `result` chunk) | **Cumulative** across all steps | Not useful (zeroed out) |
-| `result.modelUsage` (on `result` chunk) | **Cumulative** across all steps | Billing, cost tracking, `contextWindow` |
+| `result.usage` (on `result` chunk) | Sum over the steps of **one turn**, main loop only | Fallback for the session totals |
+| `result.modelUsage` (on `result` chunk) | **Running total of the conversation**, per model, all calls | Session totals, cost, `contextWindow` |
 
 This distinction is critical. A session with 200k context might show `modelUsage.inputTokens = 3,100,000` because it sums every step's input across the entire session. Using that for context fill would be wildly wrong.
 
 We track these separately in `ClaudeCodeProvider.ts`:
-- **`usageData`** -- general usage tracking, gets overwritten by cumulative `result.usage` at the end of a turn
+- **`usageData`** -- general usage tracking, gets overwritten by the turn's `result.usage` at the end of a turn
 - **`lastAssistantUsage`** -- only set from `assistant` chunks, never overwritten by the result chunk. This is what we use for context fill.
+
+## Session Totals and Cost
+
+`metadata.tokenUsage` holds what a session used in total: input, output, cache read, cache write and `costUSD` (Claude Code's estimate at API list prices, not a bill). The per-provider rules are at the top of [tokenUsageAccumulation.ts](../packages/electron/src/main/services/ai/tokenUsageAccumulation.ts).
+
+For `claude-code`, each result adds what `modelUsage` grew by since the last one (`claudeConversationTotal`). Never add `modelUsage` or `total_cost_usd` itself: both are running totals that survive a resume. They include subagents, compaction, the advisor and helper models, which `result.usage` leaves out. When a CLI is killed before it saved its total, the next one goes on from an older total; that turn counts by its own `result.usage`, without cost.
+
+The output count in stored `assistant` rows of `ai_agent_messages` is a placeholder from the start of the stream. Do not sum it.
+
+What no result reports comes from Claude Code's own logs ([claudeLogUsage.ts](../packages/electron/src/main/services/ai/claudeLogUsage.ts)):
+- **Runner sessions:** after every copy from the runner, all logs of the session are counted, and the totals are raised to what they show.
+- **A local turn that was stopped or crashed:** the end of the session's log is counted a few seconds later.
+
+A one-time pass after startup ([claudeUsageRecords.ts](../packages/electron/src/main/services/ai/claudeUsageRecords.ts)) recounts the stored results of every Claude Code session. A session without any stored result shows no cost.
 
 ## Live (Mid-Turn) Updates
 

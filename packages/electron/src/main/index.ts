@@ -223,6 +223,7 @@ import { createSessionWakeupExecutor } from './services/sessionWakeupExecutor';
 import { createSessionWakeup } from './services/sessionWakeupCreation';
 import { configureUsageLimitAutoResume } from './services/ai/usageLimitAutoResume';
 import { getRunnerService } from './services/runner/runnerRegistration';
+import { startClaudeUsageRepair } from './services/ai/claudeUsageRecords';
 import { getSettingsService } from './services/SettingsService';
 import { getPendingSubmissionStore, getSessionWakeupsStore, repositoryManager } from './services/RepositoryManager';
 import { recoverPendingSubmissionsOnBoot } from './services/ai/pendingSubmissions';
@@ -2990,6 +2991,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     } catch (error) {
         logger.mcp.error('Failed to start session wakeup scheduler:', error);
     }
+    startClaudeUsageRepair((sessionId) => getRunnerService().recordLogs(sessionId));
     markEnd('mcp-servers');
 
     // Set up IPC handler to update document state for MCP

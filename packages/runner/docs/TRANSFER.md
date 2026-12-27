@@ -144,6 +144,8 @@ After the runner freed a session and the desktop confirmed its save, the desktop
 - A copy counts only after git has checked every file. An incomplete one changes nothing, and the runner keeps the save.
 - A session whose conversation is stored as a tar (`projects.tar`) is restored from it, and later copies build on it. The tar is never deleted while its session exists.
 
+After a copy the desktop also writes the session's logs (subagents' logs and tool results included, project memory not) as plain files to `~/.claude/projects/-workspaces-project/`, where tools that read Claude Code's logs find them, and counts the session's tokens from them. Only logs that changed are written. These files are copies that nothing restores from, so Claude Code's own cleanup may delete them. A runner can only write into folders whose name starts with `-workspaces`, never into those of the desktop's own projects.
+
 ## What is kept where
 
 | Content | On the device | On the runner | Kept on the runner |

@@ -164,7 +164,7 @@ function getSessionManager(): SessionManager {
 }
 
 /** Broadcast `ai:tokenUsageUpdated` so `sessionTranscriptListeners` updates the indicator. */
-function broadcastTokenUsage(sessionId: string, tokenUsage: TokenUsage): void {
+export function broadcastTokenUsage(sessionId: string, tokenUsage: TokenUsage): void {
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed()) {
       window.webContents.send('ai:tokenUsageUpdated', { sessionId, tokenUsage });

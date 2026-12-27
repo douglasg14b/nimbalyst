@@ -29,6 +29,7 @@ import { RunnerPorts } from './runnerPorts';
 import { RunnerUsageGate, type RememberedUsageLimits } from './runnerUsageGate';
 import { claudeUsageService } from '../ClaudeUsageService';
 import { broadcastMessageLogged } from '../ai/claudeCliUserPromptLog';
+import { countRunnerLogs } from '../ai/claudeUsageRecords';
 import { connectDockerEngine, dockerEndpoints, type DockerEnginePort } from './local/dockerEngine';
 import { LocalRunnerManager } from './local/localRunner';
 import { LOCAL_RUNNER_SETTING, localRunnerOptions, type LocalRunnerSettingsStorePort } from './local/localRunnerSettings';
@@ -170,6 +171,7 @@ export function getRunnerService(): RunnerService {
           );
           return new Map(rows.map((row) => [row.id, row.phase]));
         },
+        countLogs: countRunnerLogs,
         // The shape of the CLI's own notices, which the transcript shows as a plain line.
         addNotice: async (sessionId, text) => {
           await AgentMessagesRepository.create({
@@ -204,6 +206,7 @@ export function getRunnerService(): RunnerService {
       },
       configDir: () => path.join(app.getPath('userData'), 'runner-config'),
       tempDir: () => path.join(app.getPath('temp'), 'nimbalyst-runner'),
+      logsDir: () => path.join(resolveClaudeConfigDir(process.env), 'projects'),
       claudeSettingsEnv: async () => ClaudeSettingsManager.getInstance().getUserLevelEnv(),
       claudeConfig: async (session) => {
         const configDir = resolveClaudeConfigDir(process.env);

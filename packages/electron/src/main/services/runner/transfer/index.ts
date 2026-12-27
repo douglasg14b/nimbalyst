@@ -35,6 +35,8 @@ export interface RunnerTransferDeps {
   configDir: () => string;
   /** Scratch directory for bundles. */
   tempDir: () => string;
+  /** See ConversationTransferDeps. */
+  logsDir: () => string;
   log: RunnerLog;
   /** See TransferChannelDeps. */
   stallMs?: number;
@@ -55,7 +57,7 @@ export class RunnerTransfer {
     const uploads = new FileUpload({ channel, log, pausesMs });
     this.project = new ProjectTransfer({ channel, uploads, git, log, tempFile });
     this.config = new ConfigTransfer({ channel, uploads, dir: deps.configDir, tempFile });
-    this.conversation = new ConversationTransfer({ uploads, kits, log, tempFile });
+    this.conversation = new ConversationTransfer({ uploads, kits, log, tempFile, logsDir: deps.logsDir });
     this.saves = new SaveFetcher({ channel, kits, log, pausesMs, tempFile });
   }
 
@@ -96,6 +98,16 @@ export class RunnerTransfer {
   /** A conversation of the session as last saved here, one JSON entry per line. */
   readConversation(sessionId: string, conversationId: string): Promise<string | null> {
     return this.conversation.read(sessionId, conversationId);
+  }
+
+  /** The session's logs as last saved here, subagents' included. */
+  conversationLogs(sessionId: string): Promise<string[]> {
+    return this.conversation.logs(sessionId);
+  }
+
+  /** Writes the logs that changed since the last export as plain files. */
+  exportLogs(sessionId: string): Promise<void> {
+    return this.conversation.exportLogs(sessionId);
   }
 
   /** After the runner rebuilt the session: its conversation as last saved here. */

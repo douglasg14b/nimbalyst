@@ -7,11 +7,15 @@
  *   on the previous save leaves that one reachable under refs/kept/.
  * - A save counts only when complete (git checks every file) and kept by the caller.
  *
+ * The session's logs are also written out as plain files (exportLogs), where tools
+ * that read Claude Code's logs find them. Those are copies: nothing here reads them.
+ *
  * The current copy is SAVED_REF. A session that last ran when conversations were
  * saved as tars has a kit instead, which becomes a commit when it is restored.
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { Readable } from 'stream';
 import type { RunnerLog } from '../RunnerService';
 import type { RunnerKitStore } from '../runnerKitStore';
 import type { TransferTarget } from './index';
@@ -21,11 +25,19 @@ import type { FileUpload } from './resume';
 
 const SAVED_REF = 'refs/heads/saved';
 const KIT_REF = 'refs/heads/kit';
+/** The commit whose logs were last written out. */
+const EXPORTED_REF = 'refs/nimbalyst/exported';
+/** The folders of a runner's CLIs. A runner must not be able to write into those of this computer's own projects. */
+const RUNNER_FOLDER = /^-workspaces(-[^/]*)?\//;
+/** Notes shared by a project's sessions, not a log of this one. */
+const MEMORY = /^[^/]+\/memory\//;
 
 export interface ConversationTransferDeps {
   uploads: FileUpload;
   kits: RunnerKitStore;
   tempFile: (sessionId: string, name: string) => string;
+  /** Claude Code's folder for logs on this computer (`~/.claude/projects`). */
+  logsDir: () => string;
   log: RunnerLog;
 }
 
@@ -44,6 +56,59 @@ export class ConversationTransfer {
     const files = (await repo.git(['ls-tree', '-r', '-z', '--name-only', saved])).split('\0');
     const file = files.find((name) => name.endsWith(`/${conversationId}.jsonl`));
     return file ? repo.git(['show', `${saved}:${file}`]) : null;
+  }
+
+  /** The text of every log in the saved conversation, subagents' included; none when there is only a kit. */
+  async logs(sessionId: string): Promise<string[]> {
+    const saved = await this.saved(sessionId);
+    if (!saved) return [];
+    const files = (await this.files(sessionId, saved)).filter(({ name }) => name.endsWith('.jsonl') && !MEMORY.test(name));
+    const texts: string[] = [];
+    for (const { sha } of files) texts.push(await this.repo(sessionId).git(['cat-file', 'blob', sha]));
+    return texts;
+  }
+
+  /**
+   * Writes the logs of the saved conversation that changed since the last export to
+   * logsDir. A log the runner no longer has stays there.
+   */
+  async exportLogs(sessionId: string): Promise<void> {
+    const saved = await this.saved(sessionId);
+    if (!saved) return;
+    const repo = this.repo(sessionId);
+    const exported = await repo.resolve(`${EXPORTED_REF}^{commit}`);
+    if (exported === saved) return;
+    const before = new Set((exported ? await this.files(sessionId, exported) : []).map(({ name, sha }) => `${sha} ${name}`));
+    const changed = (await this.files(sessionId, saved))
+      .filter(({ name, sha }) => RUNNER_FOLDER.test(name) && !MEMORY.test(name) && !before.has(`${sha} ${name}`));
+    const staging = this.deps.tempFile(sessionId, 'logs');
+    try {
+      if (changed.length > 0) {
+        fs.mkdirSync(staging, { mode: 0o700 });
+        const env = { GIT_WORK_TREE: staging, GIT_INDEX_FILE: path.join(staging, '.index') };
+        await repo.git(['read-tree', saved], { env });
+        await repo.git(['checkout-index', '-q', '-z', '--stdin', `--prefix=${staging}/`], { env, input: Readable.from([changed.map(({ name }) => `${name}\0`).join('')]) });
+      }
+      for (const { name } of changed) {
+        const target = path.join(this.deps.logsDir(), name);
+        await fs.promises.mkdir(path.dirname(target), { recursive: true });
+        // In one step: a tool that reads the logs meanwhile never finds half of one.
+        await fs.promises.copyFile(path.join(staging, name), `${target}.nimbalyst-tmp`);
+        await fs.promises.chmod(`${target}.nimbalyst-tmp`, 0o600);
+        await fs.promises.rename(`${target}.nimbalyst-tmp`, target);
+      }
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
+    }
+    await repo.setRef(EXPORTED_REF, saved);
+  }
+
+  /** The regular files of a saved conversation. */
+  private async files(sessionId: string, commit: string): Promise<Array<{ sha: string; name: string }>> {
+    return (await this.repo(sessionId).git(['ls-tree', '-r', '-z', commit])).split('\0')
+      .map((line) => /^100\d{3} blob ([0-9a-f]+)\t([^]+)$/.exec(line))
+      .filter((match): match is RegExpExecArray => !!match)
+      .map(([, sha, name]) => ({ sha, name }));
   }
 
   /**

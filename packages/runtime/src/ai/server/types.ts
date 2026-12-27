@@ -455,6 +455,18 @@ export interface TokenUsageCategory {
   percentage: number;
 }
 
+/** What a Claude conversation used, or part of it. The four token counts are disjoint. */
+export interface ClaudeTokenTotals {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+  /** Parts of cacheCreationInputTokens; absent when the CLI does not report them. */
+  cacheCreationEphemeral5mInputTokens?: number;
+  cacheCreationEphemeral1hInputTokens?: number;
+  costUSD: number;
+}
+
 export interface SessionData {
   id: string;  // Our session ID
   provider: AIProviderType | string;  // Provider type
@@ -528,9 +540,12 @@ export interface SessionData {
     providerCumulativeInputTokens?: number;   // cache-inclusive
     providerCumulativeOutputTokens?: number;
     providerCumulativeCachedInputTokens?: number;
+    // Internal Claude Code baseline: the conversation's running total as Claude last
+    // reported it. The next result's total minus this is what was spent in between.
+    claudeConversationTotal?: ClaudeTokenTotals;
     contextWindow?: number;   // Max context window size for the model (legacy, use currentContext)
     categories?: TokenUsageCategory[]; // Breakdown parsed from /context output (legacy, use currentContext)
-    costUSD?: number;         // Total cost in USD (from SDK modelUsage)
+    costUSD?: number;         // Cumulative cost in USD at API list prices, as Claude Code estimates it
     webSearchRequests?: number; // Number of web searches performed (from SDK modelUsage)
     // Current context window snapshot (from SDK modelUsage for Claude Code)
     // This is separate from cumulative tokens - resets on compaction

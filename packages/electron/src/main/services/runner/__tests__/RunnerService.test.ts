@@ -222,6 +222,8 @@ let claudeConfig: { configDir: string; memoryDir: string | null; pluginDirs: str
 let usageGate: RunnerServiceDeps['usageGate'];
 /** Lines added to transcripts. */
 let notices: Array<[string, string]>;
+/** Logs handed over to be counted. */
+let counted: Array<[string, string[]]>;
 let storedIds: Set<string>;
 /** Sessions the app has a turn running in. */
 let running: Set<string>;
@@ -232,6 +234,7 @@ beforeEach(() => {
   running = new Set();
   sentPrompts = [];
   notices = [];
+  counted = [];
   storedIds = new Set();
   claudeSettingsEnv = {};
   claudeConfig = null;
@@ -255,6 +258,7 @@ afterEach(() => {
 /** The deps every test service shares: the fake remote client, the sessions map, the temp repo. */
 function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceDeps {
   const mine = client;
+  const mineCounted = counted;
   return {
     now: () => clock,
     // A service goes on fetching after its test: without a control server it leaves the next test's sessions alone.
@@ -266,6 +270,7 @@ function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceD
         const s = sessions.get(id)!;
         sessions.set(id, { ...s, metadata: { ...(s.metadata ?? {}), ...patch } });
       },
+      countLogs: async (id, logs) => { mineCounted.push([id, logs]); },
       storedMessageIds: async () => storedIds,
       addNotice: async (id, text) => { notices.push([id, text]); },
       isRunning: (id) => running.has(id),
@@ -277,6 +282,7 @@ function serviceDeps(overrides: Partial<RunnerServiceDeps> = {}): RunnerServiceD
     pendingPurges: { load: () => pending, save: (list) => { pending = list; } },
     configDir: () => path.join(root, 'config'),
     tempDir: () => path.join(root, 'tmp'),
+    logsDir: () => path.join(root, 'logs'),
     claudeSettingsEnv: async () => claudeSettingsEnv,
     claudeConfig: async () => claudeConfig,
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -1308,6 +1314,21 @@ describe('RunnerService saves', () => {
     await copied(1);
     expect(fetchOffsets()).toEqual([0, 150_000, 150_000, 250_000]);
     expect(client.fetched).toBe(data.length);
+    expect(failures(service)).toEqual([]);
+  });
+
+  it('counts the logs of a save and writes them out, and has the save also when that fails', async () => {
+    runnerSaves('s-1', { conversation: 'one\n' });
+    await service.refreshState();
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(root, 'logs', LOG), 'utf8')).toBe('one\n'), { timeout: 5000 });
+    expect(counted).toEqual([['s-1', ['one']]]);
+
+    fs.rmSync(path.join(root, 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'logs'), 'not a folder');
+    runnerSaves('s-1', { conversation: 'one\ntwo\n', turn: 2 });
+    await service.refreshState();
+    await copied(2);
+    expect(savedConversation('s-1')).toBe('one\ntwo');
     expect(failures(service)).toEqual([]);
   });
 

@@ -54,6 +54,7 @@ import { resolveClaudeCodeParentContextWindow } from '@nimbalyst/runtime/ai/mode
 import { resolveModelForRun } from './resolveModelForRun';
 import { ApiRetryTracker } from '@nimbalyst/runtime/ai/server/providers/claudeCode/apiRetry';
 import { accumulateClaudeCodeTurnUsage, accumulateProviderTurnUsage } from './tokenUsageAccumulation';
+import { countStoppedTurn } from './claudeUsageRecords';
 import { provisionalTitleForFirstMessage } from './provisionalSessionTitle';
 import { sessionNotFoundMessage } from './sessionNotFoundMessage';
 import {
@@ -2720,6 +2721,7 @@ export class MessageStreamingHandler {
               const updatedUsage = accumulateClaudeCodeTurnUsage(session.tokenUsage, {
                 usage: tokenUsage,
                 modelUsage,
+                isFork: !!session.branchedFromSessionId,
                 contextFillTokens,
                 contextCompacted,
                 contextWindow: contextWindowForDisplay,
@@ -2743,7 +2745,10 @@ export class MessageStreamingHandler {
 
               // Update local session reference for next iteration
               session.tokenUsage = updatedUsage;
-            } else if (tokenUsage && session.provider !== 'claude-code') {
+            } else if (session.provider === 'claude-code') {
+              // Stopped or crashed: no result told what the turn used.
+              countStoppedTurn(session.id, startTime);
+            } else if (tokenUsage) {
               // For non-claude-code providers, use tokenUsage from chunk
               const isCodexProvider = session.provider === 'openai-codex';
               const reportsCurrentContext = agentCapabilitiesForProviderType(

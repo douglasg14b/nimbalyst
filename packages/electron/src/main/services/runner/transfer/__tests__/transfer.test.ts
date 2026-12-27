@@ -52,7 +52,7 @@ async function metered(work: () => Promise<unknown>): Promise<number> {
 function makeTransfer(): RunnerTransfer {
   return new RunnerTransfer({
     git: new RunnerGit(), kits: new RunnerKitStore(() => path.join(root, 'kits')),
-    configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'), log,
+    configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'), logsDir: () => path.join(root, 'logs'), log,
   });
 }
 
@@ -241,6 +241,7 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
       sessions: {
         get: async (id) => sessions.get(id) ?? null,
         mergeMetadata: async (id, patch) => { sessions.set(id, { ...sessions.get(id)!, metadata: { ...sessions.get(id)!.metadata, ...patch } }); },
+        countLogs: async () => {},
         storedMessageIds: async () => new Set(),
         phases: async (ids) => new Map(ids.filter((id) => sessions.has(id)).map((id) => [id, null])),
         addNotice: async (_id, text) => { notices.push(text); },
@@ -248,7 +249,7 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
         sendPrompt: async (id, prompt) => { sent.push({ id, prompt }); },
       },
       git: new RunnerGit(), kits: new RunnerKitStore(() => path.join(root, 'kits')),
-      configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'),
+      configDir: () => path.join(root, 'config-repo'), tempDir: () => path.join(root, 'tmp'), logsDir: () => path.join(root, 'logs'),
       pendingPurges: { load: () => [], save: () => {} },
       claudeSettingsEnv: async () => ({}),
       claudeConfig: async () => ({ configDir, memoryDir: null, pluginDirs: [] }),
@@ -658,6 +659,34 @@ describe.skipIf(process.platform !== 'linux')('the conversation', () => {
     await fetching;
     expect(saved(LOG)).toBe(read(log1()));
     expect(rig.link.down() - down).toBeLessThan(save.bytes * 1.5);
+  }, 60_000);
+
+  it('writes the logs out as plain files: only what changed, only in the folders of runners, and no project notes', async () => {
+    const out = (file: string) => path.join(root, 'logs', file);
+    const SUBAGENT = '-workspaces-s1/conv/subagents/agent-a.jsonl';
+    const bytes = Buffer.from([0xff, 0x00, 0x0a, 0x0a]);
+    await collect(await turn(10 * KB, () => {
+      write(path.join(projects(), SUBAGENT), 'subagent\n');
+      write(path.join(projects(), '-workspaces-s1', 'conv', 'tool-results', 'b1.txt'), bytes);
+      write(path.join(projects(), '-workspaces-s1', 'memory', 'MEMORY.md'), 'notes\n');
+      write(path.join(projects(), '-home-me-project', 'mine.jsonl'), 'from the runner\n');
+      fs.symlinkSync(root, path.join(projects(), '-workspaces-s1', 'link'));
+    }));
+    await transfer.exportLogs('s1');
+    expect(read(out(LOG))).toBe(read(log1()));
+    expect(read(out(SUBAGENT))).toBe('subagent\n');
+    expect(fs.readFileSync(out('-workspaces-s1/conv/tool-results/b1.txt'))).toEqual(bytes);
+    expect(fs.readdirSync(out('.'))).toEqual(['-workspaces-s1']);
+    expect(fs.readdirSync(out('-workspaces-s1')).sort()).toEqual(['conv', 'conv.jsonl']);
+    expect(await transfer.conversationLogs('s1')).toHaveLength(3);
+
+    // Someone cleaned up a log that has not changed since: it stays away.
+    fs.rmSync(out(SUBAGENT));
+    await collect(await turn(10 * KB));
+    await transfer.exportLogs('s1');
+    expect(read(out(LOG))).toBe(read(log1()));
+    expect(fs.existsSync(out(SUBAGENT))).toBe(false);
+    expect(fs.readdirSync(path.join(root, 'tmp'))).toEqual([]);
   }, 60_000);
 
   it('never loses an earlier version: after files vanish, and after the runner lost its copy', async () => {

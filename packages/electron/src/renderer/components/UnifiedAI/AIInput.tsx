@@ -127,6 +127,7 @@ export interface AIInputProps {
     totalTokens: number;
     cacheReadInputTokens?: number;
     cacheCreationInputTokens?: number;
+    costUSD?: number;
     contextWindow?: number;
     categories?: TokenUsageCategory[];
     currentContext?: {

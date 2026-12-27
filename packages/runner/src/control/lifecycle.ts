@@ -39,6 +39,7 @@ import type {
   ControlSessionRecord,
   ControlSessionState,
   ControlStartSource,
+  LeftoverProcess,
   PrebuildConfig,
   RpcError,
   RunnerBaseInfo,
@@ -68,7 +69,9 @@ import {
   holdsVolumes,
   isBuilderSession,
   isGone,
+  leftoverReason,
   needsCleanup,
+  nextStopForMemory,
   planPolicy,
   retryPauseMs,
   sessionSpace,
@@ -81,6 +84,7 @@ import {
   type CleanupConfig,
   type Cleaning,
   type PolicyConfig,
+  type ProcessAction,
   type RunnerFacts,
   type SessionAction,
   type SessionFacts,
@@ -120,7 +124,7 @@ export interface LifecycleOptions extends Partial<CleanupConfig> {
   createTimeoutMs?: number;
   /** stop, slim, purge. Default 5 min. */
   opTimeoutMs?: number;
-  /** How long session.ensure, or a prebuild, waits for cleanup to make room. Default 10 min. */
+  /** How long session.ensure, or a prebuild, waits for cleanup to make room, and how long for memory. Default 10 min. */
   spaceWaitMs?: number;
   /** How long a runner counts as restarting, and a start waits for it to be back. Default 5 min. */
   restartHoldMs?: number;
@@ -229,6 +233,12 @@ export function observedState(current: ControlSessionState, host: RunnerInventor
   return bytes.docker > 0 ? 'stopped' : 'slim';
 }
 
+function validLeftovers(raw: unknown): LeftoverProcess[] {
+  return (Array.isArray(raw) ? raw as Partial<LeftoverProcess>[] : []).flatMap((p) => (typeof p?.processId === 'string' && typeof p.idleMs === 'number' && p.idleMs >= 0
+    // Unclear facts are read as those of a process that works.
+    ? [{ processId: p.processId, idleMs: p.idleMs, hadInput: p.hadInput !== false, turnOver: p.turnOver === true }] : []));
+}
+
 function requireSessionId(value: unknown): string {
   if (typeof value !== 'string' || !SESSION_ID.test(value)) throw new ControlError('bad_request', 'sessionId must match [A-Za-z0-9][A-Za-z0-9_.-]{0,62}');
   return value;
@@ -312,11 +322,13 @@ export class Lifecycle {
   private readonly droppingSaves = new Set<string>();
   /** Session -> inventories in a row that had nothing of it. */
   private readonly absent = new Map<string, number>();
+  /** Session -> its Claude processes without a client, as of the last inventory. */
+  private readonly leftovers = new Map<string, LeftoverProcess[]>();
   /** Channels whose new Claude process the runner has not answered for: the turn each one started, and the record's interruptedTurn before it. */
   private readonly startingTurns = new Map<number, { runnerId: string; sessionId: string; turn: number; interruptedTurn?: number }>();
   /** Session -> when its activity was last written. */
   private readonly touched = new Map<string, number>();
-  /** Session starts and prebuilds waiting for cleanup, woken by the runner's next inventory. */
+  /** Session starts and prebuilds waiting for cleanup or for memory, woken by the runner's next inventory. */
   private readonly spaceWaiters = new Map<string, { runnerId: string; wake: () => void }>();
   /** Those waiting for a runner to be back from a restart, woken by its first inventory after that. */
   private readonly restartWaiters = new Set<{ runnerId: string; wake: () => void }>();
@@ -487,6 +499,9 @@ export class Lifecycle {
     if (inv.restarting) this.noteRestarting(runnerId);
     for (const { sessionId } of this.store.listSessions({ runnerId })) {
       const item = seen.get(sessionId);
+      const leftovers = validLeftovers(item?.leftovers);
+      if (leftovers.length) this.leftovers.set(sessionId, leftovers);
+      else this.leftovers.delete(sessionId);
       if (item?.interruptedTurn !== undefined) this.noteInterrupted(sessionId, item.interruptedTurn, validSave(item.save)?.turn ?? 0);
       // A runner of another version does not report saves as this one knows them.
       if (!rt.outdated) this.reconcileSave(sessionId, validSave(item?.save), item?.saveError);
@@ -1045,7 +1060,7 @@ export class Lifecycle {
         ...(config ? { config } : {}),
       };
       hasBuilder = true;
-      const created = await timed('runner_create', () => this.link.call(runnerId, 'session.create', create, this.createTimeoutMs));
+      const created = await this.createWhenItFits(runnerId, builder, phases, () => timed('runner_create', () => this.link.call(runnerId, 'session.create', create, this.createTimeoutMs)));
       runnerPhases = sanitizeTimings(created?.timings) ?? {};
       await timed('runner_stop', () => this.link.call(runnerId, 'session.stop', { sessionId: builder }, this.opTimeoutMs));
       // Not idempotent: a lost reply is settled by the inventory (bases[]), never by a retry.
@@ -1246,11 +1261,11 @@ export class Lifecycle {
       };
       let session: RunnerRpcMethods['session.create']['result'];
       try {
-        session = await create().catch(async (err: unknown) => {
+        session = await this.createWhenItFits(runnerId, sessionId, phases, () => create().catch(async (err: unknown) => {
           if (!this.cutOff(runnerId, toControlError(err))) throw err;
           await ready();
           return create();
-        });
+        }));
       } catch (err) {
         const error = toControlError(err);
         // A timed-out create may still finish on the runner; inventory settles the state.
@@ -1325,6 +1340,63 @@ export class Lifecycle {
     return { admission, waitedMs };
   }
 
+  /**
+   * session.create on a runner that may have no memory for the VM: it then answers
+   * runner_full, having changed nothing. The session is told why it waits. Idle sessions
+   * are stopped one by one until it fits, else every inventory is a new try, for spaceWaitMs.
+   */
+  private async createWhenItFits<T>(runnerId: string, sessionId: string, phases: Record<string, number>, create: () => Promise<T>): Promise<T> {
+    let refusal: ControlError | undefined;
+    const attempt = async (): Promise<{ created: T } | null> => {
+      try {
+        return { created: await create() };
+      } catch (err) {
+        refusal = toControlError(err);
+        if (refusal.code !== 'runner_full') throw err;
+        return null;
+      }
+    };
+    let done = await attempt();
+    if (done) return done.created;
+    const started = this.now();
+    // The kind of a runner's own progress reports, which every desktop shows in the session.
+    this.event('runner.setup.progress', { runnerId, sessionId, detail: { text: refusal!.message, waiting: true } });
+    let reported = false;
+    let expired = false;
+    let wake = (): void => {};
+    this.spaceWaiters.set(sessionId, {
+      runnerId,
+      wake: () => {
+        reported = true;
+        wake();
+      },
+    });
+    const timer = setTimeout(() => {
+      expired = true;
+      wake();
+    }, this.spaceWaitMs);
+    try {
+      while (!done && !expired && !this.stopped) {
+        const idle = nextStopForMemory(this.sessionFacts(), runnerId, this.now());
+        if (idle) {
+          await this.execute({ kind: 'stop', runnerId, sessionId: idle.sessionId, reason: 'to free memory: complete, or idle', expectFreedBytes: 0, early: true });
+        } else if (!reported) {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+        }
+        reported = false;
+        phases.memory_wait = Math.max(0, this.now() - started);
+        if (!this.stopped) done = await attempt();
+      }
+    } finally {
+      clearTimeout(timer);
+      this.spaceWaiters.delete(sessionId);
+    }
+    if (!done) throw refusal!;
+    return done.created;
+  }
+
   // ---------- saves ----------
 
   /**
@@ -1362,7 +1434,10 @@ export class Lifecycle {
     } catch (err) {
       const error = toControlError(err);
       // Cut off by a restart it says nothing about the session: tried again once the runner is back.
-      if (!this.cutOff(runnerId, error)) {
+      if (error.code === 'runner_full') {
+        // No memory for the VM it is saved in: that says nothing about the session either.
+        this.saveRetries.set(sessionId, { failures: 0, at: this.now() + retryPauseMs(1) });
+      } else if (!this.cutOff(runnerId, error)) {
         this.noteSaveError(sessionId, turn, error.message);
         this.noteFailure(this.saveRetries, sessionId);
         this.event('session.save_failed', { runnerId, sessionId, detail: { turn, code: error.code, message: error.message } });
@@ -1520,7 +1595,8 @@ export class Lifecycle {
     if (this.stopped) return;
     const runners = this.store.listRunners().map((r) => this.runnerFacts(r.runnerId));
     const actions = planPolicy(this.now(), this.policy, runners, this.sessionFacts(), this.baseFacts());
-    await Promise.all(actions.map((action) => (action.kind === 'deleteBase' ? this.executeBaseDelete(action) : this.execute(action))));
+    await Promise.all(actions.map((action) => (action.kind === 'deleteBase' ? this.executeBaseDelete(action)
+      : action.kind === 'endProcess' ? this.endLeftover(action) : this.execute(action))));
   }
 
   /** Soon, once: after a report that may give the policy something to do. */
@@ -1574,6 +1650,22 @@ export class Lifecycle {
       this.freeing.delete(baseId);
       this.baseOps.delete(baseId);
       this.notifyBase(baseId);
+    }
+  }
+
+  /** The runner saves the turn when its process ends, and the next passes stop the session. */
+  private async endLeftover({ runnerId, sessionId, processId, reason }: ProcessAction): Promise<void> {
+    const rec = this.store.getSession(sessionId);
+    const leftovers = this.leftovers.get(sessionId) ?? [];
+    const process = leftovers.find((p) => p.processId === processId);
+    if (!rec || !process || !this.link.isOnline(runnerId) || !leftoverReason(this.facts(rec), process, this.policy.idleStopMs)) return;
+    // Not again before the next inventory still lists it.
+    this.leftovers.set(sessionId, leftovers.filter((p) => p !== process));
+    try {
+      const { killed } = await this.link.call(runnerId, 'process.kill', { processId, ifIdleMs: process.idleMs }, this.opTimeoutMs);
+      if (killed) this.event('session.leftover_ended', { runnerId, sessionId, detail: { processId, reason, idleMs: process.idleMs } });
+    } catch (err) {
+      this.log.warn(`ending the forgotten process ${processId} of ${sessionId} failed: ${errorMessage(err)}`, { sessionId, runnerId, processId, err: errorMessage(err) });
     }
   }
 
@@ -1725,6 +1817,7 @@ export class Lifecycle {
       busy: this.saves.has(sessionId) || (!locked && this.locks.has(sessionId)),
       ...(this.starting.has(sessionId) ? { starting: true } : {}),
       ...(this.missingSaves.has(sessionId) ? { saveMissing: true } : {}),
+      ...(this.leftovers.has(sessionId) ? { leftovers: this.leftovers.get(sessionId) } : {}),
       ...(this.absent.has(sessionId) ? { absentCount: this.absent.get(sessionId) } : {}),
       ...(saveRetryAt !== undefined ? { saveRetryAt } : {}),
       ...(stepRetryAt !== undefined ? { stepRetryAt } : {}),

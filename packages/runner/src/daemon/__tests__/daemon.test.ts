@@ -265,7 +265,7 @@ describe('daemon <-> control server', () => {
   });
 
   it('a control server detach keeps the process; process.kill and session.destroy end it', async () => {
-    const { accept, backend, store } = await startRig();
+    const { accept, backend, store, daemon } = await startRig();
     const peer = await accept(0);
     await peer.rpc('c', 'session.create', { sessionId: 's1' });
     peer.send({ type: 'open', channelId: 5, sessionId: 's1', args: [], env: {} });
@@ -277,7 +277,10 @@ describe('daemon <-> control server', () => {
     const listed = await peer.rpc('l', 'session.get', { sessionId: 's1' });
     expect(listed).toMatchObject({ ok: true, result: { processes: [{ processId: a.processId, attached: false }, { processId: b.processId, attached: true }] } });
 
-    expect(await peer.rpc('k', 'process.kill', { processId: a.processId })).toMatchObject({ ok: true, result: { killed: true } });
+    expect(await peer.rpc('u', 'process.kill', { processId: b.processId, ifIdleMs: 0 })).toMatchObject({ ok: true, result: { killed: false } });
+    expect((await daemon.inventory()).sessions).toMatchObject([{ sessionId: 's1', processes: 2, leftovers: [{ processId: a.processId, hadInput: false, turnOver: false }] }]);
+    expect(await peer.rpc('i', 'process.kill', { processId: a.processId, ifIdleMs: 60_000 })).toMatchObject({ ok: true, result: { killed: false } });
+    expect(await peer.rpc('k', 'process.kill', { processId: a.processId, ifIdleMs: 0 })).toMatchObject({ ok: true, result: { killed: true } });
     expect(await peer.next('exit', m => m.processId === a.processId)).toMatchObject({ channelId: null, signal: 'SIGTERM' });
 
     expect(await peer.rpc('d', 'session.destroy', { sessionId: 's1' })).toMatchObject({ ok: true, result: { destroyed: true } });

@@ -793,6 +793,111 @@ describe('making room for a new session', () => {
   });
 });
 
+describe('a runner without memory for the VM', () => {
+  const LOW = "The runner is low on memory: 4 GB of its 56 GB is left, and this session's VM needs 6 GB.";
+  const ensure = (r: ReturnType<typeof rig>, sessionId = 'new') => r.lifecycle.controlRpc('session.ensure', { sessionId, runnerId: 'r1' });
+  /** Refuses until this many sessions were stopped, or `fits` says so. */
+  const lowUntil = (r: ReturnType<typeof rig>, fits: () => boolean) => {
+    const create = r.replies['session.create']!;
+    r.replies['session.create'] = (p) => {
+      if (!fits()) throw new ControlError('runner_full', LOW);
+      return create(p);
+    };
+  };
+
+  it('tells the session why it waits, stops idle sessions one at a time and starts it as soon as it fits', async () => {
+    const r = rig();
+    r.hello();
+    const sessions = ['idle1', 'idle2', 'idle3'].map((id) => inv(id, 'running', { ws: 1 }));
+    r.inventory(sessions);
+    for (const id of ['idle1', 'idle2', 'idle3']) r.saved(id);
+    r.inventory([...sessions.map((s) => ({ ...s, save: save(1, s.sessionId) })), inv('busy', 'running', { ws: 1 }, 1)]);
+    r.advance(3 * MIN);
+    lowUntil(r, () => r.steps().filter((s) => s.startsWith('session.stop')).length === 2);
+    const { record } = await ensure(r);
+    expect(record.state).toBe('running');
+    expect(r.steps()).toEqual(['session.create:new', 'session.stop:idle1', 'session.create:new', 'session.stop:idle2', 'session.create:new']);
+    expect(r.store.listEvents({ sessionId: 'new' }).find((e) => e.kind === 'runner.setup.progress')?.detail).toEqual({ text: LOW, waiting: true });
+    expect(r.kinds('new')).toEqual(['runner.setup.progress', 'session.created']);
+  });
+
+  it('tries again with every inventory when nothing is idle, also for a stopped session', async () => {
+    const r = rig();
+    r.hello();
+    const sessions = [inv('old', 'stopped', { ws: 1 }), inv('busy', 'running', { ws: 1 }, 1)];
+    r.inventory(sessions);
+    let fits = false;
+    lowUntil(r, () => fits);
+    const starting = ensure(r, 'old');
+    await settle();
+    r.inventory(sessions);
+    await settle();
+    expect(r.steps()).toEqual(['session.create:old', 'session.create:old']);
+    fits = true;
+    r.inventory(sessions);
+    expect((await starting).record.state).toBe('running');
+  });
+
+  it('tries a save again a minute later, without calling it failed', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('s1', 'stopped', { ws: 1 })]);
+    r.replies['session.save'] = () => { throw new ControlError('runner_full', LOW); };
+    const saves = () => r.calls.filter((c) => c.method === 'session.save').length;
+    for (let i = 1; i <= 3; i++) {
+      await r.lifecycle.tick();
+      await settle();
+      expect(saves()).toBe(i);
+      r.advance(MIN);
+    }
+    expect(r.store.getSession('s1')!.saveError).toBeUndefined();
+  });
+
+  it('gives up after a bounded wait with the runner\'s own words, and counts as refused', async () => {
+    const r = rig({ spaceWaitMs: 30 });
+    r.hello();
+    r.inventory([inv('busy', 'running', { ws: 1 }, 1)]);
+    lowUntil(r, () => false);
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'runner_full', message: LOW });
+    expect(r.ops.at(-1)).toMatchObject({ kind: 'session.start', outcome: 'refused' });
+  });
+});
+
+describe('forgotten Claude processes', () => {
+  const HOUR = 60 * MIN;
+  const leftover = (processId: string, over = {}) => ({ processId, idleMs: HOUR, hadInput: true, turnOver: false, ...over });
+
+  it('are ended on the runner; the completed session they kept working is then saved, stopped and slimmed', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('s1', 'running', { ws: 1, docker: 1 }, 2)]);
+    r.turn('s1');
+    await r.lifecycle.controlRpc('session.setCompleted', { sessionId: 's1', completed: true });
+    r.replies['process.kill'] = () => ({ killed: true });
+    r.inventory([{ ...inv('s1', 'running', { ws: 1, docker: 1 }, 2), leftovers: [leftover('p1', { hadInput: false }), leftover('p2')] }]);
+    await r.lifecycle.tick();
+    await r.lifecycle.tick();
+    expect(r.calls.map((c) => [c.method, c.params])).toEqual([
+      ['process.kill', { processId: 'p1', ifIdleMs: HOUR }], ['process.kill', { processId: 'p2', ifIdleMs: HOUR }],
+    ]);
+    expect(r.kinds('s1').filter((k) => k === 'session.leftover_ended')).toHaveLength(2);
+    r.inventory([inv('s1', 'running', { ws: 1, docker: 1 })]);
+    r.saved('s1');
+    await settle();
+    expect(r.steps().slice(2)).toEqual(['session.stop:s1', 'session.slim:s1']);
+  });
+
+  it('are not touched while they may work, nor on a runner that does not report them', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([{ ...inv('s1', 'running', { ws: 1 }, 1), leftovers: [leftover('p1')] }, inv('s2', 'running', { ws: 1 }, 1)]);
+    await r.lifecycle.controlRpc('session.setCompleted', { sessionId: 's2', completed: true });
+    r.advance(20 * HOUR);
+    await r.lifecycle.tick();
+    expect(r.calls).toEqual([]);
+  });
+});
+
 describe('making room with idle sessions', () => {
   it('stops one that is idle for more than 2 minutes, evicts it, and lets the start go on, also when inventories arrive meanwhile', async () => {
     const r = rig({ budget: 1000 * GB });

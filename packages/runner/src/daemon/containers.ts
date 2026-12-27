@@ -228,6 +228,11 @@ export interface ContainerManagerOptions {
   /** Under runc, size session hosts too, with `--cpus`/`--memory` (SESSION_LIMITS_RUNC=1). Default off. */
   runcLimits?: boolean;
   /**
+   * The memory session VMs may use together, and how much of it is free now. A VM that does
+   * not fit next to the running ones is not started. Default: not checked.
+   */
+  vmMemory?: () => Promise<{ totalBytes: number; freeBytes: number } | null>;
+  /**
    * The devcontainer.json the setup builds for a repo, from the runner's mirror (null when
    * there is none); its hostRequirements size a new session host (Kata, or runc with runcLimits). Default: none.
    */
@@ -245,6 +250,9 @@ const SETUP_PROGRESS = /^\[nim-session-setup\] progress: (.+)$/;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 export const COMMIT_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const MAX_SETUP_BYTES = 64 * 1024;
+const MIB = 1024 * 1024;
+/** Like the sizes in devcontainer.json: 1 GB is 1024 MB. */
+const gb = (bytes: number): string => `${Number((Math.max(0, bytes) / 1024 ** 3).toFixed(1))} GB`;
 
 /** home: only older sessions have it, see the top of this file. */
 export function sessionVolumes(sessionId: string): { disk: string; home: string } {
@@ -418,6 +426,10 @@ export class ContainerManager implements SessionStore {
   private readonly gate = new ChangeGate();
   /** Sessions whose host is being stopped or started: nothing new runs in them. */
   private readonly switching = new Set<string>();
+  /** Session -> the memory its VM was made with, in MB; read from Docker for a VM made before the daemon started. */
+  private readonly vmMemoryMb = new Map<string, number>();
+  /** Sessions whose VM is about to start, with memory set aside for it. */
+  private readonly booting = new Set<string>();
   /** Counts lifecycle steps, to tell a `docker ps` from before one apart: per session, the step that set its state or removed its host. */
   private clock = 0;
   private readonly changedAt = new Map<string, number>();
@@ -439,6 +451,7 @@ export class ContainerManager implements SessionStore {
       retryDelayMs: 1000,
       vmLimits: DEFAULT_SESSION_VM_LIMITS,
       runcLimits: false,
+      vmMemory: async () => null,
       readDevcontainerConfig: async () => null,
       onProgress: () => {},
       progressIntervalMs: 3000,
@@ -565,7 +578,7 @@ export class ContainerManager implements SessionStore {
       const rec = this.records.get(sessionId) ?? (await this.newHostForSave(sessionId));
       if (!rec) return false;
       await this.unpause(rec);
-      if (rec.state === 'stopped') await this.startHost(rec);
+      if (rec.state === 'stopped') await this.startStoppedHost(rec);
       if (!rec.devId) await this.locateDev(rec);
       return true;
     });
@@ -588,8 +601,11 @@ export class ContainerManager implements SessionStore {
     this.records.set(sessionId, rec);
     try {
       const homeVolume = await this.hasHomeVolume(sessionId);
-      await this.gate.change(() => this.disks.prepareSession(sessionId, undefined, homeVolume));
-      await this.runHost(rec, homeVolume, undefined);
+      const size = await this.vmSize(sessionId, undefined);
+      await this.withMemory(sessionId, size?.memoryMb, async () => {
+        await this.gate.change(() => this.disks.prepareSession(sessionId, undefined, homeVolume));
+        await this.runHost(rec, homeVolume, size);
+      });
       this.setState(rec, 'running', rec.paused);
       return rec;
     } catch (err) {
@@ -681,6 +697,69 @@ export class ContainerManager implements SessionStore {
       this.setState(rec, 'stopped');
     } finally {
       this.switching.delete(rec.sessionId);
+    }
+  }
+
+  private async startStoppedHost(rec: SessionRecord): Promise<void> {
+    if (this.opts.isolation === 'kata') await this.readVmMemory([rec]);
+    await this.withMemory(rec.sessionId, this.vmMemoryMb.get(rec.sessionId), () => this.startHost(rec));
+  }
+
+  /**
+   * Starts a session VM with `boot` if its memory fits next to the VMs that run. They count
+   * with all they may use, not with what they use now: a VM takes its memory bit by bit and
+   * gives none back, and when it runs out one of them dies in the middle of its work. A VM
+   * that is alone is always started, since waiting would not help it.
+   */
+  private async withMemory<T>(sessionId: string, memoryMb: number | undefined, boot: () => Promise<T>): Promise<T> {
+    const memory = memoryMb === undefined ? null : await this.readMemory();
+    if (memory && memoryMb !== undefined) {
+      await this.refresh();
+      const upOthers = () => [...this.records.values()].filter((rec) => rec.sessionId !== sessionId && (this.booting.has(rec.sessionId) || (rec.state !== 'stopped' && rec.containerId)));
+      await this.readVmMemory(upOthers());
+      // No await from here to booting.add: of two VMs that start at once, one has to see the other.
+      const others = upOthers();
+      const taken = others.reduce((n, rec) => n + (this.vmMemoryMb.get(rec.sessionId) ?? this.opts.vmLimits.defaultMemoryMb), 0) * MIB;
+      const left = Math.min(memory.totalBytes - taken, memory.freeBytes);
+      if (others.length > 0 && left < memoryMb * MIB) {
+        this.opts.logger.warn(`session ${sessionId} was not started: ${gb(left)} of memory left, its VM needs ${gb(memoryMb * MIB)}`, { sessionId, memoryMb, leftBytes: left, freeBytes: memory.freeBytes, takenBytes: taken, totalBytes: memory.totalBytes, running: others.length });
+        throw new DaemonError('runner_full', `The runner is low on memory: ${gb(left)} of its ${gb(memory.totalBytes)} is left, and this session's VM needs ${gb(memoryMb * MIB)}. `
+          + `${others.length === 1 ? 'One other session is' : `${others.length} other sessions are`} running. This session can start once there is room.`);
+      }
+      this.vmMemoryMb.set(sessionId, memoryMb);
+      this.booting.add(sessionId);
+    }
+    try {
+      return await boot();
+    } finally {
+      this.booting.delete(sessionId);
+    }
+  }
+
+  /** Null when it is not checked or cannot be read: that must not keep sessions from starting. */
+  private async readMemory(): Promise<{ totalBytes: number; freeBytes: number } | null> {
+    try {
+      return await this.opts.vmMemory();
+    } catch (err) {
+      this.opts.logger.warn(`cannot read the runner's memory: ${errorMessage(err)}`, { err: errorMessage(err) });
+      return null;
+    }
+  }
+
+  /** Learns the memory of the VMs this daemon did not make, from the annotation they were made with. */
+  private async readVmMemory(recs: SessionRecord[]): Promise<void> {
+    const unknown = recs.filter((rec) => rec.containerId && !this.vmMemoryMb.has(rec.sessionId));
+    if (unknown.length === 0) return;
+    const r = await this.docker(['inspect', ...unknown.map((rec) => rec.containerId)]);
+    let found: { Id?: string; HostConfig?: { Annotations?: Record<string, string> } }[] = [];
+    try {
+      found = JSON.parse(r.stdout); // also when one of them is gone and the exit code is 1
+    } catch {
+      this.opts.logger.warn(`cannot read the size of ${unknown.length} session VM(s): ${r.stderr.trim()}`, { err: r.stderr.trim() });
+    }
+    for (const rec of unknown) {
+      const mb = Number(found.find((c) => c.Id === rec.containerId)?.HostConfig?.Annotations?.[KATA_MEMORY_ANNOTATION]);
+      if (mb > 0) this.vmMemoryMb.set(rec.sessionId, mb);
     }
   }
 
@@ -839,6 +918,7 @@ export class ContainerManager implements SessionStore {
 
   private forget(sessionId: string): void {
     this.records.delete(sessionId);
+    this.vmMemoryMb.delete(sessionId);
     this.changedAt.set(sessionId, ++this.clock);
   }
 
@@ -887,9 +967,11 @@ export class ContainerManager implements SessionStore {
   /**
    * A new session VM's size: the repo's devcontainer.json hostRequirements at the commit the
    * setup builds, read from the mirror, else the default; capped at the maximum. Never throws:
-   * a config that cannot be read means the default size.
+   * a config that cannot be read means the default size. Undefined under runc, where no size
+   * is applied unless runcLimits (see sessionHostRunArgs).
    */
-  private async vmSize(sessionId: string, repo: SessionRepoSpec | undefined): Promise<{ cpus: number; memoryMb: number }> {
+  private async vmSize(sessionId: string, repo: SessionRepoSpec | undefined): Promise<{ cpus: number; memoryMb: number } | undefined> {
+    if (this.opts.isolation !== 'kata' && !this.opts.runcLimits) return undefined;
     let requested: SessionResources | undefined;
     let from: string;
     let failed = false;
@@ -925,7 +1007,7 @@ export class ContainerManager implements SessionStore {
       await this.unpause(existing);
       if (existing.state === 'stopped') {
         const t = Date.now();
-        await this.startHost(existing);
+        await this.startStoppedHost(existing);
         timings.host_start = Date.now() - t;
       } else {
         await this.waitForHostDocker(existing.containerId);
@@ -951,12 +1033,17 @@ export class ContainerManager implements SessionStore {
     this.records.set(sessionId, rec);
     let features: SetupFeatures = {};
     try {
-      const diskStart = Date.now();
       const homeVolume = await this.hasHomeVolume(sessionId);
-      const prepare = () => this.disks.prepareSession(sessionId, fromBase, homeVolume);
-      const prepared = await (fromBase ? this.changeBase(fromBase, prepare) : this.gate.change(prepare));
-      timings[prepared.clonedFrom ? 'disk_clone' : 'disk_create'] = Date.now() - diskStart;
-      timings.host_start = await this.runHost(rec, homeVolume, setup.repo);
+      const size = await this.vmSize(sessionId, setup.repo);
+      // Before its disks are made: a session refused for lack of memory leaves nothing behind.
+      const prepared = await this.withMemory(sessionId, size?.memoryMb, async () => {
+        const diskStart = Date.now();
+        const prepare = () => this.disks.prepareSession(sessionId, fromBase, homeVolume);
+        const disks = await (fromBase ? this.changeBase(fromBase, prepare) : this.gate.change(prepare));
+        timings[disks.clonedFrom ? 'disk_clone' : 'disk_create'] = Date.now() - diskStart;
+        timings.host_start = await this.runHost(rec, homeVolume, size);
+        return disks;
+      });
       try {
         const ran = await this.runSetup(rec, setup, prepared.retarget);
         Object.assign(timings, ran.timings);
@@ -987,7 +1074,7 @@ export class ContainerManager implements SessionStore {
    * Makes the session's host on its prepared disks and waits until its dockerd answers: under Kata,
    * the microVM's boot. Returns how long that took. A host that fails is removed again.
    */
-  private async runHost(rec: SessionRecord, homeVolume: boolean, repo: SessionRepoSpec | undefined): Promise<number> {
+  private async runHost(rec: SessionRecord, homeVolume: boolean, size: { cpus: number; memoryMb: number } | undefined): Promise<number> {
     const { sessionId } = rec;
     const labels = ['--label', `${LABEL_SESSION}=${sessionId}`, '--label', `${LABEL_MANAGED}=1`];
     ensureOk(await this.docker(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${this.disks.sessionDir(sessionId)}`, ...labels, sessionVolumes(sessionId).disk]), 'docker volume create (disks)');
@@ -995,8 +1082,6 @@ export class ContainerManager implements SessionStore {
     // A leftover without labels, or a rev 3 host of this session, would block the name. Rev 3 volumes stay until purge.
     await this.docker(['rm', '-f', '-v', `nim-host-${sessionId}`]);
     this.legacyHosts.delete(sessionId);
-    // Under runc no size is applied unless runcLimits (see sessionHostRunArgs); otherwise the repo is not read.
-    const size = this.opts.isolation === 'kata' || this.opts.runcLimits ? await this.vmSize(sessionId, repo) : undefined;
     const started = Date.now();
     rec.containerId = ensureOk(await this.docker(sessionHostRunArgs({
       sessionId, image: this.opts.sessionHostImage, isolation: this.opts.isolation, kataRuntime: this.opts.kataRuntime, homeVolume,
@@ -1078,6 +1163,11 @@ export class ContainerManager implements SessionStore {
     for (;;) {
       const r = await this.docker(['exec', host, 'docker', 'info', '--format', '{{.ServerVersion}}']);
       if (r.code === 0) return;
+      if (/is not running/i.test(r.stderr)) {
+        const [exitCode, outOfMemory] = (await this.docker(['inspect', '--format', '{{.State.ExitCode}} {{.State.OOMKilled}}', host])).stdout.trim().split(' ');
+        const memory = await this.readMemory();
+        throw new DaemonError('internal', `the session's VM stopped while it was starting (exit code ${exitCode || 'unknown'}${outOfMemory === 'true' ? ', out of memory' : ''})${memory ? `; the runner has ${gb(memory.freeBytes)} of memory free` : ''}`);
+      }
       if (Date.now() > deadline) throw new DaemonError('internal', `session host dockerd did not start: ${r.stderr.trim().split('\n').pop() ?? ''}`);
       await new Promise(resolve => setTimeout(resolve, 500));
     }

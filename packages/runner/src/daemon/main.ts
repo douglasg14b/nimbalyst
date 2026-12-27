@@ -37,8 +37,8 @@
 // SIGTERM or SIGINT ends the running turns, saves them and then exits; a second one exits at once.
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync, watchFile } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
-import { cpus, hostname, totalmem } from 'node:os';
+import { readdir, readFile, statfs } from 'node:fs/promises';
+import { cpus, freemem, hostname, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 
@@ -316,6 +316,13 @@ async function main(): Promise<void> {
     sizeCacheMs,
     vmLimits,
     runcLimits,
+    // Kata keeps the memory of every session VM in /dev/shm.
+    ...(isolation === 'kata' ? {
+      vmMemory: async () => {
+        const shm = await statfs('/dev/shm');
+        return { totalBytes: shm.blocks * shm.bsize, freeBytes: Math.min(shm.bavail * shm.bsize, freemem()) };
+      },
+    } : {}),
     // Called only when a session host is created, after `ops` below exists.
     readDevcontainerConfig: (repo): Promise<string | null> => ops.readDevcontainerConfig(repo),
     onProgress: (sessionId, text) => {

@@ -13,12 +13,13 @@
 // entry without waiting for it.
 import { randomUUID } from 'node:crypto';
 
-import { STREAM_STDERR, STREAM_STDOUT, type ChannelOp, type ProcessInfo, type ReplayInfo, type RunnerToControl, type StreamTag } from '../protocol/messages.ts';
+import { STREAM_STDERR, STREAM_STDOUT, type ChannelOp, type LeftoverProcess, type ProcessInfo, type ReplayInfo, type RunnerToControl, type StreamTag } from '../protocol/messages.ts';
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { DaemonError } from './errors.ts';
 import type { ExecBackend, ExecHandle, ExecTarget, ExitStatus, KillSignal } from './exec.ts';
 import { endsWithChannel, runsInSession, type DataOp } from './ops.ts';
 import { ReplayBuffer } from './replayBuffer.ts';
+import { TurnWatch } from './turnWatch.ts';
 
 /** Where the process manager sends control messages and stdout/stderr bytes. */
 export interface ProcessSink {
@@ -84,6 +85,11 @@ interface ProcessEntry {
   buffer: ReplayBuffer;
   /** Stdout offset at the last detach; null while attached. */
   detachedAtOffset: number | null;
+  /** When it last had a client or wrote something. */
+  lastActiveAt: number;
+  /** A client wrote to it. */
+  hadInput: boolean;
+  turn: TurnWatch;
   stdinEnded: boolean;
   exited: boolean;
   killRequested: boolean;
@@ -149,6 +155,9 @@ export class ProcessManager {
       channelId,
       buffer: new ReplayBuffer(this.opts.replayBufferBytes),
       detachedAtOffset: null,
+      lastActiveAt: Date.now(),
+      hadInput: false,
+      turn: new TurnWatch(),
       stdinEnded: false,
       exited: false,
       killRequested: false,
@@ -207,6 +216,8 @@ export class ProcessManager {
   stdin(channelId: number, payload: Buffer): void {
     const entry = this.byChannel(channelId);
     if (!entry || entry.stdinEnded || entry.exited) return;
+    entry.hadInput = true;
+    entry.turn.input(payload);
     entry.handle.stdin.write(payload);
   }
 
@@ -290,6 +301,13 @@ export class ProcessManager {
     }));
   }
 
+  /** The Claude processes nobody is attached to, of one session or of all, and what tells a forgotten one from one that works. */
+  leftovers(sessionId?: string): LeftoverProcess[] {
+    return this.inSession(sessionId).filter((e) => e.op === 'claude' && e.channelId === null && !e.killRequested).map((e) => ({
+      processId: e.processId, idleMs: Math.max(0, Date.now() - e.lastActiveAt), hadInput: e.hadInput, turnOver: e.turn.over,
+    }));
+  }
+
   /** Whether a Claude process of the session is alive. */
   hasClaude(sessionId: string): boolean {
     return this.inSession(sessionId).some((e) => e.op === 'claude');
@@ -318,6 +336,7 @@ export class ProcessManager {
     if (entry.channelId !== null) this.channels.delete(entry.channelId);
     entry.channelId = null;
     entry.detachedAtOffset = entry.buffer.endOffset;
+    entry.lastActiveAt = Date.now();
     this.clearTtl(entry);
     if (endsWithChannel(entry.op)) {
       this.kill(entry.processId);
@@ -371,6 +390,8 @@ export class ProcessManager {
     };
     handle.stdout.on('data', (chunk: Buffer) => {
       if (entry.exited) return;
+      entry.lastActiveAt = Date.now();
+      if (entry.op === 'claude') entry.turn.output(chunk);
       if (entry.channelId !== null) sink.sendData(entry.channelId, STREAM_STDOUT, chunk);
       if (!endsWithChannel(entry.op)) {
         entry.buffer.append(chunk);

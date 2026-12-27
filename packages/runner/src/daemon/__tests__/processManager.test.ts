@@ -239,6 +239,73 @@ describe('ProcessManager kill and the detached reaper', () => {
   });
 });
 
+describe('ProcessManager leftovers', () => {
+  const line = (msg: object) => `${JSON.stringify(msg)}\n`;
+  // The CLI writes the type of its result somewhere in the line, not first (2.1.358).
+  const RESULT = line({ duration_api_ms: 0, stop_reason: 'end_turn', result: 'x'.repeat(500), type: 'result', subtype: 'success' });
+  const system = (subtype: string, more: object = {}) => line({ type: 'system', subtype, ...more });
+
+  it('are the detached Claude processes: how long they are quiet, and whether they ever got input', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { pm, spawn, backend } = setup();
+    const orphan = spawn(1);
+    const used = spawn(2);
+    pm.stdin(2, Buffer.from('{"type":"user"}\n'));
+    expect(pm.leftovers('s1')).toEqual([]);
+    pm.detachAll();
+    vi.setSystemTime(Date.now() + 60_000);
+    backend.handle(used).stdout.write(system('init'));
+    await flush();
+    vi.setSystemTime(Date.now() + 5000);
+    expect(pm.leftovers('s1')).toEqual([
+      { processId: orphan, idleMs: 65_000, hadInput: false, turnOver: false },
+      { processId: used, idleMs: 5000, hadInput: true, turnOver: false },
+    ]);
+    pm.attach(3, used);
+    expect(pm.leftovers('s1').map((p) => p.processId)).toEqual([orphan]);
+  });
+
+  it('have their turn over after its result, also when that arrives in pieces, until something new starts', async () => {
+    const { pm, spawn, backend } = setup();
+    const pid = spawn();
+    pm.stdin(1, Buffer.from('{"type":"user"}\n'));
+    const over = async (output: string): Promise<boolean> => {
+      for (const piece of output.match(/[^]{1,40}/g) ?? []) backend.handle(pid).stdout.write(piece);
+      await flush();
+      return pm.leftovers('s1')[0].turnOver;
+    };
+    pm.detach(1);
+    expect(await over(line({ type: 'assistant', message: { content: `{"type":"result"${'x'.repeat(2000)}` } }))).toBe(false);
+    expect(await over(RESULT)).toBe(true);
+    expect(await over(line({ type: 'rate_limit_event' }) + system('session_state_changed', { state: 'idle' }))).toBe(true);
+    expect(await over(system('init'))).toBe(false);
+    expect(await over(RESULT + system('session_state_changed', { state: 'running' }))).toBe(false);
+    expect(await over(RESULT)).toBe(true);
+    expect(await over('something else\n')).toBe(false);
+  });
+
+  it('have no turn over while a background task runs, or when a new prompt was sent', async () => {
+    const { pm, spawn, backend } = setup();
+    const pid = spawn();
+    const write = async (output: string) => {
+      backend.handle(pid).stdout.write(output);
+      await flush();
+    };
+    const over = () => pm.leftovers('s1')[0].turnOver;
+    await write(system('background_tasks_changed', { tasks: [{ task_id: 'a' }, { task_id: 'b' }] }) + RESULT);
+    pm.detach(1);
+    expect(over()).toBe(false);
+    await write(system('task_notification', { task_id: 'a' }));
+    expect(over()).toBe(false);
+    await write(system('background_tasks_changed', { tasks: [] }));
+    expect(over()).toBe(true);
+    pm.attach(2, pid);
+    pm.stdin(2, Buffer.from('{"type":"user","message":{}}\n'));
+    pm.detach(2);
+    expect(over()).toBe(false);
+  });
+});
+
 describe('ProcessManager results and lost VMs', () => {
   const run = (pm: ProcessManager, channelId: number, sessionId = 's1') =>
     pm.spawn({ channelId, sessionId, target: TARGET, args: [], env: {}, cwd: '/' });

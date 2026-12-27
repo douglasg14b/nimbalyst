@@ -75,6 +75,7 @@ interface HarnessOptions {
   isolation?: Isolation;
   runcLimits?: boolean;
   readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
+  vmMemory?: () => Promise<{ totalBytes: number; freeBytes: number } | null>;
   logger?: Logger;
   onProgress?: (sessionId: string, step: string) => void;
   /** Runs while the setup script does, before its result. */
@@ -189,6 +190,7 @@ async function harness(opts: HarnessOptions = {}) {
   const manager = new ContainerManager({
     run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: opts.isolation ?? 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
     ...(opts.readDevcontainerConfig ? { readDevcontainerConfig: opts.readDevcontainerConfig } : {}),
+    ...(opts.vmMemory ? { vmMemory: opts.vmMemory } : {}),
     ...(opts.runcLimits !== undefined ? { runcLimits: opts.runcLimits } : {}),
     ...(opts.logger ? { logger: opts.logger } : {}),
     ...(opts.onProgress ? { onProgress: opts.onProgress, progressIntervalMs: 20 } : {}),
@@ -815,6 +817,79 @@ describe('session.create', () => {
       expect(sized('s1')).toEqual(['3', '6144m']);
       expect(sized('s2')).toEqual(['2', '4096m']);
       expect(runOf(h.calls, 's1')).not.toContain('--annotation');
+    });
+  });
+
+  describe('memory for session VMs', () => {
+    const GIB = 1024 ** 3;
+    const memory = (total: number, free = total) => async () => ({ totalBytes: total * GIB, freeBytes: free * GIB });
+    /** A repo whose devcontainer.json asks for this many GB, in its branch. */
+    const setup = (gb: number) => ({ repo: { repoId: SHA, baseSha: SHA, branch: `${gb}gb` } });
+    const kata = (opts: HarnessOptions) => harness({ isolation: 'kata', readDevcontainerConfig: async (r) => `{ "hostRequirements": { "memory": "${r.branch}" } }`, ...opts });
+    const ANNOTATION = 'io.katacontainers.config.hypervisor.default_memory';
+    /** What Docker says of hosts this daemon did not make. */
+    const inspected = (gb: Record<string, number>) => (args: string[]): CommandResult | undefined => (args[0] === 'inspect' && args[1] !== '--format'
+      ? ok(JSON.stringify(args.slice(1).map((id) => ({ Id: id, HostConfig: { Annotations: { [ANNOTATION]: String(gb[id.replace('host-', '')] * 1024) } } }))))
+      : undefined);
+
+    it('refuses a session that does not fit next to what the running ones may use, says so in GB, and leaves nothing of it behind', async () => {
+      const h = await kata({ vmMemory: memory(16) });
+      await h.manager.create({ sessionId: 'a', setup: setup(8) });
+      await h.manager.create({ sessionId: 'b', setup: setup(4) });
+      await expect(h.manager.create({ sessionId: 'c', setup: setup(6) })).rejects.toMatchObject({
+        code: 'runner_full',
+        message: "The runner is low on memory: 4 GB of its 16 GB is left, and this session's VM needs 6 GB. 2 other sessions are running. This session can start once there is room.",
+      });
+      expect(existsSync(h.sessionFile('c', 'ws.img'))).toBe(false);
+      expect(h.hosts.has('c')).toBe(false);
+      expect(await h.manager.get('c')).toBeNull();
+      await h.manager.stop('a');
+      expect((await h.manager.create({ sessionId: 'c', setup: setup(6) })).state).toBe('running');
+    });
+
+    it('counts VMs from before a daemon restart, paused ones too, and checks a stopped session that starts again or has to be saved', async () => {
+      const h = await kata({
+        vmMemory: memory(16), answer: inspected({ up: 7, frozen: 4, old: 6 }), devContainers: 'dev-1\trunning',
+        hosts: { up: { state: 'running' }, frozen: { state: 'paused' }, old: { state: 'exited' } },
+      });
+      const low = { code: 'runner_full', message: expect.stringContaining('5 GB of its 16 GB is left') };
+      await expect(h.manager.create({ sessionId: 'old', setup: setup(2) })).rejects.toMatchObject(low);
+      await expect(h.manager.start('old')).rejects.toMatchObject(low);
+      expect(h.hosts.get('old')!.state).toBe('exited');
+      await h.manager.stop('up');
+      expect((await h.manager.create({ sessionId: 'old', setup: setup(2) })).state).toBe('running');
+    });
+
+    it('lets one of two sessions that start at once have the last room', async () => {
+      const h = await kata({ vmMemory: memory(16) });
+      await h.manager.create({ sessionId: 'a', setup: setup(8) });
+      const both = await Promise.allSettled(['b', 'c'].map((sessionId) => h.manager.create({ sessionId, setup: setup(6) })));
+      expect(both.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    });
+
+    it('goes by what is really free when that is less', async () => {
+      const h = await kata({ vmMemory: memory(56, 3) });
+      await h.manager.create({ sessionId: 'a', setup: setup(4) });
+      await expect(h.manager.create({ sessionId: 'b', setup: setup(4) })).rejects.toMatchObject({ message: expect.stringContaining('3 GB of its 56 GB is left') });
+    });
+
+    it('never keeps a session from starting that is alone, or when the memory cannot be read', async () => {
+      const alone = await kata({ vmMemory: memory(8, 5) });
+      expect((await alone.manager.create({ sessionId: 'a', setup: setup(12) })).state).toBe('running');
+      const blind = await kata({ vmMemory: async () => { throw new Error('ENOENT'); } });
+      for (const sessionId of ['a', 'b']) expect((await blind.manager.create({ sessionId, setup: setup(12) })).state).toBe('running');
+    });
+
+    it('says at once that a VM died while it started', async () => {
+      const h = await kata({
+        vmMemory: memory(56, 0.4),
+        answer: (args) => (args[0] === 'exec' && args.includes('info') ? fail('Error response from daemon: container host-a is not running')
+          : args[0] === 'inspect' ? ok('137 true\n') : undefined),
+      });
+      await expect(h.manager.create({ sessionId: 'a', setup: setup(4) })).rejects.toMatchObject({
+        message: "the session's VM stopped while it was starting (exit code 137, out of memory); the runner has 0.4 GB of memory free",
+      });
+      expect(h.calls.filter((c) => c[1] === 'exec' && c.includes('info'))).toHaveLength(1);
     });
   });
 

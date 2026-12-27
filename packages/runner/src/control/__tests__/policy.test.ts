@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { canArchive, canFree, checkAdmission, cleaningNow, planPolicy, retryPauseMs, workState, type BaseFacts, type PolicyAction, type PolicyConfig, type RunnerFacts, type SessionFacts } from '../policy.ts';
+import { canArchive, canFree, checkAdmission, cleaningNow, leftoverReason, nextStopForMemory, planPolicy, retryPauseMs, workState, type BaseFacts, type PolicyAction, type PolicyConfig, type ProcessAction, type RunnerFacts, type SessionFacts } from '../policy.ts';
+import type { LeftoverProcess } from '../../protocol/messages.ts';
 import { isCompleted } from '../../protocol/records.ts';
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z');
@@ -39,7 +40,7 @@ const sum = (sessions: SessionFacts[]) => sessions.reduce((n, s) => n + s.bytes.
 const kinds = (actions: PolicyAction[]) => actions.map((a) => `${a.kind}:${a.kind === 'deleteBase' ? a.baseId : a.sessionId}`);
 /** Without the saves: they are planned next to any cleanup. */
 const plan = (runners: RunnerFacts[], sessions: SessionFacts[], bases: BaseFacts[] = [], config = CONFIG) =>
-  planPolicy(NOW, config, runners, sessions, bases).filter((a) => a.kind !== 'save');
+  planPolicy(NOW, config, runners, sessions, bases).filter((a): a is Exclude<PolicyAction, ProcessAction> => a.kind !== 'save' && a.kind !== 'endProcess');
 const HOUR = 60;
 function base(id: string, over: Partial<BaseFacts> = {}): BaseFacts {
   return {
@@ -52,6 +53,46 @@ function base(id: string, over: Partial<BaseFacts> = {}): BaseFacts {
 function storeRunner(usedGb: number, over: Partial<RunnerFacts> = {}): RunnerFacts {
   return runner(usedGb * GB, { budgetBytes: 1000 * GB, store: { total: 100 * GB, free: (100 - usedGb) * GB, used: usedGb * GB }, ...over });
 }
+
+describe('leftover processes', () => {
+  const working = session('s', { state: 'running', processes: 1, work: 'working' });
+  const process = (over: Partial<LeftoverProcess> = {}): LeftoverProcess => ({ processId: 'p', idleMs: 60 * 60_000, hadInput: true, turnOver: false, ...over });
+  const reason = (p: Partial<LeftoverProcess>, s: Partial<SessionFacts> = {}) => leftoverReason({ ...working, ...s }, process(p), CONFIG.idleStopMs);
+
+  it('are ended when nobody ever used them, when their turn is over, or when the session is complete', () => {
+    expect(reason({ hadInput: false, idleMs: 6 * 60_000 })).toBe('nobody ever used it');
+    expect(reason({ turnOver: true })).toContain('turn is over');
+    expect(reason({}, DONE)).toContain('marked complete');
+  });
+
+  it('are left alone in the middle of a turn, however long, and while someone may still come back', () => {
+    expect(reason({ idleMs: 20 * 60 * 60_000 })).toBeNull();
+    expect(reason({}, { ...DONE, turn: 4 })).toBeNull(); // a new turn started after it was marked
+    expect(reason({ hadInput: false, idleMs: 60_000 })).toBeNull();
+    expect(reason({ turnOver: true, idleMs: 14 * 60_000 }, DONE)).toBeNull();
+    expect(reason({ turnOver: true }, { busy: true })).toBeNull();
+  });
+
+  it('are planned on a runner that is there, and nothing is for a runner that reports none', () => {
+    const s = { ...working, leftovers: [process({ processId: 'old', turnOver: true }), process({ processId: 'live' })] };
+    const ended = (over: Partial<RunnerFacts>, facts: SessionFacts) => planPolicy(NOW, CONFIG, [runner(0, over)], [facts]);
+    expect(ended({}, s)).toEqual([expect.objectContaining({ kind: 'endProcess', runnerId: 'r1', sessionId: 's', processId: 'old' })]);
+    expect(ended({ online: false }, s)).toEqual([]);
+    expect(ended({ restarting: true }, s)).toEqual([]);
+    expect(ended({}, { ...working, ...DONE })).toEqual([]);
+  });
+});
+
+describe('nextStopForMemory', () => {
+  it('takes the completed session first, then the one idle longest, and none that works, is not saved or failed to stop', () => {
+    const idle = (id: string, minutes: number, over: Partial<SessionFacts> = {}) => session(id, { state: 'running', lastActiveAt: ago(minutes), ...SAVED, ...over });
+    const left = [idle('recent', 1), idle('unsaved', 60, { savedTurn: 2 }), idle('works', 60, { processes: 1 }), idle('stuck', 60, { stepRetryAt: NOW + 1 }), idle('elsewhere', 60, { runnerId: 'r2' }), session('stopped', SAVED)];
+    const next = (sessions: SessionFacts[]) => nextStopForMemory(sessions, 'r1', NOW)?.sessionId;
+    expect(next([...left, idle('b', 5), idle('a', 9), idle('done', 0, DONE)])).toBe('done');
+    expect(next([...left, idle('b', 5), idle('a', 9)])).toBe('a');
+    expect(next(left)).toBeUndefined();
+  });
+});
 
 describe('workState', () => {
   const at = (turn: number, over: Partial<SessionFacts> = {}) => ({ turn, processes: 0, ...over });

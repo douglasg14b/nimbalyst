@@ -75,6 +75,21 @@ export interface SaveManifest {
  */
 export type WorkState = 'none' | 'working' | 'unsaved' | 'saved' | 'copied';
 
+/**
+ * A Claude process without a client: its desktop was closed, lost its connection, or never
+ * learned that its open succeeded. The control server ends those nobody comes back for
+ * (control/policy.ts leftoverReason).
+ */
+export interface LeftoverProcess {
+  processId: string;
+  /** How long it has had no client and written nothing, when this was reported. */
+  idleMs: number;
+  /** A client wrote to it; one without never got a prompt. */
+  hadInput: boolean;
+  /** Its turn ended and no background task of it runs. False when the runner cannot tell. */
+  turnOver: boolean;
+}
+
 /** A live process on a runner. Survives client detach and control server disconnects. */
 export interface ProcessInfo {
   processId: string;
@@ -231,7 +246,7 @@ export interface RunnerRpcMethods {
   /** Which of these commits the runner's mirror for repoId lacks. */
   'git.mirrorHas': { params: { repoId: string; shas: string[] }; result: { missing: string[] } };
   /** Kill one process (SIGTERM, then SIGKILL after graceMs). */
-  'process.kill': { params: { processId: string; signal?: 'SIGTERM' | 'SIGKILL'; graceMs?: number }; result: { killed: boolean } };
+  'process.kill': { params: { processId: string; signal?: 'SIGTERM' | 'SIGKILL'; graceMs?: number; /** Only while no client is attached and it was idle for at least this long (LeftoverProcess.idleMs); else killed is false. */ ifIdleMs?: number }; result: { killed: boolean } };
   /** TCP ports listening in the session's dev container (README "Ports"). `not_found` unless the session's VM is running. */
   'session.ports': { params: { sessionId: string }; result: { ports: ListeningPort[] } };
   /**
@@ -646,6 +661,8 @@ export interface RunnerInventorySession {
   bytes: { ws: number; home: number; docker: number };
   homeInStore?: boolean;
   processes: number;
+  /** Absent when there are none, and from a runner before 0.1.20. */
+  leftovers?: LeftoverProcess[];
   /** The session's save file, if one is waiting to be fetched. Also reported for a session that is otherwise gone. */
   save?: SaveInfo;
   saveError?: { turn: number; message: string };

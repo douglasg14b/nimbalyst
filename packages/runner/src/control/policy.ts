@@ -11,13 +11,16 @@
 // and only takes steps that help one of those. When what is stopped cannot make
 // the room a new session needs, idle running sessions are stopped early, so that
 // cleanup can go on with them.
+// A Claude process that nobody comes back for would keep its session working for ever:
+// leftoverReason is the one place that says which those are. Ending one is all it takes;
+// the runner then saves the turn, and the rules here stop and free the session.
 // A session marked complete is stopped and slimmed at once and evicted an hour
 // later, until a new turn starts in it.
 // Rev 4 adds bases: prebuild builder sessions (`pb-*`) are exempt from every
 // session rule. A current base goes only when nothing used it for a week; a
 // superseded one after a day, or for space once sessions were slimmed and
 // evicted. A building base is never deleted.
-import type { ControlBaseRecord, ControlSessionRecord, WorkState } from '../protocol/messages.ts';
+import type { ControlBaseRecord, ControlSessionRecord, LeftoverProcess, WorkState } from '../protocol/messages.ts';
 import { baseLastUse, isCompleted, isSuperseded } from '../protocol/records.ts';
 
 /** Cleanup marks, as fractions. */
@@ -55,6 +58,8 @@ const RETRY_MAX_MS = 30 * 60_000;
 export const COMPLETED_EVICT_MS = 60 * 60_000;
 /** When a session cannot start for lack of space, a running one idle for this long is stopped. */
 export const EARLY_STOP_IDLE_MS = 2 * 60_000;
+/** A process that no client is attached to and that never got any input is ended after this long. */
+export const UNUSED_PROCESS_MS = 5 * 60_000;
 /** To make room, a superseded base not used for this long may be deleted (after every evictable session). */
 const BASE_SPACE_IDLE_MS = 60 * 60_000;
 /** ...and only when that frees at least this share of it. The rest is shared with sessions and stays on disk, while the next prebuild costs all of it again. */
@@ -108,6 +113,8 @@ export interface SessionFacts extends ControlSessionRecord {
   saveMissing?: boolean;
   /** Inventories in a row that had nothing of it. */
   absentCount?: number;
+  /** Its Claude processes without a client, as of the last inventory. */
+  leftovers?: LeftoverProcess[];
   /** After a failed save, or a failed stop, slim or evict: when to try again. */
   saveRetryAt?: number;
   stepRetryAt?: number;
@@ -139,7 +146,16 @@ export interface BaseAction {
   forSpace?: true;
 }
 
-export type PolicyAction = SessionAction | BaseAction;
+/** Ends one Claude process; re-verified with leftoverReason. */
+export interface ProcessAction {
+  kind: 'endProcess';
+  runnerId: string;
+  sessionId: string;
+  processId: string;
+  reason: string;
+}
+
+export type PolicyAction = SessionAction | BaseAction | ProcessAction;
 
 const ms = (iso: string | undefined): number => (iso ? Date.parse(iso) : Number.NaN);
 
@@ -223,6 +239,25 @@ export function canStopEarly(s: SessionFacts, now: number): boolean {
   return s.state === 'running' && quiet(s) && canFree(s) && !s.starting && (isCompleted(s) || now - ms(s.lastActiveAt) > EARLY_STOP_IDLE_MS);
 }
 
+/**
+ * Why a Claude process without a client should be ended now, or null:
+ * 1. a step on the session is in flight: null, look again later;
+ * 2. it never got any input for UNUSED_PROCESS_MS: its desktop never learned that it started;
+ * 3. it wrote something, or had a client, within idleStopMs: null, someone may come back;
+ * 4. its turn is over: end it. The desktop still gets its output, and its work is saved;
+ * 5. the session was marked complete: end it, whatever it waits for;
+ * 6. else null: it may be in the middle of its turn. The runner ends it after a day (DETACHED_TTL_MS).
+ * A silent process alone proves nothing: a turn goes on while the desktop is closed.
+ */
+export function leftoverReason(s: SessionFacts, p: LeftoverProcess, idleStopMs: number): string | null {
+  if (s.busy) return null;
+  if (!p.hadInput && p.idleMs > UNUSED_PROCESS_MS) return 'nobody ever used it';
+  if (p.idleMs <= idleStopMs) return null;
+  if (p.turnOver) return 'its turn is over and nobody is attached to it';
+  if (isCompleted(s)) return 'its session is marked complete and nobody is attached to it';
+  return null;
+}
+
 /** To make room: ready and superseded, nothing about to clone from it, not used in the last hour, and deleting it frees most of it. */
 export function canDeleteBaseForSpace(b: BaseFacts, now: number, bases: BaseFacts[]): boolean {
   return b.state === 'ready' && !b.busy && now - baseLastUse(b) > BASE_SPACE_IDLE_MS
@@ -285,6 +320,8 @@ export function sessionSpace(kind: SessionAction['kind'] | 'purge', s: Pick<Cont
 }
 
 const lru = (a: SessionFacts, b: SessionFacts) => ms(a.lastActiveAt) - ms(b.lastActiveAt) || a.sessionId.localeCompare(b.sessionId);
+/** Which idle sessions are stopped first: completed ones, then the least recently used. */
+const stopOrder = (a: SessionFacts, b: SessionFacts) => Number(isCompleted(b)) - Number(isCompleted(a)) || lru(a, b);
 const isDue = (retryAt: number | undefined, now: number): boolean => retryAt === undefined || now >= retryAt;
 
 /**
@@ -379,7 +416,7 @@ function projected(runner: CleanupRunner, freed: Space, config: CleanupConfig): 
 function planEarlyStops(runner: CleanupRunner, sessions: SessionFacts[], freed: Space, now: number, config: CleanupConfig): { stops: SessionFacts[]; freed: Space } {
   const stops: SessionFacts[] = [];
   const total = { store: freed.store + (runner.stopping?.store ?? 0), system: freed.system + (runner.stopping?.system ?? 0) };
-  const idle = sessions.filter((s) => canStopEarly(s, now)).sort((a, b) => Number(isCompleted(b)) - Number(isCompleted(a)) || lru(a, b));
+  const idle = sessions.filter((s) => canStopEarly(s, now)).sort(stopOrder);
   for (const s of idle) {
     const { overBudget, belowFloor } = projected(runner, total, config);
     const space = sessionSpace('evict', s, !!runner.store);
@@ -389,6 +426,11 @@ function planEarlyStops(runner: CleanupRunner, sessions: SessionFacts[], freed: 
     total.system += space.system;
   }
   return { stops, freed: total };
+}
+
+/** The idle session to stop next when a VM does not fit into the runner's memory. */
+export function nextStopForMemory(sessions: SessionFacts[], runnerId: string, now: number): SessionFacts | undefined {
+  return sessions.filter((s) => s.runnerId === runnerId && !isBuilderSession(s.sessionId) && canStopEarly(s, now) && isDue(s.stepRetryAt, now)).sort(stopOrder)[0];
 }
 
 /** Every step the policy wants now, across runners. */
@@ -403,6 +445,12 @@ export function planPolicy(now: number, config: PolicyConfig, runners: RunnerFac
       actions.push({ kind, runnerId, sessionId: s.sessionId, reason, expectFreedBytes, ...(early ? { early } : {}) });
       planned.add(s.sessionId);
     };
+    for (const s of sessions) {
+      for (const p of s.leftovers ?? []) {
+        const reason = leftoverReason(s, p, config.idleStopMs);
+        if (reason) actions.push({ kind: 'endProcess', runnerId, sessionId: s.sessionId, processId: p.processId, reason });
+      }
+    }
     const due = sessions.filter((s) => isDue(s.stepRetryAt, now));
     if (runner.inventoryFresh) {
       const cleanup = planCleanup(runner, due, bases, now, config);
@@ -455,7 +503,8 @@ export type Admission =
  * the budget. Cleanup counts everything it could still free, also sessions whose
  * last step failed and is waiting to be retried. When that is not enough, a start
  * waits if stopping idle sessions early makes the room.
- * Restarting an existing session is never refused.
+ * Restarting an existing session is never refused for space. Memory is checked by the
+ * runner, which alone knows what is free and how large the session's VM is.
  */
 export function checkAdmission(runner: CleanupRunner, allSessions: SessionFacts[], bases: BaseFacts[], now: number, config: CleanupConfig): Admission {
   const sessions = allSessions.filter((s) => s.runnerId === runner.runnerId && !isBuilderSession(s.sessionId) && holdsVolumes(s.state));

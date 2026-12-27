@@ -173,7 +173,10 @@ export class RunnerDaemon {
     return {
       type: 'inventory',
       disk,
-      sessions: saver.inventory(sessions.map((s) => ({ ...s, processes: processes.list(s.sessionId).length }))),
+      sessions: saver.inventory(sessions.map((s) => {
+        const leftovers = processes.leftovers(s.sessionId);
+        return { ...s, processes: processes.list(s.sessionId).length, ...(leftovers.length ? { leftovers } : {}) };
+      })),
       ...(store ? { store } : {}),
       ...(bases ? { bases } : {}),
       ...(system ? { system: { ...system, saves: saves.bytes() + uploads } } : {}),
@@ -414,10 +417,16 @@ export class RunnerDaemon {
         return { destroyed };
       }
       case 'process.kill': {
-        const { processId, signal, graceMs } = params;
+        const { processId, signal, graceMs, ifIdleMs } = params;
         if (typeof processId !== 'string') throw new DaemonError('bad_request', 'processId is required');
         if (signal !== undefined && signal !== 'SIGTERM' && signal !== 'SIGKILL') throw new DaemonError('bad_request', 'signal must be SIGTERM or SIGKILL');
         if (graceMs !== undefined && (typeof graceMs !== 'number' || !(graceMs >= 0))) throw new DaemonError('bad_request', 'graceMs must be a non-negative number');
+        if (ifIdleMs !== undefined) {
+          if (typeof ifIdleMs !== 'number') throw new DaemonError('bad_request', 'ifIdleMs must be a number');
+          // Someone may have come back to it since the inventory that asked for this.
+          const idle = processes.leftovers().find((p) => p.processId === processId)?.idleMs;
+          if (idle === undefined || idle < ifIdleMs) return { killed: false };
+        }
         return { killed: processes.kill(processId, signal, graceMs) };
       }
       case 'runner.update':

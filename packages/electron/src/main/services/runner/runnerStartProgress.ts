@@ -7,7 +7,8 @@
  * the runner's storage is full, `session.waiting_for_restart` that the runner
  * is restarting; `session.waiting_for_base` names the
  * prebuild the session waits for, whose own events are under the builder session
- * `pb-<baseId>`; the runner sends the step a build is at as `setup.progress`.
+ * `pb-<baseId>`; the runner sends the step a build is at as `setup.progress`. One
+ * with `waiting` is from the control server: the runner has no memory for the VM yet.
  * A runner from before that event gives the first and last line only.
  */
 
@@ -106,7 +107,7 @@ export class RunnerStartProgress {
       const step = [...own, ...(waited ? [] : build)].filter((e) => e.kind === SETUP_PROGRESS_EVENT).sort((a, b) => b.id - a.id)[0];
       if (step && step.id > this.lastStep && typeof step.detail?.text === 'string') {
         this.lastStep = step.id;
-        this.say(`Dev container: ${step.detail.text}`);
+        this.say(step.detail.waiting === true ? step.detail.text : `Dev container: ${step.detail.text}`);
       }
     } catch (error) {
       this.deps.onError(error);

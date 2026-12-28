@@ -11,7 +11,7 @@ interface Callbacks {
 
 const STATUS_LABELS: Record<string, string> = {
   waiting_for_input: 'Waiting for input', idle: 'Idle', completed: 'Completed',
-  error: 'Error', interrupted: 'Interrupted', running: 'Running',
+  error: 'Error', interrupted: 'Interrupted', running: 'Running', queued: 'Queued',
 };
 
 function ReportCard({ report, onOpenFile, onOpenSession, messageId }: Callbacks & { report: ChildSessionReport }) {
@@ -24,7 +24,7 @@ function ReportCard({ report, onOpenFile, onOpenSession, messageId }: Callbacks 
             onClick={() => onOpenSession(report.sessionId)}>{report.title || report.sessionId}</button>
         ) : <span>{report.title || report.sessionId}</span>}
         <span className="text-xs text-[var(--nim-text-muted)]">{STATUS_LABELS[report.status] ?? report.status}</span>
-        <span className="text-xs text-[var(--nim-text-faint)]" title={report.event}>{report.event.replace('session:', '')}</span>
+        <span className="text-xs text-[var(--nim-text-faint)]" title={report.event}>{report.event.replace('session:', '').replace('_', ' ')}</span>
       </div>
       {report.before && <MarkdownRenderer content={report.before} messageId={messageId == null ? undefined : messageId + ':before'} isUser onOpenFile={onOpenFile} onOpenSession={onOpenSession} />}
       {report.files.length > 0 && (

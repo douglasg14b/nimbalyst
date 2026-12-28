@@ -391,7 +391,7 @@ export const META_AGENT_TOOL_DEFS: Array<{
   {
     name: "get_session_status",
     description:
-      "Get the current status of a child session including last activity time and whether it is waiting for input.",
+      "Get the current status of a child session including last activity time and whether it is waiting for input. A session waiting for free memory on its runner has a runnerQueue: it starts by itself, so do not send its prompt again.",
     inputSchema: {
       type: "object",
       properties: {

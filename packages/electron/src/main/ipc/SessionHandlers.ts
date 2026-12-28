@@ -40,7 +40,7 @@ import { registerRunnerHandlers } from './RunnerHandlers';
 
 /** Runner rules for a metadata write to an existing session (see runnerMetadata.ts). */
 async function guardRunnerMetadataForSession(sessionId: string, metadata: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (!('runner' in metadata) && !('runnerSync' in metadata)) return metadata;
+    if (!('runner' in metadata) && !('runnerSync' in metadata) && !('runnerQueue' in metadata)) return metadata;
     const current = await AISessionsRepository.get(sessionId);
     return guardRunnerMetadataUpdate(current ?? {}, metadata);
 }

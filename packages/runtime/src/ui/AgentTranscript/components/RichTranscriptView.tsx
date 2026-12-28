@@ -378,6 +378,8 @@ interface RichTranscriptViewProps {
   pendingQuestionPrompts?: readonly PendingQuestionPrompt[];
   /** Optional: an API retry the current turn is waiting on; replaces "Thinking..." (#1911). */
   apiRetry?: ApiRetryInfo | null;
+  /** What the turn waits for, instead of "Thinking...". */
+  waitingNote?: string;
   messages: TranscriptViewMessage[];
   provider?: string;
   settings?: TranscriptSettings;
@@ -552,7 +554,7 @@ const getTranscriptMessageKey = (
 export const RichTranscriptView = React.forwardRef<
   { scrollToMessage: (index: number, toolCallId?: string) => void; scrollToTop: () => void },
   RichTranscriptViewProps
->(({ sessionId, sessionStatus, isProcessing, hasPendingInteractivePrompt, pendingQuestionPrompts, apiRetry, messages: ownMessages, forkHistory, onForkFromMessage, provider, settings: propsSettings, onSettingsChange, showSettings, documentContext, workspacePath, renderEmptyExtra, hideEmptyHelp, readFile, onOpenFile, onOpenSession, onCompact, promptAdditions, currentTeammates, waitingForNoun, backgroundTasks, appStartTime, renderEmbeddedFile, canEmbedFile, loadToolCallDiffs, onSearchBarVisibilityChange, persistScrollState = true }, ref) => {
+>(({ sessionId, sessionStatus, isProcessing, hasPendingInteractivePrompt, pendingQuestionPrompts, apiRetry, waitingNote, messages: ownMessages, forkHistory, onForkFromMessage, provider, settings: propsSettings, onSettingsChange, showSettings, documentContext, workspacePath, renderEmptyExtra, hideEmptyHelp, readFile, onOpenFile, onOpenSession, onCompact, promptAdditions, currentTeammates, waitingForNoun, backgroundTasks, appStartTime, renderEmbeddedFile, canEmbedFile, loadToolCallDiffs, onSearchBarVisibilityChange, persistScrollState = true }, ref) => {
   // A fork shows its ancestors' rows first; they are never part of `ownMessages` (#2117).
   const messages = useMemo(
     () => (forkHistory && forkHistory.length > 0 ? [...forkHistory, ...ownMessages] : ownMessages),
@@ -870,9 +872,10 @@ export const RichTranscriptView = React.forwardRef<
       const label = runningTeammates.length === 1 ? singular : plural;
       return `Waiting for ${runningTeammates.length} ${label} to complete...`;
     }
+    if (waitingNote) return waitingNote;
     if (apiRetry) return formatApiRetryText(apiRetry);
     return 'Thinking...';
-  }, [isProcessing, isWaitingForResponse, runningTeammates, sessionStatus, waitingForNoun, backgroundTasks, apiRetry]);
+  }, [isProcessing, isWaitingForResponse, runningTeammates, sessionStatus, waitingForNoun, backgroundTasks, apiRetry, waitingNote]);
 
   // Compute restart line position: find the first visible message after appStartTime
   // The red restart indicator line renders before this message, or at the bottom if all messages precede the restart

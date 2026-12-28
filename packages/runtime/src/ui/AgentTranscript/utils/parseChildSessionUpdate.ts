@@ -23,7 +23,7 @@ function parseReport(text: string): ChildSessionReport | undefined {
   if (lines[0] !== '[Child Session Update]') return;
   const session = /^Session: "(.*)" \(([^\s()]+)\)$/.exec(lines[1] ?? '');
   const status = /^Status: (.+)$/.exec(lines[2] ?? '');
-  const event = /^Event: (session:(?:completed|error|waiting|interrupted))$/.exec(lines[3] ?? '');
+  const event = /^Event: (session:(?:completed|error|waiting|interrupted|runner_queued|runner_started))$/.exec(lines[3] ?? '');
   if (!session || !status || !event) return;
 
   const candidates: Array<{ start: number; end: number }> = [];

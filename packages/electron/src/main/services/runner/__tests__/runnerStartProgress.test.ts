@@ -18,6 +18,19 @@ describe('RunnerStartProgress', () => {
     add({ text: 'pnpm install' });
     await vi.advanceTimersByTimeAsync(5);
     progress.stop();
-    expect(said).toEqual([LOW, 'Dev container: pnpm install']);
+    expect(said).toEqual([`Queued. ${LOW} It starts by itself.`, 'Dev container: pnpm install']);
+  });
+
+  it('says nothing about the wait of an earlier start that was stopped', async () => {
+    vi.useFakeTimers();
+    const events: ControlEvent[] = [
+      { id: 2, at: '', kind: 'session.waited_for_memory', detail: { admitted: false } },
+      { id: 1, at: '', kind: SETUP_PROGRESS_EVENT, detail: { text: 'low on memory', waiting: true } },
+    ];
+    const report = vi.fn();
+    const progress = new RunnerStartProgress('s1', { events: async () => events, report, onError: (error) => { throw error; }, firstPollMs: 1, pollMs: 1 });
+    await vi.advanceTimersByTimeAsync(5);
+    progress.stop();
+    expect(report).not.toHaveBeenCalled();
   });
 });

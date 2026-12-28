@@ -15,7 +15,7 @@ import { SessionContextMenu } from './SessionContextMenu';
 import { errorNotificationService } from '../../services/ErrorNotificationService';
 import { FullTitleTooltip } from './FullTitleTooltip';
 import { settingAtom } from '../../store/atoms/settingAtomFamily';
-import { runnerNameAtom, sessionListRunnerIdAtom } from '../../store/atoms/runners';
+import { describeRunnerQueue, runnerNameAtom, sessionListRunnerIdAtom, sessionRunnerQueueUpdateAtom } from '../../store/atoms/runners';
 import { sessionAgentWakePendingAtom } from '../../store/atoms/teamInbox';
 import { sessionBackgroundTasksAtom, describeBackgroundWait } from '../../store/atoms/sessionBackgroundTasks';
 
@@ -34,6 +34,7 @@ export const SessionStatusIndicator = memo<{ sessionId: string; messageCount?: n
   const wakeup = useAtomValue(sessionWakeupAtom(sessionId));
   // Lead turn is over; the session is only draining background shells/sub-agents.
   const backgroundTasks = useAtomValue(sessionBackgroundTasksAtom(sessionId));
+  const runnerQueue = useAtomValue(sessionRunnerQueueUpdateAtom(sessionId));
 
   // Priority: waiting for input > processing > pending prompt > scheduled wakeup > unread > message count
   // All interactive prompts (AskUserQuestion, ExitPlanMode, ToolPermission, etc.) show same indicator
@@ -41,6 +42,14 @@ export const SessionStatusIndicator = memo<{ sessionId: string; messageCount?: n
     return (
       <div className="session-list-item-status waiting-for-input flex items-center justify-center w-5 h-5 text-[var(--nim-warning)] animate-pulse" title="Waiting for your response">
         <MaterialSymbol icon="contact_support" size={14} />
+      </div>
+    );
+  }
+
+  if (isProcessing && runnerQueue) {
+    return (
+      <div className="session-list-item-status runner-queued flex items-center justify-center w-5 h-5 text-[var(--nim-text-muted)]" title={`${describeRunnerQueue(runnerQueue)}. It starts by itself.`}>
+        <MaterialSymbol icon="hourglass_empty" size={14} />
       </div>
     );
   }

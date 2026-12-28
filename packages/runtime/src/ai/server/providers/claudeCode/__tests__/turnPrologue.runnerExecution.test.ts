@@ -143,7 +143,8 @@ describe('buildTurnQuery with runner execution', () => {
       ctx.onProgress?.('step 2/2');
       throw new Error('stopped');
     });
-    await expect(runTurn(makeHost({ abortController, logAgentMessage }))).rejects.toThrow('stopped');
+    // As an abort: the user stopped it, so the turn must not end with an error.
+    await expect(runTurn(makeHost({ abortController, logAgentMessage }))).rejects.toMatchObject({ name: 'AbortError' });
     expect(logged.map(([direction]) => direction)).toEqual(['input']);
   });
 

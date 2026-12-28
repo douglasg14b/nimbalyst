@@ -178,6 +178,8 @@ function memoryQueue(): QueuedPromptsStore {
       if (row) { row.status = 'failed'; row.errorMessage = errorMessage; }
     },
     async delete(id) { rows.delete(id); },
+    async listQueuedOnRunner() { return []; },
+    async returnToPending() {},
     async supersedePendingWakeups() { return []; },
     async appendToPendingReport() { return null; },
     async rollbackExecuting() { return 0; },

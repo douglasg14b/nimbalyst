@@ -521,7 +521,8 @@
       <tr><td>Budget, and where cleanup of it stops</td><td>48 GB, 85% of it</td><td><code>budgetBytes</code>, <code>lowWater</code></td></tr>
       <tr><td>System disk kept free</td><td>10%</td><td>fixed</td></tr>
       <tr><td>Sessions pause, go on</td><td>under 2 GB free, at 10% and at least 3 GB</td><td>fixed</td></tr>
-      <tr><td>Start waits for room</td><td>10 minutes</td><td><code>spaceWaitMs</code></td></tr>
+      <tr><td>Start waits for memory</td><td>until there is some, first come, first served</td><td>fixed</td></tr>
+      <tr><td>Start waits for room on the disk</td><td>10 minutes</td><td><code>spaceWaitMs</code></td></tr>
       <tr><td>Start waits for a restarting runner</td><td>5 minutes</td><td>fixed</td></tr>
       <tr><td>Current image is deleted when unused</td><td>7 days</td><td><code>baseIdleTtlMs</code></td></tr>
       <tr><td>Replaced image is deleted when unused</td><td>24 hours, or 1 hour for space</td><td><code>baseUnusedTtlMs</code>, fixed</td></tr>

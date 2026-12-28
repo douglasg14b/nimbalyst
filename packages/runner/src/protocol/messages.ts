@@ -510,15 +510,20 @@ export interface ControlRpcMethods {
    * stopped/slim one, and reports `rebuilt: true` when the session was evicted or
    * purged and came back with fresh volumes (the desktop must then send conversation.restore).
    * While the runner restarts it waits for it to be back.
+   * Without memory for the VM it waits in the runner's queue for a while, then fails with
+   * `queued`. Asked again with `waitingSince`, the `since` of the `runner.setup.progress`
+   * event that said so, the session keeps its place.
    * Rev 4: with `repo.envKey`, a new session is cloned from the runner's ready base
    * for that environment, and a slim one gets its docker disk from it. Both wait for a
    * prebuild in progress, or start one. `image` becomes `setup.defaultImage`.
    * Session ids starting with `pb-` are reserved for prebuilds.
    */
   'session.ensure': {
-    params: { sessionId: string; runnerId: string; repo?: SessionRepoSpec; image?: string };
+    params: { sessionId: string; runnerId: string; repo?: SessionRepoSpec; image?: string; waitingSince?: string };
     result: { session: SessionInfo; record: ControlSessionRecord; rebuilt: boolean };
   };
+  /** The user stopped a session whose start waits for memory: it leaves the queue. False when it was not in it. */
+  'session.cancelStart': { params: { sessionId: string }; result: { cancelled: boolean } };
   /**
    * Rev 4: the desktop saw this dev-container config (e.g. a runner was picked
    * for a new session). Registers the environment and starts a prebuild on the
@@ -561,10 +566,11 @@ export type ControlRpcMethod = keyof ControlRpcMethods;
 export interface RpcError {
   /**
    * runner_full: admission refused; the message names what is used and which sessions hold it.
+   * queued: the runner has no memory for the session's VM yet. Not a failure: ask again, with waitingSince.
    * save_pending: rebuilding the session would replace a save the desktop has not fetched.
    * restarting: the runner's daemon is about to restart and starts nothing new. Try again: session.ensure waits for it to be back.
    */
-  code: 'not_found' | 'runner_offline' | 'runner_full' | 'restarting' | 'save_pending' | 'unauthorized' | 'bad_request' | 'timeout' | 'internal';
+  code: 'not_found' | 'runner_offline' | 'runner_full' | 'queued' | 'restarting' | 'save_pending' | 'unauthorized' | 'bad_request' | 'timeout' | 'internal';
   message: string;
 }
 

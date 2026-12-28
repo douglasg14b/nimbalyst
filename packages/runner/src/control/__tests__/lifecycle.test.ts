@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import type { ChannelOp, ControlOperationRecord, ControlSessionRecord, RunnerInventorySession, RunnerRpcMethod, RunnerToControl, SaveInfo } from '../../protocol/messages.ts';
 import { ControlError, Lifecycle, type LifecycleOptions, type RunnerLink } from '../lifecycle.ts';
@@ -15,7 +15,7 @@ const SHA = 'a'.repeat(40);
 
 type Call = { runnerId: string; method: RunnerRpcMethod; params: any; eventsAtCall: string[] };
 
-function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?: number } & Pick<LifecycleOptions, 'baseIdleTtlMs' | 'spaceWaitMs' | 'restartHoldMs'> = {}) {
+function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?: number } & Pick<LifecycleOptions, 'baseIdleTtlMs' | 'spaceWaitMs' | 'memoryAnswerMs' | 'restartHoldMs'> = {}) {
   let now = opts.startAt ?? Date.parse('2026-12-05T12:00:00.000Z');
   const store = new ControlStore(opts.path ?? ':memory:');
   const calls: Call[] = [];
@@ -51,6 +51,7 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
     store, link, now: () => now, defaultBudgetBytes: opts.budget ?? 10 * GB, idleStopMs: 15 * MIN, activityWriteMs: 2000,
     ...(opts.baseIdleTtlMs !== undefined ? { baseIdleTtlMs: opts.baseIdleTtlMs } : {}),
     ...(opts.spaceWaitMs !== undefined ? { spaceWaitMs: opts.spaceWaitMs } : {}),
+    ...(opts.memoryAnswerMs !== undefined ? { memoryAnswerMs: opts.memoryAnswerMs } : {}),
     ...(opts.restartHoldMs !== undefined ? { restartHoldMs: opts.restartHoldMs } : {}),
     onOperation: (op) => ops.push(op),
     onSaved: (session) => savedRecords.push(session),
@@ -817,8 +818,8 @@ describe('a runner without memory for the VM', () => {
     const { record } = await ensure(r);
     expect(record.state).toBe('running');
     expect(r.steps()).toEqual(['session.create:new', 'session.stop:idle1', 'session.create:new', 'session.stop:idle2', 'session.create:new']);
-    expect(r.store.listEvents({ sessionId: 'new' }).find((e) => e.kind === 'runner.setup.progress')?.detail).toEqual({ text: LOW, waiting: true });
-    expect(r.kinds('new')).toEqual(['runner.setup.progress', 'session.created']);
+    expect(r.store.listEvents({ sessionId: 'new' }).find((e) => e.kind === 'runner.setup.progress')?.detail).toEqual({ text: LOW, waiting: true, ahead: 0, since: expect.any(String) });
+    expect(r.kinds('new')).toEqual(['runner.setup.progress', 'session.waited_for_memory', 'session.created']);
   });
 
   it('tries again with every inventory when nothing is idle, also for a stopped session', async () => {
@@ -853,13 +854,157 @@ describe('a runner without memory for the VM', () => {
     expect(r.store.getSession('s1')!.saveError).toBeUndefined();
   });
 
-  it('gives up after a bounded wait with the runner\'s own words, and counts as refused', async () => {
-    const r = rig({ spaceWaitMs: 30 });
+  /** What a session was last told about its wait. */
+  const told = (r: ReturnType<typeof rig>, sessionId: string) => r.store.listEvents({ sessionId }).find((e) => e.kind === 'runner.setup.progress')?.detail as { text: string; ahead: number; since: string };
+  const creates = (r: ReturnType<typeof rig>) => r.steps().filter((s) => s.startsWith('session.create:'));
+  /** A runner with a busy session and `room` for this many more VMs. */
+  const crowded = (opts: Parameters<typeof rig>[0] = {}) => {
+    const r = rig(opts);
     r.hello();
+    const memory = { room: 0 };
+    const create = r.replies['session.create']!;
+    r.replies['session.create'] = (p) => {
+      if (memory.room <= 0) throw new ControlError('runner_full', LOW);
+      memory.room -= 1;
+      return create(p);
+    };
+    const report = async () => {
+      r.inventory([inv('busy', 'running', { ws: 1 }, 1)]);
+      await settle();
+    };
+    return { r, memory, report };
+  };
+
+  it('starts waiting sessions in the order they came, and tells each how many are ahead', async () => {
+    const { r, memory, report } = crowded();
+    await report();
+    const first = ensure(r, 'a');
+    await settle();
+    r.advance(1000);
+    const second = ensure(r, 'b');
+    r.advance(1000);
+    const third = ensure(r, 'c');
+    await settle();
+    expect(told(r, 'c')).toMatchObject({ ahead: 2, text: expect.stringContaining('2 sessions are ahead of it') });
+    // Those behind do not ask the runner.
+    expect(new Set(creates(r))).toEqual(new Set(['session.create:a']));
+
+    memory.room = 1;
+    await report();
+    await first;
+    await settle();
+    expect([told(r, 'b').ahead, told(r, 'c').ahead]).toEqual([0, 1]);
+    expect(creates(r)).not.toContain('session.create:c');
+    memory.room = 2;
+    await report();
+    await Promise.all([second, third]);
+    expect(r.kinds('c').at(-1)).toBe('session.created');
+  });
+
+  it('does not queue a session whose VM is up', async () => {
+    const { r } = crowded();
     r.inventory([inv('busy', 'running', { ws: 1 }, 1)]);
-    lowUntil(r, () => false);
-    await expect(ensure(r)).rejects.toMatchObject({ code: 'runner_full', message: LOW });
-    expect(r.ops.at(-1)).toMatchObject({ kind: 'session.start', outcome: 'refused' });
+    const waiting = ensure(r, 'a');
+    await settle();
+    r.replies['session.create'] = (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: false });
+    await ensure(r, 'busy');
+    r.inventory([inv('busy', 'running', { ws: 1 }, 1)]);
+    await waiting;
+  });
+
+  it('ends a long wait with `queued`, which is no failure, and gives the place back to a session that asks again', async () => {
+    const { r, memory, report } = crowded({ spaceWaitMs: 30 });
+    await report();
+    const error = await ensure(r, 'a').catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'queued', message: LOW });
+    expect(r.kinds('a')).toEqual(['runner.setup.progress', 'session.waited_for_memory']);
+    expect(r.ops).toEqual([]);
+    const { since } = told(r, 'a');
+    r.advance(1000);
+    const later = ensure(r, 'b').catch((e: unknown) => e);
+    await settle();
+    r.advance(1000);
+    const again = r.lifecycle.controlRpc('session.ensure', { sessionId: 'a', runnerId: 'r1', waitingSince: since });
+    await settle();
+    expect([told(r, 'a').ahead, told(r, 'b').ahead]).toEqual([0, 1]);
+    memory.room = 1;
+    await report();
+    // Nothing was ever made for it, so there is no conversation to restore.
+    expect(await again).toMatchObject({ rebuilt: false });
+    expect(r.ops.at(-1)).toMatchObject({ kind: 'session.start', outcome: 'ok', phases: { memory_wait: 2000 } });
+    await later;
+  });
+
+  it('lets a start go when it is stopped, and when the same session asks again after a lost connection', async () => {
+    const { r, memory, report } = crowded();
+    await report();
+    const lost = ensure(r, 'a').catch((e: unknown) => e);
+    await settle();
+    const again = ensure(r, 'a').catch((e: unknown) => e);
+    expect(await lost).toMatchObject({ code: 'queued' });
+    await settle();
+    expect(await r.lifecycle.controlRpc('session.cancelStart', { sessionId: 'a' })).toEqual({ cancelled: true });
+    expect(await again).toMatchObject({ code: 'queued' });
+    expect(await r.lifecycle.controlRpc('session.cancelStart', { sessionId: 'a' })).toEqual({ cancelled: false });
+    memory.room = 1;
+    const tries = creates(r).length;
+    await report();
+    expect(creates(r)).toHaveLength(tries);
+  });
+
+  it('does not hold up the next session while the VM of the first is set up', async () => {
+    const { r, memory, report } = crowded({ memoryAnswerMs: 10 });
+    await report();
+    const slow = ensure(r, 'a');
+    await settle();
+    const next = ensure(r, 'b');
+    await settle();
+    const setup = deferred();
+    const create = r.replies['session.create']!;
+    r.replies['session.create'] = async (p) => {
+      const made = create(p);
+      if (p.sessionId === 'a') await setup.promise;
+      return made;
+    };
+    memory.room = 2;
+    await report();
+    await next;
+    expect(r.kinds('a')).toEqual(['runner.setup.progress', 'session.waited_for_memory']);
+    setup.resolve(undefined);
+    await slow;
+  });
+
+  it('queues the prebuild a session waits for, not the session, which would block it', async () => {
+    const { r, memory } = crowded();
+    const report = async () => {
+      r.inventory4([inv('busy', 'running', { ws: 1 }, 1)]);
+      await settle();
+    };
+    await report();
+    const starting = r.lifecycle.controlRpc('session.ensure', { sessionId: 'a', runnerId: 'r1', repo: { repoId: REPO, baseSha: C1, branch: 'runner/a', envKey: ENV } });
+    await settle();
+    expect(r.kinds('a')).toEqual(['session.waiting_for_base']);
+    memory.room = 2;
+    await report();
+    expect((await starting).session.fromBase).toEqual(expect.any(String));
+  });
+
+  it('takes a session back in its place when the refusal comes late', async () => {
+    const { r, memory, report } = crowded({ memoryAnswerMs: 5 });
+    await report();
+    const first = ensure(r, 'a');
+    await settle();
+    const create = r.replies['session.create']!;
+    r.replies['session.create'] = async (p) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return create(p);
+    };
+    await report();
+    await vi.waitFor(() => expect(r.kinds('a')).toEqual(['runner.setup.progress', 'session.waited_for_memory', 'runner.setup.progress']));
+    r.replies['session.create'] = create;
+    memory.room = 1;
+    await report();
+    expect((await first).record.state).toBe('running');
   });
 });
 

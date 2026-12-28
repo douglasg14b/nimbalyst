@@ -107,6 +107,30 @@ export const sessionRunnerUncommittedAtom = atomFamily((sessionId: string) =>
   atom((get) => runnerSyncField(get(sessionStoreAtom(sessionId))?.metadata, 'uncommitted') === true)
 );
 
+/** Main's runnerMetadata.ts RunnerQueueState, as far as the UI shows it. */
+export interface SessionRunnerQueue {
+  reason: string;
+  ahead?: number;
+}
+
+/** Pushed by main on `sessions:session-updated`; undefined until this window got one. */
+export const sessionRunnerQueueUpdateAtom = atomFamily((_sessionId: string) => atom<SessionRunnerQueue | null | undefined>(undefined));
+
+/** Set while the session's start waits for memory on its runner. */
+export const sessionRunnerQueueAtom = atomFamily((sessionId: string) =>
+  atom((get): SessionRunnerQueue | null => {
+    const pushed = get(sessionRunnerQueueUpdateAtom(sessionId));
+    if (pushed !== undefined) return pushed;
+    const raw = (get(sessionStoreAtom(sessionId))?.metadata as { runnerQueue?: unknown } | null | undefined)?.runnerQueue;
+    return raw && typeof raw === 'object' ? raw as SessionRunnerQueue : null;
+  })
+);
+
+/** "Queued on the runner, 2 sessions ahead" */
+export function describeRunnerQueue({ ahead }: SessionRunnerQueue): string {
+  return `Queued on the runner${ahead ? `, ${ahead} session${ahead === 1 ? '' : 's'} ahead` : ''}`;
+}
+
 /** The runner a session is bound to (loaded session metadata first, else the list row); null when local. */
 export const sessionRunnerIdAtom = atomFamily((sessionId: string) =>
   atom((get) => {

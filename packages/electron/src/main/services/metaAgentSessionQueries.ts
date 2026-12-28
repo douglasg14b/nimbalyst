@@ -32,7 +32,8 @@ async function readSpawnLimits(): Promise<{ maxInFlight: number; lifetimeBacksto
 
 export async function getSessionStatusRow(sessionId: string, workspaceId: string): Promise<any | null> {
   const { rows } = await databaseWorker.query<any>(
-    `SELECT id, title, provider, model, status, last_activity, updated_at, created_by_session_id, agent_role
+    `SELECT id, title, provider, model, status, last_activity, updated_at, created_by_session_id, agent_role,
+            metadata->>'runnerQueue' AS runner_queue
        FROM ai_sessions
        WHERE id = $1 AND workspace_id = $2
        LIMIT 1`,
@@ -43,7 +44,8 @@ export async function getSessionStatusRow(sessionId: string, workspaceId: string
 
 export async function getSpawnedSessionRows(metaSessionId: string, workspaceId: string, db: Pick<typeof databaseWorker, 'query'> = databaseWorker): Promise<any[]> {
   const { rows } = await db.query<any>(
-    `SELECT id, title, provider, model, status, last_activity, created_at, updated_at, worktree_id, agent_role, created_by_session_id
+    `SELECT id, title, provider, model, status, last_activity, created_at, updated_at, worktree_id, agent_role, created_by_session_id,
+            metadata->>'runnerQueue' AS runner_queue
        FROM ai_sessions
        WHERE workspace_id = $1
          AND created_by_session_id = $2

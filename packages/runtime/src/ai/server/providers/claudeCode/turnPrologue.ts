@@ -362,6 +362,7 @@ export async function buildTurnQuery(
       sessions: host.sessions,
       documentContext,
       prompt: state.originalMessage,
+      signal,
       onProgress: (text) => {
         progressRows = progressRows.then(async () => {
           // The runner's build goes on after a stop, but the session no longer waits for it.

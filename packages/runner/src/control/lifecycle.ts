@@ -126,6 +126,8 @@ export interface LifecycleOptions extends Partial<CleanupConfig> {
   opTimeoutMs?: number;
   /** How long session.ensure, or a prebuild, waits for cleanup to make room, and how long for memory. Default 10 min. */
   spaceWaitMs?: number;
+  /** A session.create not refused for memory by then got it. Default 10 s. */
+  memoryAnswerMs?: number;
   /** How long a runner counts as restarting, and a start waits for it to be back. Default 5 min. */
   restartHoldMs?: number;
   /** Activity is written at most this often per session. Default 2 s. */
@@ -187,6 +189,33 @@ const STEPS = {
   evict: { method: 'session.purge', op: 'session.evict', state: 'evicted', events: ['session.evicting', 'session.evicted', 'session.evict_failed'] },
   purge: { method: 'session.purge', op: 'session.purge', state: 'purged', events: ['session.purging', 'session.purged', 'session.purge_failed'] },
 } as const;
+
+/** A session start or prebuild in its runner's memory queue. */
+interface MemoryWaiter {
+  runnerId: string;
+  sessionId: string;
+  /** When it first asked for memory; decides its place. */
+  since: number;
+  /** Between two that asked in the same millisecond. */
+  order: number;
+  /** The runner took its session.create. */
+  gotIn: boolean;
+  /** Stopped, or asked again by a newer call. */
+  left: boolean;
+  /** Look at the queue again; with memoryChanged, also ask the runner again. */
+  wake: (memoryChanged: boolean) => void;
+}
+
+interface MemoryStart {
+  runnerId: string;
+  sessionId: string;
+  phases: Record<string, number>;
+  /** Filled in when it joins the queue; given by a desktop that asks again. */
+  place: { since?: number };
+  endsWith: 'queued' | 'runner_full';
+  /** It needs no new memory, so it does not wait behind others. */
+  vmIsUp?: boolean;
+}
 
 /** What the control server knows of a runner since it started. */
 interface RunnerRuntime {
@@ -283,6 +312,7 @@ export class Lifecycle {
   private readonly createTimeoutMs: number;
   private readonly opTimeoutMs: number;
   private readonly spaceWaitMs: number;
+  private readonly memoryAnswerMs: number;
   private readonly restartHoldMs: number;
   private readonly activityWriteMs: number;
   private readonly onOperation: ((op: ControlOperationRecord) => void) | undefined;
@@ -328,8 +358,12 @@ export class Lifecycle {
   private readonly startingTurns = new Map<number, { runnerId: string; sessionId: string; turn: number; interruptedTurn?: number }>();
   /** Session -> when its activity was last written. */
   private readonly touched = new Map<string, number>();
-  /** Session starts and prebuilds waiting for cleanup or for memory, woken by the runner's next inventory. */
+  /** Session starts and prebuilds waiting for cleanup, woken by the runner's next inventory. */
   private readonly spaceWaiters = new Map<string, { runnerId: string; wake: () => void }>();
+  /** Session starts and prebuilds waiting for memory for their VM, by session (createWhenItFits). */
+  private readonly memoryQueue = new Map<string, MemoryWaiter>();
+  /** New sessions that left the memory queue before anything was made for them: nothing to restore in them. */
+  private readonly neverMade = new Set<string>();
   /** Those waiting for a runner to be back from a restart, woken by its first inventory after that. */
   private readonly restartWaiters = new Set<{ runnerId: string; wake: () => void }>();
   private readonly runtime = new Map<string, RunnerRuntime>();
@@ -355,6 +389,7 @@ export class Lifecycle {
     this.createTimeoutMs = opts.createTimeoutMs ?? 30 * 60_000;
     this.opTimeoutMs = opts.opTimeoutMs ?? 5 * 60_000;
     this.spaceWaitMs = opts.spaceWaitMs ?? 10 * 60_000;
+    this.memoryAnswerMs = opts.memoryAnswerMs ?? 10_000;
     this.restartHoldMs = opts.restartHoldMs ?? 5 * 60_000;
     this.activityWriteMs = opts.activityWriteMs ?? 2000;
     this.onOperation = opts.onOperation;
@@ -529,6 +564,7 @@ export class Lifecycle {
     rt.cleaning = cleaningNow(facts, this.policy);
     if (needsCleanup(facts, rt.cleaning)) this.requestTick();
     for (const waiter of this.spaceWaiters.values()) if (waiter.runnerId === runnerId) waiter.wake();
+    this.wakeMemoryQueue(runnerId, true);
     if (!rt.restarting) this.wakeRestartWaiters(runnerId);
   }
 
@@ -875,6 +911,8 @@ export class Lifecycle {
       }
       case 'session.ensure':
         return (await this.ensure(params)) as R;
+      case 'session.cancelStart':
+        return { cancelled: this.leaveMemoryQueue(requireSessionId(params.sessionId)) } as R;
       case 'session.copied':
         return this.copied(params) as R;
       case 'session.save':
@@ -1060,7 +1098,8 @@ export class Lifecycle {
         ...(config ? { config } : {}),
       };
       hasBuilder = true;
-      const created = await this.createWhenItFits(runnerId, builder, phases, () => timed('runner_create', () => this.link.call(runnerId, 'session.create', create, this.createTimeoutMs)));
+      const created = await this.createWhenItFits({ runnerId, sessionId: builder, phases, place: {}, endsWith: 'runner_full' },
+        () => timed('runner_create', () => this.link.call(runnerId, 'session.create', create, this.createTimeoutMs)));
       runnerPhases = sanitizeTimings(created?.timings) ?? {};
       await timed('runner_stop', () => this.link.call(runnerId, 'session.stop', { sessionId: builder }, this.opTimeoutMs));
       // Not idempotent: a lost reply is settled by the inventory (bases[]), never by a retry.
@@ -1187,8 +1226,13 @@ export class Lifecycle {
     const repo = validateRepo(params.repo);
     const image = params.image;
     if (image !== undefined && (typeof image !== 'string' || !image)) throw new ControlError('bad_request', 'image must be a string');
+    // Asked again after its connection was lost: the call from before still holds the session's lock.
+    this.leaveMemoryQueue(sessionId);
 
     const requestedAt = this.now();
+    const waitingSince = typeof params.waitingSince === 'string' ? parseMs(params.waitingSince) : Number.NaN;
+    /** The session's place in the memory queue; kept when the runner's restart makes it start over. */
+    const place: { since?: number } = Number.isFinite(waitingSince) ? { since: Math.min(waitingSince, requestedAt) } : {};
     // Control server phases; the runner's timings are merged under them.
     const phases: Record<string, number> = {};
     const ready = async (): Promise<void> => {
@@ -1206,7 +1250,7 @@ export class Lifecycle {
         throw new ControlError('bad_request', `session ${sessionId} lives on runner ${prior.runnerId}`);
       }
       const isNew = !prior || !holdsVolumes(prior.state) || prior.runnerId !== runnerId || (prior.state === 'failed' && totalBytes(prior) === 0);
-      const everRan = !!prior && (prior.turn > 0 || prior.state !== 'creating');
+      const everRan = !!prior && !this.neverMade.has(sessionId) && (prior.turn > 0 || prior.state !== 'creating');
       const source = (cloned: boolean, waitedForBase: boolean): ControlStartSource =>
         startSource({ priorState: prior?.state ?? null, isNew, everRan, cloned, waitedForBase });
       const startOp = { kind: 'session.start' as const, runnerId, sessionId, startedAtMs: requestedAt, ...(repo?.envKey ? { envKey: repo.envKey } : {}) };
@@ -1251,23 +1295,39 @@ export class Lifecycle {
         const chosen = repo?.envKey ? await this.chooseBase(runnerId, sessionId, repo as SessionRepoSpec & { envKey: string }, isNew || prior.state === 'slim') : {};
         fromBase = chosen.baseId;
         if (chosen.waitedMs !== undefined) phases.base_wait = (phases.base_wait ?? 0) + chosen.waitedMs;
-        const createStart = this.now();
+        const send = async (): Promise<RunnerRpcMethods['session.create']['result']> => {
+          const createStart = this.now();
+          try {
+            return await this.link.call(runnerId, 'session.create', { sessionId, setup: setupSpec(repo, image as string | undefined), ...(fromBase ? { fromBase } : {}) }, this.createTimeoutMs);
+          } finally {
+            phases.runner_create = Math.max(0, this.now() - createStart);
+          }
+        };
         try {
-          return await this.link.call(runnerId, 'session.create', { sessionId, setup: setupSpec(repo, image as string | undefined), ...(fromBase ? { fromBase } : {}) }, this.createTimeoutMs);
+          // After the wait for a base: a queued session would block that prebuild's own VM.
+          return await this.createWhenItFits({ runnerId, sessionId, phases, place, endsWith: 'queued', vmIsUp: !isNew && prior.state === 'running' }, send);
         } finally {
-          phases.runner_create = Math.max(0, this.now() - createStart);
           if (fromBase) this.unpinBase(fromBase);
         }
       };
       let session: RunnerRpcMethods['session.create']['result'];
       try {
-        session = await this.createWhenItFits(runnerId, sessionId, phases, () => create().catch(async (err: unknown) => {
+        session = await create().catch(async (err: unknown) => {
           if (!this.cutOff(runnerId, toControlError(err))) throw err;
           await ready();
           return create();
-        }));
+        });
       } catch (err) {
         const error = toControlError(err);
+        if (error.code === 'queued') {
+          // Not a failed start: nothing was made, and the desktop asks again.
+          if (isNew && !everRan) this.neverMade.add(sessionId);
+          this.patch(sessionId, (r) => {
+            if (r.state === 'creating') r.state = prior?.state ?? 'failed';
+            r.lastError = error.message;
+          });
+          throw error;
+        }
         // A timed-out create may still finish on the runner; inventory settles the state.
         this.patch(sessionId, (r) => {
           if (error.code !== 'timeout') r.state = 'failed';
@@ -1277,6 +1337,7 @@ export class Lifecycle {
         this.recordOperation({ ...startOp, outcome: outcomeOf(error.code), source: source(!!fromBase, phases.base_wait !== undefined), phases, error, ...(fromBase ? { baseId: fromBase } : {}) });
         throw error;
       }
+      this.neverMade.delete(sessionId);
       if (everRan && session.freshWorkspace === true) this.store.setRestorePending(sessionId, true);
       const rebuilt = this.store.isRestorePending(sessionId);
       // Only a disk really cloned counts as a use of the base.
@@ -1293,7 +1354,7 @@ export class Lifecycle {
         r.lastActiveAt = this.iso();
       });
       this.starting.add(sessionId);
-      this.event(!prior ? 'session.created' : rebuilt ? 'session.rebuilt' : 'session.started', { runnerId, sessionId, detail: { from: prior?.state ?? null, repo: repo ?? null, ...(cloned ? { fromBase: cloned } : {}) } });
+      this.event(!prior || (isNew && !everRan) ? 'session.created' : rebuilt ? 'session.rebuilt' : 'session.started', { runnerId, sessionId, detail: { from: prior?.state ?? null, repo: repo ?? null, ...(cloned ? { fromBase: cloned } : {}) } });
       this.recordOperation({
         ...startOp, outcome: 'ok', source: source(!!cloned, phases.base_wait !== undefined),
         phases: { ...sanitizeTimings(session.timings), ...phases }, ...(cloned ? { baseId: cloned } : {}),
@@ -1342,59 +1403,117 @@ export class Lifecycle {
 
   /**
    * session.create on a runner that may have no memory for the VM: it then answers
-   * runner_full, having changed nothing. The session is told why it waits. Idle sessions
-   * are stopped one by one until it fits, else every inventory is a new try, for spaceWaitMs.
+   * runner_full, having changed nothing. The session waits in the runner's memory queue,
+   * and is told why and how many are ahead of it. Only the first one tries: idle sessions
+   * are stopped for it one by one, and every inventory is a new try. One that arrives while
+   * others wait goes behind them, unless its VM is up and needs no new memory. After
+   * spaceWaitMs it ends with `endsWith`: `queued` for a desktop, which asks again with
+   * its place, runner_full for a prebuild.
    */
-  private async createWhenItFits<T>(runnerId: string, sessionId: string, phases: Record<string, number>, create: () => Promise<T>): Promise<T> {
+  private async createWhenItFits<T>(start: MemoryStart, create: () => Promise<T>): Promise<T> {
+    const { runnerId, sessionId, phases, place } = start;
     let refusal: ControlError | undefined;
     const attempt = async (): Promise<{ created: T } | null> => {
       try {
         return { created: await create() };
       } catch (err) {
-        refusal = toControlError(err);
-        if (refusal.code !== 'runner_full') throw err;
+        const error = toControlError(err);
+        if (error.code !== 'runner_full') throw err;
+        refusal = error;
         return null;
       }
     };
-    let done = await attempt();
-    if (done) return done.created;
-    const started = this.now();
-    // The kind of a runner's own progress reports, which every desktop shows in the session.
-    this.event('runner.setup.progress', { runnerId, sessionId, detail: { text: refusal!.message, waiting: true } });
-    let reported = false;
-    let expired = false;
+    if (start.vmIsUp || !this.waitingForMemory(runnerId).length) {
+      const done = await attempt();
+      if (done) return done.created;
+    }
+    const since = place.since ??= this.now();
     let wake = (): void => {};
-    this.spaceWaiters.set(sessionId, {
-      runnerId,
-      wake: () => {
-        reported = true;
+    /** Not refused yet, or the runner's memory may have changed since: trying is worth it. */
+    let changed = !refusal;
+    const waiter: MemoryWaiter = {
+      runnerId, sessionId, since, order: ++this.seq, gotIn: false, left: false,
+      wake: (memoryChanged) => {
+        if (memoryChanged) changed = true;
         wake();
       },
-    });
+    };
+    const reason = (): string => refusal?.message ?? 'The runner is low on memory.';
+    const getIn = (): void => {
+      if (waiter.gotIn) return;
+      waiter.gotIn = true;
+      this.event('session.waited_for_memory', { runnerId, sessionId, detail: { admitted: true, seconds: Math.round((this.now() - since) / 1000) } });
+      this.wakeMemoryQueue(runnerId);
+    };
+    let told: number | undefined;
+    let expired = false;
+    this.memoryQueue.set(sessionId, waiter);
+    // Those that asked later are now behind it.
+    this.wakeMemoryQueue(runnerId);
     const timer = setTimeout(() => {
       expired = true;
       wake();
     }, this.spaceWaitMs);
     try {
-      while (!done && !expired && !this.stopped) {
-        const idle = nextStopForMemory(this.sessionFacts(), runnerId, this.now());
+      while (!waiter.left && !expired && !this.stopped) {
+        const ahead = this.waitingForMemory(runnerId).indexOf(waiter);
+        if (ahead !== told) {
+          told = ahead;
+          const text = ahead ? `${reason()} ${ahead === 1 ? 'One session is' : `${ahead} sessions are`} ahead of it in the queue.` : reason();
+          // The kind of a runner's own progress reports, which every desktop shows in the session.
+          this.event('runner.setup.progress', { runnerId, sessionId, detail: { text, waiting: true, ahead, since: new Date(since).toISOString() } });
+        }
+        if (ahead === 0 && changed) {
+          changed = false;
+          phases.memory_wait = Math.max(0, this.now() - since);
+          // The runner refuses before it makes anything. Without an answer by then the VM is on its way, and the next session can try.
+          const slow = setTimeout(getIn, this.memoryAnswerMs);
+          const done = await attempt().finally(() => clearTimeout(slow));
+          if (done) {
+            getIn();
+            return done.created;
+          }
+          if (waiter.gotIn) {
+            waiter.gotIn = false;
+            told = undefined;
+          }
+          continue;
+        }
+        const idle = ahead === 0 ? nextStopForMemory(this.sessionFacts(), runnerId, this.now()) : undefined;
         if (idle) {
           await this.execute({ kind: 'stop', runnerId, sessionId: idle.sessionId, reason: 'to free memory: complete, or idle', expectFreedBytes: 0, early: true });
-        } else if (!reported) {
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
+          changed = true;
+          continue;
         }
-        reported = false;
-        phases.memory_wait = Math.max(0, this.now() - started);
-        if (!this.stopped) done = await attempt();
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
       }
     } finally {
       clearTimeout(timer);
-      this.spaceWaiters.delete(sessionId);
+      this.memoryQueue.delete(sessionId);
+      if (!waiter.gotIn && !this.stopped) this.event('session.waited_for_memory', { runnerId, sessionId, detail: { admitted: false, seconds: Math.round((this.now() - since) / 1000) } });
+      this.wakeMemoryQueue(runnerId);
     }
-    if (!done) throw refusal!;
-    return done.created;
+    throw new ControlError(start.endsWith, reason());
+  }
+
+  /** The runner's memory queue, first come, first served. One whose VM is starting is not in it. */
+  private waitingForMemory(runnerId: string): MemoryWaiter[] {
+    return [...this.memoryQueue.values()].filter((w) => w.runnerId === runnerId && !w.gotIn).sort((a, b) => a.since - b.since || a.order - b.order);
+  }
+
+  private wakeMemoryQueue(runnerId: string, memoryChanged = false): void {
+    for (const waiter of this.memoryQueue.values()) if (waiter.runnerId === runnerId) waiter.wake(memoryChanged);
+  }
+
+  /** Never waits for the session's lock: the start that is queued holds it. */
+  private leaveMemoryQueue(sessionId: string): boolean {
+    const waiter = this.memoryQueue.get(sessionId);
+    if (!waiter) return false;
+    waiter.left = true;
+    waiter.wake(false);
+    return true;
   }
 
   // ---------- saves ----------
@@ -1543,6 +1662,7 @@ export class Lifecycle {
     const reason = typeof params.reason === 'string' && params.reason ? params.reason : 'unspecified';
     const force = params.force === true;
     const startedAtMs = this.now();
+    this.leaveMemoryQueue(sessionId);
     if (!force) await this.endAndSave(sessionId);
     return this.withLock(sessionId, async () => {
       const rec = this.store.getSession(sessionId)!;
@@ -1582,6 +1702,7 @@ export class Lifecycle {
   shutdown(): void {
     this.stopped = true;
     for (const waiter of this.spaceWaiters.values()) waiter.wake();
+    for (const waiter of this.memoryQueue.values()) waiter.wake(false);
     for (const { restarting } of this.runtime.values()) clearTimeout(restarting);
     for (const waiter of this.restartWaiters) waiter.wake();
   }
@@ -1849,7 +1970,7 @@ export class Lifecycle {
 export function toControlError(err: unknown): ControlError {
   if (err instanceof ControlError) return err;
   const e = err as { code?: unknown; message?: unknown };
-  const codes: RpcError['code'][] = ['not_found', 'runner_offline', 'runner_full', 'restarting', 'save_pending', 'unauthorized', 'bad_request', 'timeout', 'internal'];
+  const codes: RpcError['code'][] = ['not_found', 'runner_offline', 'runner_full', 'queued', 'restarting', 'save_pending', 'unauthorized', 'bad_request', 'timeout', 'internal'];
   const code = codes.includes(e?.code as RpcError['code']) ? (e.code as RpcError['code']) : 'internal';
   return new ControlError(code, typeof e?.message === 'string' ? e.message : String(err));
 }

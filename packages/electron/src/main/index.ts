@@ -2749,7 +2749,10 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     try {
       const { getQueuedPromptsStore } = await import('./services/RepositoryManager');
       const queuedPromptsStore = getQueuedPromptsStore();
-      const { completed, failed, rolledBack } = await queuedPromptsStore.sweepExecutingOnBoot();
+      // A prompt still waiting for a runner's memory was never delivered, whatever its transcript rows say.
+      const { sweepExceptQueuedOnRunner } = await import('./services/runner/runnerQueueRecovery');
+      const { completed, failed, rolledBack, requeued } = await sweepExceptQueuedOnRunner(queuedPromptsStore);
+      if (requeued > 0) logger.main.info(`[Main] Boot sweep: ${requeued} prompt(s) of sessions queued on a runner wait again`);
       if (completed > 0 || failed > 0 || rolledBack > 0) {
         logger.main.info(
           `[Main] Boot sweep: ${completed} answered prompt(s) marked completed, ${failed} delivered-but-unanswered prompt(s) marked failed, ${rolledBack} undelivered prompt(s) rolled back to pending`

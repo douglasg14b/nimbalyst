@@ -49,6 +49,7 @@ interface AgentTranscriptPanelProps {
   pendingQuestionPrompts?: readonly PendingQuestionPrompt[];
   /** An API retry the current turn is waiting on (#1911). */
   apiRetry?: ApiRetryInfo | null;
+  waitingNote?: string;
   onSettingsChange?: (settings: TranscriptSettings) => void;
   showSettings?: boolean;
   initialSettings?: TranscriptSettings;
@@ -158,6 +159,7 @@ const AgentTranscriptPanelComponent = React.forwardRef<
   hasPendingInteractivePrompt,
   pendingQuestionPrompts,
   apiRetry,
+  waitingNote,
   onSettingsChange,
   showSettings,
   initialSettings,
@@ -306,6 +308,7 @@ const AgentTranscriptPanelComponent = React.forwardRef<
           hasPendingInteractivePrompt={hasPendingInteractivePrompt}
           pendingQuestionPrompts={pendingQuestionPrompts}
           apiRetry={apiRetry}
+          waitingNote={waitingNote}
           messages={sessionData.messages}
           forkHistory={sessionData.forkHistory}
           onForkFromMessage={onForkFromMessage}
@@ -477,6 +480,10 @@ export const AgentTranscriptPanel = React.memo(
       prevProps.initialSettings?.showMessageTimes !== nextProps.initialSettings?.showMessageTimes
     ) {
       logPanelMemoDiff(nextProps.sessionId, 'initialSettings');
+      return false;
+    }
+    if (prevProps.waitingNote !== nextProps.waitingNote) {
+      logPanelMemoDiff(nextProps.sessionId, 'waitingNote');
       return false;
     }
     if (prevProps.apiRetry !== nextProps.apiRetry) {

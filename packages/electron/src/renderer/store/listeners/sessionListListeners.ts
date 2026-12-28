@@ -9,6 +9,7 @@
 
 import { store } from '../index';
 import { sessionBackgroundTasksAtom, type BackgroundTaskSummary } from '../atoms/sessionBackgroundTasks';
+import { sessionRunnerQueueUpdateAtom, type SessionRunnerQueue } from '../atoms/runners';
 import {
   refreshSessionListAtom,
   sessionListWorkspaceAtom,
@@ -75,6 +76,11 @@ export function initSessionListListeners(): () => void {
         const metadata = (loaded.metadata && typeof loaded.metadata === 'object' ? loaded.metadata : {}) as Record<string, unknown>;
         store.set(sessionStoreAtom(sessionId), { ...loaded, metadata: { ...metadata, runnerSync: updates.runnerSync } });
       }
+      if (Object.keys(updates).length === 1) return;
+    }
+    // Whether the session waits for memory on its runner; live-only, like backgroundTasks.
+    if (updates.runnerQueue !== undefined) {
+      store.set(sessionRunnerQueueUpdateAtom(sessionId), updates.runnerQueue as SessionRunnerQueue | null);
       if (Object.keys(updates).length === 1) return;
     }
     const registry = new Map(store.get(sessionRegistryAtom));

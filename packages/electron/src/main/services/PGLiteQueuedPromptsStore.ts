@@ -7,6 +7,7 @@
 
 import { toMillis } from '../utils/timestampUtils';
 import { automaticChildUpdateFilter } from './ai/automaticChildUpdates';
+import { RUNNER_METADATA_KEY, RUNNER_QUEUE_METADATA_KEY, readRunnerIdFromMetadata, readRunnerQueue } from './runner/runnerMetadata';
 import type {
   AgentWakePromptOrigin,
   PromptProvenance,
@@ -106,6 +107,15 @@ export interface QueuedPromptsStore {
 
   /** Return one undelivered claim to the pending queue without touching other turns. */
   releaseClaim?(id: string): Promise<void>;
+
+  /**
+   * Sessions whose start waits in a runner's memory queue (their `runnerQueue`
+   * metadata), with their unanswered prompts and the text of the one that waits.
+   */
+  listQueuedOnRunner(): Promise<Array<{ sessionId: string; promptIds: string[]; prompt?: string }>>;
+
+  /** Make these prompts pending again, whatever they were. */
+  returnToPending(ids: string[]): Promise<void>;
 
   /** Mark a prompt as completed */
   complete(id: string): Promise<void>;
@@ -522,6 +532,36 @@ export function createPGLiteQueuedPromptsStore(
         console.log(`[QueuedPromptsStore] Boot sweep: rolled back ${rows.length} executing prompt(s) across all sessions`);
       }
       return rows.length;
+    },
+
+    async listQueuedOnRunner(): Promise<Array<{ sessionId: string; promptIds: string[]; prompt?: string }>> {
+      await ensureReady();
+      const { rows: sessions } = await db.query<{ id: string; is_archived: unknown; queue: string; runner: string | null }>(
+        `SELECT id, is_archived, metadata->>'${RUNNER_QUEUE_METADATA_KEY}' AS queue, metadata->>'${RUNNER_METADATA_KEY}' AS runner FROM ai_sessions
+         WHERE metadata->>'${RUNNER_QUEUE_METADATA_KEY}' IS NOT NULL`,
+      );
+      const result: Array<{ sessionId: string; promptIds: string[]; prompt?: string }> = [];
+      for (const session of sessions) {
+        const queue = readRunnerQueue({ [RUNNER_QUEUE_METADATA_KEY]: session.queue });
+        if (!queue || session.is_archived || readRunnerIdFromMetadata({ [RUNNER_METADATA_KEY]: session.runner }) !== queue.runnerId) continue;
+        const { rows } = await db.query<{ id: string }>(
+          `SELECT id FROM queued_prompts
+           WHERE session_id = $1 AND status IN ('pending', 'executing') AND document_context->'inboxDelivery' IS NULL`,
+          [session.id],
+        );
+        result.push({ sessionId: session.id, promptIds: rows.map((row) => row.id), ...(queue.prompt ? { prompt: queue.prompt } : {}) });
+      }
+      return result;
+    },
+
+    async returnToPending(ids: string[]): Promise<void> {
+      await ensureReady();
+      for (const id of ids) {
+        await db.query(
+          `UPDATE queued_prompts SET status = 'pending', claimed_at = NULL, completed_at = NULL, error_message = NULL WHERE id = $1`,
+          [id],
+        );
+      }
     },
 
     async sweepExecutingOnBoot(): Promise<{ completed: number; failed: number; rolledBack: number }> {

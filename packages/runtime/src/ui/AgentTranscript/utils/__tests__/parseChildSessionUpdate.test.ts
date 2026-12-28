@@ -14,6 +14,13 @@ describe('child report presentation', () => {
     expect(result.after).toBe('Tool scope: read\nError: failed\n\nACTION REQUIRED: answer\n  promptId: x');
   });
 
+  it('reads the updates about a session queued on its runner', () => {
+    for (const event of ['session:runner_queued', 'session:runner_started']) {
+      const text = `[Child Session Update]\nSession: "Worker" (child)\nStatus: queued\nEvent: ${event}\nLow on memory.`;
+      expect(parseChildSessionUpdate(text, 'agent')!.segments[0].report).toMatchObject({ event, before: 'Low on memory.' });
+    }
+  });
+
   it('preserves Windows paths literally and handles CRLF and system suffix', () => {
     const paths = ['C:\\Users\\Jane Doe\\x.md', 'packages\\.claude\\settings.json', 'docs\\_drafts\\текст.md'];
     const text = report('Files modified:\n' + paths.map(p => '- ' + p).join('\n')).replace(/\n/g, '\r\n');

@@ -40,7 +40,8 @@ import { getSettingsService } from './SettingsService';
 import { startExtensionSessionService } from './extensionSessions/extensionSessionsService';
 import { broadcastSessionCreated } from './session/broadcastSessionCreated';
 import { extractMessageText, extractUserPrompts } from './metaAgentMessageText';
-import { LOCAL_RUNNER_ID, RUNNER_METADATA_KEY, RUNNER_PROVIDER, RUNNER_SYNC_METADATA_KEY, readRunnerIdFromMetadata, readRunnerSyncState, runnerBranchName } from './runner/runnerMetadata';
+import { LOCAL_RUNNER_ID, RUNNER_METADATA_KEY, RUNNER_PROVIDER, RUNNER_QUEUE_NOTE, RUNNER_SYNC_METADATA_KEY, describeRunnerQueueForAgent, readRunnerIdFromMetadata, readRunnerSyncState, runnerBranchName } from './runner/runnerMetadata';
+import { setRunnerQueueNewsListener, type RunnerQueueNews } from './runner/runnerQueue';
 import {
   assertCheckoutPushed,
   assertRunnerGithubTokenSaved,
@@ -96,6 +97,8 @@ interface SessionResultData {
   /** Capability scope the child was granted (read|write|full). The objective
    *  record of what the child COULD do; null/full means all tools. */
   toolScope?: string | null;
+  /** Set while the session waits for memory on its runner. */
+  runnerQueue?: Record<string, unknown>;
 }
 
 interface CreateChildSessionArgs {
@@ -379,6 +382,8 @@ export class MetaAgentService {
         }
       });
 
+      setRunnerQueueNewsListener((news) => { void this.handleRunnerQueueNews(news); });
+
       this.registerIpcHandlers();
       this.started = true;
     })();
@@ -397,6 +402,7 @@ export class MetaAgentService {
 
     this.unsubscribeStateListener?.();
     this.unsubscribeStateListener = null;
+    setRunnerQueueNewsListener(null);
     this.notificationSignatures.clear();
     this.showNotificationWithResult = null;
     // No standalone HTTP server to tear down (Phase 7); the injected toolFns are
@@ -1106,6 +1112,8 @@ export class MetaAgentService {
       agentRole: row.agent_role || 'standard',
       waitingForInput: status === 'waiting_for_input',
     };
+    const runnerQueue = describeRunnerQueueForAgent({ runnerQueue: row.runner_queue });
+    if (runnerQueue) result.runnerQueue = runnerQueue;
 
     return JSON.stringify(result, null, 2);
   }
@@ -1246,6 +1254,7 @@ export class MetaAgentService {
     const idle = status === 'idle' || status === 'interrupted' || status === 'error';
     const heldForNextTurn = idle && !interrupt && (messageKind === 'report' || messageKind === 'status');
     const idleEnoughToDrive = idle && !heldForNextTurn;
+    const runnerQueue = describeRunnerQueueForAgent({ runnerQueue: statusRow?.runner_queue });
     const interruptSkippedReason = interrupt
       ? this.reasonToSkipInterrupt(status, session.provider)
       : null;
@@ -1305,6 +1314,9 @@ export class MetaAgentService {
       ...(interruptSkippedReason ? { interruptSkippedReason } : {}),
       ...(interruptDeferred ? { interruptDeferred } : {}),
       ...(driveOutcome ? { driveOutcome } : {}),
+      ...(runnerQueue ? { runnerQueue: { ...runnerQueue, yourPrompt: interrupted
+        ? 'It replaced the prompt the session was waiting with, which is not sent. The session waits with yours now, at the end of the queue.'
+        : 'It runs after the prompt that is waiting.' } } : {}),
     }, null, 2);
   }
 
@@ -1469,6 +1481,7 @@ export class MetaAgentService {
         createdAt: data.createdAt,
         updatedAt: data.updatedAt,
         worktreeId: data.worktreeId || null,
+        ...(row.runner_queue ? { runnerQueue: describeRunnerQueueForAgent({ runnerQueue: row.runner_queue }) } : {}),
       });
     }
 
@@ -1599,6 +1612,48 @@ export class MetaAgentService {
     }
   }
 
+  /**
+   * Tells the parent of a session that it waits for memory on its runner, and
+   * when it got in. The first does not wake an idle parent, which has nothing to
+   * do; the second does, and replaces the first when that was not read yet. The
+   * same reporting rules as for the other updates apply.
+   */
+  private async handleRunnerQueueNews(news: RunnerQueueNews): Promise<void> {
+    try {
+      if (!this.aiService) return;
+      const session = await AISessionsRepository.get(news.sessionId);
+      if (!session?.createdBySessionId || isParentNotificationSuppressed(session.metadata)) return;
+      if (session.metadata?.childReportingMode === 'manual' || getSettingsService().get('ai.childReportingMode') !== 'automatic') return;
+      const parent = await AISessionsRepository.get(session.createdBySessionId);
+      if (!parent?.workspacePath) return;
+
+      const queued = news.kind === 'queued';
+      const minutes = queued ? 0 : Math.max(1, Math.round(news.waitedMs / 60_000));
+      const text = queued
+        ? `${news.reason}\n${RUNNER_QUEUE_NOTE} You get an update when it starts.`
+        : `Its runner had room again after ${minutes} minute${minutes === 1 ? '' : 's'}, and it now works on the prompt it was waiting with. Its result follows as usual.`;
+      const notification = [
+        '[Child Session Update]',
+        `Session: "${session.title || 'Untitled Session'}" (${session.id})`,
+        `Status: ${queued ? 'queued' : 'running'}`,
+        `Event: ${queued ? 'session:runner_queued' : 'session:runner_started'}`,
+        text,
+      ].join('\n');
+      // Never one about an earlier turn's result, which may still be unread.
+      await deletePendingChildUpdates(parent.id, session.id, 'session:runner_queued');
+      await this.aiService.queuePromptForSession(parent.id, notification, undefined, {
+        promptProvenance: { actor: 'agent', origin: 'child-session-update', messageKind: 'status', originSessionId: session.id },
+      });
+      if (queued) return;
+      const status = (await this.getSessionStatusRow(parent.id, parent.workspacePath))?.status || 'idle';
+      if (status === 'idle' || status === 'interrupted' || status === 'error') {
+        await this.aiService.triggerQueuedPromptProcessingForSession(parent.id, parent.workspacePath, 'meta-agent');
+      }
+    } catch (error) {
+      console.error(`[MetaAgentService] handleRunnerQueueNews failed for session ${news.sessionId} (${news.kind}):`, error);
+    }
+  }
+
   private buildNotificationMessage(
     eventType: 'session:completed' | 'session:error' | 'session:waiting' | 'session:interrupted',
     result: SessionResultData
@@ -1698,6 +1753,7 @@ export class MetaAgentService {
     let sessionUpdatedAt: number;
     let sessionWorktreeId: string | null;
     let sessionToolScope: string | null = null;
+    let runnerQueue: Record<string, unknown> | undefined;
 
     if (prefetchedSession) {
       sessionTitle = prefetchedSession.title;
@@ -1724,6 +1780,7 @@ export class MetaAgentService {
       sessionWorktreeId = session.worktreeId || null;
       sessionToolScope =
         ((session.metadata as Record<string, unknown> | undefined)?.toolScope as string | undefined) ?? null;
+      runnerQueue = describeRunnerQueueForAgent(session.metadata);
     }
 
     // NIM-7428: list() is oldest-first, so reading one page of it froze the
@@ -1770,6 +1827,7 @@ export class MetaAgentService {
       updatedAt: sessionUpdatedAt,
       worktreeId: sessionWorktreeId,
       toolScope: sessionToolScope,
+      ...(runnerQueue ? { runnerQueue } : {}),
     };
   }
 

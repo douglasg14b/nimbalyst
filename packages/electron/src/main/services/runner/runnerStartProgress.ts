@@ -8,7 +8,8 @@
  * is restarting; `session.waiting_for_base` names the
  * prebuild the session waits for, whose own events are under the builder session
  * `pb-<baseId>`; the runner sends the step a build is at as `setup.progress`. One
- * with `waiting` is from the control server: the runner has no memory for the VM yet.
+ * with `waiting` is from the control server: the session is in the runner's memory queue,
+ * until `session.waited_for_memory` says that it got in.
  * A runner from before that event gives the first and last line only.
  */
 
@@ -18,15 +19,19 @@ import type { ControlEvent } from '@nimbalyst/runner/protocol';
 export const SETUP_PROGRESS_EVENT = 'runner.setup.progress';
 export const WAITING_FOR_RESTART = 'The runner is restarting to update. The session starts once it is back.';
 /** Events that end a start; older ones belong to an earlier start of the session. */
-const START_ENDED = new Set(['session.created', 'session.started', 'session.rebuilt', 'session.create_failed']);
+const START_ENDED = new Set(['session.created', 'session.started', 'session.rebuilt', 'session.create_failed', 'session.waited_for_memory']);
 /** A start shorter than this says nothing. */
 const FIRST_POLL_MS = 5000;
 const POLL_MS = 5000;
+/** A queued session can wait for hours. */
+const QUEUED_POLL_MS = 30_000;
 
 export interface RunnerStartProgressDeps {
   /** A session's latest events, newest first. */
   events: (sessionId: string) => Promise<ControlEvent[]>;
   report: (text: string) => void;
+  /** The session is in the runner's memory queue, or got in (null). */
+  onQueue?: (queue: { reason: string; ahead?: number; since?: string } | null) => void;
   onError: (error: unknown) => void;
   firstPollMs?: number;
   pollMs?: number;
@@ -45,6 +50,7 @@ export class RunnerStartProgress {
   /** The last event of the session's earlier starts; set by the first poll. */
   private after: number | null = null;
   private lastStep = 0;
+  private queued = false;
   private readonly said = new Set<string>();
 
   constructor(private readonly sessionId: string, private readonly deps: RunnerStartProgressDeps) {
@@ -66,7 +72,7 @@ export class RunnerStartProgress {
   private schedule(ms: number): ReturnType<typeof setTimeout> {
     return setTimeout(() => {
       this.polling = this.poll().then(() => {
-        if (!this.stopped) this.timer = this.schedule(this.deps.pollMs ?? POLL_MS);
+        if (!this.stopped) this.timer = this.schedule(this.deps.pollMs ?? (this.queued ? QUEUED_POLL_MS : POLL_MS));
       });
     }, ms);
   }
@@ -107,7 +113,21 @@ export class RunnerStartProgress {
       const step = [...own, ...(waited ? [] : build)].filter((e) => e.kind === SETUP_PROGRESS_EVENT).sort((a, b) => b.id - a.id)[0];
       if (step && step.id > this.lastStep && typeof step.detail?.text === 'string') {
         this.lastStep = step.id;
-        this.say(step.detail.waiting === true ? step.detail.text : `Dev container: ${step.detail.text}`);
+        this.say(step.detail.waiting === true ? `Queued. ${step.detail.text} It starts by itself.` : `Dev container: ${step.detail.text}`);
+      }
+      const place = own.find((e) => (e.kind === SETUP_PROGRESS_EVENT && e.detail?.waiting === true) || e.kind === 'session.waited_for_memory');
+      if (place?.kind === SETUP_PROGRESS_EVENT) {
+        const { text, ahead, since } = place.detail!;
+        this.queued = true;
+        this.deps.onQueue?.({
+          reason: String(text),
+          ...(typeof ahead === 'number' ? { ahead } : {}),
+          ...(typeof since === 'string' ? { since } : {}),
+        });
+      } else if (place?.detail?.admitted === true && this.queued) {
+        this.queued = false;
+        this.deps.onQueue?.(null);
+        this.say('The runner has room again. Starting the session.');
       }
     } catch (error) {
       this.deps.onError(error);

@@ -21,6 +21,7 @@ import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCod
 import { claudeProjectKey } from './claudeConfig';
 import { deleteSecretFile, readSecretFile, writeSecretFile } from '../../utils/fileUtils';
 import { RunnerService, type PendingPurge, type RunnerSessionRecord } from './RunnerService';
+import { tellRunnerQueueNews } from './runnerQueue';
 import { RunnerSettingsStore } from './runnerSettings';
 import { RunnerGit, execGit } from './runnerGit';
 import { RunnerRepoNames } from './runnerRepoNames';
@@ -144,6 +145,8 @@ export function getRunnerSettingsStore(): RunnerSettingsStore {
 export function getRunnerService(): RunnerService {
   if (!service) {
     const settings = getRunnerSettingsStore();
+    let quitting = false;
+    app.once('before-quit', () => { quitting = true; });
     const created = new RunnerService({
       settings,
       createClient: () => new ControlClient(),
@@ -225,6 +228,8 @@ export function getRunnerService(): RunnerService {
         },
       }),
       local: getLocalRunner(),
+      onQueueNews: tellRunnerQueueNews,
+      isQuitting: () => quitting,
     });
     // New URL or token: reconnect on next use.
     settings.onChange(() => { void created.resetConnection('remote').then(() => created.refreshState()); });

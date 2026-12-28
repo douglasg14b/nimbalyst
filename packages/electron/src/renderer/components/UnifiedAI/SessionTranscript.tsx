@@ -121,7 +121,7 @@ import {
 import { streamCompletionSignalAtom, sessionStoppedPromptsAtom } from '../../store/atoms/sessionTranscript';
 import { sessionBackgroundTasksAtom } from '../../store/atoms/sessionBackgroundTasks';
 import { sessionPromptAdditionsAtom, sessionLastSubmitAtAtom, sessionDraftLocalModifiedAtAtom, nextOptimisticId } from '../../store/atoms/sessions';
-import { sessionRunnerIdAtom } from '../../store/atoms/runners';
+import { describeRunnerQueue, sessionRunnerIdAtom, sessionRunnerQueueAtom } from '../../store/atoms/runners';
 import { sessionApiRetryAtom } from '../../store/atoms/apiRetry';
 import { sessionViewRetention } from '../../store/sessionViewRetention';
 import { clearAIInputHistoryAtom } from '../../store/atoms/aiInputUndo';
@@ -644,6 +644,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   const pendingPrompts = useAtomValue(sessionPendingPromptsAtom(sessionId));
   // #1911: an API retry in progress, for the waiting indicator.
   const apiRetry = useAtomValue(sessionApiRetryAtom(sessionId));
+  const runnerQueue = useAtomValue(sessionRunnerQueueAtom(sessionId));
   const refreshPendingPrompts = useSetAtom(refreshPendingPromptsAtom);
   const respondToPrompt = useSetAtom(respondToPromptAtom);
 
@@ -2771,6 +2772,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
             hasPendingInteractivePrompt={hasPendingInteractivePrompt}
             pendingQuestionPrompts={pendingPrompts}
             apiRetry={apiRetry}
+            waitingNote={runnerQueue ? describeRunnerQueue(runnerQueue) : undefined}
             onFileClick={handleFileClick}
             onOpenSession={handleOpenSession}
             onForkFromMessage={canForkFromMessage ? handleForkFromMessage : undefined}

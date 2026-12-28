@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- A runner session that finds no free memory on its runner is queued and starts by itself when there is room, first come, first served, instead of failing after 10 minutes. The transcript and the session list show that it is queued, and the agent that started it is told when it is queued and when it starts. Needs an updated control server.
 - A runner session that waits for its dev container to be built says so in the transcript, with the current build step and how long the build took. The steps need an updated runner; an older one shows only that a build is running and when it is done.
 - Settings > Runners shows what fills a runner's disks and each session's size, largest folders and whether its work is saved, and lets you save a session, free its space or delete it from the runner.
 - Settings > Runners can update a runner now, and Force update does it even while sessions are running: their turns are stopped, saved and continued by themselves after the update. A runner of version 0.1.17 or older has to be updated by hand once.

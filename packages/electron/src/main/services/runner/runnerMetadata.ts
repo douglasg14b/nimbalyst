@@ -6,6 +6,8 @@
  *   the session has a provider conversation.
  * - `runnerSync` is owned by the main process: what has been copied back from
  *   the runner. Renderer writes of it are dropped.
+ * - `runnerQueue` is there while the session's start waits for the runner's
+ *   memory (runnerQueue.ts). Main-owned too.
  *
  * Pure: no Electron, no database. Values may arrive as JSON text (SQLite) or
  * as parsed objects (PGLite), so every reader parses defensively.
@@ -13,6 +15,7 @@
 
 export const RUNNER_METADATA_KEY = 'runner';
 export const RUNNER_SYNC_METADATA_KEY = 'runnerSync';
+export const RUNNER_QUEUE_METADATA_KEY = 'runnerQueue';
 /**
  * The runner id of the local runner (local/localRunner.ts): containers on this
  * machine's Docker engine, reached through its own control server. Not "local",
@@ -35,6 +38,21 @@ export interface RunnerSyncState {
   checkpointSha?: string;
   /** The last checkpoint holds changes the agent has not committed. */
   uncommitted?: boolean;
+}
+
+/** Session metadata while the session's start is in the runner's memory queue. */
+export interface RunnerQueueState {
+  runnerId: string;
+  /** When it asked first; its place in the queue. */
+  since: string;
+  /** The runner's words for why. */
+  reason: string;
+  /** Sessions in front of it. */
+  ahead?: number;
+  /** The prompt that waits, to send it again after the app was closed. */
+  prompt?: string;
+  /** The session that started this one was told. */
+  announced?: true;
 }
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -65,6 +83,36 @@ export function readRunnerSyncState(metadata: unknown): RunnerSyncState {
   };
 }
 
+/** Null when the session is not queued. */
+export function readRunnerQueue(metadata: unknown): RunnerQueueState | null {
+  const queue = asObject(asObject(metadata)?.[RUNNER_QUEUE_METADATA_KEY]);
+  if (!queue || typeof queue.runnerId !== 'string' || typeof queue.since !== 'string' || !Number.isFinite(Date.parse(queue.since))) return null;
+  return {
+    runnerId: queue.runnerId,
+    since: queue.since,
+    reason: typeof queue.reason === 'string' ? queue.reason : '',
+    ...(typeof queue.ahead === 'number' ? { ahead: queue.ahead } : {}),
+    ...(typeof queue.prompt === 'string' ? { prompt: queue.prompt } : {}),
+    ...(queue.announced === true ? { announced: true } : {}),
+  };
+}
+
+/** What the agent tools say about a queued session; undefined when it is not queued. */
+export function describeRunnerQueueForAgent(metadata: unknown): Record<string, unknown> | undefined {
+  const queue = readRunnerQueue(metadata);
+  if (!queue) return undefined;
+  return {
+    state: 'queued',
+    reason: queue.reason,
+    waitingSince: queue.since,
+    ...(queue.ahead !== undefined ? { sessionsAhead: queue.ahead } : {}),
+    note: RUNNER_QUEUE_NOTE,
+  };
+}
+
+export const RUNNER_QUEUE_NOTE = 'The session waits for free memory on its runner. Its prompt is kept, and it starts by itself as soon as there is room. '
+  + 'Do not send the prompt again, interrupt the session or poll it.';
+
 /** True when `updates` would change the runner binding of a session currently bound to `current`. */
 export function changesRunnerBinding(currentMetadata: unknown, updates: Record<string, unknown>): boolean {
   if (!Object.prototype.hasOwnProperty.call(updates, RUNNER_METADATA_KEY)) return false;
@@ -73,7 +121,7 @@ export function changesRunnerBinding(currentMetadata: unknown, updates: Record<s
 
 /**
  * Guard for renderer/IPC metadata writes:
- * - `runnerSync` is main-owned and always dropped;
+ * - `runnerSync` and `runnerQueue` are main-owned and always dropped;
  * - `runner` may change only while the session has no provider conversation.
  * Returns the metadata to write; throws when the runner change is refused.
  */
@@ -82,9 +130,10 @@ export function guardRunnerMetadataUpdate(
   updates: Record<string, unknown>,
 ): Record<string, unknown> {
   let next = updates;
-  if (Object.prototype.hasOwnProperty.call(next, RUNNER_SYNC_METADATA_KEY)) {
+  for (const key of [RUNNER_SYNC_METADATA_KEY, RUNNER_QUEUE_METADATA_KEY]) {
+    if (!Object.prototype.hasOwnProperty.call(next, key)) continue;
     next = { ...next };
-    delete next[RUNNER_SYNC_METADATA_KEY];
+    delete next[key];
   }
   if (current.providerSessionId && changesRunnerBinding(current.metadata, next)) {
     throw new Error('The runner of a session cannot change after its first turn. Start a new session instead.');

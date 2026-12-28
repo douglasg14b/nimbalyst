@@ -59,6 +59,7 @@ vi.mock('../ai/claudeCliLauncherSingleton', () => ({
   ClaudeCliLauncherConfig: { setMetaAgentServerPort: vi.fn() },
 }));
 
+import { database } from '../../database/PGLiteDatabaseWorker';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import { MetaAgentService } from '../MetaAgentService';
 
@@ -75,7 +76,7 @@ interface Harness {
   foldReportIntoPending: ReturnType<typeof vi.fn>;
 }
 
-function setup(row: { status: string; provider?: string }): Harness {
+function setup(row: { status: string; provider?: string; runner_queue?: string }): Harness {
   const service = MetaAgentService.getInstance() as any;
   vi.mocked(AISessionsRepository.get).mockResolvedValue({
     id: TARGET,
@@ -193,6 +194,13 @@ describe('send_prompt interrupt', () => {
     expect(result.interruptSkippedReason).toBe('waiting-for-input');
   });
 
+  it('says that a session is queued on its runner, and that an interrupt dropped the prompt it waited with', async () => {
+    const h = setup({ status: 'running', runner_queue: JSON.stringify({ runnerId: 'r1', since: '2026-12-27T10:00:00.000Z', reason: 'low on memory', ahead: 2 }) });
+    expect(await send(h)).toMatchObject({ interrupted: false, runnerQueue: { state: 'queued', reason: 'low on memory', sessionsAhead: 2, yourPrompt: expect.stringContaining('after the prompt') } });
+    expect(h.interruptCurrentTurn).not.toHaveBeenCalled();
+    expect(await send(h, true)).toMatchObject({ interrupted: true, runnerQueue: { yourPrompt: expect.stringContaining('replaced the prompt') } });
+  });
+
   it('does not interrupt a terminal-backed CLI session', async () => {
     const h = setup({ status: 'running', provider: 'claude-code-cli' });
     const result = await send(h, true);
@@ -241,5 +249,41 @@ describe('send_prompt interrupt', () => {
       expect(h.foldReportIntoPending).toHaveBeenCalledTimes(1);
       expect(h.queuePromptForSession).toHaveBeenCalledTimes(3);
     });
+  });
+});
+
+describe('updates to the parent of a session queued on its runner', () => {
+  const child = { id: 'child', title: 'Worker', createdBySessionId: 'parent', workspacePath: WORKSPACE, metadata: {} as Record<string, unknown> };
+  const queued = { kind: 'queued', sessionId: 'child', reason: 'The runner is low on memory.', ahead: 1 };
+  const started = { kind: 'started', sessionId: 'child', waitedMs: 12 * 60_000 };
+  const prepare = (metadata: Record<string, unknown> = {}) => {
+    const h = setup({ status: 'idle' });
+    vi.mocked(database.query).mockReset().mockResolvedValue({ rows: [] } as never);
+    vi.mocked(AISessionsRepository.get).mockImplementation(async (id) => (id === 'child' ? { ...child, metadata } : { id, workspacePath: WORKSPACE }) as never);
+    return h;
+  };
+
+  it('tells it once it is queued without waking it, and wakes it when the session got in', async () => {
+    const h = prepare();
+    await h.service.handleRunnerQueueNews(queued);
+    expect(h.queuePromptForSession.mock.calls[0].slice(0, 2)).toEqual(['parent', expect.stringMatching(
+      /^\[Child Session Update\]\nSession: "Worker" \(child\)\nStatus: queued\nEvent: session:runner_queued\nThe runner is low on memory\.\n[^]*Do not send the prompt again/,
+    )]);
+    expect(h.triggerQueuedPromptProcessingForSession).not.toHaveBeenCalled();
+
+    await h.service.handleRunnerQueueNews(started);
+    expect(h.queuePromptForSession.mock.calls[1][1]).toContain('Event: session:runner_started\nIts runner had room again after 12 minutes');
+    expect(h.triggerQueuedPromptProcessingForSession).toHaveBeenCalledWith('parent', WORKSPACE, 'meta-agent');
+    // Replaces an unread "queued", never an unread result of an earlier turn.
+    for (const [, params] of vi.mocked(database.query).mock.calls) expect(params).toEqual(['parent', '%(child)%', '%\nEvent: session:runner_queued\n%']);
+  });
+
+  it('stays silent for a parent that wants no updates', async () => {
+    for (const metadata of [{ notifyParent: false }, { childReportingMode: 'manual' }]) {
+      const h = prepare(metadata);
+      await h.service.handleRunnerQueueNews(queued);
+      await h.service.handleRunnerQueueNews(started);
+      expect(h.queuePromptForSession).not.toHaveBeenCalled();
+    }
   });
 });

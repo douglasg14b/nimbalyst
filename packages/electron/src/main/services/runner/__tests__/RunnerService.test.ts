@@ -742,6 +742,106 @@ describe('RunnerService turn start', () => {
     expect(client.opsOf('claude')).toEqual([]);
   });
 
+  describe('a start without memory on the runner', () => {
+    const LOW = 'The runner is low on memory.';
+    let news: any[];
+    /** The answers to the next session.ensure calls: an error code, or null to start. */
+    let answers: Array<Promise<string | null> | string | null>;
+    let events: any[];
+    const ensures = () => client.controlRpc.mock.calls.filter(([m]) => m === 'session.ensure').map(([, params]) => params);
+    const queueOf = () => sessions.get('s-1')!.metadata?.runnerQueue as any;
+    const start = (over: Record<string, unknown> = {}) => service.resolve({ ...ctx('s-1'), prompt: 'build it', onProgress: () => {}, ...over });
+
+    beforeEach(() => {
+      news = [];
+      events = [];
+      answers = [];
+      const answer = client.controlRpc.getMockImplementation()!;
+      client.controlRpc.mockImplementation(async (method, params, options) => {
+        if (method === 'state.events') return events as any;
+        if (method === 'session.ensure') {
+          client.timeline.push('asked');
+          const code = await answers.shift();
+          if (code) throw Object.assign(new Error(code === 'queued' ? LOW : code), { code });
+        }
+        return answer(method, params, options);
+      });
+      service = new RunnerService(serviceDeps({
+        startProgressPoll: { firstPollMs: 2, pollMs: 2 }, queueTiming: { announceAfterMs: 0, retryPauseMs: 1 }, onQueueNews: (n) => news.push(n),
+      }));
+      addSession('s-1');
+    });
+
+    it('keeps asking with its place, also when the connection drops, and tells when it is queued and when it got in', async () => {
+      const since = '2026-12-27T10:00:00.000Z';
+      let queuedEnd!: (code: string) => void;
+      answers = [new Promise((resolve) => { queuedEnd = resolve; }), 'disconnected', 'runner_offline', null];
+      events = [{ id: 1, at: '', kind: 'runner.setup.progress', detail: { text: LOW, waiting: true, ahead: 2, since } }];
+      const turn = start();
+      await vi.waitFor(() => expect(news).toEqual([{ kind: 'queued', sessionId: 's-1', reason: LOW, ahead: 2 }]));
+      expect(queueOf()).toMatchObject({ runnerId: 'runner-1', since, reason: LOW, ahead: 2, prompt: 'build it' });
+      queuedEnd('queued');
+      expect(await turn).toMatchObject({ describe: 'runner runner-1' });
+      expect(ensures().map((p) => p.waitingSince)).toEqual([undefined, since, since, since]);
+      expect(news.at(-1)).toMatchObject({ kind: 'started', sessionId: 's-1' });
+      expect(queueOf()).toBeNull();
+    });
+
+    it('fails at once on what is not about memory, and does not retry a lost connection before it was queued', async () => {
+      for (const code of ['runner_full', 'disconnected']) {
+        answers = [code];
+        await expect(start()).rejects.toMatchObject({ code });
+      }
+      expect(ensures()).toHaveLength(2);
+      expect(news).toEqual([]);
+    });
+
+    it('ends when the turn is stopped, and leaves the queue', async () => {
+      const stop = new AbortController();
+      answers = ['queued', new Promise(() => {})];
+      const turn = start({ signal: stop.signal });
+      await vi.waitFor(() => expect(ensures()).toHaveLength(2));
+      stop.abort();
+      await expect(turn).rejects.toMatchObject({ name: 'AbortError' });
+      expect(client.timeline).toContain('session.cancelStart');
+      expect(queueOf()).toBeNull();
+      expect(news.filter((n) => n.kind === 'started')).toEqual([]);
+    });
+
+    it('is no longer queued when the start after an app restart fails before it reaches the queue', async () => {
+      const stored = { runnerId: 'runner-1', since: '2026-12-27T10:00:00.000Z', reason: LOW, prompt: 'build it' };
+      sessions.set('s-1', { ...sessions.get('s-1')!, metadata: { ...sessions.get('s-1')!.metadata, runnerQueue: stored } });
+      client.connect.mockRejectedValue(new Error('unreachable'));
+      await expect(start()).rejects.toThrow(/unreachable|Cannot reach/);
+      expect(queueOf()).toBeNull();
+    });
+
+    it('fails when the connection is lost after it got in, as any start does, and tells nobody that it started', async () => {
+      let lose!: (code: string) => void;
+      answers = [new Promise((resolve) => { lose = resolve; })];
+      events = [{ id: 1, at: '', kind: 'runner.setup.progress', detail: { text: LOW, waiting: true, ahead: 0 } }];
+      const turn = start().catch((e: unknown) => e);
+      await vi.waitFor(() => expect(news).toHaveLength(1));
+      events.unshift({ id: 2, at: '', kind: 'session.waited_for_memory', detail: { admitted: true } });
+      await vi.waitFor(() => expect(queueOf()).toBeNull());
+      lose('disconnected');
+      expect(await turn).toMatchObject({ code: 'disconnected' });
+      expect(news.map((n) => n.kind)).toEqual(['queued']);
+    });
+
+    it('stays queued over an app restart: the state outlives a quit, and the next start asks for the old place', async () => {
+      let quitting = false;
+      service = new RunnerService(serviceDeps({ isQuitting: () => quitting }));
+      answers = ['queued', new Promise((resolve) => setTimeout(() => { quitting = true; resolve('closed'); }, 5))];
+      await expect(start()).rejects.toMatchObject({ code: 'closed' });
+      const { since } = queueOf();
+      service = new RunnerService(serviceDeps());
+      await start();
+      expect(ensures().at(-1)).toMatchObject({ waitingSince: since });
+      expect(queueOf()).toBeNull();
+    });
+  });
+
   describe('progress of a slow start', () => {
     /** Newest first, as the control server answers; ids grow over the whole log. */
     let log: Array<{ id: number; at: string; sessionId: string; kind: string; detail?: Record<string, unknown> }>;

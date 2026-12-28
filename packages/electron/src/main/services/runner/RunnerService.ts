@@ -63,6 +63,7 @@ import {
   LOCAL_RUNNER_ID,
   RUNNER_SYNC_METADATA_KEY,
   readRunnerIdFromMetadata,
+  readRunnerQueue,
   readRunnerSyncState,
   runnerBranchName,
   type RunnerSyncState,
@@ -71,6 +72,7 @@ import { runnerRefs, type RunnerGit } from './runnerGit';
 import type { RunnerKitStore } from './runnerKitStore';
 import { missedMessages } from './missedMessages';
 import { InterruptedTurns, RESTARTED_NOTICE, isCutOff } from './interruptedTurns';
+import { QueuedStart, type RunnerQueueNews } from './runnerQueue';
 import { RunnerStartProgress, SETUP_PROGRESS_EVENT, WAITING_FOR_RESTART } from './runnerStartProgress';
 import { ClaudeConfigSync, isSessionStopped, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
@@ -176,6 +178,11 @@ export interface RunnerServiceDeps {
   connectTimeoutMs?: number;
   /** How often a start's progress is read; tests shorten it. */
   startProgressPoll?: { firstPollMs: number; pollMs: number };
+  /** A session has waited in a runner's memory queue for a while, or got in after that. */
+  onQueueNews?: (news: RunnerQueueNews) => void;
+  isQuitting?: () => boolean;
+  /** Pauses around the memory queue; tests shorten them. */
+  queueTiming?: { announceAfterMs: number; retryPauseMs: number };
   /** Clock for the environment-observe dedupe; tests move it. */
   now?: () => number;
   /** Refuses a new runner session while the runner token's Claude usage limit is reached (runnerUsageGate.ts). */
@@ -228,6 +235,9 @@ const DEFAULT_EXIT_WAIT_MS = 15_000;
 const LACKS_COMMITS = /prerequisite commits/i;
 /** Why a CLI could not start although a new session.ensure can help: its VM had stopped, or the runner is about to restart. */
 const RETRY_CODES = new Set<string | undefined>(['not_found', 'restarting']);
+/** What a session that is in the runner's memory queue waits out, besides `queued` itself: the connection or the runner is away for a while. */
+const QUEUED_RETRY_CODES = new Set<string | undefined>(['disconnected', 'runner_offline', 'restarting', 'timeout', 'save_pending']);
+const QUEUED_RETRY_PAUSE_MS = 10_000;
 /** The runner may have to start the session's VM and copy everything it holds. */
 const SAVE_TIMEOUT_MS = 35 * 60_000;
 /**
@@ -367,15 +377,26 @@ export class RunnerService {
     const session = await this.deps.sessions.get(ctx.sessionId);
     const runnerId = readRunnerIdFromMetadata(session?.metadata);
     if (!session || !runnerId) return null;
+    const queue = new QueuedStart(ctx.sessionId, runnerId, ctx.prompt, readRunnerQueue(session.metadata), {
+      mergeMetadata: (id, patch) => this.deps.sessions.mergeMetadata(id, patch),
+      announce: this.deps.onQueueNews,
+      isQuitting: this.deps.isQuitting,
+      warn: (text) => this.deps.log.warn(text),
+      announceAfterMs: this.deps.queueTiming?.announceAfterMs,
+    });
     try {
-      return await this.startTurn(session, runnerId, ctx);
+      return await this.startTurn(session, runnerId, ctx, queue);
     } catch (error) {
-      this.deps.log.error(`[runner] session ${ctx.sessionId} could not start on runner ${runnerId}: ${message(error)}`);
+      if (ctx.signal?.aborted) this.deps.log.info(`[runner] session ${ctx.sessionId}: its start on runner ${runnerId} was stopped`);
+      else this.deps.log.error(`[runner] session ${ctx.sessionId} could not start on runner ${runnerId}: ${message(error)}`);
       throw error;
+    } finally {
+      // However it ended, also before it reached the queue: a session that is not waiting must not say so.
+      await queue.end();
     }
   }
 
-  private async startTurn(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext): Promise<RunnerExecution> {
+  private async startTurn(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, queue: QueuedStart): Promise<RunnerExecution> {
     const sessionId = session.id;
     const settings = this.deps.settings.get();
     if (!settings.claudeToken) {
@@ -417,35 +438,47 @@ export class RunnerService {
       ...(ctx.onProgress ? { report: ctx.onProgress } : {}),
     };
     await this.transfer.sendProject(target, repo);
-    // Right before the start, since the runner may free the session during a long upload.
-    if (await this.fetchFreedSession(target)) {
-      repo = await this.prepareRepo((await this.deps.sessions.get(sessionId)) ?? session, repoCwd);
-      await this.transfer.sendProject(target, repo);
-    }
 
     // Working in the session again: a purge left over from an earlier archive must not run later.
     if (this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId)) this.setPending(sessionId, null);
 
+    let started = false;
     // A new environment's prebuild can take up to 30 minutes, then a cold create up to 30 more.
     const progress = ctx.onProgress && new RunnerStartProgress(sessionId, {
       events: (id) => client.controlRpc('state.events', { sessionId: id, limit: 50 }, { timeoutMs: START_PROGRESS_TIMEOUT_MS }),
       report: ctx.onProgress,
+      onQueue: (place) => {
+        if (started) return;
+        if (place) queue.enter(place);
+        else queue.gotIn();
+      },
       onError: (error) => this.deps.log.warn(`[runner] session ${sessionId}: cannot read the progress of its start: ${message(error)}`),
       ...this.deps.startProgressPoll,
     });
-    const ensureParams = {
-      sessionId,
-      runnerId,
-      repo: {
-        repoId: repo.repoId,
-        baseSha: repo.baseSha,
-        branch: repo.branch,
-        ...(repo.sync.checkpointSha ? { checkpointSha: repo.sync.checkpointSha } : {}),
-        ...(envKey ? { envKey } : {}),
-      },
-    };
     const setUp = async () => {
-      const ensured = await this.ensureSession(target, ensureParams, ctx.resumesConversation, progress);
+      started = false;
+      // Right before the start, since the runner may free the session during a long upload, or while it is queued.
+      if (await this.fetchFreedSession(target)) {
+        repo = await this.prepareRepo((await this.deps.sessions.get(sessionId)) ?? session, repoCwd);
+        await this.transfer.sendProject(target, repo);
+      }
+      const ensured = await this.ensureSession(target, {
+        sessionId,
+        runnerId,
+        repo: {
+          repoId: repo.repoId,
+          baseSha: repo.baseSha,
+          branch: repo.branch,
+          ...(repo.sync.checkpointSha ? { checkpointSha: repo.sync.checkpointSha } : {}),
+          ...(envKey ? { envKey } : {}),
+        },
+        ...(queue.since ? { waitingSince: queue.since } : {}),
+      }, ctx.resumesConversation, () => {
+        started = true;
+        queue.started();
+        ctx.signal?.throwIfAborted();
+        return progress?.finish();
+      });
       // After the conversation, which replaces the home's projects/ folder (memory included).
       const config = await this.claudeConfig.sync({
         runnerId,
@@ -456,13 +489,37 @@ export class RunnerService {
       });
       return { ensured, config };
     };
-    const { ensured, config: { plugins, settingsEnvNames, notices } } = await setUp().catch((error: unknown) => {
+    /** setUp, again and again while the session is in the runner's memory queue. */
+    const setUpWhenItFits = async (): ReturnType<typeof setUp> => {
+      for (;;) {
+        try {
+          return await setUp();
+        } catch (error) {
+          const { code, reason } = error as { code?: string; reason?: string };
+          if (ctx.signal?.aborted || started) throw error;
+          if (code === 'queued') {
+            // Its progress says more, but may not have been read yet.
+            if (!queue.since) queue.enter({ reason: reason ?? message(error) });
+          } else if (!queue.since || !QUEUED_RETRY_CODES.has(code)) {
+            throw error;
+          } else {
+            this.deps.log.warn(`[runner] session ${sessionId} is queued on runner ${runnerId}; asking again: ${message(error)}`);
+            await new Promise((resolve) => setTimeout(resolve, this.deps.queueTiming?.retryPauseMs ?? QUEUED_RETRY_PAUSE_MS));
+          }
+          ctx.signal?.throwIfAborted();
+        }
+      }
+    };
+    const { ensured, config: { plugins, settingsEnvNames, notices } } = await this.unlessStopped(ctx.signal, setUpWhenItFits().catch((error: unknown) => {
       if (!isSessionStopped(error)) throw error;
       this.deps.log.warn(`[runner] session ${sessionId}: ${message(error)}; starting it again`);
-      return setUp().catch((again: unknown) => {
+      return setUpWhenItFits().catch((again: unknown) => {
         throw isSessionStopped(again) ? new Error(`Runner ${runnerId} could not start this session: its VM stopped during setup, twice.`) : again;
       });
-    });
+    })).catch((error: unknown) => {
+      if (ctx.signal?.aborted && !started) this.cancelStart(client, sessionId);
+      throw error;
+    }).finally(() => progress?.stop());
 
     const cwd = ensured.session.workspaceDir;
     const extraEnv = await this.cliEnv(repoCwd, settings.claudeToken, settings.githubToken);
@@ -513,17 +570,39 @@ export class RunnerService {
     };
   }
 
+  /** What `work` gives, unless the turn is stopped first; `work` then ends on its own. */
+  private async unlessStopped<T>(signal: AbortSignal | undefined, work: Promise<T>): Promise<T> {
+    if (!signal) return work;
+    let onAbort = (): void => {};
+    const stopped = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+    try {
+      return await Promise.race([work, stopped]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /** A stopped session leaves the runner's memory queue. One that is not in it, or an older control server: nothing to do. */
+  private cancelStart(client: RunnerControlPort, sessionId: string): void {
+    client.controlRpc('session.cancelStart', { sessionId }).catch((error: unknown) => {
+      this.deps.log.info(`[runner] session ${sessionId}: its start could not be cancelled: ${message(error)}`);
+    });
+  }
+
   /** The session is running on its runner, with its conversation. */
   private async ensureSession(
-    target: ProjectTarget, params: ControlRpcMethods['session.ensure']['params'], resumesConversation: boolean, progress?: RunnerStartProgress,
+    target: ProjectTarget, params: ControlRpcMethods['session.ensure']['params'], resumesConversation: boolean, onStarted: () => Promise<void> | undefined,
   ): Promise<ControlRpcMethods['session.ensure']['result']> {
     const { client, runnerId, sessionId } = target;
     const ensured = await client.controlRpc('session.ensure', params, { timeoutMs: ENSURE_TIMEOUT_MS }).catch((error: unknown) => {
       // The whole reason (dev container setup output included) becomes the session's transcript error.
-      progress?.stop();
-      throw Object.assign(new Error(`Runner ${runnerId} could not start this session: ${message(error)}`), { code: (error as { code?: unknown }).code });
+      throw Object.assign(new Error(`Runner ${runnerId} could not start this session: ${message(error)}`), { code: (error as { code?: unknown }).code, reason: message(error) });
     });
-    await progress?.finish();
+    await onStarted();
     if (ensured.session.fromBase) {
       this.deps.log.info(`[runner] session ${sessionId} was cloned from prebuilt environment ${ensured.session.fromBase} (${params.repo?.envKey}) on runner ${runnerId}`);
     }

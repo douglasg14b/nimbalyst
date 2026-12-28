@@ -14,7 +14,7 @@ function rig(vms: Record<string, { held: number; used?: number; limit?: number; 
   const memory = new VmMemory({
     vms: async () => ids().map((id): SessionVm => ({
       sessionId: id, containerId: `host-${id}`, startedAt: state.since, givesBack: vms[id].givesBack ?? true,
-      limitBytes: (vms[id].limit ?? 12) * GIB, reservedBytes: 6 * GIB,
+      limitBytes: (vms[id].limit ?? 12) * GIB, minReservedBytes: 6 * GIB,
     })),
     space: async () => ({ totalBytes: 100 * GIB, freeBytes: state.free * GIB }),
     listPids: async () => ['self', '1', ...ids().map((_, i) => String(100 + i))],
@@ -94,5 +94,14 @@ describe('memory of session VMs', () => {
     r.advance(3 * 60_000);
     await r.memory.makeRoom();
     expect(r.memory.cacheDrops).toBe(2);
+  });
+
+  it('leaves the files of a VM alone when dropping them would not lower what is set aside for it', async () => {
+    const r = rig({ small: { held: 5, used: 2 }, large: { held: 9, used: 3 } });
+    await r.memory.sample();
+    expect(r.memory.total()?.reservedBytes).toBe(15 * GIB);
+    await r.memory.makeRoom(true);
+    expect(r.state.dropped).toEqual(['host-large']);
+    expect(r.memory.total()?.reservedBytes).toBe(12 * GIB);
   });
 });

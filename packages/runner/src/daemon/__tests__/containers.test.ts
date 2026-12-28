@@ -78,7 +78,7 @@ interface HarnessOptions {
   vmMemory?: () => Promise<{ totalBytes: number; freeBytes: number } | null>;
   overbook?: { since: number; share: number };
   vmHeld?: (sessionId: string) => number | undefined;
-  onLowMemory?: () => void;
+  onLowMemory?: (nothingFree: boolean) => void;
   logger?: Logger;
   onProgress?: (sessionId: string, step: string) => void;
   /** Runs while the setup script does, before its result. */
@@ -897,12 +897,12 @@ describe('session.create', () => {
       const create = (h: Awaited<ReturnType<typeof kata>>, sessionId: string) => h.manager.create({ sessionId, setup: setup(12) });
 
       it('counts each with half its size, and always leaves room for one to grow to its full size', async () => {
-        let low = 0;
-        const h = await kata({ vmMemory: memory(24), overbook: { since: SINCE, share: 0.5 }, answer: started(), onLowMemory: () => { low++; } });
+        const low: boolean[] = [];
+        const h = await kata({ vmMemory: memory(24), overbook: { since: SINCE, share: 0.5 }, answer: started(), onLowMemory: (nothingFree) => low.push(nothingFree) });
         for (const sessionId of ['a', 'b', 'c']) expect((await create(h, sessionId)).state).toBe('running');
-        expect(low).toBe(0);
+        expect(low).toEqual([]);
         await expect(create(h, 'd')).rejects.toMatchObject({ code: 'runner_full', message: expect.stringContaining("0 GB of its 24 GB is left, and this session's VM needs 6 GB to start.") });
-        expect(low).toBe(1);
+        expect(low).toEqual([false]);
         expect(h.hosts.has('d')).toBe(false);
       });
 
@@ -912,8 +912,8 @@ describe('session.create', () => {
         await create(h, 'b');
         await expect(create(h, 'c')).rejects.toMatchObject({ message: expect.stringContaining('2 GB of its 24 GB is left') });
         expect(await h.manager.vms()).toEqual([
-          { sessionId: 'a', containerId: 'host-a', startedAt: '2026-12-27T13:00:00.123Z', limitBytes: 12 * GIB, reservedBytes: 10 * GIB, givesBack: true },
-          { sessionId: 'b', containerId: 'host-b', startedAt: '2026-12-27T13:00:00.123Z', limitBytes: 12 * GIB, reservedBytes: 6 * GIB, givesBack: true },
+          { sessionId: 'a', containerId: 'host-a', startedAt: '2026-12-27T13:00:00.123Z', limitBytes: 12 * GIB, minReservedBytes: 6 * GIB, givesBack: true },
+          { sessionId: 'b', containerId: 'host-b', startedAt: '2026-12-27T13:00:00.123Z', limitBytes: 12 * GIB, minReservedBytes: 6 * GIB, givesBack: true },
         ]);
       });
 

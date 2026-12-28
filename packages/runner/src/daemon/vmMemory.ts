@@ -12,12 +12,17 @@ export interface SessionVm {
   sessionId: string;
   containerId: string;
   limitBytes: number;
-  /** What admission sets aside for it now. */
-  reservedBytes: number;
+  /** What is set aside for it even when it holds less. */
+  minReservedBytes: number;
   /** ISO time the VM started; with the session it names the run. */
   startedAt: string;
   /** It returns memory it no longer uses to the runner. */
   givesBack: boolean;
+}
+
+/** What is set aside for a VM: its minimum, or what it holds when that is more. */
+export function reservedBytes(vm: Pick<SessionVm, 'limitBytes' | 'minReservedBytes'>, heldBytes: number): number {
+  return Math.min(vm.limitBytes, Math.max(vm.minReservedBytes, heldBytes));
 }
 
 export interface VmMemoryOptions {
@@ -106,7 +111,7 @@ export class VmMemory {
       heldBytes: sum((run) => run.memory.heldBytes),
       // One that did not answer yet counts with all it holds.
       usedBytes: sum((run) => run.memory.usedBytes ?? run.memory.heldBytes),
-      reservedBytes: sum((run) => run.vm.reservedBytes),
+      reservedBytes: sum((run) => reservedBytes(run.vm, run.memory.heldBytes)),
       limitBytes: sum((run) => run.vm.limitBytes),
     };
   }
@@ -193,15 +198,17 @@ export class VmMemory {
 
   /**
    * Has the VMs that keep many files in memory drop them, and give the memory back. Nothing
-   * is lost: a file is read again when it is needed.
+   * is lost: a file is read again when it is needed. With `reservedOnly`, only those for which
+   * less is set aside then: the rest would drop them for nothing.
    */
-  async makeRoom(): Promise<void> {
+  async makeRoom(reservedOnly = false): Promise<void> {
     if (this.dropping) return;
     this.dropping = true;
     try {
       const { now, logger } = this.opts;
       const runs = [...this.runs.values()].filter(({ vm, memory, droppedAt, endedAt }) => vm.givesBack && endedAt === undefined
-        && memory.usedBytes !== undefined && memory.heldBytes - memory.usedBytes >= MIN_CACHE_BYTES && now() - droppedAt >= DROP_AGAIN_MS);
+        && memory.usedBytes !== undefined && memory.heldBytes - memory.usedBytes >= MIN_CACHE_BYTES && now() - droppedAt >= DROP_AGAIN_MS
+        && (!reservedOnly || memory.heldBytes > vm.minReservedBytes));
       if (runs.length === 0) return;
       const before = this.total()!.heldBytes;
       await Promise.all(runs.map(async (run) => {

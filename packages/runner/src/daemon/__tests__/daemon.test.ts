@@ -96,7 +96,7 @@ function dataDirs(): { saves: SaveFiles; blobs: BlobStore } {
   return { saves, blobs: new BlobStore({ dir: join(dir, 'blobs') }) };
 }
 
-async function startRig({ processes: processOptions, ...options }: Pick<RunnerDaemonOptions, 'readUsage' | 'updater'> & { processes?: Partial<ProcessManagerOptions> } = {}) {
+async function startRig({ processes: processOptions, ...options }: Pick<RunnerDaemonOptions, 'readUsage' | 'updater' | 'memory'> & { processes?: Partial<ProcessManagerOptions> } = {}) {
   const wss = new WebSocketServer({ port: 0 });
   await new Promise<void>(resolve => wss.once('listening', () => resolve()));
   const peers: RunnerPeer[] = [];
@@ -394,6 +394,18 @@ describe('daemon rev 3: lifecycle, ops and inventory', () => {
       bases: [],
       system: { storeFile: 5, dockerImages: 4, imageCache: 3, projectHistory: 2, sessionHomes: 1, saves: 0 },
     });
+  });
+
+  it('puts the memory of each session\'s VM and of all of them into the inventory', async () => {
+    const vm = { since: '2026-12-27T10:00:00.000Z', at: '2026-12-27T11:00:00.000Z', readings: 9, limitBytes: 12, heldBytes: 5, peakHeldBytes: 9, avgHeldBytes: 6 };
+    const total = { totalBytes: 97, freeBytes: 60, heldBytes: 5, usedBytes: 5, reservedBytes: 6, limitBytes: 12 };
+    const { accept, store, daemon } = await startRig({ memory: { session: (id) => (id === 's1' ? vm : undefined), total: () => total } });
+    const peer = await accept(0);
+    await peer.rpc('c', 'session.create', { sessionId: 's1' });
+    for (const id of ['s1', 's2']) store.volumes.set(id, { ws: 1, home: 0, docker: 0 });
+    const inventory = await daemon.inventory();
+    expect(inventory.memory).toEqual(total);
+    expect(inventory.sessions.map((s) => [s.sessionId, s.memory])).toEqual([['s1', vm], ['s2', undefined]]);
   });
 
   it('gives a client that lost the end of a process its output and exit code after the reconnect', async () => {

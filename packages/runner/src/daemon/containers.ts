@@ -46,7 +46,7 @@ import { DOCKER_IMG, HOME_IMG, WS_IMG, type DiskBytes, type DiskStore, type Stor
 import { DaemonError } from './errors.ts';
 import { inHost, TOOLS_BIN_IN_CONTAINER, type ExecTarget } from './exec.ts';
 import { parseHostRequirements, type SessionResources } from './hostRequirements.ts';
-import type { SessionVm } from './vmMemory.ts';
+import { reservedBytes, type SessionVm } from './vmMemory.ts';
 import { buildSessions, ChangeGate, KeyedMutex, parseDockerUsage, type DockerUsage, type SessionSizes } from './inventory.ts';
 
 export const LABEL_SESSION = 'nimbalyst.session';
@@ -240,8 +240,8 @@ export interface ContainerManagerOptions {
   overbook?: { since: number; share: number } | null;
   /** What a session's VM holds of that memory now, as last measured. */
   vmHeld?: (sessionId: string) => number | undefined;
-  /** A VM was refused for lack of memory. */
-  onLowMemory?: () => void;
+  /** A VM was refused for lack of memory: `nothingFree` when too little is free, else too much is set aside. */
+  onLowMemory?: (nothingFree: boolean) => void;
   /**
    * The devcontainer.json the setup builds for a repo, from the runner's mirror (null when
    * there is none); its hostRequirements size a new session host (Kata, or runc with runcLimits). Default: none.
@@ -743,7 +743,7 @@ export class ContainerManager implements SessionStore {
       const left = Math.max(0, Math.min(memory.totalBytes - taken - growth, memory.freeBytes));
       if (others.length > 0 && left < needed) {
         this.opts.logger.warn(`session ${sessionId} was not started: ${gb(left)} of memory left, its VM needs ${gb(needed)}`, { sessionId, memoryMb, neededBytes: needed, leftBytes: left, freeBytes: memory.freeBytes, takenBytes: taken, growthBytes: growth, totalBytes: memory.totalBytes, running: others.length });
-        this.opts.onLowMemory();
+        this.opts.onLowMemory(memory.freeBytes < needed);
         throw new DaemonError('runner_full', `The runner is low on memory: ${gb(left)} of its ${gb(memory.totalBytes)} is left, and this session's VM needs ${gb(needed)}${needed < limit ? ' to start' : ''}. `
           + `${others.length === 1 ? 'One other session is' : `${others.length} other sessions are`} running. This session can start once there is room.`);
       }
@@ -768,11 +768,15 @@ export class ContainerManager implements SessionStore {
     return !!overbook && (this.booting.has(sessionId) || Date.parse(this.vmStartedAt.get(sessionId) ?? '') >= overbook.since);
   }
 
-  /** What is set aside for a running VM. One that keeps what it once took needs its full limit. */
-  private vmReserved(sessionId: string): number {
+  /** A VM that keeps what it once took needs its full limit. */
+  private vmMinReserved(sessionId: string): number {
     const limit = this.vmLimit(sessionId);
-    if (!this.opts.overbook || !this.givesBack(sessionId)) return limit;
-    return Math.min(limit, Math.max(Math.ceil(limit * this.opts.overbook.share), this.opts.vmHeld(sessionId) ?? 0));
+    return this.opts.overbook && this.givesBack(sessionId) ? Math.ceil(limit * this.opts.overbook.share) : limit;
+  }
+
+  /** What is set aside for a running VM. */
+  private vmReserved(sessionId: string): number {
+    return reservedBytes({ limitBytes: this.vmLimit(sessionId), minReservedBytes: this.vmMinReserved(sessionId) }, this.opts.vmHeld(sessionId) ?? 0);
   }
 
   /** The session VMs that are up, for their memory. */
@@ -783,7 +787,7 @@ export class ContainerManager implements SessionStore {
     await this.readVmMemory(up());
     return up().flatMap(({ sessionId, containerId }) => {
       const startedAt = this.vmStartedAt.get(sessionId);
-      return startedAt ? [{ sessionId, containerId, startedAt, limitBytes: this.vmLimit(sessionId), reservedBytes: this.vmReserved(sessionId), givesBack: this.givesBack(sessionId) }] : [];
+      return startedAt ? [{ sessionId, containerId, startedAt, limitBytes: this.vmLimit(sessionId), minReservedBytes: this.vmMinReserved(sessionId), givesBack: this.givesBack(sessionId) }] : [];
     });
   }
 

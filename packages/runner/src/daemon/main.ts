@@ -332,7 +332,7 @@ async function main(): Promise<void> {
       vmMemory: vmSpace,
       overbook,
       vmHeld: (sessionId: string) => vmMemory?.held(sessionId),
-      onLowMemory: () => void vmMemory?.makeRoom(),
+      onLowMemory: (nothingFree: boolean) => void vmMemory?.makeRoom(!nothingFree),
     } : {}),
     // Called only when a session host is created, after `ops` below exists.
     readDevcontainerConfig: (repo): Promise<string | null> => ops.readDevcontainerConfig(repo),

@@ -1282,6 +1282,17 @@ export class RunnerService {
     }
   }
 
+  /** What the runner's session VMs did with memory, per repo and per run; null from a control server that does not record it. */
+  async getMemory(runnerId: string, sessionId?: string): Promise<ControlRpcMethods['state.memory']['result'] | null> {
+    const client = await this.clientForConnection(this.connectionOf(runnerId), { start: false });
+    try {
+      return await client.controlRpc('state.memory', { runnerId, ...(sessionId ? { sessionId } : {}) });
+    } catch (error) {
+      if (/unknown control method/.test((error as Error).message)) return null;
+      throw error;
+    }
+  }
+
   // ---------------------------------------------------------------- state
 
   /**

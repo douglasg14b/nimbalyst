@@ -3,12 +3,14 @@
 // state it already holds. Labels: runner (the runner id) plus small fixed sets
 // (kind, outcome, source, phase, state). Never a session, base, repo or branch.
 import type { MetricsRegistry, GaugePoint, Counter, Histogram } from '../log/metrics.ts';
-import type { ControlBaseRecord, ControlOperationRecord, ControlRunnerRecord, ControlSessionRecord, ControlSessionState } from '../protocol/messages.ts';
+import type { ControlBaseRecord, ControlOperationRecord, ControlRunnerRecord, ControlSessionRecord, ControlSessionState, SessionMemoryRun } from '../protocol/messages.ts';
 import { KNOWN_PHASES, OPERATION_KINDS, OPERATION_OUTCOMES, START_SOURCES } from './operations.ts';
 
 const SESSION_STATES: ControlSessionState[] = ['creating', 'running', 'stopped', 'slim', 'evicted', 'purged', 'failed'];
 /** Deleted bases are history, not inventory. */
 const BASE_STATES = ['building', 'ready', 'failed'] as const;
+const MEMORY_BUCKETS_BYTES = [0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32].map((gib) => gib * 1024 ** 3);
+const RATIO_BUCKETS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1];
 
 /** What the gauges read, at each export. */
 export interface ControlMetricsSource {
@@ -26,6 +28,8 @@ export class ControlMetrics {
   private readonly baseBuildDuration: Histogram;
   private readonly operations: Counter;
   private readonly refusals: Counter;
+  private readonly memoryPeak: Histogram;
+  private readonly memoryPeakRatio: Histogram;
 
   constructor(registry: MetricsRegistry, source: ControlMetricsSource) {
     this.operationDuration = registry.histogram({ name: 'nimbalyst_runner_operation_duration_seconds', description: 'Duration of each lifecycle operation the control server ran on a runner.', unit: 's', labels: ['kind', 'outcome', 'runner'] });
@@ -34,6 +38,8 @@ export class ControlMetrics {
     this.baseBuildDuration = registry.histogram({ name: 'nimbalyst_runner_base_build_duration_seconds', description: 'Duration of a prebuild (builder session, stop, snapshot, cleanup).', unit: 's', labels: ['outcome', 'runner'] });
     this.operations = registry.counter({ name: 'nimbalyst_runner_operations_total', description: 'Lifecycle operations by kind and outcome.', unit: '{operation}', labels: ['kind', 'outcome', 'runner'] });
     this.refusals = registry.counter({ name: 'nimbalyst_runner_admission_refusals_total', description: 'session.ensure calls refused because the runner was full.', unit: '{refusal}', labels: ['runner'] });
+    this.memoryPeak = registry.histogram({ name: 'nimbalyst_runner_session_memory_peak_bytes', description: 'Highest memory of each session VM, recorded when it ends: used by its programs, or held of the runner\'s memory.', unit: 'By', labels: ['kind', 'runner'] }, MEMORY_BUCKETS_BYTES);
+    this.memoryPeakRatio = registry.histogram({ name: 'nimbalyst_runner_session_memory_peak_ratio', description: 'The same as a share of the VM\'s full size (0..1).', unit: '1', labels: ['kind', 'runner'] }, RATIO_BUCKETS);
 
     const perRunner = <T extends string>(states: readonly T[], rows: { runnerId: string; state: string }[], value: (row: { runnerId: string; state: string }) => number): GaugePoint[] => {
       const totals = new Map<string, Map<string, number>>();
@@ -69,6 +75,15 @@ export class ControlMetrics {
       () => [{ attributes: {}, value: source.clients() }]);
     registry.gauge({ name: 'nimbalyst_runner_channels_open', description: 'Byte channels open through the control server.', unit: '{channel}', labels: [], int: true },
       () => [{ attributes: {}, value: source.channels() }]);
+  }
+
+  /** A session VM that ended. Which repo it was for is in SQLite and in the log line. */
+  recordMemoryRun(run: SessionMemoryRun): void {
+    for (const [kind, peak] of [['used', run.peakUsedBytes], ['held', run.peakHeldBytes]] as const) {
+      if (peak === undefined) continue;
+      this.memoryPeak.record(peak, { kind, runner: run.runnerId });
+      this.memoryPeakRatio.record(peak / run.limitBytes, { kind, runner: run.runnerId });
+    }
   }
 
   /** One recorded operation. Values outside the fixed sets are not exported (they stay in SQLite). */

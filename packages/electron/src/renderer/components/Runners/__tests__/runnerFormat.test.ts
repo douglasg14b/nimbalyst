@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
+import type { SessionMemory } from '@nimbalyst/runner/protocol';
 import type { RunnerBaseRecord, RunnerRecord, RunnerSessionRecord } from '../../../store/atoms/runners';
 import {
   cleanupView,
@@ -8,8 +9,11 @@ import {
   formatRunnerBytes,
   isReplacedBase,
   listedSessions,
+  memoryView,
   onlyOnRunnerText,
   runnerStateLabel,
+  sessionMemoryLabel,
+  sessionMemoryRows,
   sessionRefusals,
   sessionNotes,
   sessionWork,
@@ -64,6 +68,44 @@ it('counts the running turns a forced update stops', () => {
   expect(forceUpdateMessage([idle])).toMatch(/^No turn is running/);
   expect(forceUpdateMessage([idle, working('a')])).toMatch(/^1 running turn is stopped/);
   expect(forceUpdateMessage([idle, working('a'), working('b')])).toMatch(/^2 running turns are stopped/);
+});
+
+describe('memory', () => {
+  const GIB = 1024 ** 3;
+  const memory = (over: Partial<NonNullable<RunnerRecord['memory']>>) => runner({
+    memory: { totalBytes: 97 * GIB, freeBytes: 60 * GIB, heldBytes: 30 * GIB, usedBytes: 20 * GIB, reservedBytes: 42 * GIB, limitBytes: 84 * GIB, ...over },
+  });
+  const gib = (r: RunnerRecord) => Object.fromEntries(memoryView(r)!.segments.map((s) => [s.key, s.bytes / GIB]));
+  const run = (over: Partial<SessionMemory>): SessionMemory => ({
+    since: '2026-12-27T10:00:00.000Z', at: '', readings: 10, limitBytes: 12 * GIB, heldBytes: 6 * GIB, peakHeldBytes: 8 * GIB, avgHeldBytes: 5 * GIB,
+    usedBytes: 2 * GIB, peakUsedBytes: 4 * GIB, avgUsedBytes: 3 * GIB, ...over,
+  });
+
+  it('stacks what is used, held, reserved and possible, each on top of the one before', () => {
+    expect(gib(memory({}))).toEqual({ programs: 20, fileCache: 10, reserved: 12, growth: 42, free: 13 });
+    expect(memoryView(memory({}))).toMatchObject({ scaleBytes: 97 * GIB, text: expect.stringContaining('84 GB of 97 GB') });
+    // More promised than there is: the bar grows past the runner's memory.
+    const over = memory({ limitBytes: 120 * GIB });
+    expect(gib(over)).toEqual({ programs: 20, fileCache: 10, reserved: 12, growth: 78 });
+    expect(memoryView(over)).toMatchObject({ scaleBytes: 120 * GIB, text: expect.stringContaining('120 GB, more than the 97 GB') });
+    expect(memoryView(runner())).toBeNull();
+  });
+
+  it('shows a VM of 12 GiB as 12 GB, what it uses while it runs, and its peak once it ended', () => {
+    expect(sessionMemoryLabel(session('s', { state: 'running', memory: run({}) }))).toEqual({ text: '2 GB of 12 GB', running: true });
+    expect(sessionMemoryLabel(session('s', { memory: run({}) }))).toEqual({ text: 'at most 4 GB of 12 GB', running: false });
+    expect(sessionMemoryLabel(session('s'))).toBeNull();
+  });
+
+  it('sums a session up over every start of its VM', () => {
+    const earlier = run({ since: '2026-12-26T10:00:00.000Z', readings: 30, peakUsedBytes: 9 * GIB, peakHeldBytes: 11 * GIB, avgUsedBytes: 7 * GIB });
+    // The stored row of the current run is older than the session's own numbers.
+    const rows = sessionMemoryRows(session('s', { memory: run({}) }), [run({ peakUsedBytes: 1 * GIB }), earlier]);
+    expect(Object.fromEntries(rows.map((r) => [r.label, r.bytes / GIB]))).toEqual({
+      'Used by programs, average': 6, 'Used by programs, at most': 9, 'Taken from the runner, at most': 11, 'Size of its VM': 12,
+    });
+    expect(sessionMemoryRows(session('s', { state: 'running', memory: run({}) }), []).slice(0, 2).map((r) => r.bytes / GIB)).toEqual([2, 6]);
+  });
 });
 
 describe('disk bars', () => {

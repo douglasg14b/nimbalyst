@@ -17,12 +17,19 @@ const SEGMENT_COLORS: Record<DiskSegmentKey, string> = {
   homes: mixed('--nim-purple', 30),
   other: 'var(--nim-text-faint)',
   used: mixed('--nim-primary', 85),
+  programs: mixed('--nim-primary', 85),
+  fileCache: mixed('--nim-primary', 38),
+  reserved: mixed('--nim-purple', 65),
+  growth: mixed('--nim-purple', 30),
   free: 'var(--nim-bg-secondary)',
 };
 
 const SEGMENT_HINTS: Partial<Record<DiskSegmentKey, string>> = {
   sessions: 'What only one session holds: what each one wrote since it started.',
   shared: 'Files several sessions share, and an environment while it is being built.',
+  fileCache: 'Files Linux keeps in memory after reading them. The sessions give this back when memory runs short.',
+  reserved: 'Kept for the running sessions, so that each has room to work.',
+  growth: 'What the running sessions could take on top, up to their full size.',
 };
 
 /** Settings > Runners: what fills a runner's session storage and its system disk, and when cleanup starts. */
@@ -37,7 +44,12 @@ export function RunnerStorage({ runner, sessions, bases }: { runner: RunnerRecor
       <div className={subheadingClass}>Storage</div>
       <div className="mt-2.5 flex flex-col gap-4">
         {store && (
-          <DiskBar name="Session storage" total={runner.store!.total} segments={store} mark={cleanup?.startBytes}>
+          <DiskBar
+            name="Session storage"
+            total={runner.store!.total}
+            segments={store}
+            mark={cleanup && { bytes: cleanup.startBytes, title: `Cleanup starts at ${formatRunnerBytes(cleanup.startBytes)}` }}
+          >
             {cleanup && (
               <div className="runner-storage-cleanup select-text flex items-start gap-1.5 mt-1 text-[12px] text-[var(--nim-text-muted)]">
                 <span aria-hidden="true" className="w-0.5 h-3 mt-[3px] ml-1 mr-0.5 shrink-0 bg-[var(--nim-text)]" />
@@ -62,35 +74,45 @@ export function WarningLine({ text }: { text: string }) {
   );
 }
 
-function DiskBar(props: { name: string; total: number; segments: DiskSegment[]; mark?: number; children?: React.ReactNode }) {
-  const { name, total, segments, mark } = props;
-  const percent = (bytes: number) => `${(bytes / total) * 100}%`;
+export function DiskBar(props: {
+  name: string;
+  total: number;
+  segments: DiskSegment[];
+  /** A line across the bar. */
+  mark?: { bytes: number; title: string } | null;
+  /** What the full width stands for, when the segments can add up to more than the total. */
+  scale?: number;
+  format?: (bytes: number) => string;
+  children?: React.ReactNode;
+}) {
+  const { name, total, segments, mark, scale = total, format = formatRunnerBytes } = props;
+  const percent = (bytes: number) => `${(bytes / scale) * 100}%`;
   return (
     <div className="runner-disk text-[12px] text-[var(--nim-text)]">
       <div className="flex justify-between gap-3">
         <span>{name}</span>
-        <span className="tabular-nums whitespace-nowrap text-[var(--nim-text-muted)]">{formatRunnerBytes(total)}</span>
+        <span className="tabular-nums whitespace-nowrap text-[var(--nim-text-muted)]">{format(total)}</span>
       </div>
       <div className="relative mt-1">
         <div
           className="runner-disk-bar flex h-3 rounded-[3px] overflow-hidden"
           role="img"
-          aria-label={`${name}, ${formatRunnerBytes(total)}: ${segments.map((s) => `${s.label} ${formatRunnerBytes(s.bytes)}`).join(', ')}`}
+          aria-label={`${name}, ${format(total)}: ${segments.map((s) => `${s.label} ${format(s.bytes)}`).join(', ')}`}
         >
           {segments.map((segment) => (
             <div
               key={segment.key}
               className={segment.key === 'free' ? 'border border-l-0 border-[var(--nim-border)] rounded-r-[3px]' : 'border-r-2 border-[var(--nim-bg)]'}
               style={{ width: percent(segment.bytes), background: SEGMENT_COLORS[segment.key] }}
-              title={`${segment.label}: ${formatRunnerBytes(segment.bytes)}`}
+              title={`${segment.label}: ${format(segment.bytes)}`}
             />
           ))}
         </div>
-        {mark !== undefined && (
+        {mark && (
           <div
-            className="runner-disk-cleanup-mark absolute -top-1 -bottom-1 w-0.5 -ml-px bg-[var(--nim-text)]"
-            style={{ left: percent(mark) }}
-            title={`Cleanup starts at ${formatRunnerBytes(mark)}`}
+            className="runner-disk-mark absolute -top-1 -bottom-1 w-0.5 -ml-px bg-[var(--nim-text)]"
+            style={{ left: percent(mark.bytes) }}
+            title={mark.title}
           />
         )}
       </div>
@@ -103,7 +125,7 @@ function DiskBar(props: { name: string; total: number; segments: DiskSegment[]; 
               style={{ background: SEGMENT_COLORS[segment.key] }}
             />
             {segment.label}
-            <span className="tabular-nums text-[var(--nim-text-muted)]">{formatRunnerBytes(segment.bytes)}</span>
+            <span className="tabular-nums text-[var(--nim-text-muted)]">{format(segment.bytes)}</span>
           </span>
         ))}
       </div>

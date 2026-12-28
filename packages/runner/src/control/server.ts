@@ -237,6 +237,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
     budgets,
     logger: log,
     onOperation: (op) => controlMetrics?.recordOperation(op),
+    onMemoryRun: (run) => controlMetrics?.recordMemoryRun(run),
     onSaved: (session) => {
       for (const client of clients) send(client.ws, { type: 'session_saved', session });
     },
@@ -637,7 +638,11 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
         const repoId = query.get('repoId') ?? undefined;
         return json(res, 200, lifecycle.stateEnvironments(repoId ? { repoId } : {}));
       }
-      if (path === '/v1/state/operations' || path === '/v1/state/operations/summary') {
+      if (path === '/v1/state/memory') {
+        const [runnerId, repoId, sessionId] = ['runnerId', 'repoId', 'sessionId'].map((key) => query.get(key) || undefined);
+        return json(res, 200, lifecycle.stateMemory({ ...(runnerId ? { runnerId } : {}), ...(repoId ? { repoId } : {}), ...(sessionId ? { sessionId } : {}) }));
+      }
+      if (path === '/v1/state/operations' ||path === '/v1/state/operations/summary') {
         const kind = query.get('kind') ?? undefined;
         const outcome = query.get('outcome') ?? undefined;
         const runnerId = query.get('runnerId') ?? undefined;

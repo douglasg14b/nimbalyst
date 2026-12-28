@@ -76,6 +76,9 @@ interface HarnessOptions {
   runcLimits?: boolean;
   readDevcontainerConfig?: (repo: SessionRepoSpec) => Promise<string | null>;
   vmMemory?: () => Promise<{ totalBytes: number; freeBytes: number } | null>;
+  overbook?: { since: number; share: number };
+  vmHeld?: (sessionId: string) => number | undefined;
+  onLowMemory?: () => void;
   logger?: Logger;
   onProgress?: (sessionId: string, step: string) => void;
   /** Runs while the setup script does, before its result. */
@@ -191,6 +194,9 @@ async function harness(opts: HarnessOptions = {}) {
     run, disks, defaultImage: opts.defaultImage ?? BUILTIN_DEFAULT_IMAGE, isolation: opts.isolation ?? 'runc', sessionHostImage: 'nim-session-host:x', retryDelayMs: 0, hostReadyTimeoutMs: 1000,
     ...(opts.readDevcontainerConfig ? { readDevcontainerConfig: opts.readDevcontainerConfig } : {}),
     ...(opts.vmMemory ? { vmMemory: opts.vmMemory } : {}),
+    ...(opts.overbook ? { overbook: opts.overbook } : {}),
+    ...(opts.vmHeld ? { vmHeld: opts.vmHeld } : {}),
+    ...(opts.onLowMemory ? { onLowMemory: opts.onLowMemory } : {}),
     ...(opts.runcLimits !== undefined ? { runcLimits: opts.runcLimits } : {}),
     ...(opts.logger ? { logger: opts.logger } : {}),
     ...(opts.onProgress ? { onProgress: opts.onProgress, progressIntervalMs: 20 } : {}),
@@ -878,6 +884,44 @@ describe('session.create', () => {
       expect((await alone.manager.create({ sessionId: 'a', setup: setup(12) })).state).toBe('running');
       const blind = await kata({ vmMemory: async () => { throw new Error('ENOENT'); } });
       for (const sessionId of ['a', 'b']) expect((await blind.manager.create({ sessionId, setup: setup(12) })).state).toBe('running');
+    });
+
+    describe('when VMs give memory back', () => {
+      const SINCE = Date.parse('2026-12-27T12:00:00Z');
+      /** Docker's word on when each VM started; those not named started after the runner was set up for it. */
+      const started = (before: string[] = []) => (args: string[]): CommandResult | undefined => (args[0] === 'inspect' && args[1] !== '--format'
+        ? ok(JSON.stringify(args.slice(1).map((id) => ({
+          Id: id, State: { StartedAt: before.includes(id.replace('host-', '')) ? '2026-12-27T11:00:00.123456789Z' : '2026-12-27T13:00:00.123456789Z' },
+          HostConfig: { Annotations: { [ANNOTATION]: '12288' } },
+        })))) : undefined);
+      const create = (h: Awaited<ReturnType<typeof kata>>, sessionId: string) => h.manager.create({ sessionId, setup: setup(12) });
+
+      it('counts each with half its size, and always leaves room for one to grow to its full size', async () => {
+        let low = 0;
+        const h = await kata({ vmMemory: memory(24), overbook: { since: SINCE, share: 0.5 }, answer: started(), onLowMemory: () => { low++; } });
+        for (const sessionId of ['a', 'b', 'c']) expect((await create(h, sessionId)).state).toBe('running');
+        expect(low).toBe(0);
+        await expect(create(h, 'd')).rejects.toMatchObject({ code: 'runner_full', message: expect.stringContaining("0 GB of its 24 GB is left, and this session's VM needs 6 GB to start.") });
+        expect(low).toBe(1);
+        expect(h.hosts.has('d')).toBe(false);
+      });
+
+      it('counts one that holds more than half with what it holds', async () => {
+        const h = await kata({ vmMemory: memory(24), overbook: { since: SINCE, share: 0.5 }, answer: started(), vmHeld: (id) => (id === 'a' ? 10 * GIB : 2 * GIB) });
+        await create(h, 'a');
+        await create(h, 'b');
+        await expect(create(h, 'c')).rejects.toMatchObject({ message: expect.stringContaining('2 GB of its 24 GB is left') });
+        expect(await h.manager.vms()).toEqual([
+          { sessionId: 'a', containerId: 'host-a', startedAt: '2026-12-27T13:00:00.123Z', limitBytes: 12 * GIB, reservedBytes: 10 * GIB, givesBack: true },
+          { sessionId: 'b', containerId: 'host-b', startedAt: '2026-12-27T13:00:00.123Z', limitBytes: 12 * GIB, reservedBytes: 6 * GIB, givesBack: true },
+        ]);
+      });
+
+      it('counts a VM from before that with its full size', async () => {
+        const h = await kata({ vmMemory: memory(24), overbook: { since: SINCE, share: 0.5 }, answer: started(['old']), hosts: { old: { state: 'running' } } });
+        await expect(create(h, 'a')).resolves.toMatchObject({ state: 'running' });
+        await expect(create(h, 'b')).rejects.toMatchObject({ message: expect.stringContaining('0 GB of its 24 GB is left') });
+      });
     });
 
     it('says at once that a VM died while it started', async () => {

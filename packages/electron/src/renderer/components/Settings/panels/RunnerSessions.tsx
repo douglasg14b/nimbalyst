@@ -7,6 +7,7 @@ import { runnerSessionTitlesAtom, runnerStateAtom, type RunnerRecord, type Runne
 import { ToggleSwitch } from '../../GlobalSettings/SettingsToggle';
 import {
   deleteFromRunnerWarning,
+  formatMemory,
   formatRunnerBytes,
   formatRunnerTime,
   formatRunnerTimeShort,
@@ -14,6 +15,8 @@ import {
   listedSessions,
   onlyOnRunnerText,
   sessionDiskBytes,
+  sessionMemoryLabel,
+  sessionMemoryRows,
   sessionNotes,
   sessionRefusals,
   sessionStateLabel,
@@ -23,6 +26,7 @@ import {
   type WorkTone,
 } from '../../Runners/runnerFormat';
 import { RunnerRepoName } from './RunnerBases';
+import { useMemoryReport } from './RunnerMemory';
 import {
   cellClass, headCellClass, hintClass, numberCellClass, numberHeadCellClass, smallButtonClass, smallDangerButtonClass, subheadingClass,
 } from './runnersPanelStyles';
@@ -47,6 +51,7 @@ export function RunnerSessions({ runner, sessions }: { runner: RunnerRecord; ses
   const note = onlyOnRunnerText(listed);
   const matching = onlyRunner && note ? listed.filter(isOnlyOnRunner) : listed;
   const shown = showAll ? matching : matching.slice(0, FIRST_ROWS);
+  const measured = listed.some((session) => session.memory);
 
   return (
     <div className="runner-sessions mt-4" data-testid="runner-sessions">
@@ -68,12 +73,13 @@ export function RunnerSessions({ runner, sessions }: { runner: RunnerRecord; ses
               <th className={headCellClass}>Repository</th>
               <th className={headCellClass}>State</th>
               <th className={numberHeadCellClass}>Size</th>
+              {measured && <th className={numberHeadCellClass}>Memory</th>}
               <th className={headCellClass}>Work</th>
               <th className={headCellClass}>Last active</th>
             </tr>
           </thead>
           <tbody>
-            {shown.map((session) => <SessionRow key={session.sessionId} runner={runner} session={session} />)}
+            {shown.map((session) => <SessionRow key={session.sessionId} runner={runner} session={session} measured={measured} />)}
           </tbody>
         </table>
       </div>
@@ -86,7 +92,8 @@ export function RunnerSessions({ runner, sessions }: { runner: RunnerRecord; ses
   );
 }
 
-function SessionRow({ runner, session }: { runner: RunnerRecord; session: RunnerSessionRecord }) {
+function SessionRow({ runner, session, measured }: { runner: RunnerRecord; session: RunnerSessionRecord; measured: boolean }) {
+  const memory = sessionMemoryLabel(session);
   const titles = useAtomValue(runnerSessionTitlesAtom);
   const [open, setOpen] = useState(false);
   const title = titles?.[session.sessionId];
@@ -123,6 +130,7 @@ function SessionRow({ runner, session }: { runner: RunnerRecord; session: Runner
         <td className={cellClass}><div className="max-w-[140px] truncate"><RunnerRepoName repoId={session.repoId} /></div></td>
         <td className={`${cellClass} whitespace-nowrap`}>{sessionStateLabel(session, runner)}</td>
         <td className={numberCellClass}>{formatRunnerBytes(sessionTotalBytes(session))}</td>
+        {measured && <td className={`${numberCellClass} ${memory?.running ? '' : 'text-[var(--nim-text-muted)]'}`}>{memory?.text ?? '-'}</td>}
         <td className={cellClass}>
           <span className={`inline-flex items-baseline gap-1.5 ${TONE_CLASSES[work.tone]}`} title={work.label}>
             <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-current shrink-0 relative -top-px" />
@@ -135,7 +143,7 @@ function SessionRow({ runner, session }: { runner: RunnerRecord; session: Runner
       </tr>
       {open && (
         <tr className="runner-session-details bg-[var(--nim-bg-hover)]">
-          <td colSpan={6} className="pl-[30px] pr-3 pt-0.5 pb-3">
+          <td colSpan={measured ? 7 : 6}className="pl-[30px] pr-3 pt-0.5 pb-3">
             <SessionDetails runner={runner} session={session} here={here} name={name} />
           </td>
         </tr>
@@ -197,6 +205,7 @@ function SessionDetails({ runner, session, here, name }: { runner: RunnerRecord;
             <SizeRow label="Total" bytes={sessionTotalBytes(session)} total />
           </dl>
         </div>
+        {session.memory && <SessionMemoryUse session={session} />}
         {hasDisks && <LargestFolders runnerId={runner.runnerId} sessionId={session.sessionId} />}
       </div>
       <div className="runner-session-actions flex flex-wrap gap-2 mt-3">
@@ -215,11 +224,24 @@ function SessionDetails({ runner, session, here, name }: { runner: RunnerRecord;
   );
 }
 
-function SizeRow({ label, bytes, total }: { label: string; bytes: number; total?: boolean }) {
+/** Of the session's VM, over every time it was started. */
+function SessionMemoryUse({ session }: { session: RunnerSessionRecord }) {
+  const runs = useMemoryReport(session.runnerId, session.sessionId)?.runs ?? [];
+  return (
+    <div className="runner-session-memory">
+      <div className={subheadingClass}>Memory</div>
+      <dl className="mt-0.5">
+        {sessionMemoryRows(session, runs).map(({ label, bytes }) => <SizeRow key={label} label={label} bytes={bytes} format={formatMemory} />)}
+      </dl>
+    </div>
+  );
+}
+
+function SizeRow({ label, bytes, total, format = formatRunnerBytes }: { label: string; bytes: number; total?: boolean; format?: (bytes: number) => string }) {
   return (
     <div className={`flex justify-between gap-3 py-0.5 ${total ? 'border-t border-[var(--nim-border)] mt-0.5' : ''}`}>
       <dt className={`min-w-0 [overflow-wrap:anywhere] ${total ? 'text-[var(--nim-text)]' : 'text-[var(--nim-text-muted)]'}`}>{label}</dt>
-      <dd className="tabular-nums whitespace-nowrap">{formatRunnerBytes(bytes)}</dd>
+      <dd className="tabular-nums whitespace-nowrap">{format(bytes)}</dd>
     </div>
   );
 }

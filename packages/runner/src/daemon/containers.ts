@@ -46,6 +46,7 @@ import { DOCKER_IMG, HOME_IMG, WS_IMG, type DiskBytes, type DiskStore, type Stor
 import { DaemonError } from './errors.ts';
 import { inHost, TOOLS_BIN_IN_CONTAINER, type ExecTarget } from './exec.ts';
 import { parseHostRequirements, type SessionResources } from './hostRequirements.ts';
+import type { SessionVm } from './vmMemory.ts';
 import { buildSessions, ChangeGate, KeyedMutex, parseDockerUsage, type DockerUsage, type SessionSizes } from './inventory.ts';
 
 export const LABEL_SESSION = 'nimbalyst.session';
@@ -232,6 +233,15 @@ export interface ContainerManagerOptions {
    * not fit next to the running ones is not started. Default: not checked.
    */
   vmMemory?: () => Promise<{ totalBytes: number; freeBytes: number } | null>;
+  /**
+   * Overbooking: VMs started after `since` give unused memory back, so each is counted with
+   * this share of its limit, or what it holds when that is more. Default: every VM with its full limit.
+   */
+  overbook?: { since: number; share: number } | null;
+  /** What a session's VM holds of that memory now, as last measured. */
+  vmHeld?: (sessionId: string) => number | undefined;
+  /** A VM was refused for lack of memory. */
+  onLowMemory?: () => void;
   /**
    * The devcontainer.json the setup builds for a repo, from the runner's mirror (null when
    * there is none); its hostRequirements size a new session host (Kata, or runc with runcLimits). Default: none.
@@ -428,6 +438,8 @@ export class ContainerManager implements SessionStore {
   private readonly switching = new Set<string>();
   /** Session -> the memory its VM was made with, in MB; read from Docker for a VM made before the daemon started. */
   private readonly vmMemoryMb = new Map<string, number>();
+  /** Session -> when its running VM started, as Docker says. */
+  private readonly vmStartedAt = new Map<string, string>();
   /** Sessions whose VM is about to start, with memory set aside for it. */
   private readonly booting = new Set<string>();
   /** Counts lifecycle steps, to tell a `docker ps` from before one apart: per session, the step that set its state or removed its host. */
@@ -452,6 +464,9 @@ export class ContainerManager implements SessionStore {
       vmLimits: DEFAULT_SESSION_VM_LIMITS,
       runcLimits: false,
       vmMemory: async () => null,
+      overbook: null,
+      vmHeld: () => undefined,
+      onLowMemory: () => {},
       readDevcontainerConfig: async () => null,
       onProgress: () => {},
       progressIntervalMs: 3000,
@@ -706,10 +721,11 @@ export class ContainerManager implements SessionStore {
   }
 
   /**
-   * Starts a session VM with `boot` if its memory fits next to the VMs that run. They count
-   * with all they may use, not with what they use now: a VM takes its memory bit by bit and
-   * gives none back, and when it runs out one of them dies in the middle of its work. A VM
-   * that is alone is always started, since waiting would not help it.
+   * Starts a session VM with `boot` if its memory fits next to what is set aside for the VMs
+   * that run, with room left for the one that can still grow most to grow to its full limit.
+   * A VM takes its memory bit by bit, and when it runs out one of them dies in the middle of
+   * its work. A VM that is alone is always started, since waiting would not help it. A refusal
+   * comes before anything is made: the control server's queue relies on that.
    */
   private async withMemory<T>(sessionId: string, memoryMb: number | undefined, boot: () => Promise<T>): Promise<T> {
     const memory = memoryMb === undefined ? null : await this.readMemory();
@@ -719,21 +735,66 @@ export class ContainerManager implements SessionStore {
       await this.readVmMemory(upOthers());
       // No await from here to booting.add: of two VMs that start at once, one has to see the other.
       const others = upOthers();
-      const taken = others.reduce((n, rec) => n + (this.vmMemoryMb.get(rec.sessionId) ?? this.opts.vmLimits.defaultMemoryMb), 0) * MIB;
-      const left = Math.min(memory.totalBytes - taken, memory.freeBytes);
-      if (others.length > 0 && left < memoryMb * MIB) {
-        this.opts.logger.warn(`session ${sessionId} was not started: ${gb(left)} of memory left, its VM needs ${gb(memoryMb * MIB)}`, { sessionId, memoryMb, leftBytes: left, freeBytes: memory.freeBytes, takenBytes: taken, totalBytes: memory.totalBytes, running: others.length });
-        throw new DaemonError('runner_full', `The runner is low on memory: ${gb(left)} of its ${gb(memory.totalBytes)} is left, and this session's VM needs ${gb(memoryMb * MIB)}. `
+      const vms = others.map((rec) => ({ limit: this.vmLimit(rec.sessionId), reserved: this.vmReserved(rec.sessionId) }));
+      const limit = memoryMb * MIB;
+      const needed = this.opts.overbook ? Math.ceil(limit * this.opts.overbook.share) : limit;
+      const taken = vms.reduce((n, vm) => n + vm.reserved, 0);
+      const growth = vms.reduce((n, vm) => Math.max(n, vm.limit - vm.reserved), limit - needed);
+      const left = Math.max(0, Math.min(memory.totalBytes - taken - growth, memory.freeBytes));
+      if (others.length > 0 && left < needed) {
+        this.opts.logger.warn(`session ${sessionId} was not started: ${gb(left)} of memory left, its VM needs ${gb(needed)}`, { sessionId, memoryMb, neededBytes: needed, leftBytes: left, freeBytes: memory.freeBytes, takenBytes: taken, growthBytes: growth, totalBytes: memory.totalBytes, running: others.length });
+        this.opts.onLowMemory();
+        throw new DaemonError('runner_full', `The runner is low on memory: ${gb(left)} of its ${gb(memory.totalBytes)} is left, and this session's VM needs ${gb(needed)}${needed < limit ? ' to start' : ''}. `
           + `${others.length === 1 ? 'One other session is' : `${others.length} other sessions are`} running. This session can start once there is room.`);
       }
-      this.vmMemoryMb.set(sessionId, memoryMb);
       this.booting.add(sessionId);
     }
+    if (memoryMb !== undefined) this.vmMemoryMb.set(sessionId, memoryMb);
+    this.vmStartedAt.delete(sessionId);
     try {
       return await boot();
     } finally {
       this.booting.delete(sessionId);
     }
+  }
+
+  private vmLimit(sessionId: string): number {
+    return (this.vmMemoryMb.get(sessionId) ?? this.opts.vmLimits.defaultMemoryMb) * MIB;
+  }
+
+  private givesBack(sessionId: string): boolean {
+    const { overbook } = this.opts;
+    // Not read yet for a VM this daemon has just started.
+    return !!overbook && (this.booting.has(sessionId) || Date.parse(this.vmStartedAt.get(sessionId) ?? '') >= overbook.since);
+  }
+
+  /** What is set aside for a running VM. One that keeps what it once took needs its full limit. */
+  private vmReserved(sessionId: string): number {
+    const limit = this.vmLimit(sessionId);
+    if (!this.opts.overbook || !this.givesBack(sessionId)) return limit;
+    return Math.min(limit, Math.max(Math.ceil(limit * this.opts.overbook.share), this.opts.vmHeld(sessionId) ?? 0));
+  }
+
+  /** The session VMs that are up, for their memory. */
+  async vms(): Promise<SessionVm[]> {
+    const up = () => [...this.records.values()].filter((rec) => rec.state !== 'stopped' && rec.containerId && !this.booting.has(rec.sessionId));
+    const ids = new Set(up().map((rec) => rec.sessionId));
+    for (const sessionId of this.vmStartedAt.keys()) if (!ids.has(sessionId)) this.vmStartedAt.delete(sessionId);
+    await this.readVmMemory(up());
+    return up().flatMap(({ sessionId, containerId }) => {
+      const startedAt = this.vmStartedAt.get(sessionId);
+      return startedAt ? [{ sessionId, containerId, startedAt, limitBytes: this.vmLimit(sessionId), reservedBytes: this.vmReserved(sessionId), givesBack: this.givesBack(sessionId) }] : [];
+    });
+  }
+
+  /** The VM's own /proc/meminfo; null when it does not answer. */
+  async vmMeminfo(containerId: string): Promise<string | null> {
+    const r = await this.docker(['exec', containerId, 'cat', '/proc/meminfo'], 10_000);
+    return r.code === 0 ? r.stdout : null;
+  }
+
+  async dropVmCache(containerId: string): Promise<void> {
+    ensureOk(await this.docker(['exec', containerId, 'sh', '-c', 'echo 1 > /proc/sys/vm/drop_caches'], 30_000), 'dropping the file cache');
   }
 
   /** Null when it is not checked or cannot be read: that must not keep sessions from starting. */
@@ -746,20 +807,24 @@ export class ContainerManager implements SessionStore {
     }
   }
 
-  /** Learns the memory of the VMs this daemon did not make, from the annotation they were made with. */
+  /** Learns when VMs started, and the memory of those this daemon did not make, from the annotation they were made with. */
   private async readVmMemory(recs: SessionRecord[]): Promise<void> {
-    const unknown = recs.filter((rec) => rec.containerId && !this.vmMemoryMb.has(rec.sessionId));
+    const unknown = recs.filter((rec) => rec.containerId && !(this.vmMemoryMb.has(rec.sessionId) && this.vmStartedAt.has(rec.sessionId)));
     if (unknown.length === 0) return;
     const r = await this.docker(['inspect', ...unknown.map((rec) => rec.containerId)]);
-    let found: { Id?: string; HostConfig?: { Annotations?: Record<string, string> } }[] = [];
+    let found: { Id?: string; State?: { StartedAt?: string }; HostConfig?: { Annotations?: Record<string, string> } }[] = [];
     try {
       found = JSON.parse(r.stdout); // also when one of them is gone and the exit code is 1
     } catch {
       this.opts.logger.warn(`cannot read the size of ${unknown.length} session VM(s): ${r.stderr.trim()}`, { err: r.stderr.trim() });
     }
     for (const rec of unknown) {
-      const mb = Number(found.find((c) => c.Id === rec.containerId)?.HostConfig?.Annotations?.[KATA_MEMORY_ANNOTATION]);
+      const container = found.find((c) => c.Id === rec.containerId);
+      const mb = Number(container?.HostConfig?.Annotations?.[KATA_MEMORY_ANNOTATION]);
       if (mb > 0) this.vmMemoryMb.set(rec.sessionId, mb);
+      const startedAt = Date.parse(container?.State?.StartedAt ?? '');
+      // A stopped one starts again, and one that is starting may still show its last start.
+      if (rec.state !== 'stopped' && startedAt > 0 && !this.booting.has(rec.sessionId)) this.vmStartedAt.set(rec.sessionId, new Date(startedAt).toISOString());
     }
   }
 

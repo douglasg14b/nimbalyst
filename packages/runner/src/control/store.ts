@@ -17,10 +17,11 @@ import type {
   ControlSessionRecord,
   ControlSessionState,
   SaveInfo,
+  SessionMemoryRun,
 } from '../protocol/messages.ts';
 
-/** A session as stored: `work` is computed when a record leaves the control server (policy.ts workState). */
-export type StoredSession = Omit<ControlSessionRecord, 'work'> & {
+/** A session as stored: `work` is computed when a record leaves the control server (policy.ts workState), and `memory` has its own table. */
+export type StoredSession = Omit<ControlSessionRecord, 'work' | 'memory'> & {
   /** The save the desktop last said it holds: the only one the runner may be told to delete. */
   copiedSaveId?: string;
 };
@@ -131,6 +132,25 @@ CREATE TABLE IF NOT EXISTS operations (
 );
 CREATE INDEX IF NOT EXISTS operations_kind ON operations (kind, started_at);
 CREATE INDEX IF NOT EXISTS operations_started ON operations (started_at);
+CREATE TABLE IF NOT EXISTS session_memory (
+  session_id TEXT NOT NULL,
+  since TEXT NOT NULL,
+  runner_id TEXT NOT NULL,
+  repo_id TEXT,
+  env_key TEXT,
+  last_at TEXT NOT NULL,
+  ended INTEGER NOT NULL,
+  readings INTEGER NOT NULL,
+  limit_bytes INTEGER NOT NULL,
+  held_bytes INTEGER NOT NULL,
+  held_peak_bytes INTEGER NOT NULL,
+  held_avg_bytes INTEGER NOT NULL,
+  used_bytes INTEGER,
+  used_peak_bytes INTEGER,
+  used_avg_bytes INTEGER,
+  PRIMARY KEY (session_id, since)
+);
+CREATE INDEX IF NOT EXISTS session_memory_repo ON session_memory (repo_id, since);
 `;
 
 type Row = Record<string, unknown>;
@@ -356,6 +376,43 @@ export class ControlStore {
     if (filter.state !== undefined) (where.push('state = ?'), params.push(filter.state));
     const sql = `SELECT * FROM sessions${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY last_active_at DESC`;
     return this.db.prepare(sql).all(...params).map(sessionFromRow);
+  }
+
+  // ---------- memory of session VMs ----------
+
+  /** One row per VM run (memory.ts). */
+  putSessionMemory(m: SessionMemoryRun): void {
+    this.db.prepare(`INSERT OR REPLACE INTO session_memory (session_id, since, runner_id, repo_id, env_key, last_at, ended, readings, limit_bytes,
+        held_bytes, held_peak_bytes, held_avg_bytes, used_bytes, used_peak_bytes, used_avg_bytes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      m.sessionId, m.since, m.runnerId, orNull(m.repoId), orNull(m.envKey), m.at, m.ended ? 1 : 0, m.readings, m.limitBytes,
+      m.heldBytes, m.peakHeldBytes, m.avgHeldBytes, orNull(m.usedBytes), orNull(m.peakUsedBytes), orNull(m.avgUsedBytes),
+    );
+  }
+
+  /** Newest first. */
+  listSessionMemory(filter: { runnerId?: string; repoId?: string; sessionId?: string } = {}): SessionMemoryRun[] {
+    const where: string[] = [];
+    const params: string[] = [];
+    if (filter.runnerId !== undefined) (where.push('runner_id = ?'), params.push(filter.runnerId));
+    if (filter.repoId !== undefined) (where.push('repo_id = ?'), params.push(filter.repoId));
+    if (filter.sessionId !== undefined) (where.push('session_id = ?'), params.push(filter.sessionId));
+    const sql = `SELECT * FROM session_memory${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY since DESC`;
+    return this.db.prepare(sql).all(...params).map((r) => ({
+      sessionId: r.session_id as string,
+      runnerId: r.runner_id as string,
+      ...(typeof r.repo_id === 'string' ? { repoId: r.repo_id } : {}),
+      ...(typeof r.env_key === 'string' ? { envKey: r.env_key } : {}),
+      since: r.since as string,
+      at: r.last_at as string,
+      ended: num(r.ended) === 1,
+      readings: num(r.readings),
+      limitBytes: num(r.limit_bytes),
+      heldBytes: num(r.held_bytes),
+      peakHeldBytes: num(r.held_peak_bytes),
+      avgHeldBytes: num(r.held_avg_bytes),
+      ...(r.used_bytes === null ? {} : { usedBytes: num(r.used_bytes), peakUsedBytes: num(r.used_peak_bytes), avgUsedBytes: num(r.used_avg_bytes) }),
+    }));
   }
 
   // ---------- environments and bases (rev 4) ----------

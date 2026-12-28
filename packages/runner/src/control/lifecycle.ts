@@ -44,16 +44,19 @@ import type {
   RpcError,
   RunnerBaseInfo,
   RunnerInventorySession,
+  RunnerMemory,
   RunnerRpcMethod,
   RunnerRpcMethods,
   RunnerToControl,
   RunnerUpdateStatus,
   SaveInfo,
   SessionCreateParams,
+  SessionMemoryRun,
   SessionRepoSpec,
   SessionSetupSpec,
   SystemUsage,
 } from '../protocol/messages.ts';
+import { SessionMemoryLog, validRunnerMemory, type MemoryFilter } from './memory.ts';
 import {
   baseExpiry,
   builderSessionId,
@@ -138,6 +141,8 @@ export interface LifecycleOptions extends Partial<CleanupConfig> {
   baseIdleTtlMs?: number;
   /** Every recorded operation, after it is written (the control server's metrics). Must not throw. */
   onOperation?: (op: ControlOperationRecord) => void;
+  /** A session's VM ended, with what it did with memory. Must not throw. */
+  onMemoryRun?: (run: SessionMemoryRun) => void;
   /** A session's save was written or failed. Must not throw. */
   onSaved?: (session: ControlSessionRecord) => void;
   /** A runner began to restart, or did not come back from it in time. Its hello ends a restart without this. Must not throw. */
@@ -229,6 +234,8 @@ interface RunnerRuntime {
   restarting?: NodeJS.Timeout;
   system?: SystemUsage;
   update?: RunnerUpdateStatus;
+  /** As of the last inventory. */
+  memory?: RunnerMemory;
 }
 
 /** Failures in a row, and when to try again. */
@@ -367,6 +374,7 @@ export class Lifecycle {
   /** Those waiting for a runner to be back from a restart, woken by its first inventory after that. */
   private readonly restartWaiters = new Set<{ runnerId: string; wake: () => void }>();
   private readonly runtime = new Map<string, RunnerRuntime>();
+  private readonly memory: SessionMemoryLog;
   private seq = 0;
   private tickRequested = false;
   private stopped = false;
@@ -397,6 +405,7 @@ export class Lifecycle {
     this.onRestarting = opts.onRestarting ?? (() => {});
     this.now = opts.now ?? Date.now;
     this.log = opts.logger ?? noopLogger;
+    this.memory = new SessionMemoryLog({ store: this.store, now: this.now, logger: this.log, ...(opts.onMemoryRun ? { onEnded: opts.onMemoryRun } : {}) });
   }
 
   private iso(at = this.now()): string {
@@ -541,6 +550,7 @@ export class Lifecycle {
       // A runner of another version does not report saves as this one knows them.
       if (!rt.outdated) this.reconcileSave(sessionId, validSave(item?.save), item?.saveError);
       const rec = this.store.getSession(sessionId)!;
+      this.memory.note(rec, item?.memory, item?.hostState === 'running');
       if (item) this.absent.delete(sessionId);
       if (item || this.locks.has(sessionId) || !holdsVolumes(rec.state)) continue;
       this.absent.set(sessionId, (this.absent.get(sessionId) ?? 0) + 1);
@@ -558,6 +568,7 @@ export class Lifecycle {
     if (store && Array.isArray(inv.bases) && !rt.restarting) this.reconcileBases(runnerId, inv.bases, builders);
     rt.inventorySeq = ++this.seq;
     rt.pausedForSpace = inv.pausedForSpace === true;
+    rt.memory = validRunnerMemory(inv.memory);
     if (inv.system && typeof inv.system === 'object') rt.system = inv.system;
     if (inv.update && typeof inv.update === 'object') rt.update = inv.update;
     const facts = this.runnerFacts(runnerId);
@@ -883,7 +894,8 @@ export class Lifecycle {
   /** The record as the desktop gets it. */
   private view(rec: StoredSession): ControlSessionRecord {
     const { copiedSaveId: _internal, ...record } = rec;
-    return { ...record, work: workState(rec, this.link.openChannels(rec.sessionId).includes('claude')) };
+    const memory = this.memory.of(rec.sessionId);
+    return { ...record, ...(memory ? { memory } : {}), work: workState(rec, this.link.openChannels(rec.sessionId).includes('claude')) };
   }
 
   // ---------- control_rpc ----------
@@ -908,6 +920,11 @@ export class Lifecycle {
         const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined;
         const limit = typeof params.limit === 'number' ? params.limit : undefined;
         return this.store.listEvents({ ...(sessionId ? { sessionId } : {}), ...(limit ? { limit } : {}) }) as R;
+      }
+      case 'state.memory': {
+        const filter: MemoryFilter = {};
+        for (const key of ['runnerId', 'repoId', 'sessionId'] as const) if (typeof params[key] === 'string') filter[key] = params[key];
+        return this.stateMemory(filter) as R;
       }
       case 'session.ensure':
         return (await this.ensure(params)) as R;
@@ -942,8 +959,9 @@ export class Lifecycle {
 
   stateRunners(): ControlRunnerRecord[] {
     return this.store.listRunners().map((r) => {
-      const { outdated, pausedForSpace, restarting, system, update } = this.runtimeFor(r.runnerId);
+      const { outdated, pausedForSpace, restarting, system, update, memory } = this.runtimeFor(r.runnerId);
       const rec: ControlRunnerRecord = { ...r, online: this.link.isOnline(r.runnerId) };
+      if (memory && rec.online) rec.memory = memory;
       if (outdated) rec.outdated = true;
       if (pausedForSpace) rec.pausedForSpace = true;
       if (restarting) rec.restarting = true;
@@ -959,6 +977,10 @@ export class Lifecycle {
 
   stateSessions(filter: { runnerId?: string; state?: ControlSessionState } = {}): ControlSessionRecord[] {
     return this.store.listSessions(filter).filter((s) => !isBuilderSession(s.sessionId)).map((s) => this.view(s));
+  }
+
+  stateMemory(filter: MemoryFilter = {}): ControlRpcMethods['state.memory']['result'] {
+    return this.memory.report(filter);
   }
 
   stateEnvironments(filter: { repoId?: string } = {}): ControlEnvironmentRecord[] {

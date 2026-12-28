@@ -522,6 +522,8 @@
       <tr><td>System disk kept free</td><td>10%</td><td>fixed</td></tr>
       <tr><td>Sessions pause, go on</td><td>under 2 GB free, at 10% and at least 3 GB</td><td>fixed</td></tr>
       <tr><td>Start waits for memory</td><td>until there is some, first come, first served</td><td>fixed</td></tr>
+      <tr><td>Memory set aside for a running session</td><td>half of its size, or what it holds when that is more</td><td><code>SESSION_MEMORY_RESERVE_PERCENT</code> on the runner</td></tr>
+      <tr><td>Memory use is recorded</td><td>one row per machine start, updated every 15 minutes</td><td>fixed</td></tr>
       <tr><td>Start waits for room on the disk</td><td>10 minutes</td><td><code>spaceWaitMs</code></td></tr>
       <tr><td>Start waits for a restarting runner</td><td>5 minutes</td><td>fixed</td></tr>
       <tr><td>Current image is deleted when unused</td><td>7 days</td><td><code>baseIdleTtlMs</code></td></tr>

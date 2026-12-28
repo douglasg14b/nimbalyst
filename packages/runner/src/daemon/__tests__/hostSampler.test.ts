@@ -173,6 +173,7 @@ describe('daemon metrics', () => {
       url: receiver.url, authorization: 'Basic abc',
       resource: { 'service.name': 'nimbalyst-runner', 'service.version': '0.1.3', 'host.name': 'vm', 'runner.name': 'proxmox-name' },
       sampler: p.sampler, runner: () => runner, sessionHosts: () => 2, cliProcesses: () => 3, connected: () => true, cpus: 8,
+      vmMemory: { total: () => ({ totalBytes: 97, freeBytes: 60, heldBytes: 30, usedBytes: 20, reservedBytes: 42, limitBytes: 84 }), cacheDrops: 2, largestShare: () => 0.8 },
       rss: () => 123_456_789, eventLoopLag: () => ({ max: 0.05, p99: 0.02 }), intervalMs: 3_600_000, onError: () => {},
     });
     try {
@@ -197,6 +198,8 @@ describe('daemon metrics', () => {
       expect(value('nimbalyst_runner_host_memory_bytes', { state: 'cached' })).toBe(String(7_168_000 * 1024));
       expect(value('nimbalyst_runner_host_store_bytes', { state: 'free' })).toBe('40000000000');
       expect(value('nimbalyst_runner_host_session_hosts')).toBe('2');
+      expect(['total', 'free', 'reserved', 'limit', 'held', 'used'].map((state) => value('nimbalyst_runner_host_session_memory_bytes', { state }))).toEqual(['97', '60', '42', '84', '30', '20']);
+      expect(value('nimbalyst_runner_host_session_memory_cache_drops')).toBe('2');
       expect(value('nimbalyst_runner_host_vm_rss_max_bytes')).toBe(String(2_000_000 * 1024));
       expect(value('nimbalyst_runner_daemon_event_loop_lag_p99_seconds')).toBe(0.02);
       // The first sample had no previous counters: no CPU rate in the first export.

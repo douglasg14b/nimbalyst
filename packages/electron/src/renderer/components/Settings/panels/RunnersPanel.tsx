@@ -5,6 +5,7 @@ import { LOCAL_RUNNER_ID, runnerStateAtom } from '../../../store/atoms/runners';
 import { refreshRunnerState } from '../../../store/listeners/runnerListeners';
 import { LocalRunnerSection } from './LocalRunnerSection';
 import { RunnerBases } from './RunnerBases';
+import { RunnerMemory } from './RunnerMemory';
 import { RunnerSessions } from './RunnerSessions';
 import { RunnerStorage, WarningLine } from './RunnerStorage';
 import { buttonClass, headingClass, hintClass, inputClass, labelClass, sectionClass } from './runnersPanelStyles';
@@ -55,6 +56,8 @@ export function RunnersPanel() {
   const [events, setEvents] = useState<ControlEvent[]>([]);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  /** Counts refreshes, for the parts that read more than the runner state. */
+  const [refreshes, setRefreshes] = useState(0);
 
   const loadEvents = useCallback(async () => {
     const result = await window.electronAPI.invoke('runner:get-events', { limit: 50 });
@@ -71,6 +74,7 @@ export function RunnersPanel() {
     setRefreshing(true);
     try {
       await refreshRunnerState();
+      setRefreshes((n) => n + 1);
       await loadEvents();
     } finally {
       setRefreshing(false);
@@ -256,6 +260,7 @@ export function RunnersPanel() {
                   <WarningLine text="Paused: the storage is full. The running sessions continue when there is space. To make some, free or delete a session below." />
                 )}
                 <RunnerStorage runner={runner} sessions={sessions} bases={bases} />
+                <RunnerMemory runner={runner} refreshes={refreshes} />
                 <RunnerSessions runner={runner} sessions={sessions} />
                 <RunnerBases store={runner.store} sessions={sessions} bases={bases} />
               </div>

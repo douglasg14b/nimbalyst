@@ -15,6 +15,8 @@
  * - `runner:update { runnerId, force? }`: start the runner's updater. How it
  *   went is in the state (`update` of the runner).
  * - `runner:get-events`: the control servers' recent events.
+ * - `runner:get-memory { runnerId, sessionId? }`: what the session VMs did with
+ *   memory, per repo and per VM run (`memory` null: not recorded there).
  * - the local runner (local/localRunner.ts): `runner:local:get-status`,
  *   `runner:local:get-settings` / `runner:local:save-settings`,
  *   `runner:local:setup`, `:start`, `:stop`, `:remove { deleteData, force? }`,
@@ -190,7 +192,16 @@ export function registerRunnerHandlers(): void {
     }
   });
 
-  safeHandle('runner:prepare', (_event, params: { workspacePath?: string; runnerId?: string }) => {
+  safeHandle('runner:get-memory', async (_event, params: { runnerId?: string; sessionId?: string }) => {
+    if (!params?.runnerId) throw new Error('runner:get-memory requires runnerId');
+    try {
+      return { success: true, memory: await getRunnerService().getMemory(params.runnerId, params.sessionId) };
+    } catch (error) {
+      return { success: false, error: errorText(error) };
+    }
+  });
+
+  safeHandle('runner:prepare',(_event, params: { workspacePath?: string; runnerId?: string }) => {
     if (!params?.workspacePath) throw new Error('runner:prepare requires workspacePath');
     if (!params.runnerId) throw new Error('runner:prepare requires runnerId');
     return getRunnerService().prepareEnvironment(params.workspacePath, params.runnerId);

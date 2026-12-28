@@ -296,6 +296,40 @@ export interface SystemUsage {
   sessionHomes: number;
 }
 
+/**
+ * The memory of a session's VM, from when it started until now or until it ended (Kata runners only).
+ * held: what it takes of the runner's memory. used: what its programs use; the rest is mostly
+ * files Linux keeps in memory after reading them. used is absent until the VM answered.
+ */
+export interface SessionMemory {
+  /** ISO time the VM started. A session has one run per VM start. */
+  since: string;
+  /** ISO time of the last reading. */
+  at: string;
+  readings: number;
+  /** The most it may take: the VM's size. */
+  limitBytes: number;
+  heldBytes: number;
+  peakHeldBytes: number;
+  avgHeldBytes: number;
+  usedBytes?: number;
+  peakUsedBytes?: number;
+  avgUsedBytes?: number;
+}
+
+/** The memory of all session VMs of a runner. */
+export interface RunnerMemory {
+  /** What session VMs may use together, and what of it is free right now. */
+  totalBytes: number;
+  freeBytes: number;
+  heldBytes: number;
+  usedBytes: number;
+  /** Set aside for the running VMs: a share of each one's limit, or what it holds when that is more. */
+  reservedBytes: number;
+  /** What they would hold if every one used its full limit. May be more than totalBytes. */
+  limitBytes: number;
+}
+
 // ---------- Control server state (rev 3; persisted in the control server's SQLite) ----------
 
 /**
@@ -352,6 +386,32 @@ export interface ControlSessionRecord {
    * finished. The desktop that has the session continues it. A new turn clears it.
    */
   interruptedTurn?: number;
+  /** Its VM's memory: of the one that runs, else of its last one. */
+  memory?: SessionMemory;
+}
+
+/** One VM run of a session, as the control server keeps it for good. */
+export interface SessionMemoryRun extends SessionMemory {
+  sessionId: string;
+  runnerId: string;
+  repoId?: string;
+  envKey?: string;
+  /** False while the VM may still run. */
+  ended: boolean;
+}
+
+/** What the sessions of one repo needed, per VM size. Percentiles are over VM runs. */
+export interface RepoMemory {
+  /** Null for sessions without a repo. */
+  repoId: string | null;
+  limitBytes: number;
+  sessions: number;
+  runs: number;
+  /** Highest use by programs in each run. */
+  peakUsed: { p50: number; p95: number; max: number };
+  /** Highest share of the runner's memory in each run. */
+  peakHeld: { p50: number; p95: number; max: number };
+  avgUsedBytes: number;
 }
 
 /** What the runner's updater did last, or is doing. */
@@ -374,6 +434,7 @@ export interface ControlRunnerRecord extends RunnerInfo {
   /** Rev 4: the runner's disk store (statfs); reflink false means no bases there. */
   store?: { total: number; free: number; used: number; reflink: boolean };
   system?: SystemUsage;
+  memory?: RunnerMemory;
   /** Used bytes of the session storage at which cleanup starts, and where it stops. */
   cleanup?: { startBytes: number; stopBytes: number };
   /** Absent when the runner has no updater (the local runner, a source install) or it never ran. */
@@ -536,6 +597,8 @@ export interface ControlRpcMethods {
     params: { runnerId: string; repoId: string; envKey: string; commit: string; config?: PrebuildConfig };
     result: { base: ControlBaseRecord | null };
   };
+  /** Memory of past and running session VMs: per repo and VM size, and the runs themselves, newest first (at most 500). */
+  'state.memory': { params: { runnerId?: string; repoId?: string; sessionId?: string }; result: { repos: RepoMemory[]; runs: SessionMemoryRun[] } };
   'state.environments': { params: { repoId?: string }; result: ControlEnvironmentRecord[] };
   'state.bases': { params: { runnerId?: string; includeDeleted?: boolean }; result: ControlBaseRecord[] };
   /** The desktop holds this save. The runner then deletes the file. */
@@ -678,6 +741,8 @@ export interface RunnerInventorySession {
   saveError?: { turn: number; message: string };
   /** See ControlSessionRecord.interruptedTurn. */
   interruptedTurn?: number;
+  /** Of its VM, and for a while after that ended. Absent under runc and from a runner before 0.1.22. */
+  memory?: SessionMemory;
 }
 
 export type RunnerToControl =
@@ -690,6 +755,7 @@ export type RunnerToControl =
       store?: { total: number; free: number; used: number; reflink: boolean };
       bases?: RunnerBaseInfo[];
       system?: SystemUsage;
+      memory?: RunnerMemory;
       pausedForSpace?: boolean;
       update?: RunnerUpdateStatus;
       /**

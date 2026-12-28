@@ -766,6 +766,13 @@ describe('control server rev 3: ops, control_rpc, inventory and state', () => {
       const b = await runner(port, [c]);
       b.send({ type: 'inventory', disk: { total: 1, free: 1 }, sessions: [], store: { total: 1000, free: 900, used: 100, reflink: true }, bases: [] });
       await ensure(c, b, 'secret-session-42', { timings: { host_start: 800, setup: 2000, 'setup.devcontainer_up': 1500, unknown_phase: 5 } });
+      const GIB = 1024 ** 3;
+      const memory = { since: '2026-12-27T10:00:00.000Z', at: '2026-12-27T11:00:00.000Z', readings: 9, limitBytes: 12 * GIB, heldBytes: GIB, peakHeldBytes: 9 * GIB, avgHeldBytes: GIB, usedBytes: GIB, peakUsedBytes: 3 * GIB, avgUsedBytes: GIB };
+      const report = (hostState: string) => b.send({ type: 'inventory', disk: { total: 1, free: 1 }, sessions: [{ sessionId: 'secret-session-42', hostState, bytes: { ws: 1, home: 0, docker: 1 }, processes: 0, ...(hostState === 'stopped' ? { memory } : {}) }], store: { total: 1000, free: 900, used: 100, reflink: true }, bases: [] });
+      report('stopped');
+      await expect.poll(async () => (await getJson(port, '/v1/state/memory?sessionId=secret-session-42', CLIENT_TOKEN)).body.runs).toEqual([expect.objectContaining({ ...memory, ended: true })]);
+      report('running');
+      await expect.poll(async () => (await getJson(port, '/v1/state/sessions?state=running', CLIENT_TOKEN)).body).toHaveLength(1);
       expect(await control!.metrics!.exportNow()).toBe(true);
 
       expect(receiver.requests).toHaveLength(1);
@@ -781,6 +788,8 @@ describe('control server rev 3: ops, control_rpc, inventory and state', () => {
       expect(find('nimbalyst_runner_operations_total', { kind: 'session.start', outcome: 'ok', runner: 'runner-1' })?.point.asInt).toBe('1');
       expect(find('nimbalyst_runner_session_start_duration_seconds', { source: 'fresh', outcome: 'ok' })?.point.count).toBe('1');
       expect(find('nimbalyst_runner_phase_duration_seconds', { kind: 'session.start', phase: 'setup.devcontainer_up' })?.point.sum).toBe(1.5);
+      expect(find('nimbalyst_runner_session_memory_peak_bytes', { kind: 'used', runner: 'runner-1' })?.point.sum).toBe(3 * GIB);
+      expect(find('nimbalyst_runner_session_memory_peak_ratio', { kind: 'held', runner: 'runner-1' })?.point.sum).toBe(0.75);
       expect(points.some((p) => p.attributes.phase === 'unknown_phase')).toBe(false);
       // Gauges: every state of the fixed list, zeros included.
       expect(find('nimbalyst_runner_sessions', { runner: 'runner-1', state: 'running' })?.point.asInt).toBe('1');

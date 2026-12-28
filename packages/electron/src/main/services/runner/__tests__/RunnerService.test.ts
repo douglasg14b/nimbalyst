@@ -939,6 +939,17 @@ describe('RunnerService turn start', () => {
     });
   });
 
+  it('reads the memory record of one runner, and nothing from a control server that keeps none', async () => {
+    const report = { repos: [], runs: [] };
+    client.controlRpc.mockImplementationOnce(async () => report as never);
+    expect(await service.getMemory('runner-1', 's-1')).toBe(report);
+    expect(client.controlRpc).toHaveBeenLastCalledWith('state.memory', { runnerId: 'runner-1', sessionId: 's-1' });
+    client.controlRpc.mockImplementationOnce(async () => { throw new Error('unknown control method state.memory'); });
+    expect(await service.getMemory('runner-1')).toBeNull();
+    client.controlRpc.mockImplementationOnce(async () => { throw new Error('not connected'); });
+    await expect(service.getMemory('runner-1')).rejects.toThrow('not connected');
+  });
+
   it('sends nothing when the mirror already has the base', async () => {
     addSession('s-1');
     client.mirror.add(git(project, 'rev-parse', 'HEAD'));

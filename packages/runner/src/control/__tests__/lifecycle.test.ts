@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
-import type { ChannelOp, ControlOperationRecord, ControlSessionRecord, RunnerInventorySession, RunnerRpcMethod, RunnerToControl, SaveInfo } from '../../protocol/messages.ts';
+import type { ChannelOp, ControlOperationRecord, ControlSessionRecord, RunnerInventorySession, RunnerRpcMethod, RunnerToControl, SaveInfo, SessionMemory, SessionMemoryRun } from '../../protocol/messages.ts';
 import { ControlError, Lifecycle, type LifecycleOptions, type RunnerLink } from '../lifecycle.ts';
 import { parseSince, sanitizeTimings, startSource, summarizeOperations } from '../operations.ts';
 import { ControlStore } from '../store.ts';
@@ -47,6 +47,7 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
   /** The session_saved records clients would get, and what they would be told of restarts. */
   const savedRecords: ControlSessionRecord[] = [];
   const restarts: boolean[] = [];
+  const memoryRuns: SessionMemoryRun[] = [];
   const lifecycle = new Lifecycle({
     store, link, now: () => now, defaultBudgetBytes: opts.budget ?? 10 * GB, idleStopMs: 15 * MIN, activityWriteMs: 2000,
     ...(opts.baseIdleTtlMs !== undefined ? { baseIdleTtlMs: opts.baseIdleTtlMs } : {}),
@@ -54,6 +55,7 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
     ...(opts.memoryAnswerMs !== undefined ? { memoryAnswerMs: opts.memoryAnswerMs } : {}),
     ...(opts.restartHoldMs !== undefined ? { restartHoldMs: opts.restartHoldMs } : {}),
     onOperation: (op) => ops.push(op),
+    onMemoryRun: (run) => memoryRuns.push(run),
     onSaved: (session) => savedRecords.push(session),
     onRestarting: (_runnerId, restarting) => restarts.push(restarting),
   });
@@ -61,7 +63,7 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
   lifecycle.start();
   let channelId = 0;
   return {
-    store, lifecycle, calls, online, channels, replies, ops, savedRecords, restarts,
+    store, lifecycle, calls, online, channels, replies, ops, savedRecords, restarts, memoryRuns,
     /** Calls to the runner as method:id, without the saves unless asked. */
     steps: (all = false) => calls.filter((c) => all || !c.method.startsWith('session.save')).map((c) => `${c.method}:${c.params.sessionId ?? c.params.baseId}`),
     work: async (sessionId: string) => (await lifecycle.controlRpc('state.sessions', {})).find((s) => s.sessionId === sessionId)?.work,
@@ -87,7 +89,7 @@ function rig(opts: { budget?: number; online?: boolean; path?: string; startAt?:
     hello: (outdated = false) => lifecycle.runnerOnline('r1', { name: 'one', outdated }),
     inventory: (sessions: RunnerInventorySession[]) => lifecycle.inventory('r1', { type: 'inventory', disk: { total: 100 * GB, free: 50 * GB }, sessions }),
     /** A rev 4 inventory: a reflink store and its bases. */
-    inventory4: (sessions: RunnerInventorySession[], { store: size, bases, ...extra }: { bases?: { baseId: string; bytes: number }[]; store?: Partial<{ total: number; free: number; used: number; reflink: boolean }> } & Pick<Extract<RunnerToControl, { type: 'inventory' }>, 'restarting' | 'update' | 'pausedForSpace'> = {}) =>
+    inventory4: (sessions: RunnerInventorySession[], { store: size, bases, ...extra }: { bases?: { baseId: string; bytes: number }[]; store?: Partial<{ total: number; free: number; used: number; reflink: boolean }> } & Pick<Extract<RunnerToControl, { type: 'inventory' }>, 'restarting' | 'update' | 'pausedForSpace' | 'memory'> = {}) =>
       lifecycle.inventory('r1', {
         type: 'inventory', disk: { total: 100 * GB, free: 50 * GB }, sessions,
         store: { total: 100 * GB, free: 98 * GB, used: 2 * GB, reflink: true, ...size },
@@ -261,6 +263,77 @@ describe('inventory reconciliation', () => {
     r.store.putSession({ ...r.store.getSession('a')!, state: 'evicted' });
     r.inventory([inv('a', 'absent', { ws: 1 })]);
     expect(r.store.getSession('a')?.state).toBe('evicted');
+  });
+});
+
+describe('memory of session VMs', () => {
+  const T1 = '2026-12-05T11:00:00.000Z';
+  const T2 = '2026-12-05T13:00:00.000Z';
+  const mem = (used: number, readings: number, since = T1): SessionMemory => ({
+    since, at: '2026-12-05T12:00:00.000Z', readings, limitBytes: 12 * GB,
+    heldBytes: used + GB, peakHeldBytes: used + GB, avgHeldBytes: used + GB, usedBytes: used, peakUsedBytes: used, avgUsedBytes: used,
+  });
+  const up = (memory?: SessionMemory) => ({ ...inv('a', 'running', { ws: 1 }), ...(memory ? { memory } : {}) });
+
+  it('writes one row per VM run: when it is first seen, in place every 15 minutes, and when it ends', async () => {
+    const r = rig();
+    r.hello();
+    const row = () => r.store.listSessionMemory();
+    r.inventory([up(mem(2 * GB, 1))]);
+    expect(row()).toMatchObject([{ sessionId: 'a', runnerId: 'r1', ended: false, peakUsedBytes: 2 * GB }]);
+    r.advance(5 * MIN);
+    r.inventory([up(mem(3 * GB, 20))]);
+    expect(row()).toMatchObject([{ peakUsedBytes: 2 * GB }]);
+    // What is shown is newer than what is stored.
+    expect((await r.lifecycle.controlRpc('state.sessions', {}))[0].memory).toEqual(mem(3 * GB, 20));
+    r.advance(10 * MIN);
+    r.inventory([up(mem(4 * GB, 60))]);
+    expect(row()).toMatchObject([{ peakUsedBytes: 4 * GB, readings: 60, ended: false }]);
+    r.inventory([{ ...inv('a', 'stopped', { ws: 1 }), memory: mem(5 * GB, 61) }]);
+    r.inventory([{ ...inv('a', 'stopped', { ws: 1 }), memory: mem(5 * GB, 61) }]);
+    expect(row()).toMatchObject([{ peakUsedBytes: 5 * GB, readings: 61, ended: true }]);
+    expect(r.memoryRuns).toHaveLength(1);
+    r.inventory([up(mem(1 * GB, 1, T2))]);
+    expect(row().map((run) => [run.since, run.ended])).toEqual([[T2, false], [T1, true]]);
+  });
+
+  it('keeps the peak over a restart of the daemon, and ends a run whose VM went while the runner or the control server was away', () => {
+    const path = statePath();
+    const r = rig({ path });
+    r.hello();
+    r.inventory([up(mem(6 * GB, 200))]);
+    r.inventory([up(mem(1 * GB, 3))]);
+    r.advance(15 * MIN);
+    r.inventory([up(mem(1 * GB, 4))]);
+    expect(r.store.listSessionMemory()).toMatchObject([{ usedBytes: 1 * GB, peakUsedBytes: 6 * GB, avgUsedBytes: 6 * GB, readings: 200, ended: false }]);
+    // A running VM without numbers yet is no end.
+    const later = rig({ path });
+    later.hello();
+    later.inventory([up()]);
+    expect(later.memoryRuns).toEqual([]);
+    later.inventory([]);
+    expect(later.memoryRuns).toMatchObject([{ sessionId: 'a', peakUsedBytes: 6 * GB, ended: true }]);
+  });
+
+  it('sums the runs up per repo and VM size, and shows a runner\'s own totals only from its last inventory', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([]);
+    for (const [i, used] of [2, 3, 9].entries()) {
+      r.store.putSessionMemory({ ...mem(used * GB, 10), sessionId: `s${i}`, runnerId: 'r1', repoId: REPO, ended: true });
+    }
+    r.store.putSessionMemory({ ...mem(1 * GB, 10), limitBytes: 7 * GB, sessionId: 'elsewhere', runnerId: 'r2', ended: true });
+    const { repos, runs } = await r.lifecycle.controlRpc('state.memory', { runnerId: 'r1' });
+    expect(runs).toHaveLength(3);
+    expect(repos).toEqual([{
+      repoId: REPO, limitBytes: 12 * GB, sessions: 3, runs: 3,
+      peakUsed: { p50: 3 * GB, p95: 9 * GB, max: 9 * GB }, peakHeld: { p50: 4 * GB, p95: 10 * GB, max: 10 * GB }, avgUsedBytes: Math.round((14 * GB) / 3),
+    }]);
+    const memory = { totalBytes: 97 * GB, freeBytes: 60 * GB, heldBytes: 30 * GB, usedBytes: 20 * GB, reservedBytes: 42 * GB, limitBytes: 84 * GB };
+    r.inventory4([], { memory });
+    expect(r.lifecycle.stateRunners()[0].memory).toEqual(memory);
+    r.inventory4([], {});
+    expect(r.lifecycle.stateRunners()[0].memory).toBeUndefined();
   });
 });
 

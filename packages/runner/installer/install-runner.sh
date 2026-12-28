@@ -524,6 +524,7 @@ EOF
   kata_size_annotations
   if [ "$UPGRADE" -eq 1 ] && [ "$KATA_CHANGED" -eq 0 ] && [ "$KATA_SIZE_CHANGED" -eq 0 ]; then
     log "kata unchanged; skipping the smoke test"
+    kata_give_back
     return 0
   fi
   if ! /usr/local/bin/kata-runtime check --no-network-checks >/dev/null 2>&1; then
@@ -561,6 +562,56 @@ EOF
     die "a Kata VM sized 2 vCPUs and 1024 MiB reported $vcpus vCPUs and $mem_kb kB MemTotal"
   fi
   log "kata smoke test passed"
+  kata_give_back
+}
+
+GIVES_BACK_SINCE=""
+# Session VMs return memory they no longer use to the runner (Kata's reclaim_guest_freed_memory:
+# a balloon device with free page reporting), which lets the daemon start more of them than
+# could all use their full size at once. That is only safe if it works here, so it is tried:
+# a VM fills 400 MB, frees it, and its hypervisor has to hold less afterwards. When it does not,
+# the setting goes away again and the daemon counts every VM with its full size. Nothing else
+# depends on it, so a failure never ends the install. GIVES_BACK_SINCE is the time from which
+# on every VM starts with the setting; the daemon treats older VMs as before.
+kata_give_back() {
+  local config section dropin wanted cid pid full=0 now=0
+  config=/etc/kata-containers/configuration.toml
+  [ -f "$config" ] || config=/opt/kata/share/defaults/kata-containers/configuration.toml
+  config="$(readlink -f "$config")"
+  section="$(grep -m1 -oE '^\[hypervisor\.[A-Za-z0-9_-]+\]' "$config" || true)"
+  dropin="$(dirname "$config")/config.d/60-nimbalyst-give-back.toml"
+  wanted="# Written by the Nimbalyst runner installer (kata_give_back): session VMs return unused memory.
+$section
+reclaim_guest_freed_memory = true"
+  if [ "$KATA_CHANGED" -eq 0 ] && [ "$(cat "$dropin" 2>/dev/null || true)" = "$wanted" ]; then
+    GIVES_BACK_SINCE="$(previous_value SESSION_VM_GIVES_BACK_SINCE)"
+    if [ -n "$GIVES_BACK_SINCE" ]; then return 0; fi
+  fi
+  mkdir -p "$(dirname "$dropin")"
+  printf '%s\n' "$wanted" > "$dropin"
+  GIVES_BACK_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  cid="$(docker run -d --rm --runtime io.containerd.kata.v2 --tmpfs /fill:size=600m \
+    --annotation io.katacontainers.config.hypervisor.default_memory=1024 \
+    alpine:3 sh -c 'dd if=/dev/zero of=/fill/x bs=1M count=400 2>/dev/null; sleep 6; rm /fill/x; sleep 60' 2>/dev/null)" || cid=""
+  if [ -n "$cid" ]; then
+    # Kata names the hypervisor process after the container.
+    pid="$(pgrep -f "sandbox-$cid" | head -n1 || true)"
+    for _ in $(seq 1 30); do
+      now="$(awk '/^VmRSS:/ {print $2}' "/proc/${pid:-none}/status" 2>/dev/null || true)"
+      now="${now:-0}"
+      if [ "$now" -gt "$full" ]; then full="$now"; fi
+      if [ "$now" -gt 0 ] && [ "$full" -gt 400000 ] && [ "$now" -lt $((full - 200000)) ]; then break; fi
+      sleep 1
+    done
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+  fi
+  if [ "$now" -gt 0 ] && [ "$full" -gt 400000 ] && [ "$now" -lt $((full - 200000)) ]; then
+    log "kata: session VMs give unused memory back ($((full / 1024)) MiB held, then $((now / 1024)) MiB)"
+  else
+    rm -f "$dropin"
+    GIVES_BACK_SINCE=""
+    log "warning: a Kata VM did not give memory back ($((full / 1024)) MiB held, then $((now / 1024)) MiB); every session VM is counted with its full size"
+  fi
 }
 
 KATA_SIZE_CHANGED=0 KATA_SIZE_DROPIN=""
@@ -844,7 +895,7 @@ write_env() {
     [ -n "$METRICS_OTLP_URL" ] || METRICS_OTLP_URL="$(previous_value LOG_OTLP_METRICS_URL)"
     [ -n "$MIRROR_URL" ] || MIRROR_URL="$(previous_value REGISTRY_MIRROR)"
     # Settings added by hand (e.g. DOCKER_DISK_BYTES) survive every rewrite.
-    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE|SESSION_VM_CPUS|SESSION_VM_MEMORY_MB|SESSION_VM_MAX_CPUS|SESSION_VM_MAX_MEMORY_MB|REGISTRY_CACHE_MAX_GB)=' || true)"
+    kept="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -vE '^(CONTROL_URL|RUNNER_TOKEN|RUNNER_NAME|ISOLATION|REGISTRY_MIRROR|SESSION_HOST_CONTEXT|DISK_PATH|STORE_DIR|LOG_LEVEL|LOG_OTLP_URL|LOG_OTLP_AUTH_FILE|LOG_OTLP_STREAM|LOG_OTLP_METRICS_URL|AUTO_UPDATE|SESSION_VM_CPUS|SESSION_VM_MEMORY_MB|SESSION_VM_MAX_CPUS|SESSION_VM_MAX_MEMORY_MB|SESSION_VM_GIVES_BACK_SINCE|REGISTRY_CACHE_MAX_GB)=' || true)"
   fi
   if [ "$LOG_OTLP_URL" = "none" ]; then LOG_OTLP_URL=""; fi
   # Metrics keep "none" literally: empty means "derive from LOG_OTLP_URL" to the daemon.
@@ -888,6 +939,9 @@ SESSION_VM_CPUS=${VM_CPUS}
 SESSION_VM_MEMORY_MB=${VM_MEMORY_MB}
 SESSION_VM_MAX_CPUS=${VM_MAX_CPUS}
 SESSION_VM_MAX_MEMORY_MB=${VM_MAX_MEMORY_MB}
+# Written by the installer: session VMs started since then give unused memory back, so more of
+# them are started than could all use their full size at once. Empty: every VM counts in full.
+SESSION_VM_GIVES_BACK_SINCE=${GIVES_BACK_SINCE}
 # Docker Hub cache (--registry-cache-max-gb): the mirror's oldest blobs are evicted above this
 # many GB, and while DISK_PATH has less than 10% free; empty: 30.
 REGISTRY_CACHE_MAX_GB=${REGISTRY_CACHE_MAX_GB}

@@ -12,7 +12,9 @@
 // SESSION_VM_MAX_MEMORY_MB (12288) cap what it asks for. A bad value logs an error and uses the default.
 // SESSION_LIMITS_RUNC=1 applies the same size under ISOLATION=runc as `docker run --cpus --memory`
 // (the local runner); there the maximums default to this engine's capacity (all CPUs and memory).
-// Revision 3: REGISTRY_MIRROR (pull-through mirror URL for session hosts' dockerd and dev
+// SESSION_VM_GIVES_BACK_SINCE (Kata, written by the installer): VMs started since then give unused
+// memory back, so each counts with SESSION_MEMORY_RESERVE_PERCENT (50) of its size; see vmMemory.ts.
+// Revision 3: REGISTRY_MIRROR(pull-through mirror URL for session hosts' dockerd and dev
 // containers' own dockerd), DISK_PATH (filesystem of the Docker data, default /var/lib/docker),
 // Docker Hub cache (with REGISTRY_MIRROR and the installer's nim-registry-mirror container):
 // REGISTRY_CACHE_MAX_GB (30, decimals allowed; the oldest blobs are evicted above it, and while
@@ -66,6 +68,7 @@ import { DEFAULT_STATUS_FILE, readReleaseVersion, StatusFile } from './status.ts
 import { BlobStore } from './transfer/blobs.ts';
 import { SaveFiles } from './transfer/saveFiles.ts';
 import { Updater } from './updater.ts';
+import { VmMemory } from './vmMemory.ts';
 
 const STORE_TRIM_INTERVAL_MS = 3_600_000;
 
@@ -148,7 +151,7 @@ if (shipper) logger.info(`shipping logs to ${process.env.LOG_OTLP_URL}`, { url: 
  * Host health metrics (metrics.ts) when an endpoint is configured: LOG_OTLP_METRICS_URL,
  * else derived from LOG_OTLP_URL; `none` turns them off. Same Authorization file as the logs.
  */
-function startMetrics(sources: { storeDir: string; storeTotals: HostSamplerOptions['storeTotals']; runner: () => string; sessionHosts: () => number; cliProcesses: () => number; connected: () => boolean; registryCache?: RegistryCache }): OtlpMetricsExporter | null {
+function startMetrics(sources: { vmMemory?: VmMemory; storeDir: string; storeTotals: HostSamplerOptions['storeTotals']; runner: () => string; sessionHosts: () => number; cliProcesses: () => number; connected: () => boolean; registryCache?: RegistryCache }): OtlpMetricsExporter | null {
   const url = metricsUrlFromEnv(process.env);
   if (!url) return null;
   try {
@@ -301,7 +304,16 @@ async function main(): Promise<void> {
   if (statSync(join(dataDir, 'saves')).dev === statSync(disks.dir).dev) {
     logger.warn(`saves are on the same disk as the session storage ${disks.dir}: when that is full, no turn can be saved`, { dataDir, storeDir: disks.dir });
   }
-  const containers = new ContainerManager({
+  // Kata keeps the memory of every session VM in /dev/shm. Node's freemem() is the kernel's MemAvailable.
+  const vmSpace = async (): Promise<{ totalBytes: number; freeBytes: number }> => {
+    const shm = await statfs('/dev/shm');
+    return { totalBytes: shm.blocks * shm.bsize, freeBytes: Math.min(shm.bavail * shm.bsize, freemem()) };
+  };
+  // Written by the installer once it saw a VM give memory back; without it no VM is overbooked.
+  const givesBackSince = Date.parse(process.env.SESSION_VM_GIVES_BACK_SINCE || '');
+  const reservePercent = Math.min(100, positiveIntOrDefault('SESSION_MEMORY_RESERVE_PERCENT', 50));
+  const overbook = givesBackSince > 0 && reservePercent < 100 ? { since: givesBackSince, share: reservePercent / 100 } : null;
+  const containers: ContainerManager = new ContainerManager({
     run: runCommand,
     disks,
     defaultImage,
@@ -316,12 +328,11 @@ async function main(): Promise<void> {
     sizeCacheMs,
     vmLimits,
     runcLimits,
-    // Kata keeps the memory of every session VM in /dev/shm.
     ...(isolation === 'kata' ? {
-      vmMemory: async () => {
-        const shm = await statfs('/dev/shm');
-        return { totalBytes: shm.blocks * shm.bsize, freeBytes: Math.min(shm.bavail * shm.bsize, freemem()) };
-      },
+      vmMemory: vmSpace,
+      overbook,
+      vmHeld: (sessionId: string) => vmMemory?.held(sessionId),
+      onLowMemory: () => void vmMemory?.makeRoom(),
     } : {}),
     // Called only when a session host is created, after `ops` below exists.
     readDevcontainerConfig: (repo): Promise<string | null> => ops.readDevcontainerConfig(repo),
@@ -331,6 +342,16 @@ async function main(): Promise<void> {
     logger,
   });
   let reporter: InventoryReporter | null = null;
+  const vmMemory: VmMemory | undefined = isolation === 'kata' ? new VmMemory({
+    vms: () => containers.vms(),
+    space: vmSpace,
+    readFile: (path) => readFile(path, 'utf8'),
+    listPids: () => readdir('/proc'),
+    meminfo: (containerId) => containers.vmMeminfo(containerId),
+    dropCache: (containerId) => containers.dropVmCache(containerId),
+    onRoom: () => void reporter?.report(),
+    logger,
+  }) : undefined;
   const processes = new ProcessManager({
     backend: new DockerExecBackend({ run: runCommand, logger }),
     sink: {
@@ -414,6 +435,7 @@ async function main(): Promise<void> {
   watchFile(updater.statusFile, { interval: 2000, persistent: false }, () => reporter?.poke());
   const daemon: RunnerDaemon = new RunnerDaemon({
     store: containers,
+    ...(vmMemory ? { memory: vmMemory } : {}),
     updater,
     processes,
     saver,
@@ -476,9 +498,11 @@ async function main(): Promise<void> {
   status.start();
   control.start();
   reporter.start();
-  logger.info(`runner ${name} dialing ${controlUrl}`, { runnerName: name, controlUrl, isolation, ...(isolation === 'kata' || runcLimits ? { vmLimits } : {}) });
+  logger.info(`runner ${name} dialing ${controlUrl}`, { runnerName: name, controlUrl, isolation, ...(isolation === 'kata' || runcLimits ? { vmLimits } : {}), ...(isolation === 'kata' ? { reservePercent: overbook ? reservePercent : 100 } : {}) });
+  vmMemory?.start();
 
   const metrics = startMetrics({
+    ...(vmMemory ? { vmMemory } : {}),
     storeDir: disks.dir,
     storeTotals: () => disks.totals(),
     runner: () => control?.runnerId ?? name,
@@ -498,6 +522,7 @@ async function main(): Promise<void> {
     await daemon.stop().catch((err) => logger.error(`stopping: ${errorMessage(err)}`, { err: errorMessage(err) }));
     logger.info('closing control server connection');
     metrics?.stop();
+    vmMemory?.stop();
     registryCache?.stop();
     spaceWatch.stop();
     blobs.stop();

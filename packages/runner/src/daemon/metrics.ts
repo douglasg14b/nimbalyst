@@ -7,6 +7,7 @@ import type { LogFields } from '../log/logger.ts';
 import { MetricsRegistry, OtlpMetricsExporter, type GaugePoint } from '../log/metrics.ts';
 import type { HostSampler, HostSnapshot } from './hostSampler.ts';
 import type { RegistryCache } from './registryCache.ts';
+import type { VmMemory } from './vmMemory.ts';
 
 /**
  * The metrics endpoint: LOG_OTLP_METRICS_URL, `none` for off, or when it is
@@ -39,6 +40,8 @@ export interface DaemonMetricsOptions {
   rss?: () => number;
   /** Event loop delay over the last interval, in seconds; reset by the call. */
   eventLoopLag?: () => { max: number; p99: number } | null;
+  /** The session VMs' memory, under Kata. */
+  vmMemory?: Pick<VmMemory, 'total' | 'cacheDrops' | 'largestShare'>;
   /** The Docker Hub pull-through cache, when the runner has a registry mirror. */
   registryCache?: RegistryCache;
   intervalMs?: number;
@@ -119,6 +122,17 @@ export function registerHostGauges(registry: MetricsRegistry, opts: Omit<DaemonM
       return one(last?.max);
     });
     g('nimbalyst_runner_daemon_event_loop_lag_p99_seconds', '99th percentile event loop delay of the daemon over the last interval.', 's', () => one(last?.p99));
+  }
+  if (opts.vmMemory) {
+    const memory = opts.vmMemory;
+    g('nimbalyst_runner_host_session_memory_bytes', 'Memory of all session VMs: total and free for them, held of it, used by their programs, reserved for them, and limit, their full sizes together.', 'By', () => {
+      const m = memory.total();
+      const runner = opts.runner();
+      return m ? Object.entries({ total: m.totalBytes, free: m.freeBytes, held: m.heldBytes, used: m.usedBytes, reserved: m.reservedBytes, limit: m.limitBytes })
+        .map(([state, value]) => ({ attributes: { runner, state }, value })) : [];
+    }, true, ['state']);
+    g('nimbalyst_runner_host_session_memory_max_ratio', 'Share of its full size the fullest session VM holds (0..1).', '1', () => one(memory.largestShare()));
+    g('nimbalyst_runner_host_session_memory_cache_drops', 'Times since the daemon started that a session VM was asked to drop its file cache to make room.', '{drop}', () => one(memory.cacheDrops), true);
   }
   if (opts.registryCache) registerRegistryCacheMetrics(registry, opts.registryCache, opts.runner);
 }

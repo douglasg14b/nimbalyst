@@ -24,6 +24,7 @@ import { within, type SessionSaver } from './sessionSaver.ts';
 import type { SaveFiles } from './transfer/saveFiles.ts';
 import { validateRepoId, validateShas } from './transfer/store.ts';
 import type { Updater } from './updater.ts';
+import type { VmMemory } from './vmMemory.ts';
 
 export interface RunnerDaemonOptions {
   store: SessionStore;
@@ -38,6 +39,8 @@ export interface RunnerDaemonOptions {
   repair?: (sessionId: string) => Promise<void>;
   /** The running sessions are paused because the storage is almost full. */
   pausedForSpace?: () => boolean;
+  /** The session VMs' memory, one by one and together. */
+  memory?: Pick<VmMemory, 'session' | 'total'>;
   /** The updater beside this daemon; without it runner.update is refused. */
   updater?: Pick<Updater, 'start' | 'status'>;
   /** Channel ops and the mirror; without it every non-claude op is refused. */
@@ -166,6 +169,7 @@ export class RunnerDaemon {
     const { disk, sessions, store, bases, system } = await this.opts.store.inventory(quick);
     const uploads = (await this.opts.uploadBytes?.()) ?? 0;
     const update = this.opts.updater?.status();
+    const memory = this.opts.memory?.total();
     // No await from here on: an inventory that says `restarting` also names the interrupted turns.
     const running = new Set(sessions.filter((s) => s.hostState === 'running').map((s) => s.sessionId));
     processes.endLost((sessionId) => running.has(sessionId), asOf);
@@ -175,13 +179,15 @@ export class RunnerDaemon {
       disk,
       sessions: saver.inventory(sessions.map((s) => {
         const leftovers = processes.leftovers(s.sessionId);
-        return { ...s, processes: processes.list(s.sessionId).length, ...(leftovers.length ? { leftovers } : {}) };
+        const vm = this.opts.memory?.session(s.sessionId);
+        return { ...s, processes: processes.list(s.sessionId).length, ...(leftovers.length ? { leftovers } : {}), ...(vm ? { memory: vm } : {}) };
       })),
       ...(store ? { store } : {}),
       ...(bases ? { bases } : {}),
       ...(system ? { system: { ...system, saves: saves.bytes() + uploads } } : {}),
       ...(this.opts.pausedForSpace?.() ? { pausedForSpace: true } : {}),
       ...(update ? { update } : {}),
+      ...(memory ? { memory } : {}),
       ...(this.stopping ? { restarting: true } : {}),
     };
   }

@@ -1,4 +1,4 @@
-import { isCompleted, isSuperseded, type SessionUsage } from '@nimbalyst/runner/protocol';
+import { isCompleted, isSuperseded, type SessionMemory, type SessionUsage } from '@nimbalyst/runner/protocol';
 import type { RunnerBaseRecord, RunnerRecord, RunnerSessionRecord } from '../../store/atoms/runners';
 
 /**
@@ -59,6 +59,7 @@ export function forceUpdateMessage(sessions: RunnerSessionRecord[]): string {
 export type DiskSegmentKey =
   | 'bases' | 'sessions' | 'shared'
   | 'store' | 'docker' | 'history' | 'homes' | 'other' | 'used'
+  | 'programs' | 'fileCache' | 'reserved' | 'growth'
   | 'free';
 
 export interface DiskSegment {
@@ -152,6 +153,78 @@ export function cleanupView(runner: RunnerRecord, sessions: RunnerSessionRecord[
       ? { budgetWarning: `The cleanup budget (${formatRunnerBytes(budgetBytes)}) is larger than this storage (${formatRunnerBytes(store.total)}), so cleanup uses the storage size instead.` }
       : {}),
   };
+}
+
+// ---------------------------------------------------------------- memory
+
+/** In the units a VM's size is given in: "12gb" of a devcontainer.json is 12 GiB. */
+export function formatMemory(bytes: number): string {
+  return `${Number((Math.max(0, bytes) / 1024 ** 3).toFixed(1))} GB`;
+}
+
+export interface MemoryView {
+  segments: DiskSegment[];
+  /** What the bar's full width stands for: the runner's memory, or all VMs at full size when that is more. */
+  scaleBytes: number;
+  text: string;
+}
+
+/** The memory of a runner's session VMs, from what programs use now to what all of them could take; null when the runner does not report it. */
+export function memoryView({ memory }: RunnerRecord): MemoryView | null {
+  if (!memory || memory.totalBytes <= 0) return null;
+  const { totalBytes, freeBytes, limitBytes } = memory;
+  // Each one is a part of the next.
+  const held = memory.heldBytes;
+  const used = Math.min(memory.usedBytes, held);
+  const reserved = Math.max(memory.reservedBytes, held);
+  const limit = Math.max(limitBytes, reserved);
+  const segments: DiskSegment[] = [
+    { key: 'programs', label: 'Used by programs', bytes: used },
+    { key: 'fileCache', label: 'Files kept in memory', bytes: held - used },
+    { key: 'reserved', label: 'Reserved, not used yet', bytes: reserved - held },
+    { key: 'growth', label: 'Could still be asked for', bytes: limit - reserved },
+    { key: 'free', label: 'Not given to a session', bytes: totalBytes - limit },
+  ];
+  const most = limit > totalBytes
+    ? `If every session used its full size, they would need ${formatMemory(limit)}, more than the ${formatMemory(totalBytes)} there is.`
+    : `If every session used its full size, they would need ${formatMemory(limit)} of ${formatMemory(totalBytes)}.`;
+  return {
+    segments: segments.filter((segment) => segment.bytes > 0),
+    scaleBytes: Math.max(totalBytes, limit),
+    text: limit === 0 ? 'No session VM is running.' : `${formatMemory(reserved)} is reserved and ${formatMemory(freeBytes)} is free right now. ${most}`,
+  };
+}
+
+/** For the session list: what a running VM takes now, or the most the last one took; null when it was never measured. */
+export function sessionMemoryLabel(session: RunnerSessionRecord): { text: string; running: boolean } | null {
+  const { memory } = session;
+  if (!memory) return null;
+  const size = formatMemory(memory.limitBytes);
+  return session.state === 'running'
+    ? { text: `${formatMemory(memory.usedBytes ?? memory.heldBytes)} of ${size}`, running: true }
+    : { text: `at most ${formatMemory(memory.peakUsedBytes ?? memory.peakHeldBytes)} of ${size}`, running: false };
+}
+
+/** A session's memory over all its VM runs, for its details. `runs` is empty until they are read. */
+export function sessionMemoryRows(session: RunnerSessionRecord, runs: SessionMemory[]): Array<{ label: string; bytes: number }> {
+  const { memory } = session;
+  if (!memory) return [];
+  // The session's own record is newer than the run in the list it belongs to.
+  const all = [memory, ...runs.filter((run) => run.since !== memory.since)];
+  const readings = all.reduce((n, run) => n + run.readings, 0);
+  const answered = all.some((run) => run.peakUsedBytes !== undefined);
+  return [
+    ...(session.state === 'running' ? [
+      ...(memory.usedBytes !== undefined ? [{ label: 'Used by programs now', bytes: memory.usedBytes }] : []),
+      { label: 'Taken from the runner now', bytes: memory.heldBytes },
+    ] : []),
+    ...(answered ? [
+      { label: 'Used by programs, average', bytes: all.reduce((n, run) => n + (run.avgUsedBytes ?? run.avgHeldBytes) * run.readings, 0) / readings },
+      { label: 'Used by programs, at most', bytes: Math.max(...all.map((run) => run.peakUsedBytes ?? 0)) },
+    ] : []),
+    { label: 'Taken from the runner, at most', bytes: Math.max(...all.map((run) => run.peakHeldBytes)) },
+    { label: 'Size of its VM', bytes: memory.limitBytes },
+  ];
 }
 
 // ---------------------------------------------------------------- sessions

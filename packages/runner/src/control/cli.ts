@@ -5,7 +5,8 @@
 //   node src/control/cli.ts events [limit]
 //   node src/control/cli.ts bases [runnerId] [--all]   (--all includes deleted bases)
 //   node src/control/cli.ts environments
-//   node src/control/cli.ts operations [kind]     (the 50 newest, e.g. kind session.start)
+//   node src/control/cli.ts memory [repoId]       (what session VMs used of their memory, per repo and VM size)
+//   node src/control/cli.ts operations [kind]    (the 50 newest, e.g. kind session.start)
 //   node src/control/cli.ts summary [since]       (per kind and start source; since: ISO time or 24h, 7d)
 //   node src/control/cli.ts update <runnerId> [--force]   (the runner checks for a newer version now and applies it once
 //                                                 nothing runs; --force: at once, the running turns are saved and continued after)
@@ -25,7 +26,9 @@ import type {
   ControlRunnerRecord,
   ControlSessionRecord,
   ProcessInfo,
+  RepoMemory,
 } from '../protocol/messages.ts';
+import { formatMemorySize } from './memory.ts';
 import { formatBytes } from './policy.ts';
 
 export function httpBase(url: string): string {
@@ -90,6 +93,18 @@ export function formatEnvironments(envs: ControlEnvironmentRecord[], now = Date.
   return table([
     ['REPO', 'ENVIRONMENT', 'LAST COMMIT', 'LAST SEEN', 'FIRST SEEN'],
     ...envs.map((e) => [e.repoId.slice(0, 10), e.envKey, e.lastCommit.slice(0, 10), ago(e.lastSeenAt, now), ago(e.firstSeenAt, now)]),
+  ]);
+}
+
+/** USED: the highest use by programs in each VM run. HELD: the most each took of the runner's memory. */
+export function formatMemory(repos: RepoMemory[]): string {
+  if (repos.length === 0) return '(no session VM was measured yet)';
+  return table([
+    ['REPO', 'VM SIZE', 'SESSIONS', 'VMS', 'USED AVG', 'USED P50', 'USED P95', 'USED MAX', 'HELD P95', 'HELD MAX'],
+    ...repos.map((r) => [
+      r.repoId?.slice(0, 10) ?? '-', formatMemorySize(r.limitBytes), String(r.sessions), String(r.runs), formatMemorySize(r.avgUsedBytes),
+      ...[r.peakUsed.p50, r.peakUsed.p95, r.peakUsed.max, r.peakHeld.p95, r.peakHeld.max].map(formatMemorySize),
+    ]),
   ]);
 }
 
@@ -215,6 +230,9 @@ async function main(argv: string[]): Promise<void> {
   } else if (command === 'environments') {
     const envs = await get('/v1/state/environments');
     out = asJson ? JSON.stringify(envs, null, 2) : formatEnvironments(envs);
+  } else if (command === 'memory') {
+    const memory = await get(`/v1/state/memory${arg ? `?repoId=${encodeURIComponent(arg)}` : ''}`);
+    out = asJson ? JSON.stringify(memory, null, 2) : formatMemory(memory.repos);
   } else if (command === 'operations') {
     const ops = await get(`/v1/state/operations?limit=50${arg ? `&kind=${encodeURIComponent(arg)}` : ''}`);
     out = asJson ? JSON.stringify(ops, null, 2) : formatOperations(ops);
@@ -228,7 +246,7 @@ async function main(argv: string[]): Promise<void> {
   } else if (command === 'release-uploads') {
     out = await releaseUploads(base, token, await get('/v1/state'));
   } else {
-    throw new Error(`unknown command ${command}; use status, sessions [state], events [limit], bases [runnerId] [--all], environments, operations [kind], summary [since], update <runnerId> [--force] or release-uploads`);
+    throw new Error(`unknown command ${command}; use status, sessions [state], events [limit], bases [runnerId] [--all], environments, memory [repoId], operations [kind], summary [since], update <runnerId> [--force] or release-uploads`);
   }
   console.log(out);
 }

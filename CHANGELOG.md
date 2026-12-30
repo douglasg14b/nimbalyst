@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Deleting or archiving a runner session while something still runs in it no longer fails and leaves it on the runner. Needs an updated runner.
 - Runner sessions in Auto mode stop far less often on "Classifier unavailable" permission prompts: runners now use the same Claude Code version as the desktop. Needs an updated runner.
 - The input, output and cache token totals of a Claude Agent session no longer leave out subagents, helper models and turns that were stopped, failed or finished while a runner was disconnected. Existing sessions are recounted once after the update.
 - A runner whose storage fills up no longer damages running sessions or gets stuck refusing new ones: it cleans up earlier, a new session waits for the space it needs, and running sessions pause until there is space.

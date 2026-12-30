@@ -1204,6 +1204,16 @@ describe('stop, slim, purge', () => {
     expect(h.volumes.size).toBe(0);
   });
 
+  it('removes a host whose first removal fails, as Kata\'s does while something still runs in the VM', async () => {
+    let refusals = 1;
+    const h = await harness({
+      hosts: { s1: { state: 'running' } },
+      answer: ([command]) => (command === 'rm' && refusals-- > 0 ? fail('PID 7589 is zombie and can not be killed') : undefined),
+    });
+    await h.manager.purge('s1');
+    expect(h.hosts.has('s1')).toBe(false);
+  });
+
   it('retries a volume that will not go away, then fails instead of reporting it removed', async () => {
     const h = await harness({ volumes: ['nim-home-s1'], stuckVolumes: ['nim-home-s1'] });
     await expect(h.manager.purge('s1')).rejects.toThrow(/nim-home-s1 could not be removed: volume is in use/);

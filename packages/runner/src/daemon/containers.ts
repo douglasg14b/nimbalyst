@@ -980,9 +980,16 @@ export class ContainerManager implements SessionStore {
     this.forget(rec.sessionId);
   }
 
-  /** Removes a session host's container and its anonymous volumes (docker:dind declares one for /var/lib/docker). */
+  /**
+   * Removes a session host's container and its anonymous volumes (docker:dind declares one for /var/lib/docker).
+   * Under Kata the first try kills the VM but fails when something still ran in it ("is zombie and can not be
+   * killed"); the second one removes it.
+   */
   private async removeContainer(containerId: string): Promise<void> {
-    ensureOk(await this.docker(['rm', '-f', '-v', containerId]), 'docker rm (session host)');
+    const remove = () => this.docker(['rm', '-f', '-v', containerId]);
+    if ((await remove()).code === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, this.opts.retryDelayMs));
+    ensureOk(await remove(), 'docker rm (session host)');
   }
 
   private forget(sessionId: string): void {

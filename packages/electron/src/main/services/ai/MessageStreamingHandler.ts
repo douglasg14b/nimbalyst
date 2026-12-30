@@ -52,7 +52,7 @@ import type { DocumentContextService } from '@nimbalyst/runtime/ai/services/Docu
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import { resolveClaudeCodeParentContextWindow } from '@nimbalyst/runtime/ai/modelConstants';
 import { resolveModelForRun } from './resolveModelForRun';
-import { ApiRetryTracker } from '@nimbalyst/runtime/ai/server/providers/claudeCode/apiRetry';
+import { hostedSession } from '../runner/hosted/hostedAccess';import { ApiRetryTracker } from '@nimbalyst/runtime/ai/server/providers/claudeCode/apiRetry';
 import { accumulateClaudeCodeTurnUsage, accumulateProviderTurnUsage } from './tokenUsageAccumulation';
 import { countStoppedTurn } from './claudeUsageRecords';
 import { provisionalTitleForFirstMessage } from './provisionalSessionTitle';
@@ -234,6 +234,7 @@ interface AIServiceInternal {
   getNormalizedProviderSettings(): Record<string, any>;
   getApiKeyForProvider(provider: string, workspacePath?: string): string | undefined;
   buildClaudeCodeRuntimeConfig(session: SessionData, workspacePath?: string): Promise<ProviderConfig>;
+  queuePromptForSession(sessionId: string, prompt: string, attachments?: any[], documentContext?: any): Promise<unknown>;
   continueQueuedPromptChain(
     sessionId: string,
     workspacePath: string,
@@ -724,7 +725,8 @@ export class MessageStreamingHandler {
     // For worktree sessions, use the parent project path for permission lookups
     // This is passed through documentContext to avoid changing sendMessage signature
     let permissionsPath = session.worktreeProjectPath || effectiveWorkspacePath;
-    if (isAgentProvider(session.provider)) {
+    const hosted = await hostedSession(session.id);
+    if (isAgentProvider(session.provider) && !hosted) {
       const existingProvider = ProviderFactory.getProvider(session.provider as AIProviderType, session.id);
       await this.svc.hooklessWatcher.ensureForSession(session.id, effectiveWorkspacePath, {
         attributionMode: resolveWorkspaceFileAttributionMode(session.provider, existingProvider),
@@ -796,6 +798,19 @@ export class MessageStreamingHandler {
           window.webContents.send('sessions:session-updated', session.id, { title });
         }
       }
+    }
+
+    // The runner drives the turn, and what it does arrives in the transcript from there.
+    if (hosted) {
+      if (queuedPromptId) this.svc.processingQueuedPromptIds.delete(queuedPromptId);
+      else {
+        const { attachments: _files, ...context } = documentContext ?? {} as DocumentContext;
+        await this.svc.queuePromptForSession(session.id, message, attachments, {
+          ...context, promptProvenance: context.promptProvenance ?? { actor: 'human', origin: 'composer' },
+        });
+      }
+      void hosted.flush();
+      return { content: '' };
     }
 
     // Get or create provider for this session

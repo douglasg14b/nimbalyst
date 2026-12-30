@@ -132,7 +132,7 @@ class App {
 
   answer(answer: AskAnswer): void {
     const session = this.hosted.get(SESSION)!;
-    this.hosted.answer(SESSION, session['asks'].keys().next().value!, answer);
+    session.answer(session['asks'].keys().next().value!, answer);
   }
 
   untilTold(line: string, times = 1): Promise<void> {

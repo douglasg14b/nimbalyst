@@ -7,7 +7,7 @@
 
 import { toMillis } from '../utils/timestampUtils';
 import { automaticChildUpdateFilter } from './ai/automaticChildUpdates';
-import { RUNNER_METADATA_KEY, RUNNER_QUEUE_METADATA_KEY, readRunnerIdFromMetadata, readRunnerQueue } from './runner/runnerMetadata';
+import { RUNNER_HOSTED_METADATA_KEY, RUNNER_METADATA_KEY, RUNNER_QUEUE_METADATA_KEY, readRunnerIdFromMetadata, readRunnerQueue } from './runner/runnerMetadata';
 import type {
   AgentWakePromptOrigin,
   PromptProvenance,
@@ -215,6 +215,14 @@ type EnsureReadyFn = () => Promise<void>;
  */
 const SWEEP_UNANSWERED_ERROR =
   'Prompt was delivered but the turn was interrupted before a response was recorded. Send it again to retry.';
+
+/**
+ * Not a prompt of a session that its runner drives: the runner, not the transcript
+ * here, says what became of those (runner/hosted), however long this app was closed.
+ */
+const NOT_HOSTED = `NOT EXISTS (
+  SELECT 1 FROM ai_sessions s WHERE s.id = queued_prompts.session_id AND s.metadata->>'${RUNNER_HOSTED_METADATA_KEY}' IS NOT NULL
+)`;
 
 function rowToQueuedPrompt(row: any): QueuedPrompt {
   // Parse JSONB fields
@@ -605,7 +613,7 @@ export function createPGLiteQueuedPromptsStore(
       const completedResult = await db.query<{ id: string }>(
         `UPDATE queued_prompts
          SET status = 'completed', completed_at = CURRENT_TIMESTAMP
-         WHERE document_context->'inboxDelivery' IS NULL AND (
+         WHERE document_context->'inboxDelivery' IS NULL AND ${NOT_HOSTED} AND (
            (status = 'executing' AND claimed_at IS NOT NULL
             AND EXISTS (
               SELECT 1 FROM ai_agent_messages m
@@ -646,7 +654,7 @@ export function createPGLiteQueuedPromptsStore(
       const failedResult = await db.query<{ id: string }>(
         `UPDATE queued_prompts
          SET status = 'failed', completed_at = CURRENT_TIMESTAMP, error_message = $1
-         WHERE status = 'executing' AND claimed_at IS NOT NULL
+         WHERE status = 'executing' AND claimed_at IS NOT NULL AND ${NOT_HOSTED}
            AND EXISTS (
              SELECT 1 FROM ai_agent_messages m
              WHERE m.session_id = queued_prompts.session_id

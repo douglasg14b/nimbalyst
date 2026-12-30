@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
-import { describeRunnersForAgent, guardRunnerMetadataUpdate, readRunnerIdFromMetadata, runnerBranchName } from '../runnerMetadata';
+import { becomesHosted, describeRunnersForAgent, guardRunnerMetadataUpdate, readHostingRunner, readRunnerIdFromMetadata, runnerBranchName } from '../runnerMetadata';
 import { RunnerSettingsStore, type RunnerSettingsBackend } from '../runnerSettings';
 
 describe('runner metadata', () => {
@@ -25,7 +25,17 @@ describe('runner metadata', () => {
   });
 
   it('drops main-owned sync state from renderer writes', () => {
-    expect(guardRunnerMetadataUpdate({}, { runnerSync: { branch: 'main' }, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
+    expect(guardRunnerMetadataUpdate({}, { runnerSync: { branch: 'main' }, runnerHosted: false, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
+  });
+
+  it('has a remote runner drive new Claude Agent sessions, and no session that already has a conversation', () => {
+    const metadata = { runner: { runnerId: 'r1' } };
+    expect(becomesHosted({ metadata, provider: 'claude-code' })).toBe(true);
+    expect(becomesHosted({ metadata, provider: 'claude-code', providerSessionId: 'conv-1' })).toBe(false);
+    expect(becomesHosted({ metadata: { runner: { runnerId: 'local-runner' } }, provider: 'claude-code' })).toBe(false);
+    expect(becomesHosted({ metadata: {}, provider: 'claude-code' })).toBe(false);
+    expect(readHostingRunner(metadata)).toBeUndefined();
+    expect(readHostingRunner(JSON.stringify({ ...metadata, runnerHosted: true }))).toBe('r1');
   });
 
   // No disk or budget figure: the budget manages itself, and agents read it as a full disk and stopped using the runner.

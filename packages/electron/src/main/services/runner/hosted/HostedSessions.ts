@@ -2,7 +2,7 @@
  * All sessions of this computer that the turn host of a runner drives, and the
  * connections to those hosts. The rest of the app talks to it by session id.
  */
-import type { AskAnswer, HostHello, HostMethods, LiveUpdate } from '@nimbalyst/runner/protocol';
+import type { HostHello, HostMethods, LiveUpdate } from '@nimbalyst/runner/protocol';
 import type { ControlClient } from '@nimbalyst/runner/client';
 import { HostedSession, type HostedSessionDeps, type OutboxRow } from './HostedSession';
 import { RunnerLink } from './RunnerLink';
@@ -56,19 +56,16 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
     return session !== null;
   }
 
-  answer(sessionId: string, askId: string, answer: AskAnswer): void {
-    this.sessions.get(sessionId)?.answer(askId, answer);
+  /** The user, or anything else here, changed the session. */
+  changed(sessionId: string): void {
+    this.sessions.get(sessionId)?.changed().catch((error: Error) =>
+      this.deps.log.warn(`[runner] session ${sessionId}: a change was not sent to its runner: ${error.message}`));
   }
 
   /** Archived or deleted. The runner forgets it when it is purged there. */
   forget(sessionId: string): void {
     this.sessions.get(sessionId)?.close();
     this.sessions.delete(sessionId);
-  }
-
-  /** The runner settings changed. */
-  async reset(): Promise<void> {
-    await Promise.all([...this.links.values()].map((link) => link.reset()));
   }
 
   close(): void {

@@ -72,6 +72,10 @@ import { shouldForceIdleOnCancel } from './sessionSettlePolicy';
 import { HooklessAgentFileWatcher } from './HooklessAgentFileWatcher';
 import { runnerExecutionLoader, setRunnerSendPromptFn } from '../runner/runnerRegistration';
 import { setRunnerGitEnv } from '../runner/runnerGit';
+import { hostedSessions } from '../runner/hosted/hostedAccess';
+import { setUpHostedSessions } from '../runner/hosted/hostedRegistration';
+import { prepareTurnContext } from '../runner/hosted/turnContext';
+import { resolveModelForRun } from './resolveModelForRun';
 import { getGitSubprocessEnv } from '../gitEnv';
 import { MobileSyncHandler } from './MobileSyncHandler';
 import type { AIServiceContext } from './ipc/AIServiceContext';
@@ -286,6 +290,19 @@ export class AIService {
     ClaudeCodeProvider.setRunnerExecutionLoader(runnerExecutionLoader);
     setRunnerSendPromptFn((sessionId, prompt) => this.continueRunnerSession(sessionId, prompt));
     setRunnerGitEnv(getGitSubprocessEnv);
+    setUpHostedSessions({
+      sessionManager: this.sessionManager,
+      turnSettings: (session) => this.hostedTurnSettings(session),
+      documentContext: (session, context) => prepareTurnContext(this.documentContextService, session, context),
+      onPromptTaken: (sessionId, promptId) => {
+        publishQueuedPromptClaim({ sessionId, promptId });
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed()) window.webContents.send('ai:promptClaimed', { sessionId, promptId });
+        }
+      },
+      publishQueue: (sessionId) => this.mirrorQueueToSync(sessionId),
+      onSettled: (sessionId, failed) => { void this.wakeParentOf(sessionId, 'runner', failed); },
+    });
 
     // Read fresh each query so the Agent Features toggle applies on the next turn.
     ClaudeCodeProvider.setPromptSuggestionsEnabledLoader(
@@ -355,6 +372,8 @@ export class AIService {
     originSessionId: string,
     prompt: string,
   ): Promise<{ id: string; prompt: string; parts: number } | null> {
+    // The runner may have the pending row already, and would run it as it was.
+    if (hostedSessions()?.get(sessionId)) return null;
     const { getQueuedPromptsStore } = await import('../RepositoryManager');
     const folded = await getQueuedPromptsStore().appendToPendingReport(
       sessionId,
@@ -496,6 +515,12 @@ export class AIService {
    * desktop already claimed — see queuedPromptSyncPublisher.ts (NIM-2402).
    */
   public async publishQueueStateToSync(sessionId: string): Promise<void> {
+    // A runner that drives the session has a copy of the queue.
+    void hostedSessions()?.get(sessionId)?.flush();
+    await this.mirrorQueueToSync(sessionId);
+  }
+
+  private async mirrorQueueToSync(sessionId: string): Promise<void> {
     await publishQueuedPromptsToSync(
       {
         listPending: async (id) => {
@@ -539,6 +564,8 @@ export class AIService {
     } catch {
       return { kind: 'deferred', reason: 'db-not-ready' };
     }
+    // No window, and no wait for the running turn: the runner has its own queue.
+    if (await hostedSessions()?.flush(sessionId)) return { kind: 'dispatched' };
 
     return runQueueDriveAttempt<Electron.BrowserWindow>(
       {
@@ -645,6 +672,13 @@ export class AIService {
       terminalManager.writeToTerminal(sessionId, '\x03');
       logger.main.info(`[AIService] Interrupted claude-code-cli terminal for session ${sessionId}`);
       return { success: true, method: 'terminal-ctrl-c' };
+    }
+
+    const hosted = hostedSessions()?.get(sessionId);
+    if (hosted) {
+      // Its prompts are not swept: which of them ran is the runner's to say.
+      hosted.stop(true);
+      return { success: true, method: 'interrupt' };
     }
 
     await sessionInbox.end(sessionInbox.current(sessionId), false).catch(err => logger.main.error('[AIService] Inbox retirement failed during interruption:', err));
@@ -968,6 +1002,17 @@ export class AIService {
     return config;
   }
 
+  /** What a turn that a runner drives takes from the settings here. */
+  private async hostedTurnSettings(session: SessionData) {
+    const selection = session.model || session.providerConfig?.model;
+    const model = selection && await resolveModelForRun({
+      getNormalizedProviderSettings: () => this.getNormalizedProviderSettings(),
+      getApiKeyForProvider: (provider, workspacePath) => this.getApiKeyForProvider(provider, workspacePath),
+    }, 'claude-code', selection, session.worktreePath || session.workspacePath);
+    const config = await this.buildClaudeCodeRuntimeConfig(model ? { ...session, model } : session);
+    return { model: config.model!, effortLevel: config.effortLevel, thinkingMode: config.thinkingMode };
+  }
+
   /**
    * Compute document transition and diff by comparing incoming content with stored state.
    * The renderer always sends full content - we compute optimization here on the backend.
@@ -1068,6 +1113,7 @@ export class AIService {
     if (dispatchSession?.provider === 'claude-code-cli') {
       return this.dispatchQueuedPromptToClaudeCliSession(sessionId, workspacePath, dispatchSession, source, signal);
     }
+    if (await hostedSessions()?.flush(sessionId)) return true;
 
     const { getQueuedPromptsStore } = await import('../RepositoryManager');
     const queueStore = getQueuedPromptsStore();
@@ -1089,23 +1135,7 @@ export class AIService {
       resolveSessionTitle: async (id) => (await AISessionsRepository.get(id))?.title ?? undefined,
       canBypassChainGuard: () => canDispatchIntoDrain(sessionId),
       isLeadTurnPending: () => isLeadTurnPending(sessionId),
-      onAfterSettled: async () => {
-        try {
-          const { AISessionsRepository } = await import('@nimbalyst/runtime/storage/repositories/AISessionsRepository');
-          await wakeParentAfterChildSettle({
-            childSessionId: sessionId,
-            source,
-            settledChildErrored,
-            automaticChildReporting: () => getSettingsService().get('ai.childReportingMode') === 'automatic',
-            getSession: (id) => AISessionsRepository.get(id),
-            getSessionStatus: (id) => getSessionStateManager().getSessionState(id)?.status,
-            requestQueueDrive: (id, path) => this.requestQueueDrive(id, path, 'meta-agent'),
-            logInfo: (message) => logger.main.info(message),
-          });
-        } catch (metaErr) {
-          logger.main.error(`[AIService] ${source}: error checking meta-agent wakeup:`, metaErr);
-        }
-      },
+      onAfterSettled: () => this.wakeParentOf(sessionId, source, settledChildErrored),
       onChainSettled: async ({ sessionId: settledSessionId, source: settledSource }) => {
         // The completion handler in MessageStreamingHandler deferred endSession
         // because processingSet still contained this session while the inner
@@ -1145,6 +1175,23 @@ export class AIService {
       targetWindow,
       workspacePath,
     });
+  }
+
+  private async wakeParentOf(childSessionId: string, source: string, settledChildErrored: boolean): Promise<void> {
+    try {
+      await wakeParentAfterChildSettle({
+        childSessionId,
+        source,
+        settledChildErrored,
+        automaticChildReporting: () => getSettingsService().get('ai.childReportingMode') === 'automatic',
+        getSession: (id) => AISessionsRepository.get(id),
+        getSessionStatus: (id) => getSessionStateManager().getSessionState(id)?.status,
+        requestQueueDrive: (id, path) => this.requestQueueDrive(id, path, 'meta-agent'),
+        logInfo: (message) => logger.main.info(message),
+      });
+    } catch (metaErr) {
+      logger.main.error(`[AIService] ${source}: error checking meta-agent wakeup:`, metaErr);
+    }
   }
 
   /**

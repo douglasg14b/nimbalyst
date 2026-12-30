@@ -179,8 +179,6 @@ export interface HostMethods {
   'log.read': { params: { sessionId: string; after: number; limit?: number }; result: { logId: string; entries: LogEntry[]; more: boolean } };
   /** The desktop has everything up to `seq`. */
   'log.confirm': { params: { sessionId: string; seq: number }; result: Record<string, never> };
-  /** Send `live` events of this session, or stop. */
-  watch: { params: { sessionId: string; on: boolean }; result: Record<string, never> };
 
   // Commands: each has a commandId and is carried out once.
   /** The session is up on the runner. From now on this host drives it. */

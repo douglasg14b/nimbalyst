@@ -6,6 +6,7 @@ import { getDefaultEffortLevelForModel, getDefaultThinkingMode } from '../../../
 import { FEATURES, FeatureUsageService } from '../../FeatureUsageService.ts';
 import { getSyncProvider } from '../../SyncManager';
 import { getPendingSubmissionStore } from '../../RepositoryManager';
+import { getRunnerService } from '../../runner/runnerRegistration';
 import { trackCreateAiSession } from '../../analytics/sessionLaunchAnalytics';
 import { captureTutorialMilestone } from '../../tutorial/tutorialAnalytics';
 import { bucketAgeInDays, bucketCount, extractModelForProvider } from '.././aiServiceUtils';
@@ -507,10 +508,12 @@ export function registerSessionHandlers(ctx: AIServiceContext): void {
 
   // Delete session
   safeHandle('ai:deleteSession', async (event, sessionId: string, workspacePath?: string) => {
+    const session = await AISessionsRepository.get(sessionId);
     const success = await ctx.sessionManager.deleteSession(sessionId, workspacePath);
 
     // Clean up provider if it exists
     if (success) {
+      if (session) void getRunnerService().purgeSessions([session], 'deleted');
       ProviderFactory.destroyProvider(sessionId);
       forgetRemoteControlForSession(sessionId);
       // Clean up document state tracking

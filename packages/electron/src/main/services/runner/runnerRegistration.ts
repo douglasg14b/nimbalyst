@@ -85,7 +85,7 @@ export function getLocalRunner(): LocalRunnerManager {
   return localRunner;
 }
 
-const runnerLog = {
+export const runnerLog = {
   info: (message: string) => logger.aiClaudeCode.info(message),
   warn: (message: string) => logger.aiClaudeCode.warn(message),
   error: (message: string) => logger.aiClaudeCode.error(message),

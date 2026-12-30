@@ -28,6 +28,7 @@ import { isInteractivePromptClosed } from './questionTerminalResultLookup';
 import { handleGitCommitResponse } from './MobileGitCommitResponse';
 import { buildToolPermissionResponseRecord } from './claudeCliToolPermission';
 import { findWindowByWorkspace } from '../../window/WindowManager';
+import { getRunnerService } from '../runner/runnerRegistration';
 
 const log = logger.ai;
 
@@ -422,6 +423,7 @@ async function handleArchive(sessionId: string, isArchived: boolean): Promise<vo
 
   try {
     await AISessionsRepository.updateMetadata(sessionId, { isArchived });
+    if (isArchived) void getRunnerService().purgeSessionIds([sessionId], 'archived');
 
     // Notify renderer to update UI
     notifyAllWindows('ai:sessionMetadataUpdated', { sessionId, isArchived });

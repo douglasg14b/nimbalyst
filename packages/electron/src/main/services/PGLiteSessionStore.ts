@@ -135,6 +135,19 @@ export function getDatabase(): PGliteLike | null {
   return moduleDb;
 }
 
+type SessionMetadataListener = (sessionId: string, update: UpdateSessionMetadataPayload) => void;
+const metadataListeners = new Set<SessionMetadataListener>();
+
+/** Called after every write of a session's fields or metadata, whoever made it. */
+export function onSessionMetadataWritten(listener: SessionMetadataListener): () => void {
+  metadataListeners.add(listener);
+  return () => { metadataListeners.delete(listener); };
+}
+
+function tellMetadataWritten(sessionId: string, update: UpdateSessionMetadataPayload): void {
+  for (const listener of metadataListeners) listener(sessionId, update);
+}
+
 // Use AgentMessage from runtime for sync compatibility
 type SyncedMessage = AgentMessage;
 
@@ -788,6 +801,7 @@ export function createPGLiteSessionStore(
       } else {
         await db.query(`UPDATE ai_sessions SET ${setClause} WHERE id=$1`, values);
       }
+      tellMetadataWritten(sessionId, metadata);
     },
 
     async findByProviderSessionId(provider: string, providerSessionId: string, workspaceId: string): Promise<ChatSession | null> {
@@ -1351,6 +1365,7 @@ export function createPGLiteSessionStore(
          RETURNING 1 as affected_rows`,
         [sessionId, title]
       );
+      if (rows.length > 0) tellMetadataWritten(sessionId, { title });
       return rows.length > 0;
     },
 

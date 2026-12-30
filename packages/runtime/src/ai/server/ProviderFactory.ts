@@ -111,6 +111,18 @@ export class ProviderFactory {
   }
 
   /**
+   * Makes this instance the session's provider, in place of one it has. For a
+   * host whose turns run elsewhere (runner sessions): stop and answers reach
+   * the turn through it.
+   */
+  static adoptProvider(type: AIProviderType, sessionId: string, provider: AIProvider): void {
+    this.destroyProvider(sessionId, type);
+    const key = `${type}-${sessionId}`;
+    this.providers.set(key, provider);
+    this.providerOwners.set(key, sessionId);
+  }
+
+  /**
    * Create a new extension-contributed agent provider.
    *
    * This is the 'extension-agent' branch of the factory: instead of a

@@ -3,7 +3,7 @@
 import { HOST_LOG_PAGE, JsonLines, type DesktopToHost, type HostMethod, type HostMethods, type HostToDesktop, type LiveUpdate, type LogEntry } from '@nimbalyst/runner/protocol';
 import type { Logger } from '@nimbalyst/runner/log';
 
-export type Handlers = { [M in Exclude<HostMethod, 'watch'>]: (params: HostMethods[M]['params']) => HostMethods[M]['result'] | Promise<HostMethods[M]['result']> };
+export type Handlers = { [M in HostMethod]: (params: HostMethods[M]['params']) => HostMethods[M]['result'] | Promise<HostMethods[M]['result']> };
 
 /** An error the desktop shows as it is; anything else is the host's own fault, and `internal`. */
 export class RequestError extends Error {
@@ -19,7 +19,6 @@ interface Client {
   lines: JsonLines<DesktopToHost>;
   /** It said hello, so it knows what the entries it is sent belong to. */
   ready: boolean;
-  watched: Set<string>;
 }
 
 export class Clients {
@@ -37,7 +36,7 @@ export class Clients {
   }
 
   open(clientId: string): void {
-    this.clients.set(clientId, { lines: new JsonLines(), ready: false, watched: new Set() });
+    this.clients.set(clientId, { lines: new JsonLines(), ready: false });
   }
 
   close(clientId: string): void {
@@ -65,29 +64,23 @@ export class Clients {
   }
 
   entries(sessionId: string, logId: string, entries: LogEntry[]): void {
-    for (const [clientId, client] of this.clients) {
-      if (client.ready) for (const entry of entries) this.send(clientId, { event: 'entry', sessionId, logId, entry });
-    }
+    for (const entry of entries) this.tell({ event: 'entry', sessionId, logId, entry });
   }
 
   live(sessionId: string, live: LiveUpdate): void {
-    for (const [clientId, client] of this.clients) {
-      if (client.watched.has(sessionId)) this.send(clientId, { event: 'live', sessionId, live });
-    }
+    this.tell({ event: 'live', sessionId, live });
+  }
+
+  private tell(event: HostToDesktop): void {
+    for (const [clientId, client] of this.clients) if (client.ready) this.send(clientId, event);
   }
 
   private async request(clientId: string, client: Client, { id, method, params }: DesktopToHost): Promise<void> {
     try {
-      let result: unknown = {};
-      if (method === 'watch') {
-        if (params.on) client.watched.add(params.sessionId);
-        else client.watched.delete(params.sessionId);
-      } else {
-        const handler = this.handlers[method] as ((params: unknown) => unknown) | undefined;
-        if (!handler) throw new RequestError(`unknown method ${String(method)}`);
-        result = await handler(params);
-        if (method === 'hello') client.ready = true;
-      }
+      const handler = this.handlers[method] as ((params: unknown) => unknown) | undefined;
+      if (!handler) throw new RequestError(`unknown method ${String(method)}`);
+      const result = await handler(params);
+      if (method === 'hello') client.ready = true;
       this.send(clientId, { id, ok: true, result });
     } catch (err) {
       const { message, code = 'internal' } = err as Error & { code?: string };

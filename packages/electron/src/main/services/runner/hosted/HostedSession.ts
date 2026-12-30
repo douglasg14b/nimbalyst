@@ -312,6 +312,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     }
     await this.catchUp();
     if (this.isOnRunner(row.id)) return true;
+    if (!(await outbox.waiting(sessionId)).some(({ id }) => id === row.id)) return true; // stopped or removed meanwhile
 
     const controller = new AbortController();
     const { signal } = controller;

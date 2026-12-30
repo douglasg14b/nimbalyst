@@ -73,13 +73,6 @@ export class RunnerLink {
     });
   }
 
-  /** The runner settings changed: another server, or another token. */
-  async reset(): Promise<void> {
-    await this.opening;
-    this.drop();
-    await this.open();
-  }
-
   close(): void {
     this.closed = true;
     this.drop();
@@ -109,6 +102,12 @@ export class RunnerLink {
       this.settle(true);
     });
     host.on('failed', (error) => this.failed(error));
+    // The runner settings changed: another server, or another token.
+    client.once('closed', () => {
+      if (this.host !== host) return;
+      this.drop();
+      void this.open();
+    });
   }
 
   private failed(error: Error & { code?: string }): void {

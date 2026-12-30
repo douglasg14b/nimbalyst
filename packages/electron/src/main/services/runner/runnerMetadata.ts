@@ -8,6 +8,8 @@
  *   the runner. Renderer writes of it are dropped.
  * - `runnerQueue` is there while the session's start waits for the runner's
  *   memory (runnerQueue.ts). Main-owned too.
+ * - `runnerHosted: true` says that the runner's turn host drives the session
+ *   (hosted/). Set with its first prompt and never taken back. Main-owned too.
  *
  * Pure: no Electron, no database. Values may arrive as JSON text (SQLite) or
  * as parsed objects (PGLite), so every reader parses defensively.
@@ -16,6 +18,7 @@
 export const RUNNER_METADATA_KEY = 'runner';
 export const RUNNER_SYNC_METADATA_KEY = 'runnerSync';
 export const RUNNER_QUEUE_METADATA_KEY = 'runnerQueue';
+export const RUNNER_HOSTED_METADATA_KEY = 'runnerHosted';
 /**
  * The runner id of the local runner (local/localRunner.ts): containers on this
  * machine's Docker engine, reached through its own control server. Not "local",
@@ -70,6 +73,22 @@ export function readRunnerIdFromMetadata(metadata: unknown): string | undefined 
   return typeof runnerId === 'string' && runnerId.trim() ? runnerId.trim() : undefined;
 }
 
+/** The runner whose turn host drives the session; undefined when this app runs its turns. */
+export function readHostingRunner(metadata: unknown): string | undefined {
+  return asObject(metadata)?.[RUNNER_HOSTED_METADATA_KEY] === true ? remoteRunner(metadata) : undefined;
+}
+
+/** Whether the first prompt of a session makes its runner's turn host drive it. */
+export function becomesHosted({ metadata, provider, providerSessionId }: { metadata?: unknown; provider?: string | null; providerSessionId?: string | null }): boolean {
+  return provider === RUNNER_PROVIDER && !providerSessionId && remoteRunner(metadata) !== undefined;
+}
+
+/** The local runner is this computer, asleep and awake with it. */
+function remoteRunner(metadata: unknown): string | undefined {
+  const runnerId = readRunnerIdFromMetadata(metadata);
+  return runnerId === LOCAL_RUNNER_ID ? undefined : runnerId;
+}
+
 export function readRunnerSyncState(metadata: unknown): RunnerSyncState {
   const sync = asObject(asObject(metadata)?.[RUNNER_SYNC_METADATA_KEY]);
   if (!sync) return {};
@@ -121,7 +140,7 @@ export function changesRunnerBinding(currentMetadata: unknown, updates: Record<s
 
 /**
  * Guard for renderer/IPC metadata writes:
- * - `runnerSync` and `runnerQueue` are main-owned and always dropped;
+ * - `runnerSync`, `runnerQueue` and `runnerHosted` are main-owned and always dropped;
  * - `runner` may change only while the session has no provider conversation.
  * Returns the metadata to write; throws when the runner change is refused.
  */
@@ -130,7 +149,7 @@ export function guardRunnerMetadataUpdate(
   updates: Record<string, unknown>,
 ): Record<string, unknown> {
   let next = updates;
-  for (const key of [RUNNER_SYNC_METADATA_KEY, RUNNER_QUEUE_METADATA_KEY]) {
+  for (const key of [RUNNER_SYNC_METADATA_KEY, RUNNER_QUEUE_METADATA_KEY, RUNNER_HOSTED_METADATA_KEY]) {
     if (!Object.prototype.hasOwnProperty.call(next, key)) continue;
     next = { ...next };
     delete next[key];

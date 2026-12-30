@@ -434,6 +434,26 @@ describe('PGLiteQueuedPromptsStore busy-recipient queue hygiene (NIM-7822)', () 
   const wakeup = { promptOrigin: 'wakeup_resume', promptProvenance: { actor: 'system', origin: 'automation' } } as never;
   const report = (from: string, messageKind = 'report') => ({ promptProvenance: { actor: 'agent', origin: 'session-orchestration', messageKind, originSessionId: from } }) as never;
 
+  it('leaves the prompts of a session that its runner drives waiting at boot, however old or far they are', async () => {
+    await withStore(async (store, handle) => {
+      handle.prepare(`UPDATE ai_sessions SET metadata = '{"runner":{"runnerId":"r1"},"runnerHosted":true}' WHERE id = 'coord'`).run();
+      const old = new Date(Date.now() - 3 * 86_400_000).toISOString();
+      for (const sessionId of ['coord', 'other']) {
+        await store.create({ id: `${sessionId}-old`, sessionId, prompt: 'waited while the laptop slept' });
+        await store.create({ id: `${sessionId}-sent`, sessionId, prompt: 'on its way' });
+        await store.claim(`${sessionId}-sent`);
+        handle.prepare('UPDATE queued_prompts SET created_at = ?, claimed_at = CASE WHEN claimed_at IS NULL THEN NULL ELSE ? END WHERE session_id = ?').run(old, old, sessionId);
+        handle.prepare("INSERT INTO ai_agent_messages(session_id, source, direction, content) VALUES (?, 'claude-code', 'input', 'on its way')").run(sessionId);
+      }
+
+      await store.sweepExecutingOnBoot();
+
+      const statuses = (sessionId: string) => handle.prepare('SELECT status FROM queued_prompts WHERE session_id = ? ORDER BY id').all(sessionId).map((row: { status: string }) => row.status);
+      expect(statuses('coord')).toEqual(['pending', 'pending']);
+      expect(statuses('other')).toEqual(['completed', 'failed']);
+    });
+  });
+
   it('supersedes only pending wakeup rows of that session', async () => {
     await withStore(async (store, handle) => {
       await store.create({ id: 'w1', sessionId: 'coord', prompt: 'continue 1', documentContext: wakeup });

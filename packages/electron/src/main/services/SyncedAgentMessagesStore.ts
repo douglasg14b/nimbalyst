@@ -26,6 +26,35 @@ function scheduleIndexSync() {
   }, 10000); // Wait 10 seconds after last message before syncing index
 }
 
+/** Sends rows that are in the database to the paired devices. */
+export function publishStoredMessages(messages: CreateAgentMessageInput[]): void {
+  const messageSyncHandler = getMessageSyncHandler();
+  if (!messageSyncHandler || messages.length === 0) return;
+
+  // Each one individually. Sync already debounces its own index push (see scheduleIndexSync).
+  try {
+    for (const message of messages) {
+      const timestamp = message.createdAt instanceof Date
+        ? message.createdAt
+        : new Date(message.createdAt!);
+      const syncMessage: AgentMessage = {
+        id: 0,
+        sessionId: message.sessionId,
+        createdAt: timestamp,
+        source: message.source,
+        direction: message.direction,
+        content: message.content,
+        metadata: message.metadata,
+        hidden: message.hidden ?? false,
+      };
+      messageSyncHandler.onMessageCreated(syncMessage, timestamp.getTime());
+    }
+    scheduleIndexSync();
+  } catch (error) {
+    logger.main.warn('[SyncedAgentMessagesStore] Failed to sync batched messages:', error);
+  }
+}
+
 let stopTurnFlush: (() => void) | undefined;
 
 /**
@@ -98,32 +127,7 @@ export function createSyncedAgentMessagesStore(
         }
       }
 
-      const messageSyncHandler = getMessageSyncHandler();
-      if (!messageSyncHandler) return;
-
-      // Push each message to sync individually after the batch persists. Sync
-      // already debounces its own index push (see scheduleIndexSync below).
-      try {
-        for (const message of messages) {
-          const timestamp = message.createdAt instanceof Date
-            ? message.createdAt
-            : new Date(message.createdAt!);
-          const syncMessage: AgentMessage = {
-            id: 0,
-            sessionId: message.sessionId,
-            createdAt: timestamp,
-            source: message.source,
-            direction: message.direction,
-            content: message.content,
-            metadata: message.metadata,
-            hidden: message.hidden ?? false,
-          };
-          messageSyncHandler.onMessageCreated(syncMessage, timestamp.getTime());
-        }
-        scheduleIndexSync();
-      } catch (error) {
-        logger.main.warn('[SyncedAgentMessagesStore] Failed to sync batched messages:', error);
-      }
+      publishStoredMessages(messages);
     },
 
     async list(sessionId: string, options?: { limit?: number; offset?: number; includeHidden?: boolean }): Promise<AgentMessage[]> {

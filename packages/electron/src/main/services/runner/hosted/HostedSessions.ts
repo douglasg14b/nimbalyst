@@ -10,8 +10,8 @@ import { RunnerLink } from './RunnerLink';
 export interface HostedSessionsDeps<Row extends OutboxRow = OutboxRow> extends Omit<HostedSessionDeps<Row>, 'link' | 'prepare' | 'compose'> {
   /** The connection to the control server that has this runner. */
   connect(runnerId: string): Promise<ControlClient>;
-  /** The runner whose host drives the session, or null. A session that may be driven by one from its first turn on becomes so here. */
-  runnerOf(sessionId: string): Promise<string | null>;
+  /** The runner whose host drives the session, or null. A new session of a runner is given to its host here, for good. */
+  adopt(sessionId: string): Promise<string | null>;
   /** Every session that is driven by a host and not archived. */
   all(): Promise<Array<{ sessionId: string; runnerId: string }>>;
   /** What the runner's host has to know to run turns of these sessions by itself. */
@@ -36,11 +36,11 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
     await Promise.all([...this.links.values()].map((link) => link.open()));
   }
 
-  /** The session when a host drives it. */
-  async find(sessionId: string): Promise<HostedSession<Row> | null> {
+  /** For a session that has a prompt: a new one of a runner is driven by the host from here on. Null when no host drives it. */
+  async adopt(sessionId: string): Promise<HostedSession<Row> | null> {
     const session = this.sessions.get(sessionId);
     if (session) return session;
-    const runnerId = await this.deps.runnerOf(sessionId);
+    const runnerId = await this.deps.adopt(sessionId);
     return runnerId ? this.sessions.get(sessionId) ?? this.add(sessionId, runnerId) : null;
   }
 
@@ -51,7 +51,7 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
 
   /** The session's waiting prompts changed. False when no host drives it. */
   async flush(sessionId: string): Promise<boolean> {
-    const session = await this.find(sessionId);
+    const session = await this.adopt(sessionId);
     void session?.flush();
     return session !== null;
   }
@@ -62,7 +62,16 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
       this.deps.log.warn(`[runner] session ${sessionId}: a change was not sent to its runner: ${error.message}`));
   }
 
-  /** Archived or deleted. The runner forgets it when it is purged there. */
+  /**
+   * Archived: the rest of its log is copied before the runner purges it. When the runner
+   * cannot be reached the session stays, since the purge is tried again as well.
+   */
+  async finish(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (session && await session.finish()) this.forget(sessionId);
+  }
+
+  /** Deleted, moved or finished. The runner forgets it when it is purged there. */
   forget(sessionId: string): void {
     this.sessions.get(sessionId)?.close();
     this.sessions.delete(sessionId);

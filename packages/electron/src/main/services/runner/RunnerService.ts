@@ -122,6 +122,9 @@ export interface RunnerSessionPort {
   sendPrompt(sessionId: string, prompt: string): Promise<void>;
 }
 
+/** deleted: nothing of the session is kept. */
+export type PurgeListener = (sessionId: string, deleted: boolean) => void | Promise<void>;
+
 export interface PendingPurge {
   sessionId: string;
   reason: string;
@@ -1201,13 +1204,16 @@ export class RunnerService {
     }
   }
 
-  /** Called when a runner session is archived, deleted, or removed from its runner (port forwards end there). */
-  onPurge(listener: (sessionId: string) => void): () => void {
+  /**
+   * Called when a runner session is archived, deleted, or removed from its runner (port
+   * forwards end there), and again when its purge is retried. The purge waits for the listener.
+   */
+  onPurge(listener: PurgeListener): () => void {
     this.purgeListeners.add(listener);
     return () => { this.purgeListeners.delete(listener); };
   }
 
-  private readonly purgeListeners = new Set<(sessionId: string) => void>();
+  private readonly purgeListeners = new Set<PurgeListener>();
 
   /** Entries from before local runners name no runner: the remote control server. */
   private purgeConnection(runnerId: string | undefined): RunnerConnection {
@@ -1225,22 +1231,23 @@ export class RunnerService {
     return purge;
   }
 
-  private tellPurgeListeners(sessionId: string): void {
-    for (const listener of this.purgeListeners) {
+  private async tellPurgeListeners(sessionId: string, deleted: boolean): Promise<void> {
+    await Promise.all([...this.purgeListeners].map(async (listener) => {
       try {
-        listener(sessionId);
+        await listener(sessionId, deleted);
       } catch (error) {
         this.deps.log.warn(`[runner] session ${sessionId}: purge listener failed: ${message(error)}`);
       }
-    }
+    }));
   }
 
   private async purgeNow(sessionId: string, reason: string, runnerId?: string): Promise<void> {
-    this.tellPurgeListeners(sessionId);
+    const told = this.tellPurgeListeners(sessionId, reason === DELETED);
     // Recorded first, so quitting mid-purge still retries it on the next start.
     this.setPending(sessionId, reason, runnerId);
     if (reason === DELETED) this.transfer.dropSave(sessionId);
     try {
+      await told;
       const client = await this.clientForConnection(this.purgeConnection(runnerId), { start: true });
       await client.controlRpc('session.purge', { sessionId, reason, ...(reason === DELETED ? { force: true } : {}) }, { timeoutMs: REMOVE_TIMEOUT_MS });
       this.setPending(sessionId, null);
@@ -1307,7 +1314,7 @@ export class RunnerService {
   deleteFromRunner(runnerId: string, sessionId: string): Promise<void> {
     return this.onRunner(runnerId, async (client) => {
       await client.controlRpc('session.purge', { sessionId, reason: 'deleted from the runner in Settings', force: true }, { timeoutMs: REMOVE_TIMEOUT_MS });
-      this.tellPurgeListeners(sessionId);
+      void this.tellPurgeListeners(sessionId, true);
       this.setPending(sessionId, null);
       this.transfer.dropSave(sessionId);
     });

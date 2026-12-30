@@ -72,7 +72,7 @@ class App {
         await this.client.connect(rig.url, rig.clientToken);
         return this.client;
       },
-      runnerOf: async () => rig.runnerId,
+      adopt: async () => rig.runnerId,
       all: async () => (this.known ? [{ sessionId: SESSION, runnerId: rig.runnerId }] : []),
       configuration: async () => ({ config: CONFIG, projects: [project('/projects/one', { trust: { trusted: true, mode: 'ask' } })] }),
       store: new HostedLogStore(disk.db),
@@ -194,6 +194,25 @@ describe('a turn of a session that the runner drives', () => {
     expect(third.usage).toBe(0);
     expect(await transcript()).toEqual(all);
   }, 60_000);
+
+  it('is copied to its end before an archived session is given up', async () => {
+    let away: (() => void) | undefined;
+    const rig = await start(async (claude) => {
+      await until('the desktop sleeps', () => away !== undefined);
+      claude.say('said while away');
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await until('it runs', () => rig.processes().length > 0);
+    away = rig.link.freeze();
+    await until('the turn is over on the runner', () => rig.processes().length === 0);
+    const finished = app.hosted.finish(SESSION);
+    away();
+    await finished;
+    expect(count(await transcript(), 'said while away')).toBe(1);
+    expect(app.hosted.get(SESSION)).toBeNull();
+  }, 30_000);
 
   it('copies an absence that is larger than one message of the connection may be', async () => {
     let away: (() => void) | undefined;

@@ -417,7 +417,23 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     this.tell(link.command('session.update', { sessionId, patch }), 'a change');
   }
 
-  /** Archived or deleted. */
+  /** Nothing more is sent, and what there is of the log is copied. False when the runner cannot be reached. */
+  async finish(): Promise<boolean> {
+    this.handing?.controller.abort();
+    const { sessionId, deps: { link } } = this;
+    if (!await link.ready()) return false;
+    // Asked for: what the runner has just sent may still be on its way.
+    if (this.logId) this.position ??= await this.deps.store.position(sessionId, this.logId);
+    for (let behind = true; behind && this.logId;) {
+      await this.catchUp();
+      if (this.position === null) throw new Error('the end of its log could not be copied');
+      const { logId, entries } = await link.request('log.read', { sessionId, after: this.position });
+      behind = entries.length > 0;
+      for (const entry of entries) this.receive(logId, entry);
+    }
+    return true;
+  }
+
   close(): void {
     this.closed = true;
     this.handing?.controller.abort();

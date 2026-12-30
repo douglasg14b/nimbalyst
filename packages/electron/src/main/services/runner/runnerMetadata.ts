@@ -9,7 +9,8 @@
  * - `runnerQueue` is there while the session's start waits for the runner's
  *   memory (runnerQueue.ts). Main-owned too.
  * - `runnerHosted: true` says that the runner's turn host drives the session
- *   (hosted/). Set with its first prompt and never taken back. Main-owned too.
+ *   (hosted/). Set with its first prompt, for as long as it stays on that
+ *   runner. Main-owned too.
  *
  * Pure: no Electron, no database. Values may arrive as JSON text (SQLite) or
  * as parsed objects (PGLite), so every reader parses defensively.
@@ -157,6 +158,8 @@ export function guardRunnerMetadataUpdate(
   if (current.providerSessionId && changesRunnerBinding(current.metadata, next)) {
     throw new Error('The runner of a session cannot change after its first turn. Start a new session instead.');
   }
+  // Its first turn failed: the next one decides again who drives the session.
+  if (asObject(current.metadata)?.[RUNNER_HOSTED_METADATA_KEY] && changesRunnerBinding(current.metadata, next)) return { ...next, [RUNNER_HOSTED_METADATA_KEY]: null };
   return next;
 }
 
@@ -170,7 +173,7 @@ export const RUNNER_PROVIDER = 'claude-code';
  */
 export function runnerPatchForProviderChange(currentMetadata: unknown, nextProvider: string | undefined): Record<string, unknown> | null {
   if (!nextProvider || nextProvider === RUNNER_PROVIDER) return null;
-  return readRunnerIdFromMetadata(currentMetadata) ? { [RUNNER_METADATA_KEY]: null } : null;
+  return readRunnerIdFromMetadata(currentMetadata) ? { [RUNNER_METADATA_KEY]: null, [RUNNER_HOSTED_METADATA_KEY]: null } : null;
 }
 
 /**

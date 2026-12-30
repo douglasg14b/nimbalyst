@@ -24,6 +24,12 @@ describe('runner metadata', () => {
     expect(guardRunnerMetadataUpdate(started, { runner: { runnerId: 'r1' }, phase: 'x' })).toEqual({ runner: { runnerId: 'r1' }, phase: 'x' });
   });
 
+  it('lets a session that moves before its first turn be driven from here again', () => {
+    const hosted = { metadata: { runner: { runnerId: 'r1' }, runnerHosted: true }, providerSessionId: null };
+    expect(guardRunnerMetadataUpdate(hosted, { runner: { runnerId: 'local-runner' } })).toEqual({ runner: { runnerId: 'local-runner' }, runnerHosted: null });
+    expect(guardRunnerMetadataUpdate(hosted, { runner: { runnerId: 'r1' } })).toEqual({ runner: { runnerId: 'r1' } });
+  });
+
   it('drops main-owned sync state from renderer writes', () => {
     expect(guardRunnerMetadataUpdate({}, { runnerSync: { branch: 'main' }, runnerHosted: false, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
   });

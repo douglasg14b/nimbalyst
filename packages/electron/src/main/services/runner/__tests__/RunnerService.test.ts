@@ -1949,7 +1949,7 @@ describe('RunnerService actions on one session of a runner', () => {
     const states = vi.fn();
     service.onState(states);
     const ended: string[] = [];
-    service.onPurge((id) => ended.push(id));
+    service.onPurge((id) => void ended.push(id));
     pending = [{ sessionId: 'left-over', reason: 'archived', runnerId: 'runner-1' }];
 
     await service.saveOnRunner('runner-1', 'left-over');
@@ -2020,7 +2020,7 @@ describe('RunnerService purge', () => {
     client.purgeError = new Error('control server unreachable');
     // Port forwards end on archive even when the purge itself fails.
     const purging: string[] = [];
-    service.onPurge((id) => purging.push(id));
+    service.onPurge((id) => void purging.push(id));
     await service.purgeSessions([
       { id: 'local-1', metadata: {} },
       { id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } },

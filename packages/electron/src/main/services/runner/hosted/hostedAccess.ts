@@ -14,7 +14,7 @@ export function hostedSessions(): HostedSessions<HostedPromptRow> | null {
   return hosted;
 }
 
-/** The session when its runner drives it; also makes a new runner session one, with its first prompt. */
-export async function hostedSession(sessionId: string): Promise<HostedSession<HostedPromptRow> | null> {
-  return (await hosted?.find(sessionId)) ?? null;
+/** For a session that is about to get a prompt; see HostedSessions.adopt. */
+export async function adoptHostedSession(sessionId: string): Promise<HostedSession<HostedPromptRow> | null> {
+  return (await hosted?.adopt(sessionId)) ?? null;
 }

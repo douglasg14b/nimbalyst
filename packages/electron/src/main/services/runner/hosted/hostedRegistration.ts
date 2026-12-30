@@ -141,7 +141,7 @@ export function setUpHostedSessions(host: HostedApp): void {
 
   const sessions = new HostedSessions<HostedPromptRow>({
     connect: async (runnerId) => await getRunnerService().connectedClient(runnerId) as ControlClient,
-    runnerOf: async (sessionId) => {
+    adopt: async (sessionId) => {
       const session = await AISessionsRepository.get(sessionId);
       if (!session || session.isArchived) return null;
       if (becomesHosted(session)) {
@@ -207,7 +207,7 @@ export function setUpHostedSessions(host: HostedApp): void {
     if (update.metadata && RUNNER_METADATA_KEY in update.metadata && readRunnerIdFromMetadata(update.metadata) !== session.runnerId) sessions.forget(sessionId);
     else if (concernsRunner(update)) sessions.changed(sessionId);
   });
-  getRunnerService().onPurge((sessionId) => sessions.forget(sessionId));
+  getRunnerService().onPurge((sessionId, deleted) => deleted ? sessions.forget(sessionId) : sessions.finish(sessionId));
   app.once('will-quit', () => sessions.close()); // not before-quit: the user can still cancel then
 }
 

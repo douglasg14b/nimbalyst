@@ -52,7 +52,8 @@ import type { DocumentContextService } from '@nimbalyst/runtime/ai/services/Docu
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import { resolveClaudeCodeParentContextWindow } from '@nimbalyst/runtime/ai/modelConstants';
 import { resolveModelForRun } from './resolveModelForRun';
-import { hostedSession } from '../runner/hosted/hostedAccess';import { ApiRetryTracker } from '@nimbalyst/runtime/ai/server/providers/claudeCode/apiRetry';
+import { adoptHostedSession } from '../runner/hosted/hostedAccess';
+import { ApiRetryTracker } from '@nimbalyst/runtime/ai/server/providers/claudeCode/apiRetry';
 import { accumulateClaudeCodeTurnUsage, accumulateProviderTurnUsage } from './tokenUsageAccumulation';
 import { countStoppedTurn } from './claudeUsageRecords';
 import { provisionalTitleForFirstMessage } from './provisionalSessionTitle';
@@ -725,7 +726,7 @@ export class MessageStreamingHandler {
     // For worktree sessions, use the parent project path for permission lookups
     // This is passed through documentContext to avoid changing sendMessage signature
     let permissionsPath = session.worktreeProjectPath || effectiveWorkspacePath;
-    const hosted = await hostedSession(session.id);
+    const hosted = await adoptHostedSession(session.id);
     if (isAgentProvider(session.provider) && !hosted) {
       const existingProvider = ProviderFactory.getProvider(session.provider as AIProviderType, session.id);
       await this.svc.hooklessWatcher.ensureForSession(session.id, effectiveWorkspacePath, {

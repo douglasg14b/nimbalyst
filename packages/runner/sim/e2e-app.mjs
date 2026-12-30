@@ -96,7 +96,7 @@ try {
       return false;
     }
   }, 10 * 60_000);
-  await until('the first tool call', async () => (await transcript(sessionId)).includes('times.txt >>') || times(await transcript(sessionId), 'times.txt') > 1);
+  await until('the first tool call', async () => times(await transcript(sessionId), 'times.txt') > 1); // the prompt names it too
   await page.screenshot({ path: join(dir, 'running.png') });
 
   await app.close();
@@ -116,8 +116,8 @@ try {
   await until('the session to rest', async () => (await invoke('ai:loadSession', sessionId, project)).status !== 'running');
 
   await invoke('ai:sendMessage', 'COUNT', undefined, sessionId, project);
-  await until('the answer to the next prompt', async () => /"6"/.test(await transcript(sessionId)));
-  check('the next prompt continues the conversation', true);
+  // The stand-in for the API counts the tool results of the whole conversation.
+  await until('the next prompt to continue the conversation', async () => /"6"/.test(await transcript(sessionId)));
 
   // Stop, and a prompt that waited behind the stopped one.
   await invoke('ai:sendMessage', 'RUN 50 sleep 1', undefined, sessionId, project);

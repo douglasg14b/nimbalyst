@@ -56,7 +56,7 @@ const link = new DaemonLink(post, {
   clientData: (id, data) => clients.data(id, data),
   clientClose: (id) => clients.close(id),
   sessionGone: (sessionId) => void turns.remove(sessionId).then(() => db.removeSession(sessionId)),
-  stop:() => {
+  stop: () => {
     turns.shutDown();
     post({ type: 'stopped' });
   },

@@ -55,7 +55,8 @@ const link = new DaemonLink(post, {
   clientOpen: (id) => clients.open(id),
   clientData: (id, data) => clients.data(id, data),
   clientClose: (id) => clients.close(id),
-  stop: () => {
+  sessionGone: (sessionId) => void turns.remove(sessionId).then(() => db.removeSession(sessionId)),
+  stop:() => {
     turns.shutDown();
     post({ type: 'stopped' });
   },
@@ -70,8 +71,8 @@ function known(sessionId: string): SessionState {
 const handlers: Handlers = {
   hello: () => ({
     hostId: db.hostId,
-    sessions: db.sessions().map(({ sessionId, logId, status, turn, asks }) => ({
-      sessionId, logId, status, asks, promptId: turn?.prompt.promptId ?? null, lastSeq: db.lastSeq(sessionId),
+    sessions: db.sessions().map(({ sessionId, logId, status, turn, asks, queue }) => ({
+      sessionId, logId, status, asks, promptId: turn?.prompt.promptId ?? null, queue: queue.flatMap(({ promptId, own }) => own ? [] : [promptId]), lastSeq: db.lastSeq(sessionId),
     })),
   }),
   configure: ({ config, projects = [] }) => {
@@ -128,10 +129,6 @@ const handlers: Handlers = {
       });
       return {};
     });
-  },
-  'session.remove': async ({ sessionId }) => {
-    await turns.remove(sessionId);
-    return { removed: db.removeSession(sessionId) };
   },
 };
 

@@ -1,0 +1,360 @@
+// @vitest-environment node
+/**
+ * The desktop's side of runner sessions that the turn host drives, against the real
+ * control server, daemon and host with a scripted Claude (packages/runner-host). The app
+ * around it is a small one: a real database, a prompt queue in memory, and a screen that
+ * writes down what it is told.
+ */
+import { mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import * as path from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ControlClient } from '@nimbalyst/runner/client';
+import type { AskAnswer } from '@nimbalyst/runner/protocol';
+import type { ClaudeScript } from '../../../../../../../runner/src/daemon/__tests__/scriptedClaude';
+import type { TransferRig } from '../../../../../../../runner/src/daemon/__tests__/transferRig';
+import { CONFIG, project, startHostRig, until } from '../../../../../../../runner-host/src/__tests__/hostRig';
+import { SQLiteDatabase } from '../../../../database/sqlite/SQLiteDatabase';
+import { HostedLogStore } from '../hostedLogStore';
+import { HostedSessions } from '../HostedSessions';
+
+interface Row {
+  id: string;
+  text: string;
+  state: 'pending' | 'taken' | 'completed' | 'failed';
+  error?: string;
+}
+
+/** What an app keeps while it is closed. */
+interface Disk {
+  db: SQLiteDatabase;
+  rows: Row[];
+  session: { title: string; mode: string; providerSessionId: string | null };
+}
+
+const SESSION = 's1';
+const cleanups: Array<() => Promise<void> | void> = [];
+let disk: Disk;
+
+beforeEach(async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'hosted-sessions-'));
+  const db = new SQLiteDatabase({ dbDir: dir, schemaDir: path.resolve(__dirname, '../../../../database/sqlite/schemas'), sampleRate: 0 });
+  await db.initialize();
+  await db.query('INSERT INTO ai_sessions (id, provider, workspace_id) VALUES ($1, $2, $3)', [SESSION, 'claude-code', '/projects/one']);
+  disk = { db, rows: [], session: { title: 'one', mode: 'agent', providerSessionId: null } };
+  cleanups.push(async () => {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+async function start(claude: ClaudeScript): Promise<TransferRig> {
+  const { rig, stop } = await startHostRig(claude);
+  cleanups.push(stop);
+  return rig;
+}
+
+class App {
+  /** What the user was told, one line each. */
+  readonly told: string[] = [];
+  readonly client = new ControlClient({ reconnectMinMs: 20, reconnectMaxMs: 100 });
+  readonly hosted: HostedSessions<Row>;
+  /** Resolves before the session counts as up. */
+  preparation: Promise<void> = Promise.resolve();
+  usage = 0;
+
+  constructor(private readonly rig: TransferRig, private readonly known = true) {
+    this.hosted = new HostedSessions<Row>({
+      connect: async () => {
+        await this.client.connect(rig.url, rig.clientToken);
+        return this.client;
+      },
+      runnerOf: async () => rig.runnerId,
+      all: async () => (this.known ? [{ sessionId: SESSION, runnerId: rig.runnerId }] : []),
+      configuration: async () => ({ config: CONFIG, projects: [project('/projects/one', { trust: { trusted: true, mode: 'ask' } })] }),
+      store: new HostedLogStore(disk.db),
+      describe: async (sessionId) => ({
+        sessionId, projectPath: '/projects/one', hasBeenNamed: true, model: 'claude-code:haiku', metadata: {}, ...disk.session,
+      }),
+      prepare: async (sessionId, _signal, configure) => {
+        await this.preparation;
+        const { session } = await this.client.controlRpc('session.ensure', { sessionId, runnerId: rig.runnerId });
+        await configure({ config: CONFIG, projects: [project('/projects/one', { trust: { trusted: true, mode: 'ask' } })] });
+        return { cwd: session.workspaceDir, plugins: [], notices: [] };
+      },
+      compose: async (_sessionId, row) => ({ promptId: row.id, text: row.text }),
+      outbox: {
+        waiting: async () => disk.rows.filter(({ state }) => state === 'pending' || state === 'taken'),
+        take: async (_sessionId, row) => { row.state = 'taken'; },
+        release: async (row) => { row.state = 'pending'; },
+        started: async (_sessionId, ids) => { for (const row of disk.rows) if (ids.includes(row.id)) row.state = 'completed'; },
+        failed: async (row, error) => { Object.assign(row, { state: 'failed', error }); },
+      },
+      screen: {
+        promptShown: async (sessionId, row) => {
+          await disk.db.query(
+            `INSERT INTO ai_agent_messages (session_id, source, direction, content, provider_message_id, created_at) VALUES ($1, 'claude-code', 'input', $2, $3, $4)`,
+            [sessionId, JSON.stringify({ prompt: row.text }), row.id, new Date()],
+          );
+        },
+        promptFailed: async (_sessionId, message) => { this.told.push(`prompt failed: ${message}`); },
+        unreachable: async () => { this.told.push('unreachable'); },
+        messages: async () => {},
+        patched: async (_sessionId, { providerSessionId, mode }) => {
+          if (providerSessionId !== undefined) disk.session.providerSessionId = providerSessionId;
+          if (mode !== undefined) disk.session.mode = mode;
+        },
+        used: async (_sessionId, { usage }) => { this.usage += Number(usage?.output_tokens ?? 0); },
+        status: async (_sessionId, status, end) => { this.told.push(end ? `${status}: ${end.outcome}${end.summary ? `, ${end.summary}` : ''}` : status); },
+        asked: async (_sessionId, ask) => { this.told.push(`asked: ${ask.kind}`); },
+        answered: async (_sessionId, ask, answer) => { this.told.push(`answered: ${ask.kind} ${answer?.kind ?? 'none'}`); },
+      },
+      onLive: () => {},
+      log: { info: () => {}, warn: () => {}, error: (message) => this.told.push(`error: ${message}`) },
+      readyTimeoutMs: 2_000,
+      retryMs: 20,
+    });
+    cleanups.push(() => this.quit());
+  }
+
+  async send(id: string, text = id): Promise<void> {
+    disk.rows.push({ id, text, state: 'pending' });
+    await this.hosted.flush(SESSION);
+  }
+
+  async quit(): Promise<void> {
+    this.hosted.close();
+    await this.client.close();
+  }
+
+  answer(answer: AskAnswer): void {
+    const session = this.hosted.get(SESSION)!;
+    this.hosted.answer(SESSION, session['asks'].keys().next().value!, answer);
+  }
+
+  untilTold(line: string, times = 1): Promise<void> {
+    return until(`the user is told "${line}", only told ${JSON.stringify(this.told)}`, () => this.told.filter((told) => told === line).length >= times);
+  }
+}
+
+/** Rows as the transcript shows them: who, and what. */
+async function transcript(): Promise<string[]> {
+  const { rows } = await disk.db.query<{ direction: string; content: string }>('SELECT direction, content FROM ai_agent_messages WHERE session_id = $1 ORDER BY id', [SESSION]);
+  return rows.map(({ direction, content }) => {
+    const message = JSON.parse(content);
+    const blocks = message.message?.content;
+    return `${direction} ${message.prompt ?? (Array.isArray(blocks) ? blocks.map((b: Record<string, unknown>) => b.text ?? b.name ?? b.content ?? b.type).join() : message.type)}`;
+  });
+}
+
+const count = (lines: string[], text: string): number => lines.filter((line) => line.includes(text)).length;
+
+describe('a turn of a session that the runner drives', () => {
+  it('reads the same whether it ended with this computer connected, or with the app closed', async () => {
+    let gone = false;
+    const rig = await start(async (claude, prompt) => {
+      if (prompt === 'away') await until('the app is closed', () => gone);
+      await claude.bash('make', { output: `made for ${prompt}` });
+      claude.say(`done with ${prompt}`);
+    });
+    const first = new App(rig);
+    await first.hosted.start();
+    await first.send('here');
+    await first.untilTold('idle: completed, done with here');
+    expect(first.told).toEqual(['running', 'idle: completed, done with here']);
+    const here = await transcript();
+
+    await first.send('away');
+    await until('the runner has the prompt', () => rig.processes().length > 0 && disk.rows[1].state === 'completed');
+    const sofar = first.usage;
+    await first.quit();
+    gone = true;
+    await until('the turn is over on the runner', () => rig.processes().length === 0);
+
+    const second = new App(rig);
+    await second.hosted.start();
+    await second.untilTold('idle: completed, done with away');
+    // One piece of news for the whole absence.
+    expect(second.told).toEqual(['idle: completed, done with away']);
+    const all = await transcript();
+    expect(all.slice(0, here.length)).toEqual(here);
+    expect(all.slice(here.length).map((line) => line.replaceAll('away', 'here'))).toEqual(here);
+    expect([sofar, second.usage]).toEqual([3, 3]);
+    expect(disk.rows.map(({ state }) => state)).toEqual(['completed', 'completed']);
+
+    // Nothing is copied or told again.
+    await second.quit();
+    const third = new App(rig);
+    await third.hosted.start();
+    await third.hosted.get(SESSION)!.catchUp();
+    expect(third.told).toEqual([]);
+    expect(third.usage).toBe(0);
+    expect(await transcript()).toEqual(all);
+  }, 60_000);
+
+  it('copies an absence that is larger than one message of the connection may be', async () => {
+    let away: (() => void) | undefined;
+    const rig = await start(async (claude) => {
+      await until('the desktop sleeps', () => away !== undefined);
+      for (let i = 0; i < 150; i++) await claude.bash(`cat ${i}`, { output: `${i}:${'x'.repeat(60_000)}` });
+      claude.say('all read');
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('read');
+    await until('it runs', () => rig.processes().length > 0);
+    away = rig.link.freeze();
+    await until('the turn is over on the runner', () => rig.processes().length === 0, 40_000);
+    away();
+    await app.untilTold('idle: completed, all read');
+    const { rows } = await disk.db.query<{ size: number }>('SELECT length(content) AS size FROM ai_agent_messages', []);
+    expect(rows.filter(({ size }) => Number(size) > 60_000)).toHaveLength(150);
+  }, 90_000);
+});
+
+describe('the prompts of a session', () => {
+  it('run in order, and one that is removed here while it waits does not run', async () => {
+    const ran: string[] = [];
+    let go = false;
+    const rig = await start(async (claude, prompt) => {
+      ran.push(prompt);
+      await until('they may go on', () => go);
+      claude.say(prompt);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('one');
+    await until('the first runs', () => ran.length === 1);
+    await app.send('two');
+    await app.send('three');
+    await app.send('four');
+    await until('they wait on the runner', () => app.hosted.get(SESSION)!['queue'].length === 3);
+    disk.rows.splice(1, 1);
+    await app.hosted.flush(SESSION);
+    await until('the runner knows', () => app.hosted.get(SESSION)!['queue'].join() === 'three,four');
+    go = true;
+    await app.untilTold('idle: completed, four');
+    expect(ran).toEqual(['one', 'three', 'four']);
+    // Between queued prompts the session does not rest.
+    expect(app.told).toEqual(['running', 'idle: completed, four']);
+    expect(count(await transcript(), 'input')).toBe(3);
+  }, 30_000);
+
+  it('are kept while the runner cannot be reached, and run once when it is back, also after the app was closed', async () => {
+    const ran: string[] = [];
+    const rig = await start(async (claude, prompt) => {
+      ran.push(prompt);
+      claude.say(prompt);
+    });
+    await rig.stopDaemon();
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('one');
+    await app.send('two');
+    await app.untilTold('unreachable');
+    expect(disk.rows.map(({ state }) => state)).toEqual(['pending', 'pending']);
+    await app.quit();
+
+    const next = new App(rig);
+    await next.hosted.start();
+    await rig.startDaemon();
+    await next.untilTold('idle: completed, two');
+    expect(ran).toEqual(['one', 'two']);
+    expect(app.told).toEqual(['unreachable']);
+    expect((await transcript()).filter((line) => line.startsWith('input'))).toEqual(['input one', 'input two']);
+  }, 60_000);
+
+  it('are not run when the user stops during the preparation, or when that fails', async () => {
+    const ran: string[] = [];
+    const rig = await start(async (claude, prompt) => {
+      ran.push(prompt);
+      claude.say(prompt);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    app.preparation = new Promise(() => {});
+    await app.send('stopped');
+    await app.untilTold('running');
+    expect(app.hosted.get(SESSION)!.stop()).toBe(true);
+    await app.untilTold('idle: stopped');
+
+    app.preparation = Promise.reject(new Error('no such branch'));
+    app.preparation.catch(() => {});
+    await app.send('failed');
+    await app.untilTold('idle: failed');
+    expect(app.told).toEqual(['running', 'idle: stopped', 'running', 'prompt failed: no such branch', 'idle: failed']);
+    expect(disk.rows.map(({ state }) => state)).toEqual(['failed', 'failed']);
+
+    app.preparation = Promise.resolve();
+    await app.send('runs');
+    await app.untilTold('idle: completed, runs');
+    expect(ran).toEqual(['runs']);
+  }, 30_000);
+});
+
+describe('what a turn waits for', () => {
+  it('is shown again after the app was closed, and the answer reaches Claude', async () => {
+    const rig = await start(async (claude) => {
+      const { behavior } = await claude.bash('make', { ask: true });
+      claude.say(`it was ${behavior}`);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await app.untilTold('asked: permission');
+    await app.quit();
+
+    const next = new App(rig);
+    await next.hosted.start();
+    await next.untilTold('asked: permission');
+    expect(next.told).toEqual(['waiting', 'asked: permission']);
+    next.answer({ kind: 'permission', decision: 'allow', scope: 'once' });
+    await next.untilTold('idle: completed, it was allow');
+    expect(next.told.slice(2)).toEqual(['answered: permission permission', 'running', 'idle: completed, it was allow']);
+  }, 30_000);
+
+  it('ends with a stop, also when that was pressed while the runner could not be reached', async () => {
+    const rig = await start(async (claude) => {
+      await claude.askUser('Which one?', ['a', 'b']);
+      claude.say('never');
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await app.untilTold('asked: question');
+    const wake = rig.link.freeze();
+    expect(app.hosted.get(SESSION)!.stop()).toBe(true);
+    wake();
+    await app.untilTold('idle: stopped');
+    expect(app.told).toEqual(['running', 'waiting', 'asked: question', 'answered: question none', 'idle: stopped']);
+  }, 30_000);
+
+  it('gives the runner a change of the session for the prompts that wait, and does not send back what the runner changed', async () => {
+    const seen: string[] = [];
+    let go = false;
+    const rig = await start(async (claude, prompt) => {
+      seen.push(claude.args.join(' ').match(/--permission-mode[ =](\w+)/)?.[1] ?? '');
+      if (prompt === 'one') await until('the user changed the mode', () => go);
+      claude.say(prompt);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('one');
+    await until('it runs', () => seen.length === 1 && disk.session.providerSessionId !== null);
+    const session = app.hosted.get(SESSION)!;
+    await session.changed();
+    const before = session['last'];
+    await session.changed();
+    expect(session['last']).toBe(before);
+    disk.session.mode = 'planning';
+    await session.changed();
+    await app.send('two');
+    await until('both are there', () => session['queue'].length === 1);
+    go = true;
+    await app.untilTold('idle: completed, two');
+    expect(seen[1]).not.toBe(seen[0]);
+  }, 30_000);
+});

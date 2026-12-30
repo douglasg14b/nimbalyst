@@ -67,8 +67,8 @@ export class Turns {
   /** The waiting prompts become these, in this order. Part of the caller's transaction. */
   setQueue(sessionId: string, promptIds: string[]): void {
     const { queue } = this.db.session(sessionId)!;
-    const named = promptIds.flatMap((id) => queue.filter((p) => p.promptId === id && !isWake(p)));
-    this.journal.write(sessionId, [{ kind: 'queue', prompts: [...queue.filter(isWake), ...named] }]);
+    const named = promptIds.flatMap((id) => queue.filter((p) => p.promptId === id && !p.own));
+    this.journal.write(sessionId, [{ kind: 'queue', prompts: [...queue.filter((p) => p.own), ...named] }]);
   }
 
   /** Ends the turn and drops what waits, except the prompts with `keepQueue`. False when nothing ran. */
@@ -76,7 +76,7 @@ export class Turns {
     const state = this.db.session(sessionId);
     if (!state) return false;
     // News of background work is always part of what is stopped.
-    const kept = keepQueue ? state.queue.filter((p) => !isWake(p)) : [];
+    const kept = keepQueue ? state.queue.filter((p) => !p.own) : [];
     if (kept.length < state.queue.length) this.journal.write(sessionId, [{ kind: 'queue', prompts: kept }]);
     const running = this.running.get(sessionId);
     if (running) running.stopped = true;
@@ -124,10 +124,11 @@ export class Turns {
     const state = this.db.session(sessionId);
     if (!state || this.stopping || this.running.has(sessionId) || state.queue.length === 0) return;
     const [prompt, ...rest] = state.queue;
+    // In this order: at no entry does the session look as if it had nothing to do.
     this.journal.write(sessionId, [
-      { kind: 'queue', prompts: rest },
       { kind: 'status', status: 'running', promptId: prompt.promptId },
-    ], (s) => (s.turn = { prompt, startedAt: Date.now() }));
+      { kind: 'queue', prompts: rest },
+    ],(s) => (s.turn = { prompt, startedAt: Date.now() }));
     const running: Running = { stopped: false, text: '', done: Promise.resolve() };
     this.running.set(sessionId, running);
     running.done = this.run(state, prompt, running)
@@ -273,22 +274,22 @@ export class Turns {
   private wake(sessionId: string, message: string): void {
     const state = this.db.session(sessionId);
     if (!state || (state.status === 'idle' && !this.running.has(sessionId))) return; // stopped meanwhile
-    this.journal.write(sessionId, [{ kind: 'queue', prompts: [{ promptId: `wake-${Date.now()}`, text: message, origin: WAKE_ORIGIN }, ...state.queue] }]);
+    this.journal.write(sessionId, [{ kind: 'queue', prompts: [{ promptId: `wake-${Date.now()}`, text: message, origin: WAKE_ORIGIN, own: true },...state.queue] }]);
     // After the provider's own work on the event.
     setImmediate(() => this.next(sessionId));
   }
 
   private ask(sessionId: string, kind: AskKind, askId: string, data: Record<string, unknown>): void {
-    this.journal.write(sessionId, [{ kind: 'ask', ask: { askId, kind, data } }, { kind: 'status', status: 'waiting' }]);
+    this.journal.write(sessionId, [{ kind: 'status', status: 'waiting' }, { kind: 'ask', ask: { askId, kind, data } }]);
   }
 
   private close(sessionId: string, askId: string, answer: AskAnswer | null): void {
     const state = this.db.session(sessionId);
     if (!state?.asks.some((ask) => ask.askId === askId)) return;
-    const waits = state.asks.length > 1;
+    const goesOn = state.status === 'waiting' && state.asks.length === 1 && !this.running.get(sessionId)?.stopped;
     this.journal.write(sessionId, [
       { kind: 'answered', askId, answer },
-      ...(state.status === 'waiting' && !waits ? [{ kind: 'status', status: 'running' } satisfies LogBody] : []),
+      ...(goesOn ? [{ kind: 'status', status: 'running' } satisfies LogBody] : []),
     ]);
   }
 
@@ -305,10 +306,6 @@ export class Turns {
       provider.resolveExitPlanModeConfirmation(askId, { approved, clearContext, feedback }, sessionId);
     }
   }
-}
-
-function isWake(prompt: QueuedPrompt): boolean {
-  return prompt.origin === WAKE_ORIGIN;
 }
 
 function summary(text: string): { summary?: string } {

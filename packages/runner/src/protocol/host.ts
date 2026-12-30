@@ -16,6 +16,7 @@ export interface LogMessage {
   content: string;
   metadata?: Record<string, unknown>;
   hidden?: boolean;
+  /** Of the row a prompt makes: the prompt's id. */
   providerMessageId?: string;
   searchable?: boolean;
   searchableText?: string | null;
@@ -135,6 +136,8 @@ export interface QueuedPrompt {
   context?: Record<string, unknown>;
   /** Problems of the setup that do not stop the turn, one line each; shown after the prompt. */
   notices?: string[];
+  /** The host made it itself, e.g. for news of a background task: no desktop knows it. */
+  own?: true;
 }
 
 export interface PromptAttachment {
@@ -191,8 +194,7 @@ export interface HostMethods {
   /** Ends the turn and drops the waiting prompts. keepQueue: the next of them runs instead. stopped: false when nothing ran. */
   'session.stop': { params: Command & { sessionId: string; keepQueue?: boolean }; result: { stopped: boolean } };
   'session.update': { params: Command & { sessionId: string; patch: SessionPatch; cwd?: string; plugins?: string[] }; result: Record<string, never> };
-  /** Archived or deleted: the host forgets it, its log too. */
-  'session.remove': { params: Command & { sessionId: string }; result: { removed: boolean } };
+  // No command removes a session: the host forgets one, its log too, when the runner purges it.
 }
 export type HostMethod = keyof HostMethods;
 export type HostCommand = { [M in HostMethod]: HostMethods[M]['params'] extends Command ? M : never }[HostMethod];
@@ -209,6 +211,8 @@ export interface HostedSummary {
   status: HostedStatus;
   /** The prompt of the turn that runs. */
   promptId: string | null;
+  /** The desktops' prompts that wait, by id, in order. */
+  queue: string[];
   asks: Ask[];
 }
 

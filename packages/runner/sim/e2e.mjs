@@ -538,8 +538,6 @@ if (phases.includes('host')) {
   inDev('-d', ['node', '/tmp/fakeApi.mjs', String(API_PORT)]);
   const first = await secondClient();
   let host = await desktop(first);
-  await host.command('session.remove', { sessionId: S });
-  entries.clear(); // what a broken off run left behind
   await host.command('session.create', {
     session: { sessionId: S, projectPath: '/e2e', title: S, hasBeenNamed: true, model: 'claude-code:haiku', mode: 'agent', providerSessionId: null, metadata: {}, cwd: info.workspaceDir, plugins: [] },
   });
@@ -565,10 +563,11 @@ if (phases.includes('host')) {
   await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'p2', text: 'COUNT' } });
   await until('the second turn', async () => ends().length === 2);
   check('the next turn continues the conversation', ends()[1].summary === '6', ends()[1].summary);
-  await host.command('session.remove', { sessionId: S });
+  await purge(S, 'e2e host done');
+  await until('the host forgets the purged session', async () =>
+    host.request('log.read', { sessionId: S, after: 0 }).then(() => false, (err) => /does not have session/.test(err.message)));
   host.close();
   await second.close();
-  await purge(S, 'e2e host done');
 }
 
 // Phase lifecycle: idle stop -> slim -> eviction, the copied session before the saved one; save_pending; runner_full.

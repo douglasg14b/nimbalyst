@@ -71,8 +71,14 @@ export function setUpProvider(setup: ProviderSetup): void {
 function writeMessages({ db, journal, attachments }: ProviderSetup, messages: CreateAgentMessageInput[]): void {
   db.transaction(() => {
     for (const { sessionId, createdAt, ...input } of messages) {
-      const message = input.direction === 'input' ? attachments.shown(sessionId, input, db.session(sessionId)?.turn?.prompt.attachments) : input;
-      journal.write(sessionId, [{ kind: 'message', message }], undefined, createdAt ? new Date(createdAt).getTime() : undefined);
+      const turn = input.direction === 'input' ? db.session(sessionId)?.turn : undefined;
+      // The first is the prompt itself; its id tells the desktop which row it may have shown already.
+      const message = turn
+        ? { ...attachments.shown(sessionId, input, turn.prompt.attachments), ...(turn.promptLogged ? {} : { providerMessageId: turn.prompt.promptId }) }
+        : input;
+      journal.write(sessionId, [{ kind: 'message', message }], (state) => {
+        if (turn && state.turn) state.turn.promptLogged = true;
+      }, createdAt ? new Date(createdAt).getTime() : undefined);
     }
   });
 }

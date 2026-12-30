@@ -16,7 +16,10 @@ import type { RunnerProcess } from './runnerProcess.ts';
 export interface HostClientOptions {
   client: ControlClient;
   runnerId: string;
-  /** Runs on every connection before the kept commands go out: hands the host its configuration, and reads the logs. */
+  /**
+   * Runs on every connection before the kept commands go out: hands the host its configuration. Its first part, up to
+   * where it waits for something, also comes before every entry that follows the hello.
+   */
   onHello?: (hello: HostHello) => Promise<void>;
   /** Pause before a new attempt after a failed one; doubles up to 30 s. Default 1 s. */
   retryMs?: number;
@@ -48,6 +51,8 @@ export class HostClient extends EventEmitter<HostClientEvents> {
   private readonly retryMs: number;
   private channel: RunnerProcess | null = null;
   private connected = false;
+  /** What the host sent right behind its hello, which onHello has to see first. Null once it has. */
+  private early: Array<Extract<HostToDesktop, { event: string }>> | null = [];
   private closed = false;
   private pause: number;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -121,6 +126,7 @@ export class HostClient extends EventEmitter<HostClientEvents> {
     this.retryTimer = null;
     const channel = this.client.openProcess({ runnerId: this.runnerId, sessionId: HOST_CHANNEL_SESSION, op: 'host' });
     this.channel = channel;
+    this.early = [];
     const lines = new JsonLines<HostToDesktop>();
     channel.stdout.on('data', (chunk: Buffer) => {
       if (channel === this.channel) for (const message of lines.push(chunk)) this.receive(message);
@@ -133,7 +139,12 @@ export class HostClient extends EventEmitter<HostClientEvents> {
     channel.once('error', gone);
     this.request('hello', {})
       .then(async (hello) => {
-        await this.onHello(hello);
+        if (channel !== this.channel) return;
+        const ready = this.onHello(hello);
+        const early = this.early ?? [];
+        this.early = null;
+        for (const message of early) this.receive(message);
+        await ready;
         if (channel !== this.channel) return;
         this.pause = this.retryMs;
         this.connected = true;
@@ -169,7 +180,8 @@ export class HostClient extends EventEmitter<HostClientEvents> {
 
   private receive(message: HostToDesktop): void {
     if ('event' in message) {
-      if (message.event === 'entry') this.emit('entry', message.sessionId, message.logId, message.entry);
+      if (this.early) this.early.push(message);
+      else if (message.event === 'entry') this.emit('entry', message.sessionId, message.logId, message.entry);
       else this.emit('live', message.sessionId, message.live);
       return;
     }

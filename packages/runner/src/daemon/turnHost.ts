@@ -103,6 +103,11 @@ export class TurnHost {
     return { stdin, stdout, stderr, closed, killLocal: leave };
   }
 
+  /** The session was purged. */
+  gone(sessionId: string): void {
+    this.send({ type: 'session.gone', sessionId });
+  }
+
   /** The daemon stops: the host starts nothing more and writes down which turns are about to be cut off. */
   async stopTurns(): Promise<void> {
     this.stopping = true;

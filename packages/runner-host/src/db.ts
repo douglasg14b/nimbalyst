@@ -11,7 +11,7 @@ import type { Ask, HostConfig, HostedSession, HostedStatus, LogBody, LogEntry, P
 export interface SessionState extends HostedSession {
   status: HostedStatus;
   /** The turn that runs. Still here when a new host starts: that turn was cut off. */
-  turn: { prompt: QueuedPrompt; startedAt: number } | null;
+  turn: { prompt: QueuedPrompt; startedAt: number; promptLogged?: boolean } | null;
   asks: Ask[];
   queue: QueuedPrompt[];
 }

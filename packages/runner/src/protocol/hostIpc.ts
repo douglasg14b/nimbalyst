@@ -40,6 +40,8 @@ export type DaemonToHost =
   | { type: 'client.open'; clientId: string }
   | { type: 'client.data'; clientId: string; data: Uint8Array }
   | { type: 'client.close'; clientId: string }
+  /** The runner has purged the session (archived or deleted), its save too: forget it. */
+  | { type: 'session.gone'; sessionId: string }
   /** The daemon is about to end every turn and exit. Start nothing more, and answer `stopped`. */
   | { type: 'stop' }
   /** Every turn has ended: leave. */

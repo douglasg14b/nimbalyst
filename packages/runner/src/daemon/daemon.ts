@@ -48,7 +48,7 @@ export interface RunnerDaemonOptions {
   /** Channel ops and the mirror; without it every non-claude op is refused. */
   ops?: OpRunner;
   /** Drives the hosted sessions; without it a desktop drives them all. */
-  host?: Pick<TurnHost, 'openClient' | 'stopTurns' | 'exit'>;
+  host?: Pick<TurnHost, 'openClient' | 'gone' | 'stopTurns' | 'exit'>;
   send: (msg: RunnerToControl) => void;
   name: string;
   daemonVersion: string;
@@ -436,8 +436,10 @@ export class RunnerDaemon {
       }
       case 'session.purge': {
         const sessionId = validateSessionId(params.sessionId);
+        const evicted = params.keepSave === true;
         const freedBytes = await this.beforeVmEnds(sessionId, () =>
-          saver.purge(sessionId, params.keepSave === true, () => processes.killSession(sessionId), () => store.purge(sessionId)));
+          saver.purge(sessionId, evicted, () => processes.killSession(sessionId), () => store.purge(sessionId)));
+        if (!evicted) this.opts.host?.gone(sessionId);
         changed();
         return { freedBytes };
       }

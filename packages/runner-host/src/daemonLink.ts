@@ -15,6 +15,7 @@ export interface DaemonLinkEvents {
   clientOpen: (clientId: string) => void;
   clientData: (clientId: string, data: Uint8Array) => void;
   clientClose: (clientId: string) => void;
+  sessionGone: (sessionId: string) => void;
   stop: () => void;
 }
 
@@ -80,6 +81,9 @@ export class DaemonLink {
         return;
       case 'client.close':
         this.events.clientClose(msg.clientId);
+        return;
+      case 'session.gone':
+        this.events.sessionGone(msg.sessionId);
         return;
       case 'stop':
         this.events.stop();

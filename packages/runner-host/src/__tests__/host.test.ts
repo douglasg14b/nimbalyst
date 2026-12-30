@@ -114,9 +114,14 @@ describe('a prompt with files', () => {
     expect(rig.claudes[0].content).toContainEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: image.toString('base64') } });
     const row = desktop.bodies(sessionId, 'message').find(({ message }) => message.direction === 'input')!;
     expect(row.message.metadata?.attachments).toEqual(shown);
+    expect(row.message.providerMessageId).toBe('look');
 
-    await desktop.host.command('session.remove', { sessionId });
-    expect(files(join(rig.dataDir, 'host')).filter((file) => blobs.some((id) => file.includes(id)))).toEqual([]);
+    // Archived: the host forgets the session with the runner.
+    const kept = (): string[] => files(join(rig.dataDir, 'host')).filter((file) => blobs.some((id) => file.includes(id)));
+    expect(kept()).toHaveLength(2);
+    await desktop.client.controlRpc('session.purge', { sessionId, reason: 'archived', force: true });
+    await until('the files are gone', () => kept().length === 0);
+    await expect(desktop.prompt(sessionId, 'more')).rejects.toThrow('does not have session');
   }, 30_000);
 });
 

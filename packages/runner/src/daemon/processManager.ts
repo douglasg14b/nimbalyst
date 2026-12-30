@@ -76,7 +76,7 @@ export interface SpawnRequest extends ProcessSpec {
   channelId: number;
 }
 
-/** A client on this runner: the session host. It has no channel, so a lost control server connection does not reach it. */
+/** A client on this runner: the turn host. It has no channel, so a lost control server connection does not reach it. */
 export interface LocalClient {
   stdout(chunk: Buffer): void;
   stderr(chunk: Buffer): void;
@@ -226,7 +226,7 @@ export class ProcessManager {
    */
   attach(channelId: number, processId: string, sessionId?: string, resumeFromOffset?: number): ReplayInfo {
     const live = this.processes.get(processId);
-    if (live?.local) throw new DaemonError('bad_request', `process ${processId} belongs to the session host`);
+    if (live?.local) throw new DaemonError('bad_request', `process ${processId} belongs to the turn host`);
     const result = this.results.get(processId);
     const from = live ?? result;
     if (!from || (sessionId !== undefined && from.sessionId !== sessionId)) throw new DaemonError('not_found', `no process ${processId}`);
@@ -368,7 +368,7 @@ export class ProcessManager {
 
   /**
    * Everything that runs, transfers that need no session included: the updater waits for all of it, unless it was asked not to.
-   * Not the desktops' connections to the session host, which last as long as the desktops do.
+   * Not the desktops' connections to the turn host, which last as long as the desktops do.
    */
   get running(): number {
     return [...this.processes.values()].filter((e) => e.op !== 'host').length;

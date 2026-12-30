@@ -185,6 +185,7 @@ resolve_release() {
     VERSION="dev"; SRC_DIR="$BUNDLE_DIR"
   fi
   [ -f "$SRC_DIR/src/daemon/main.ts" ] || die "$SRC_DIR does not look like packages/runner"
+  [ -f "$SRC_DIR/dist/host.mjs" ] || die "$SRC_DIR has no dist/host.mjs; build it first: node packages/runner-host/build.mjs"
   if [ "$VERSION" != "dev" ] && [ ! -d "$SRC_DIR/node_modules" ]; then die "the release bundle in $SRC_DIR has no node_modules"; fi
   case "$AUTO_UPDATE" in
     1|0) ;;
@@ -213,7 +214,7 @@ read_pins() {
   NODE_SHA256="${pin[NODE_SHA256]:-}"
   KATA_VERSION="${KATA_VERSION:-${pin[KATA_VERSION]:-}}"
   if [ "$KATA_VERSION" = "${pin[KATA_VERSION]:-}" ]; then KATA_ASSET="${pin[KATA_ASSET]:-}"; KATA_SHA256="${pin[KATA_SHA256]:-}"; fi
-  CLAUDE_SDK_VERSION="${CLAUDE_SDK_VERSION:-${pin[CLAUDE_SDK_VERSION]:-0.3.329}}"
+  CLAUDE_SDK_VERSION="${CLAUDE_SDK_VERSION:-${pin[CLAUDE_SDK_VERSION]:-0.3.354}}"
   if [ "$CLAUDE_SDK_VERSION" = "${pin[CLAUDE_SDK_VERSION]:-}" ]; then CLAUDE_SDK_INTEGRITY="${pin[CLAUDE_SDK_INTEGRITY]:-}"; fi
   GH_VERSION="${pin[GH_VERSION]:-}"
   GH_SHA256="${pin[GH_SHA256]:-}"
@@ -738,6 +739,7 @@ install_release() {
     rm -rf "$staging"
     mkdir -p "$staging"
     cp -R "$SRC_DIR/src" "$SRC_DIR/docker" "$SRC_DIR/installer" "$SRC_DIR/package.json" "$staging/"
+    install -D -m 0644 "$SRC_DIR/dist/host.mjs" "$staging/dist/host.mjs"
     for f in versions.env README.md; do if [ -f "$SRC_DIR/$f" ]; then cp "$SRC_DIR/$f" "$staging/"; fi; done
     find "$staging" -type d -name __tests__ -prune -exec rm -rf {} +
     find "$staging" -type f \( -name '*.sh' -o -name '*.env' \) -exec sed -i 's/\r$//' {} +

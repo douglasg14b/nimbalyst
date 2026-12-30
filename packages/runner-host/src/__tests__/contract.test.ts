@@ -31,7 +31,7 @@ async function asked(sessionId: string, nth: number) {
 
 const over = (sessionId: string, turns = 1) => until(`turn ${turns} is over`, () => desktop.ends(sessionId).length === turns);
 
-describe('the provider, as the session host uses it', () => {
+describe('the provider, as the turn host uses it', () => {
   it('gives the conversation id and the usage, and continues the conversation in the next turn', async () => {
     scripts['say hello'] = async (claude) => claude.say('hello');
     await desktop.create('s1');

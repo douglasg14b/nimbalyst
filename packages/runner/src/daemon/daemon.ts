@@ -21,7 +21,7 @@ import type { Inventory } from './inventory.ts';
 import { DATA_OPS, runsInSession, type DataOp, type OpRunner } from './ops.ts';
 import type { ExecTarget } from './exec.ts';
 import type { LocalClient, ProcessManager } from './processManager.ts';
-import type { SessionHost } from './sessionHost.ts';
+import type { TurnHost } from './turnHost.ts';
 import { within, type SessionSaver } from './sessionSaver.ts';
 import type { SaveFiles } from './transfer/saveFiles.ts';
 import { validateRepoId, validateShas } from './transfer/store.ts';
@@ -48,7 +48,7 @@ export interface RunnerDaemonOptions {
   /** Channel ops and the mirror; without it every non-claude op is refused. */
   ops?: OpRunner;
   /** Drives the hosted sessions; without it a desktop drives them all. */
-  host?: Pick<SessionHost, 'openClient' | 'stopTurns' | 'exit'>;
+  host?: Pick<TurnHost, 'openClient' | 'stopTurns' | 'exit'>;
   send: (msg: RunnerToControl) => void;
   name: string;
   daemonVersion: string;
@@ -225,7 +225,7 @@ export class RunnerDaemon {
       this.assertNotStopping();
       const op = msg.op ?? 'claude';
       if (op === 'host') {
-        if (!this.opts.host) throw new DaemonError('bad_request', 'this runner has no session host');
+        if (!this.opts.host) throw new DaemonError('bad_request', 'this runner has no turn host');
         this.opts.processes.spawnOp({ channelId, sessionId, op, handle: this.opts.host.openClient() });
         return;
       }
@@ -239,7 +239,7 @@ export class RunnerDaemon {
         this.opts.processes.spawnOp({ channelId, sessionId, op: op as DataOp, handle });
         return;
       }
-      if (this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is driven by the runner's session host`);
+      if (this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is driven by the runner's turn host`);
       if (msg.turn !== undefined && !Number.isSafeInteger(msg.turn)) throw new DaemonError('bad_request', 'turn must be an integer');
       const have = validateShas(msg.have, 'have');
       this.opts.processes.spawn({ channelId, ...this.claudeSpec(sessionId, msg) });
@@ -260,12 +260,12 @@ export class RunnerDaemon {
     return { sessionId, target, args: args as string[], env: env as Record<string, string>, cwd: (cwd as string | undefined) ?? target.workspaceDir };
   }
 
-  /** The session host starts Claude in a session it drives. The runner counts the turn, and says so before the inventory does. */
+  /** The turn host starts Claude in a session it drives. The runner counts the turn, and says so before the inventory does. */
   startHosted(request: { processId: string; sessionId: string; args: string[]; env: Record<string, string>; cwd?: string }, client: LocalClient): void {
     this.assertNotStopping();
     const { saver, processes, send } = this.opts;
     const sessionId = validateSessionId(request.sessionId);
-    if (!saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the session host`);
+    if (!saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the turn host`);
     if (processes.hasClaude(sessionId)) throw new DaemonError('bad_request', `Claude is running in session ${sessionId}`);
     this.assertNotPaused(sessionId);
     const spec = this.claudeSpec(sessionId, request);
@@ -286,7 +286,7 @@ export class RunnerDaemon {
     send({ type: 'turn', sessionId, turn, state: 'started' });
   }
 
-  /** The session host takes the session over, once no desktop runs Claude in it. */
+  /** The turn host takes the session over, once no desktop runs Claude in it. */
   claim(rawSessionId: string): void {
     const sessionId = validateSessionId(rawSessionId);
     const { saver, processes } = this.opts;

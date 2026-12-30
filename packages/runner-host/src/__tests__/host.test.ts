@@ -1,5 +1,5 @@
 // @vitest-environment node
-// Runner sessions driven by the session host: the real control server, daemon, host and
+// Runner sessions driven by the turn host: the real control server, daemon, host and
 // provider, with a scripted Claude, and a desktop that comes and goes.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';

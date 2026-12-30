@@ -27,7 +27,7 @@ export function runsInSession(op: ChannelOp): boolean {
 /**
  * Ops that end with their channel. A transfer that resumes is started again at an
  * offset, a port forward is a live TCP stream with nothing to replay, and a desktop
- * asks the session host for what it missed.
+ * asks the turn host for what it missed.
  */
 export function endsWithChannel(op: ChannelOp): boolean {
   return op === 'port.forward' || op === 'host' || (isTransferOp(op) && TRANSFERS[op].resumes);

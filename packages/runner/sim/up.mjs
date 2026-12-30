@@ -14,6 +14,8 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { buildHost } from '../../runner-host/build.mjs';
+
 const simDir = dirname(fileURLToPath(import.meta.url));
 const ports = process.argv.includes('--ports');
 const cache = process.argv.includes('--cache');
@@ -45,7 +47,10 @@ if (!existsSync(controlConfigPath)) {
 }
 
 const args = ['compose', ...(sim.project ? ['-p', sim.project] : []), '-f', join(simDir, sim.compose), 'up', '-d'];
-if (!process.argv.includes('--no-build')) args.push('--build');
+if (!process.argv.includes('--no-build')) {
+  await buildHost();
+  args.push('--build');
+}
 const env = sim.project ? { ...process.env, SIM_PORT: String(sim.port), SIM_SECRETS: sim.secrets, SIM_RUNNER_NAME: sim.runnerId } : process.env;
 execFileSync('docker', args, { stdio: 'inherit', env });
 console.log(`[sim] control server on ws://localhost:${sim.port}/v1/connect, runner ${sim.runnerId}`);

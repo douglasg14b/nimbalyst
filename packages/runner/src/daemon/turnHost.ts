@@ -1,4 +1,4 @@
-// The session host as a child process of the daemon (packages/runner-host): it decides what
+// The turn host as a child process of the daemon (packages/runner-host): it decides what
 // runs in the sessions it drives, and the daemon does it (protocol/hostIpc.ts). It is
 // started again when it ends. Its Claude processes are ended first, and so saved: the new
 // host continues those turns, since nothing can rejoin a running one.
@@ -14,7 +14,7 @@ import { DaemonError, toRpcError } from './errors.ts';
 import type { ExecHandle, ExitStatus } from './exec.ts';
 import type { ProcessManager } from './processManager.ts';
 
-export interface SessionHostOptions {
+export interface TurnHostOptions {
   /** The host's one file; run with this Node. */
   file: string;
   /** Its whole environment. HOST_DIR is where it keeps its database. */
@@ -38,8 +38,8 @@ interface Client {
   end(): void;
 }
 
-export class SessionHost {
-  private readonly opts: SessionHostOptions;
+export class TurnHost {
+  private readonly opts: TurnHostOptions;
   private readonly log: Logger;
   private child: ChildProcess | null = null;
   private ready = false;
@@ -52,7 +52,7 @@ export class SessionHost {
   private onStopped: (() => void) | null = null;
   private exited: Promise<void> = Promise.resolve();
 
-  constructor(opts: SessionHostOptions) {
+  constructor(opts: TurnHostOptions) {
     this.opts = opts;
     this.log = opts.logger ?? noopLogger;
     this.pause = opts.restartMs ?? 1_000;
@@ -63,9 +63,9 @@ export class SessionHost {
     const child = spawn(process.execPath, [this.opts.file], { env: this.opts.env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'advanced' });
     this.child = child;
     createInterface({ input: child.stdout! }).on('line', (line) => this.logLine(line));
-    createInterface({ input: child.stderr! }).on('line', (line) => this.log.warn(`session host: ${line}`));
+    createInterface({ input: child.stderr! }).on('line', (line) => this.log.warn(`turn host: ${line}`));
     child.on('message', (msg) => this.handle(msg as HostToDaemon));
-    child.on('error', (err) => this.log.error(`session host: ${err.message}`, { err: err.message }));
+    child.on('error', (err) => this.log.error(`turn host: ${err.message}`, { err: err.message }));
     this.exited = new Promise((resolve) => {
       child.once('close', (code, signal) => {
         resolve();
@@ -76,7 +76,7 @@ export class SessionHost {
 
   /** A desktop's connection to the host, as the stdin and stdout of a channel op. */
   openClient(): ExecHandle {
-    if (!this.ready || this.stopping) throw new DaemonError('restarting', "the runner's session host is starting; try again in a moment");
+    if (!this.ready || this.stopping) throw new DaemonError('restarting', "the runner's turn host is starting; try again in a moment");
     const clientId = randomUUID();
     const stdin = new PassThrough();
     const stdout = new PassThrough();
@@ -109,7 +109,7 @@ export class SessionHost {
     await new Promise<void>((resolve) => {
       this.onStopped = resolve;
       timer = setTimeout(() => {
-        this.log.warn('stopping without the session host: it does not answer');
+        this.log.warn('stopping without the turn host: it does not answer');
         resolve();
       }, STOP_TURNS_MS);
       this.send({ type: 'stop' });
@@ -131,14 +131,14 @@ export class SessionHost {
 
   private send(msg: DaemonToHost): void {
     // A host that is just ending: what it misses, the next one reads from its database.
-    if (this.child?.connected) this.child.send(msg, (err) => { if (err) this.log.debug(`session host: ${err.message}`); });
+    if (this.child?.connected) this.child.send(msg, (err) => { if (err) this.log.debug(`turn host: ${err.message}`); });
   }
 
   private handle(msg: HostToDaemon): void {
     switch (msg.type) {
       case 'ready':
         this.ready = true;
-        this.log.info('session host is ready');
+        this.log.info('turn host is ready');
         return;
       case 'session.claim':
         this.answer(msg.id, () => this.opts.daemon().claim(msg.sessionId));
@@ -165,7 +165,7 @@ export class SessionHost {
         this.onStopped?.();
         return;
       default:
-        this.log.warn(`ignored a message of the session host: ${(msg as { type: string }).type}`);
+        this.log.warn(`ignored a message of the turn host: ${(msg as { type: string }).type}`);
     }
   }
 
@@ -188,7 +188,7 @@ export class SessionHost {
       this.send({ type: 'reply', id, ok: true });
     } catch (err) {
       const error = toRpcError(err);
-      this.log.warn(`session host asked for something that failed: ${error.message}`, { code: error.code, err: error.message });
+      this.log.warn(`turn host asked for something that failed: ${error.message}`, { code: error.code, err: error.message });
       this.send({ type: 'reply', id, ok: false, error });
     }
   }
@@ -199,9 +199,9 @@ export class SessionHost {
     this.onStopped?.();
     for (const client of [...this.clients.values()]) client.end();
     if (this.stopping) return;
-    this.log.error(`the session host ended (${signal ?? `code ${code}`}); its turns are ended, and it is started again`, { code, signal });
+    this.log.error(`the turn host ended (${signal ?? `code ${code}`}); its turns are ended, and it is started again`, { code, signal });
     await Promise.all([...new Set(this.owned.values())].map((sessionId) => this.opts.processes.killSession(sessionId)))
-      .catch((err: unknown) => this.log.error(`ending the session host's turns: ${errorMessage(err)}`, { err: errorMessage(err) }));
+      .catch((err: unknown) => this.log.error(`ending the turn host's turns: ${errorMessage(err)}`, { err: errorMessage(err) }));
     this.owned.clear();
     if (this.stopping) return;
     if (Date.now() - startedAt > RESTART_RESET_MS) this.pause = this.opts.restartMs ?? 1_000;
@@ -213,10 +213,10 @@ export class SessionHost {
   private logLine(line: string): void {
     try {
       const { level, msg, time: _time, service: _service, ...fields } = JSON.parse(line) as Record<string, unknown>;
-      if (isLogLevel(level) && typeof msg === 'string') return this.log[level](`session host: ${msg}`, fields);
+      if (isLogLevel(level) && typeof msg === 'string') return this.log[level](`turn host: ${msg}`, fields);
     } catch {
       // not a record
     }
-    this.log.debug(`session host: ${line}`);
+    this.log.debug(`turn host: ${line}`);
   }
 }

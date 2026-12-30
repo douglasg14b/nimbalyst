@@ -86,7 +86,8 @@ beforeEach(async () => {
 afterEach(async () => {
   await client?.close();
   await rig?.close();
-  fs.rmSync(root, { recursive: true, force: true });
+  // The runner packs a save after the turn has ended, and may still write.
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 // The scripts run on the runner, which is Linux.

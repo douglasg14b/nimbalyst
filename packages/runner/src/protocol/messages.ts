@@ -5,7 +5,7 @@
 import { TRANSFER_OPS, type TransferOp } from './transfer.ts';
 
 /**
- * 6: the session host on the runner drives turns, and counts them. The
+ * 6: the turn host on the runner drives turns, and counts them. The
  * control server starts no session on a runner of another version (`outdated`),
  * and the desktop refuses a control server of another version.
  */
@@ -643,7 +643,7 @@ export interface RpcError {
  * What a channel runs (rev 3). claude: the CLI (default). port.forward: stdin and
  * stdout carry the port mux (src/protocol/portMux.ts) to loopback ports in the
  * session's dev container; it runs until the client ends stdin and is killed on
- * detach. host: JSON lines to and from the runner's session host (host.ts), for as
+ * detach. host: JSON lines to and from the runner's turn host (host.ts), for as
  * long as the client is there; it needs no session. The rest are transfers, described in transfer.ts. Every op but claude
  * reports success through `exit` code 0.
  */
@@ -737,7 +737,7 @@ export interface RunnerInventorySession {
   bytes: { ws: number; home: number; docker: number };
   homeInStore?: boolean;
   processes: number;
-  /** Driven by the session host, with the turn the runner has counted for it. */
+  /** Driven by the turn host, with the turn the runner has counted for it. */
   hosted?: { turn: number };
   /** Absent when there are none, and from a runner before 0.1.21. */
   leftovers?: LeftoverProcess[];

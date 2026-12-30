@@ -98,6 +98,14 @@ jobs:
             exit 1
           fi
 
+      # For the turn host, which the bundle and the runner image carry as one file. No
+      # install script of a dependency runs beside this job's tokens.
+      - name: Install the turn host's dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts --filter '@nimbalyst/runner-host...'
+
+      # Also leaves packages/runner/dist/host.mjs, which the runner image copies.
       - name: Build the bundle
         env:
           GITHUB_TOKEN: ${{ github.token }}

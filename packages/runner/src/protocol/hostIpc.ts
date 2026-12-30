@@ -1,4 +1,4 @@
-// What the runner daemon and its session host say to each other, over the IPC channel of
+// What the runner daemon and its turn host say to each other, over the IPC channel of
 // the host's child process (advanced serialization, so bytes travel as Uint8Array).
 // The host decides what runs; the daemon starts, saves and ends it like any other
 // Claude process, and carries the desktops' channels to the host without reading them.

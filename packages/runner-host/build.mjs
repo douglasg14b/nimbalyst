@@ -1,4 +1,4 @@
-// Bundles the session host into one file, for the runner's image and release:
+// Bundles the turn host into one file, for the runner's image and release:
 //   node build.mjs [outfile]     (default: ../runner/dist/host.mjs)
 // It takes the runtime's source, so no Node build of the runtime is needed first.
 import { dirname, join } from 'node:path';

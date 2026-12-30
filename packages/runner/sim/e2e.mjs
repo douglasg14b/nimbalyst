@@ -5,6 +5,10 @@
 //   node sim/e2e.mjs                 all phases
 //   node sim/e2e.mjs basic reattach  chosen phases
 //
+//   node sim/e2e.mjs host            the turn host: a turn goes on and ends while no desktop is
+//                                    connected and the control server restarts, and a desktop
+//                                    then gets all of it. The model is fakeApi.mjs: no token.
+//
 // Phases on state and transfers. Without a token a turn is `claude --version`: the
 // runner counts and saves that like any other.
 //   rebuild    a session's save alone is enough to resume its conversation in a new VM.
@@ -48,7 +52,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { ControlClient, createRunnerSpawner } from '../src/client/index.ts';
+import { ControlClient, createRunnerSpawner, HostClient } from '../src/client/index.ts';
 import { DEFAULT_ENV_ALLOWLIST } from '../src/protocol/claudeEnv.ts';
 
 const simDir = dirname(fileURLToPath(import.meta.url));
@@ -495,6 +499,76 @@ if (phases.includes('reattach')) {
   results.reattach = { result: r?.result, isError: r?.is_error, restarted };
   results.reattachFile = execFileSync('docker', ['compose', '-f', SIM.compose, 'exec', '-T', 'runner',
     'sh', '-c', `docker exec $(docker ps -q --filter label=nimbalyst.session=e2e-reattach) cat ${info.workspaceDir}/reattach.txt`], { encoding: 'utf8' }).trim();
+}
+
+// Phase host: a turn of the runner's own, with nobody connected.
+if (phases.includes('host')) {
+  const S = 'e2e-host';
+  const API_PORT = 8199;
+  const entries = new Map();
+  /** A desktop: hands the turn host its configuration and copies the session's log. */
+  const desktop = async (control) => {
+    const host = new HostClient({
+      client: control, runnerId: RUNNER_ID,
+      onHello: async hello => {
+        await host.request('configure', {
+          config: { claudeToken: 'sim', githubToken: null, settingsEnv: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${API_PORT}` }, claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false } },
+          projects: [{ projectPath: '/e2e', trust: { trusted: true, mode: 'bypass-all' }, allowRules: [], localAllowRules: [], cliEnv: {} }],
+        });
+        if (!hello.sessions.some(s => s.sessionId === S)) return;
+        for (let more = true; more;) {
+          const page = await host.request('log.read', { sessionId: S, after: Math.max(0, ...entries.keys()) });
+          for (const entry of page.entries) entries.set(entry.seq, entry);
+          more = page.more;
+        }
+      },
+    });
+    host.on('entry', (_id, _log, entry) => entries.set(entry.seq, entry));
+    host.on('failed', err => log('host', `failed: ${err.message}`));
+    await new Promise(resolve => host.once('connected', resolve));
+    return host;
+  };
+  const ends = () => [...entries.values()].filter(e => e.body.kind === 'status' && e.body.end).map(e => e.body.end);
+  await purge(S, 'e2e fresh start').catch(() => {});
+  const info = await createSession(S);
+  // The dev container has a network of its own, so the API runs in it, not beside it.
+  const inDev = (flag, command, input) => execFileSync('docker',
+    ['exec', '-i', SIM.runnerContainer, 'docker', 'exec', '-i', `nim-host-${S}`, 'docker', 'exec', flag, 'nim-dev', ...command], { encoding: 'utf8', input }).trim();
+  inDev('-i', ['sh', '-c', 'cat > /tmp/fakeApi.mjs'], readFileSync(join(simDir, 'fakeApi.mjs')));
+  inDev('-d', ['node', '/tmp/fakeApi.mjs', String(API_PORT)]);
+  const first = await secondClient();
+  let host = await desktop(first);
+  await host.command('session.remove', { sessionId: S });
+  entries.clear(); // what a broken off run left behind
+  await host.command('session.create', {
+    session: { sessionId: S, projectPath: '/e2e', title: S, hasBeenNamed: true, model: 'claude-code:haiku', mode: 'agent', providerSessionId: null, metadata: {}, cwd: info.workspaceDir, plugins: [] },
+  });
+  await host.command('session.prompt', {
+    sessionId: S,
+    prompt: { promptId: 'p1', text: 'RUN 6 sleep 3; date +%s%3N >> times.txt' },
+  });
+  await until('the first tool call', async () => [...entries.values()].some(e => JSON.stringify(e.body).includes('times.txt') && e.body.message?.direction === 'output'));
+  const seen = entries.size;
+  host.close();
+  await first.close();
+  restartControl();
+  const left = Date.now();
+  log('host', `desktop gone after ${seen} entries, control server restarted`);
+  await sleep(25_000);
+  const back = Date.now();
+  const second = await secondClient();
+  host = await desktop(second);
+  const during = inDev('-i', ['cat', `${info.workspaceDir}/times.txt`]).split('\n').map(Number).filter(t => t > left && t < back);
+  check('the turn goes on without a desktop', during.length >= 5, `${during.length} tool calls while it was gone`);
+  check('the turn ends without a desktop', ends().length === 1 && ends()[0].outcome === 'completed', JSON.stringify(ends()[0] ?? null));
+  check('the desktop gets every entry', [...entries.keys()].sort((a, b) => a - b).every((seq, i) => seq === i + 1), `${entries.size} entries`);
+  await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'p2', text: 'COUNT' } });
+  await until('the second turn', async () => ends().length === 2);
+  check('the next turn continues the conversation', ends()[1].summary === '6', ends()[1].summary);
+  await host.command('session.remove', { sessionId: S });
+  host.close();
+  await second.close();
+  await purge(S, 'e2e host done');
 }
 
 // Phase lifecycle: idle stop -> slim -> eviction, the copied session before the saved one; save_pending; runner_full.

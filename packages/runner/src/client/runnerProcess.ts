@@ -294,7 +294,7 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
 
   /**
    * The runner ends a transfer that resumes by offset when its channel drops, and
-   * keeps what it has; likewise a connection to the session host. The caller opens it
+   * keeps what it has; likewise a connection to the turn host. The caller opens it
    * again from there, so waiting to reattach would only delay that. (port.forward
    * handles `detached` itself.)
    */

@@ -3,6 +3,7 @@
 # a session host on this engine (README "Isolation"), and the dev container nests
 # inside that. Build context: packages/runner.
 #
+#   node ../runner-host/build.mjs
 #   docker build -f docker/runner.Dockerfile -t nim-runner .
 #   docker run -d --privileged -e CONTROL_URL=ws://host.docker.internal:8787 -e RUNNER_TOKEN=... nim-runner
 #
@@ -14,7 +15,8 @@
 # context in /opt/session-host, and the daemon builds it on the runner's engine on
 # first use (tag nim-session-host:<hash of that directory>).
 
-ARG CLAUDE_SDK_VERSION=0.3.329
+# Like the CLAUDE_SDK_VERSION of versions.env.
+ARG CLAUDE_SDK_VERSION=0.3.354
 # The GitHub CLI pin from versions.env (GH_VERSION, GH_SHA256, GH_SHA256_ARM64); keep them in step.
 ARG GH_VERSION=2.106.0
 ARG GH_SHA256=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033
@@ -75,6 +77,8 @@ WORKDIR /opt/runner
 COPY package.json ./
 COPY --from=deps /opt/runner/node_modules ./node_modules
 COPY src ./src
+# The turn host, bundled beforehand: node packages/runner-host/build.mjs (sim/up.mjs does it).
+COPY dist/host.mjs ./dist/host.mjs
 
 # Build context for the session host image.
 COPY --from=claude /pack/package/claude /opt/session-host/claude

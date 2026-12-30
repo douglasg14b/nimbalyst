@@ -1,4 +1,4 @@
-// The real control server, daemon and session host, with a scripted Claude, and a desktop
+// The real control server, daemon and turn host, with a scripted Claude, and a desktop
 // that only has the host's protocol.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -112,7 +112,7 @@ export async function startHostRig(claude: ClaudeScript, options: Omit<TransferR
     rig, dir,
     stop: async () => {
       await rig.close();
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     },
   };
 }

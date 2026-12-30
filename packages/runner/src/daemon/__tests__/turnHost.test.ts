@@ -1,5 +1,5 @@
 // @vitest-environment node
-// The daemon's side of the session host, with a puppet as the host: it sends the daemon
+// The daemon's side of the turn host, with a puppet as the host: it sends the daemon
 // what a desktop's channel tells it to, and reports there what the daemon sends it. The
 // real host is tested in packages/runner-host.
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -13,7 +13,7 @@ import type { RunnerToControl } from '../../protocol/messages.ts';
 import { RunnerDaemon } from '../daemon.ts';
 import type { ExecHandle } from '../exec.ts';
 import { ProcessManager } from '../processManager.ts';
-import { SessionHost } from '../sessionHost.ts';
+import { TurnHost } from '../turnHost.ts';
 import { SessionSaver } from '../sessionSaver.ts';
 import { SaveFiles } from '../transfer/saveFiles.ts';
 import { FakeBackend, FakeStore, flush, waitUntil } from './fakes.ts';
@@ -49,7 +49,7 @@ async function setup() {
   const saves = new SaveFiles({ dir: join(dir, 'saves') });
   saves.init();
   const saver = new SessionSaver({ run: async () => ({ code: 0, stdout: '', stderr: '' }), files: saves, store, hasClaude: (id) => processes.hasClaude(id), send });
-  const host = new SessionHost({ file, env: {}, processes, daemon: () => daemon, restartMs: 10 });
+  const host = new TurnHost({ file, env: {}, processes, daemon: () => daemon, restartMs: 10 });
   const daemon: RunnerDaemon = new RunnerDaemon({ store, processes, saver, saves, send, host, name: 'r', daemonVersion: '1' });
   host.start();
   cleanups.push(() => host.exit());

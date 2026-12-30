@@ -1,4 +1,4 @@
-// The session host's entry point. The runner's daemon starts it (sessionHost.ts) and talks
+// The turn host's entry point. The runner's daemon starts it (turnHost.ts) and talks
 // to it over IPC; without that channel it has nothing to do and ends.
 //
 // Env: HOST_DIR is where its database is. Nothing else of the daemon's environment comes along.
@@ -18,13 +18,13 @@ import { Turns } from './turns.ts';
 const KEEP_LOG_MS = 7 * 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-const logger = createLogger({ sink: jsonLineSink({ service: 'session-host' }) });
+const logger = createLogger({ sink: jsonLineSink({ service: 'turn-host' }) });
 // The provider writes prompts and tool inputs to the console, which has no place in a runner's log.
 for (const method of ['log', 'info', 'debug', 'warn', 'error', 'trace'] as const) console[method] = () => {};
 
 const dir = process.env.HOST_DIR;
 if (!process.send || !dir) {
-  logger.error('the session host is started by the runner daemon');
+  logger.error('the turn host is started by the runner daemon');
   process.exit(2);
 }
 
@@ -156,4 +156,4 @@ process.on('unhandledRejection', (err) => logger.error(`unhandled rejection: ${e
 
 setInterval(() => db.prune(Date.now() - KEEP_LOG_MS), PRUNE_INTERVAL_MS).unref();
 post({ type: 'ready' });
-logger.info(`session host started with ${db.sessions().length} sessions`);
+logger.info(`turn host started with ${db.sessions().length} sessions`);

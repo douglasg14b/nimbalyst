@@ -33,6 +33,8 @@ const FORK_TESTS = [
   'packages/runtime/src/ai/server/providers/claudeCode/__tests__/remoteControl.test.ts',
   'packages/electron/src/main/ipc/__tests__/RemoteControlHandlers.test.ts',
   'packages/electron/src/main/services/ai/__tests__/remoteControlWake.test.ts',
+  // fork/autonomous-runners: what a runner's turn host relies on in upstream's Claude provider
+  'packages/runner-host/src/__tests__/contract.test.ts',
 ];
 
 async function latestStableTag() {

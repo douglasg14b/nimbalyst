@@ -1,4 +1,4 @@
-// Desktop <-> session host: JSON lines over a channel with op `host`. The control server
+// Desktop <-> turn host: JSON lines over a channel with op `host`. The control server
 // and the daemon forward it unread.
 //
 // The host writes everything that happens in a session to that session's log, and to disk,
@@ -223,7 +223,7 @@ export type HostToDesktop =
   | { event: 'live'; sessionId: string; live: LiveUpdate };
 
 /** `sessionId` of a channel with op `host`, which belongs to no session. */
-export const HOST_CHANNEL_SESSION = 'session-host';
+export const HOST_CHANNEL_SESSION = 'turn-host';
 
 /** Entries in one answer of log.read, at most. */
 export const HOST_LOG_PAGE = 500;

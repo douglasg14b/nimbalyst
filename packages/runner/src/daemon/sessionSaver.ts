@@ -92,7 +92,7 @@ export class SessionSaver {
     });
   }
 
-  /** From now on the session host drives the session. */
+  /** From now on the turn host drives the session. */
   claim(sessionId: string): void {
     if (!this.isHosted(sessionId)) this.files.update(sessionId, (s) => (s.hosted = true));
   }
@@ -112,7 +112,7 @@ export class SessionSaver {
     }).turn;
   }
 
-  /** The daemon stops and is about to end the session's running turn. The session host continues its own turns by itself. */
+  /** The daemon stops and is about to end the session's running turn. The turn host continues its own turns by itself. */
   interrupted(sessionId: string): void {
     if (this.isHosted(sessionId)) return;
     this.files.update(sessionId, (s) => (s.interruptedTurn = s.turn));

@@ -27,8 +27,8 @@
 // in the inventory; what is freed in the store is given back to its disk every hour.
 // DATA_DIR (/var/lib/nimbalyst-runner), on the system disk: saves/ holds the sessions'
 // save files and state, blobs/ what desktops upload. Neither may be in the store.
-// host/ is the session host's: transcripts, queues and the user's tokens, readable by root only.
-// SESSION_HOST_FILE is the host's program (default dist/host.mjs of this package).
+// host/ is the turn host's: transcripts, queues and the user's tokens, readable by root only.
+// TURN_HOST_FILE is the host's program (default dist/host.mjs of this package).
 // Logging: readable lines on stdout (journald, `docker logs`). LOG_LEVEL (debug, info
 // (default), warn, error). LOG_OTLP_URL (full OTLP/HTTP logs endpoint, e.g.
 // https://logs.example/api/<org>/v1/logs) also ships every record there; LOG_OTLP_AUTH_FILE
@@ -64,7 +64,7 @@ import { metricsUrlFromEnv, startDaemonMetrics } from './metrics.ts';
 import { DockerOps } from './ops.ts';
 import { ProcessManager } from './processManager.ts';
 import { RegistryCache } from './registryCache.ts';
-import { SessionHost } from './sessionHost.ts';
+import { TurnHost } from './turnHost.ts';
 import { SessionSaver } from './sessionSaver.ts';
 import { readSessionUsage } from './sessionUsage.ts';
 import { SpaceWatch } from './spaceWatch.ts';
@@ -435,16 +435,16 @@ async function main(): Promise<void> {
     })
     : undefined;
   // Built by packages/runner-host/build.mjs; a source checkout has it after that.
-  const hostFile = process.env.SESSION_HOST_FILE || fileURLToPath(new URL('../../dist/host.mjs', import.meta.url));
+  const hostFile = process.env.TURN_HOST_FILE || fileURLToPath(new URL('../../dist/host.mjs', import.meta.url));
   const hostDir = join(dataDir, 'host');
-  const host = existsSync(hostFile) ? new SessionHost({
+  const host = existsSync(hostFile) ? new TurnHost({
     file: hostFile,
     env: { PATH: process.env.PATH ?? '', HOME: hostDir, HOST_DIR: hostDir },
     processes,
     daemon: () => daemon,
     logger,
   }) : undefined;
-  if (!host) logger.error(`the session host is missing (${hostFile}): this runner takes no new sessions`, { file: hostFile });
+  if (!host) logger.error(`the turn host is missing (${hostFile}): this runner takes no new sessions`, { file: hostFile });
   const updater = new Updater({ run: runCommand });
   // Whoever asked for an update sees each step, not only what the next regular inventory finds.
   watchFile(updater.statusFile, { interval: 2000, persistent: false }, () => reporter?.poke());

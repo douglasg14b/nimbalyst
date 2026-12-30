@@ -862,7 +862,7 @@ export class Lifecycle {
   }
 
   /**
-   * Claude started or ended in a session the runner's session host drives. No channel of
+   * Claude started or ended in a session the runner's turn host drives. No channel of
    * it comes past here, so this is what counts its turns and shows that it is in use.
    */
   turnReported(runnerId: string, msg: Extract<RunnerToControl, { type: 'turn' }>): void {

@@ -15,7 +15,7 @@ import { ControlConnection } from '../controlConnection.ts';
 import { RunnerDaemon } from '../daemon.ts';
 import { DockerOps } from '../ops.ts';
 import { ProcessManager } from '../processManager.ts';
-import { SessionHost } from '../sessionHost.ts';
+import { TurnHost } from '../turnHost.ts';
 import { SessionSaver } from '../sessionSaver.ts';
 import { BlobStore } from '../transfer/blobs.ts';
 import { SaveFiles } from '../transfer/saveFiles.ts';
@@ -97,7 +97,7 @@ export interface TransferRigOptions {
   hello?: (hello: RunnerToControl) => RunnerToControl;
   /** What Claude does in every turn. Without it a Claude process does nothing until the test ends it. */
   claude?: ClaudeScript;
-  /** The built session host (packages/runner-host/build.mjs), run as a process of its own like on a runner. */
+  /** The built turn host (packages/runner-host/build.mjs), run as a process of its own like on a runner. */
   hostFile?: string;
   /** The control server drops a desktop that is silent this long. */
   deadPeerMs?: number;
@@ -142,7 +142,7 @@ export async function startTransferRig(dir: string, options: TransferRigOptions 
     const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit) });
     const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (sessionId) => processes.hasClaude(sessionId), repos: ops.repos, send });
     saver.init();
-    const host = options.hostFile ? new SessionHost({
+    const host = options.hostFile ? new TurnHost({
       file: options.hostFile,
       env: { PATH: process.env.PATH ?? '', HOME: join(dir, 'data', 'host'), HOST_DIR: join(dir, 'data', 'host') },
       processes,

@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "license": "MIT",
-  "description": "The session host: runs the turns of runner sessions on the runner, beside its daemon.",
+  "description": "The turn host: runs the turns of runner sessions on the runner, beside its daemon.",
   "type": "module",
   "scripts": {
     "build": "node build.mjs",

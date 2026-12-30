@@ -1,4 +1,4 @@
-// A desktop's connection to a runner's session host (protocol/host.ts), over a control
+// A desktop's connection to a runner's turn host (protocol/host.ts), over a control
 // server channel. It is opened again whenever it drops. A command is kept until the host
 // has answered it and sent again after a drop, which its id makes safe.
 import { randomUUID } from 'node:crypto';
@@ -71,13 +71,13 @@ export class HostClient extends EventEmitter<HostClientEvents> {
 
   /** Asks the host now; fails when the connection drops first. */
   request<M extends Exclude<HostMethod, HostCommand>>(method: M, params: HostMethods[M]['params']): Promise<HostMethods[M]['result']> {
-    if (!this.channel) return Promise.reject(new ControlClientError('disconnected', 'the session host is not connected'));
+    if (!this.channel) return Promise.reject(new ControlClientError('disconnected', 'the turn host is not connected'));
     return this.wait({ id: randomUUID(), method, params } as DesktopToHost, false);
   }
 
   /** Answered once the host has it, however long that takes. The caller keeps commandId when the command must survive a restart of the app. */
   command<M extends HostCommand>(method: M, params: Omit<HostMethods[M]['params'], 'commandId'> & { commandId?: string }): Promise<HostMethods[M]['result']> {
-    if (this.closed) return Promise.reject(new ControlClientError('closed', 'the connection to the session host is closed'));
+    if (this.closed) return Promise.reject(new ControlClientError('closed', 'the connection to the turn host is closed'));
     return this.wait({ id: randomUUID(), method, params: { commandId: randomUUID(), ...params } } as unknown as DesktopToHost, true);
   }
 
@@ -90,7 +90,7 @@ export class HostClient extends EventEmitter<HostClientEvents> {
     const channel = this.channel;
     this.dropped(null);
     channel?.stdin.end();
-    for (const { reject } of this.waiting.values()) reject(new ControlClientError('closed', 'the connection to the session host is closed'));
+    for (const { reject } of this.waiting.values()) reject(new ControlClientError('closed', 'the connection to the turn host is closed'));
     this.waiting.clear();
   }
 
@@ -129,7 +129,7 @@ export class HostClient extends EventEmitter<HostClientEvents> {
     const gone = (error: Error): void => {
       if (channel === this.channel) this.dropped(error);
     };
-    channel.once('exit', () => gone(new ControlClientError('disconnected', 'the session host closed the connection')));
+    channel.once('exit', () => gone(new ControlClientError('disconnected', 'the turn host closed the connection')));
     channel.once('error', gone);
     this.request('hello', {})
       .then(async (hello) => {
@@ -156,7 +156,7 @@ export class HostClient extends EventEmitter<HostClientEvents> {
     for (const [id, { command, reject }] of this.waiting) {
       if (command) continue;
       this.waiting.delete(id);
-      reject(new ControlClientError('disconnected', 'the connection to the session host was lost'));
+      reject(new ControlClientError('disconnected', 'the connection to the turn host was lost'));
     }
     if (was) this.emit('disconnected');
     if (this.closed || !error) return;

@@ -5,7 +5,7 @@ import type { HostedSessions } from './HostedSessions';
 
 let hosted: HostedSessions<HostedPromptRow> | null = null;
 
-export function setHostedSessions(sessions: HostedSessions<HostedPromptRow>): void {
+export function setHostedSessions(sessions: HostedSessions<HostedPromptRow> | null): void {
   hosted = sessions;
 }
 

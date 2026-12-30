@@ -1,8 +1,9 @@
 // The real control server, daemon and turn host, with a scripted Claude, and a desktop
 // that only has the host's protocol.
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -137,6 +138,27 @@ export async function startHostRig(claude: ClaudeScript, options: Omit<TransferR
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     },
   };
+}
+
+export const git = (cwd: string, ...args: string[]): string =>
+  execFileSync('git', ['-c', 'user.name=A', '-c', 'user.email=a@example.invalid', ...args], { cwd, stdio: 'pipe', encoding: 'utf8' }).trim();
+
+export function commit(checkout: string, file: string): string {
+  writeFileSync(join(checkout, file), file);
+  git(checkout, 'add', file);
+  git(checkout, 'commit', '-q', '-m', file);
+  return git(checkout, 'rev-parse', 'HEAD');
+}
+
+/** Gives the runner a project with one commit; what session.ensure needs to know of it. */
+export function giveProject(rig: TransferRig, dir: string): { repoId: string; baseSha: string } {
+  const repoId = 'a'.repeat(40);
+  const source = join(dir, 'source');
+  mkdirSync(source);
+  git(source, 'init', '-q', '-b', 'main');
+  const baseSha = commit(source, 'first');
+  git(dir, 'clone', '-q', '--bare', source, join(rig.volume('nim-mirrors'), `${repoId}.git`));
+  return { repoId, baseSha };
 }
 
 export async function until(what: string, condition: () => boolean, timeoutMs = 10_000): Promise<void> {

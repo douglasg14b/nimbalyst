@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 import { createLogger, errorMessage, jsonLineSink } from '@nimbalyst/runner/log';
 import type { DaemonToHost, HostToDaemon } from '@nimbalyst/runner/host-ipc';
-import { DEFAULT_ENV_ALLOWLIST, pickEnv, withTokens } from '@nimbalyst/runner/protocol';
+import { DEFAULT_ENV_ALLOWLIST, pickEnv, withTokens, type MadeSession } from '@nimbalyst/runner/protocol';
 
 import { Attachments } from './attachments.ts';
 import { Children } from './children.ts';
@@ -75,7 +75,12 @@ const turns = new Turns({
   logger,
 });
 
-const children = new Children({ journal, turns, link, logger });
+const children = new Children({ journal, turns, link, made: (sessionId) => clients.made(sessionId), logger });
+
+/** Of a session that another one started: what a desktop that does not know it has to know. */
+function madeSession({ origin, projectPath, title, hasBeenNamed, model, mode, effortLevel, thinkingMode, providerSessionId, metadata }: SessionState): MadeSession | undefined {
+  return origin && { origin, projectPath, title, hasBeenNamed, model, mode, effortLevel, thinkingMode, providerSessionId, metadata };
+}
 
 function known(sessionId: string): SessionState {
   const state = db.session(sessionId);
@@ -86,9 +91,13 @@ function known(sessionId: string): SessionState {
 const handlers: Handlers = {
   hello: () => ({
     hostId: db.hostId,
-    sessions: db.sessions().map(({ sessionId, logId, status, turn, asks, queue, wakeup }) => ({
-      sessionId, logId, status, asks, wakeup, promptId: turn?.prompt.promptId ?? null, queue: queue.flatMap(({ promptId, own }) => own ? [] : [promptId]), lastSeq: db.lastSeq(sessionId),
-    })),
+    sessions: db.sessions().map((state) => {
+      const { sessionId, logId, status, turn, asks, queue, wakeup } = state;
+      return {
+        sessionId, logId, status, asks, wakeup, promptId: turn?.prompt.promptId ?? null, queue: queue.flatMap(({ promptId, own }) => own ? [] : [promptId]), lastSeq: db.lastSeq(sessionId),
+        made: madeSession(state),
+      };
+    }),
   }),
   configure: ({ config, projects = [] }) => {
     db.transaction(() => {

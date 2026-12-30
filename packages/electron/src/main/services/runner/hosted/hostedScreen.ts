@@ -48,6 +48,8 @@ export interface HostedScreenDeps {
   forwardPort(sessionId: string, port: number): Promise<unknown>;
   /** Calls one of the tools for the app's settings. Fails when that refuses. */
   changeSetting(sessionId: string, tool: string, args: Record<string, unknown>): Promise<void>;
+  /** Queues a prompt of the session for another one. Nothing the second time for the same id. */
+  promptSession(promptId: string, fromSessionId: string, prompt: { sessionId: string; text: string; messageKind: string }): Promise<void>;
   /** The last turn is over. */
   turnEnded(sessionId: string, workspacePath: string, end: TurnEnd): void;
 }
@@ -90,13 +92,16 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
   }
 
   /** The agent was told that it is done later, so the user hears of it when that fails. */
-  async task(sessionId: string, task: DesktopTask): Promise<void> {
+  async task(sessionId: string, task: DesktopTask, taskId: string): Promise<void> {
     try {
       if (task.do === 'port') await this.deps.forwardPort(sessionId, task.port);
       else if (task.do === 'setting') await this.deps.changeSetting(sessionId, task.tool, task.args);
+      else if (task.do === 'prompt') await this.deps.promptSession(taskId, sessionId, task);
       else await this.notify(sessionId, task.title, task.body);
     } catch (error) {
-      const what = { port: 'open a port of its dev container here', setting: 'change a setting of Nimbalyst', notify: 'send you a notification' }[task.do];
+      const what = {
+        port: 'open a port of its dev container here', setting: 'change a setting of Nimbalyst', prompt: 'send a prompt to another session', notify: 'send you a notification',
+      }[task.do];
       await this.addNotice(sessionId, `The agent wanted to ${what}, which failed: ${(error as Error).message}`);
     }
   }

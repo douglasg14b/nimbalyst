@@ -10,6 +10,7 @@ import type { PromptAttachment, QueuedPrompt as HostPrompt } from '@nimbalyst/ru
 import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCode/dependencyInjection';
 import { buildMessageWithDocumentContext } from '@nimbalyst/runtime/ai/server/providers/claudeCode/messagePreparation';
 import type { ChatAttachment, DocumentContext, SessionData } from '@nimbalyst/runtime/ai/server/types';
+import { sameWorkspaceIdentity } from '../../../utils/workspaceIdentity';
 import type { QueuedPrompt, QueuedPromptsStore } from '../../PGLiteQueuedPromptsStore';
 import type { Outbox } from './HostedSession';
 
@@ -150,4 +151,19 @@ export class HostedPrompts implements Outbox<HostedPromptRow> {
     }
     return { blobId: await this.deps.upload(sessionId, filepath), shown: { ...attachment } };
   }
+}
+
+/** A prompt that a session on a runner gives one that is not there. May come twice, with the same id. */
+export async function promptBetweenSessions(
+  promptId: string, fromSessionId: string, { sessionId, text, messageKind }: { sessionId: string; text: string; messageKind: string },
+  deps: {
+    isQueued(promptId: string): Promise<boolean>;
+    session(sessionId: string): Promise<SessionData | null>;
+    queue(session: SessionData, promptId: string, text: string, context: Record<string, unknown>): Promise<void>;
+  },
+): Promise<void> {
+  if (await deps.isQueued(promptId)) return;
+  const session = await deps.session(sessionId);
+  if (!session || !sameWorkspaceIdentity(session.workspacePath, (await deps.session(fromSessionId))?.workspacePath)) throw new Error(`its project has no session ${sessionId}`);
+  await deps.queue(session, promptId, text, { promptProvenance: { actor: 'agent', origin: 'session-orchestration', messageKind, originSessionId: fromSessionId } });
 }

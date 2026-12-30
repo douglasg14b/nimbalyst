@@ -1013,6 +1013,18 @@ describe('RunnerService turn start', () => {
     expect(git(project, 'rev-parse', 'refs/nimbalyst/bases/s-1')).toBe(first);
   });
 
+  it('fetches the work of a session that the runner made first, since it starts at a commit only the runner had', async () => {
+    const work = makeRunnerWork('s-1', BRANCH, git(project, 'rev-parse', 'HEAD'));
+    addSession('s-1', { runner: { runnerId: 'runner-1' }, runnerHosted: true, runnerSync: { baseSha: work.branchSha, branch: BRANCH } });
+    client.sessions = [{ ...sessionRecord('s-1'), work: 'unsaved' }];
+    await expect(service.prepareHosted(ctx('s-1', true))).rejects.toThrow(/still on runner runner-1/);
+
+    runnerSaves('s-1', { conversation: 'after turn 1\n', work });
+    await service.prepareHosted(ctx('s-1', true));
+    expect(copiedCalls()).toHaveLength(1);
+    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo).toMatchObject({ baseSha: work.branchSha, branch: BRANCH, checkpointSha: work.checkpointSha });
+  });
+
   it('restores the stored conversation before the CLI starts when the runner rebuilt the session', async () => {
     addSession('s-1');
     storeKit('s-1', 'saved as a tar\n');

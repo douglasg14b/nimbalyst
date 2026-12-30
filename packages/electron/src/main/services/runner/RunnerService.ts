@@ -523,7 +523,7 @@ export class RunnerService {
     await this.waitForRestart(client, runnerId, ctx.onProgress);
     await this.assertUpToDate(client, runnerId);
     const repoCwd = session.worktreePath || session.workspacePath;
-    let repo = await this.prepareRepo(session, repoCwd);
+    let repo = await this.prepareRepo(await this.withItsCommits(client, runnerId, session, repoCwd), repoCwd);
     const envKey = await this.envKeyOrNull(repoCwd, repo.baseSha, sessionId);
 
     const target: ProjectTarget = {
@@ -533,7 +533,7 @@ export class RunnerService {
     await this.transfer.sendProject(target, repo);
 
     // Working in the session again: a purge left over from an earlier archive must not run later.
-    if (this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId)) this.setPending(sessionId, null);
+    if (this.isPurgePending(sessionId)) this.setPending(sessionId, null);
 
     let started = false;
     // A new environment's prebuild can take up to 30 minutes, then a cold create up to 30 more.
@@ -706,6 +706,20 @@ export class RunnerService {
       this.deps.log.warn(`[runner] ${label}: cannot read the dev-container config at ${sha}: ${message(error)}`);
       return null;
     }
+  }
+
+  /** The session, once this project has the commit it starts at: one that was made on the runner may start at a commit that comes with its save. */
+  private async withItsCommits(client: RunnerControlPort, runnerId: string, session: RunnerSessionRecord, repoCwd: string): Promise<RunnerSessionRecord> {
+    const { git, sessions } = this.deps;
+    const { baseSha } = readRunnerSyncState(session.metadata);
+    if (!baseSha || await git.resolveRef(repoCwd, baseSha)) return session;
+    const target = await this.projectTarget(client, runnerId, session.id, repoCwd, await git.repoId(repoCwd));
+    const record = await this.waitForSave(client, runnerId, session.id, 'recoverMs');
+    if (record) await this.copyMissing(target, record);
+    if (!await git.resolveRef(repoCwd, baseSha)) {
+      throw new Error(`The commits this session builds on are still on runner ${runnerId}${record?.saveError ? `, which could not save them: ${record.saveError}` : ''}. Send your message again in a moment.`);
+    }
+    return (await sessions.get(session.id)) ?? session;
   }
 
   /** Branch, base and repo identity; fixed on the first turn and persisted. */
@@ -1196,6 +1210,11 @@ export class RunnerService {
       const runnerId = readRunnerIdFromMetadata(session.metadata);
       if (runnerId) await this.purgeOne(session.id, reason, runnerId);
     }
+  }
+
+  /** The session was archived or deleted here, and its runner has not freed it yet. */
+  isPurgePending(sessionId: string): boolean {
+    return this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId);
   }
 
   /** All of them, or those that go through one connection. */

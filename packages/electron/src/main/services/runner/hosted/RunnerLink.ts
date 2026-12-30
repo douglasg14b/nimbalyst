@@ -19,6 +19,8 @@ export interface RunnerLinkOptions {
   onHello: (hello: HostHello) => Promise<void>;
   onEntry: (sessionId: string, logId: string, entry: LogEntry) => void;
   onLive: (sessionId: string, live: LiveUpdate) => void;
+  /** A session on the runner started another one. */
+  onMade: () => void;
   log: RunnerLog;
   readyTimeoutMs?: number;
   /** Tests shorten them. */
@@ -80,7 +82,7 @@ export class RunnerLink {
   }
 
   private async connect(): Promise<void> {
-    const { runnerId, connect, onHello, onEntry, onLive, log, retryMs } = this.options;
+    const { runnerId, connect, onHello, onEntry, onLive, onMade, log, retryMs } = this.options;
     let client: ControlClient;
     try {
       client = await connect();
@@ -96,6 +98,7 @@ export class RunnerLink {
     const host = this.host = new HostClient({ client, runnerId, onHello, ...(retryMs ? { retryMs } : {}) });
     host.on('entry', onEntry);
     host.on('live', onLive);
+    host.on('made', onMade);
     host.on('connected', () => {
       this.problem = null;
       log.info(`[runner] connected to the turn host of runner ${runnerId}`);

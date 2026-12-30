@@ -301,6 +301,10 @@ export class AIService {
         }
       },
       publishQueue: (sessionId) => this.mirrorQueueToSync(sessionId),
+      queuePrompt: async (session, promptId, text, context) => {
+        await this.queuePromptForSession(session.id, text, undefined, context, promptId);
+        this.requestQueueDrive(session.id, session.worktreePath || session.workspacePath!, 'meta-agent');
+      },
       onSettled: (sessionId, failed) => { void this.wakeParentOf(sessionId, 'runner', failed); },
     });
 
@@ -329,11 +333,11 @@ export class AIService {
     sessionId: string,
     prompt: string,
     attachments?: any[],
-    documentContext?: any
+    documentContext?: any,
+    promptId = `meta-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
   ): Promise<{ id: string; prompt: string; createdAt: number }> {
     const { getQueuedPromptsStore } = await import('../RepositoryManager');
     const queueStore = getQueuedPromptsStore();
-    const promptId = `meta-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     const queuedDocumentContext = documentContext?.promptProvenance
       ? {
           ...documentContext,

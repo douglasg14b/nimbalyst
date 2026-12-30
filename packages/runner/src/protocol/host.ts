@@ -119,7 +119,9 @@ export type DesktopTask =
   /** Makes a port of the session's dev container reachable on the user's computer. */
   | { do: 'port'; port: number }
   /** Calls one of the tools the desktop described in HostConfig.app. */
-  | { do: 'setting'; tool: string; args: Record<string, unknown> };
+  | { do: 'setting'; tool: string; args: Record<string, unknown> }
+  /** Gives a prompt to a session that this runner does not have. */
+  | { do: 'prompt'; sessionId: string; text: string; messageKind: string };
 
 export interface LogEntry {
   /** 1, 2, 3, ... in each session. */
@@ -165,6 +167,9 @@ export interface SessionOrigin {
   branch: string;
   baseSha: string;
 }
+
+/** What a desktop needs to have such a session too. */
+export type MadeSession = Omit<HostedSession, 'sessionId' | 'logId' | 'cwd' | 'plugins'> & { origin: SessionOrigin };
 
 export interface QueuedPrompt {
   promptId: string;
@@ -228,7 +233,7 @@ export interface ProjectConfig {
 // ---------- requests ----------
 
 export interface HostMethods {
-  /** First on every connection. */
+  /** First on every connection; also to be asked again after a `made` event. */
   hello: { params: Record<string, never>; result: HostHello };
   configure: { params: { config?: HostConfig; projects?: ProjectConfig[] }; result: Record<string, never> };
   /** Entries after `after`, oldest first. `more`: ask again from the last one. */
@@ -277,6 +282,8 @@ export interface HostedSummary {
   queue: string[];
   asks: Ask[];
   wakeup: Wakeup | null;
+  /** Of a session that another one started. */
+  made?: MadeSession;
 }
 
 export interface HostHello {
@@ -301,7 +308,9 @@ export type HostToDesktop =
   | { id: string; ok: true; result: unknown }
   | { id: string; ok: false; error: RpcError }
   | { event: 'entry'; sessionId: string; logId: string; entry: LogEntry }
-  | { event: 'live'; sessionId: string; live: LiveUpdate };
+  | { event: 'live'; sessionId: string; live: LiveUpdate }
+  /** A session started this one. */
+  | { event: 'made'; sessionId: string };
 
 /** `sessionId` of a channel with op `host`, which belongs to no session. */
 export const HOST_CHANNEL_SESSION = 'turn-host';

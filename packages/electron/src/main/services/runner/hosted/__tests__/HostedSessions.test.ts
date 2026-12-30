@@ -11,16 +11,23 @@ import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ControlClient } from '@nimbalyst/runner/client';
 import type { AskAnswer, Wakeup } from '@nimbalyst/runner/protocol';
-import type { ClaudeScript } from '../../../../../../../runner/src/daemon/__tests__/scriptedClaude';
+import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
+import type { ClaudeScript, ScriptedClaude } from '../../../../../../../runner/src/daemon/__tests__/scriptedClaude';
 import type { TransferRig } from '../../../../../../../runner/src/daemon/__tests__/transferRig';
-import { CONFIG, project, startHostRig, until } from '../../../../../../../runner-host/src/__tests__/hostRig';
+import { CONFIG, giveProject, project, startHostRig, until } from '../../../../../../../runner-host/src/__tests__/hostRig';
 import { SQLiteDatabase } from '../../../../database/sqlite/SQLiteDatabase';
+import { createSQLiteStoreAdapter } from '../../../../database/sqlite/SQLiteStoreAdapter';
+import { createPGLiteSessionStore } from '../../../PGLiteSessionStore';
 import { answerHostedForm, setHostedSessions } from '../hostedAccess';
 import { HostedLogStore } from '../hostedLogStore';
 import { HostedSessions } from '../HostedSessions';
+import { createMadeSession } from '../madeSessions';
 import { RunnerLink } from '../RunnerLink';
 
+vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }));
+
 interface Row {
+  sessionId: string;
   id: string;
   text: string;
   state: 'pending' | 'taken' | 'completed' | 'failed';
@@ -37,12 +44,14 @@ interface Disk {
 const SESSION = 's1';
 const cleanups: Array<() => Promise<void> | void> = [];
 let disk: Disk;
+let repo: ReturnType<typeof giveProject>;
 
 beforeEach(async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'hosted-sessions-'));
   const db = new SQLiteDatabase({ dbDir: dir, schemaDir: path.resolve(__dirname, '../../../../database/sqlite/schemas'), sampleRate: 0 });
   await db.initialize();
-  await db.query('INSERT INTO ai_sessions (id, provider, workspace_id) VALUES ($1, $2, $3)', [SESSION, 'claude-code', '/projects/one']);
+  await db.query('INSERT INTO ai_sessions (id, provider, workspace_id, title) VALUES ($1, $2, $3, $4)', [SESSION, 'claude-code', '/projects/one', 'one']);
+  AISessionsRepository.setStore(createPGLiteSessionStore(createSQLiteStoreAdapter(db)));
   disk = { db, rows: [], session: { title: 'one', mode: 'agent', providerSessionId: null } };
   cleanups.push(async () => {
     await db.close();
@@ -54,8 +63,9 @@ afterEach(async () => {
 });
 
 async function start(claude: ClaudeScript): Promise<TransferRig> {
-  const { rig, stop } = await startHostRig(claude);
+  const { rig, dir, stop } = await startHostRig(claude);
   cleanups.push(stop);
+  repo = giveProject(rig, dir);
   return rig;
 }
 
@@ -76,7 +86,11 @@ class App {
         return this.client;
       },
       adopt: async () => rig.runnerId,
-      all: async () => (this.known ? [{ sessionId: SESSION, runnerId: rig.runnerId }] : []),
+      create: createMadeSession,
+      all: async () => {
+        const { rows } = await disk.db.query<{ id: string }>('SELECT id FROM ai_sessions', []);
+        return this.known ? rows.map(({ id }) => ({ sessionId: id, runnerId: rig.runnerId })) : [];
+      },
       configuration: async () => ({ config: CONFIG, projects: [project('/projects/one', { trust: { trusted: true, mode: 'ask' } })] }),
       store: new HostedLogStore(disk.db),
       describe: async (sessionId) => ({
@@ -84,13 +98,13 @@ class App {
       }),
       prepare: async (sessionId, _signal, configure) => {
         await this.preparation;
-        const { session } = await this.client.controlRpc('session.ensure', { sessionId, runnerId: rig.runnerId });
+        const { session } = await this.client.controlRpc('session.ensure', { sessionId, runnerId: rig.runnerId, ...(sessionId === SESSION ? { repo: { ...repo, branch: 'runner/one' } } : {}) });
         await configure({ config: CONFIG, projects: [project('/projects/one', { trust: { trusted: true, mode: 'ask' } })] });
         return { cwd: session.workspaceDir, plugins: [], notices: [] };
       },
       compose: async (_sessionId, row) => ({ promptId: row.id, text: row.text }),
       outbox: {
-        waiting: async () => disk.rows.filter(({ state }) => state === 'pending' || state === 'taken'),
+        waiting: async (sessionId) => disk.rows.filter((row) => row.sessionId === sessionId && (row.state === 'pending' || row.state === 'taken')),
         take: async (_sessionId, row) => { row.state = 'taken'; },
         release: async (row) => { row.state = 'pending'; },
         started: async (_sessionId, ids) => { for (const row of disk.rows) if (ids.includes(row.id)) row.state = 'completed'; },
@@ -117,7 +131,9 @@ class App {
         task: async (_sessionId, task) => { this.told.push(`task: ${task.do}`); },
         starting: () => {},
         used: async (_sessionId, { usage }) => { this.usage += Number(usage?.output_tokens ?? 0); },
-        status: async (_sessionId, status, end) => { this.told.push(end ? `${status}: ${end.outcome}${end.summary ? `, ${end.summary}` : ''}` : status); },
+        status: async (sessionId, status, end) => {
+          this.told.push(`${sessionId === SESSION ? '' : 'another: '}${status}${end ? `: ${end.outcome}${end.summary ? `, ${end.summary}` : ''}` : ''}`);
+        },
         asked: async (_sessionId, ask) => { this.told.push(`asked: ${ask.kind}`); },
         answered: async (_sessionId, ask, answer) => { this.told.push(`answered: ${ask.kind} ${answer?.kind ?? 'none'}`); },
       },
@@ -129,9 +145,9 @@ class App {
     cleanups.push(() => this.quit());
   }
 
-  async send(id: string, text = id): Promise<void> {
-    disk.rows.push({ id, text, state: 'pending' });
-    await this.hosted.flush(SESSION);
+  async send(id: string, text = id, sessionId = SESSION): Promise<void> {
+    disk.rows.push({ sessionId, id, text, state: 'pending' });
+    await this.hosted.flush(sessionId);
   }
 
   async quit(): Promise<void> {
@@ -150,8 +166,8 @@ class App {
 }
 
 /** Rows as the transcript shows them: who, and what. */
-async function transcript(): Promise<string[]> {
-  const { rows } = await disk.db.query<{ direction: string; content: string }>('SELECT direction, content FROM ai_agent_messages WHERE session_id = $1 ORDER BY id', [SESSION]);
+async function transcript(sessionId = SESSION): Promise<string[]> {
+  const { rows } = await disk.db.query<{ direction: string; content: string }>('SELECT direction, content FROM ai_agent_messages WHERE session_id = $1 ORDER BY id', [sessionId]);
   return rows.map(({ direction, content }) => {
     const message = JSON.parse(content);
     const blocks = message.message?.content;
@@ -373,6 +389,7 @@ describe('what an agent asks of this computer', () => {
     const rig = await start(async (claude) => {
       await until('the app is closed', () => gone);
       await claude.mcp('nimbalyst-host', 'appearance_set_theme', { theme: 'dark' });
+      await claude.mcp('nimbalyst-host', 'send_prompt', { sessionId: 'on the desktop', prompt: 'Have a look' });
       await claude.mcp('nimbalyst-host', 'notify_user', { title: 'Done', body: 'Have a look' });
     });
     const app = new App(rig);
@@ -386,7 +403,7 @@ describe('what an agent asks of this computer', () => {
     const next = new App(rig);
     await next.hosted.start();
     await next.untilTold('idle: completed');
-    expect(next.told).toEqual(['task: setting', 'task: notify', 'idle: completed']);
+    expect(next.told).toEqual(['task: setting', 'task: prompt', 'task: notify', 'idle: completed']);
     await next.quit();
     const third = new App(rig);
     await third.hosted.start();
@@ -476,4 +493,89 @@ describe('what a turn waits for', () => {
     await app.untilTold('idle: completed, two');
     expect(seen[1]).not.toBe(seen[0]);
   }, 30_000);
+});
+
+describe('sessions that a session started on the runner', () => {
+  const spawn = async (claude: ScriptedClaude, args: Record<string, unknown>) => JSON.parse(await claude.mcp('nimbalyst-host', 'spawn_session', args)) as { sessionId: string; branch: string; startsAt: string };
+  const parents = async () => {
+    const { rows } = await disk.db.query<{ title: string; parent: string; creator: string }>(
+      `SELECT s.title, p.title AS parent, c.title AS creator FROM ai_sessions s
+       LEFT JOIN ai_sessions p ON p.id = s.parent_session_id LEFT JOIN ai_sessions c ON c.id = s.created_by_session_id WHERE s.id <> $1 ORDER BY s.title`, [SESSION]);
+    return rows.map(({ title, parent, creator }) => `${title}: under ${parent}, by ${creator}`);
+  };
+
+  it('are sessions of this computer too, also when it was away while all of it happened', async () => {
+    let gone = false;
+    let part!: Awaited<ReturnType<typeof spawn>>;
+    const rig = await start(async (claude, prompt) => {
+      if (prompt === 'go') {
+        await until('the app is closed', () => gone);
+        part = await spawn(claude, { prompt: 'part', title: 'Part' });
+      }
+      if (prompt === 'part') await spawn(claude, { prompt: 'detail', title: 'Detail' });
+      claude.say(`did ${prompt}`);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await until('the runner has the prompt', () => rig.processes().length > 0 && disk.rows[0].state === 'completed');
+    await app.quit();
+    gone = true;
+    await until('all of them are over', () => rig.claudes.length === 3 && rig.processes().length === 0, 20_000);
+
+    const next = new App(rig);
+    await next.hosted.start();
+    await next.untilTold('another: idle: completed, did detail');
+    await next.untilTold('another: idle: completed, did part');
+    expect(await parents()).toEqual(['Detail: under Part, by Part', 'Part: under one, by one']);
+    expect((await AISessionsRepository.get(part.sessionId))).toMatchObject({
+      workspacePath: '/projects/one', model: 'claude-code:haiku', hasBeenNamed: true, providerSessionId: expect.any(String),
+      metadata: { runner: { runnerId: rig.runnerId }, runnerHosted: true, runnerSync: { baseSha: part.startsAt, branch: part.branch.replace('nimbalyst/', '') }, notifyParent: false },
+    });
+    expect(count(await transcript(part.sessionId), 'did part')).toBe(1);
+
+    await next.quit();
+    const third = new App(rig);
+    await third.hosted.start();
+    await third.hosted.get(part.sessionId)!.catchUp();
+    expect(third.told).toEqual([]);
+    expect(await parents()).toHaveLength(2);
+  }, 60_000);
+
+  it('appear here while they work, and take prompts from here', async () => {
+    let part = '';
+    let seen = false;
+    const rig = await start(async (claude, prompt) => {
+      if (prompt === 'go') ({ sessionId: part } = await spawn(claude, { prompt: 'part', title: 'Part', besideCaller: true }));
+      if (prompt === 'part') await until('it is here', () => seen);
+      claude.say(`did ${prompt}`);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await app.untilTold('another: running');
+    seen = true;
+    await app.untilTold('another: idle: completed, did part');
+    expect(await parents()).toEqual(['Part: under null, by one']);
+
+    await app.send('more', 'more', part);
+    await app.untilTold('another: idle: completed, did more');
+    expect((await transcript(part)).filter((line) => line.startsWith('input'))).toEqual(['input part', 'input more']);
+  }, 60_000);
+
+  it('are not added when the one that started them is not here, or when they were here before', async () => {
+    let part = '';
+    const rig = await start(async (claude, prompt) => {
+      if (prompt === 'go') ({ sessionId: part } = await spawn(claude, { prompt: 'part', title: 'Part' }));
+      claude.say(`did ${prompt}`);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await app.untilTold('another: idle: completed, did part');
+    const made = { origin: { createdBy: 'elsewhere', place: 'under', reports: false, branch: 'b', baseSha: 'c' }, projectPath: '/projects/one', title: 'x', hasBeenNamed: true, model: 'm', mode: 'agent', providerSessionId: null, metadata: {} } as const;
+    expect(await createMadeSession('new', rig.runnerId, made)).toBe(false);
+    expect(await createMadeSession(part, rig.runnerId, { ...made, origin: { ...made.origin, createdBy: SESSION } })).toBe(false);
+    expect(await parents()).toHaveLength(1);
+  }, 60_000);
 });

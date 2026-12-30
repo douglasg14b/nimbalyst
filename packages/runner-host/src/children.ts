@@ -39,6 +39,8 @@ export interface ChildrenOptions {
   journal: Journal;
   turns: Pick<Turns, 'prompt' | 'next' | 'report'>;
   link: Pick<DaemonLink, 'request' | 'vmReady'>;
+  /** For the desktops that are connected. */
+  made: (sessionId: string) => void;
   logger: Logger;
 }
 
@@ -46,16 +48,18 @@ export class Children {
   private readonly journal: Journal;
   private readonly turns: ChildrenOptions['turns'];
   private readonly link: ChildrenOptions['link'];
+  private readonly made: ChildrenOptions['made'];
   private readonly log: Logger;
   /** Per session that starts others: how many are being made. */
   private readonly making = new Map<string, number>();
   /** Sessions whose news is on its way. */
   private readonly delivering = new Set<string>();
 
-  constructor({ journal, turns, link, logger }: ChildrenOptions) {
+  constructor({ journal, turns, link, made, logger }: ChildrenOptions) {
     this.journal = journal;
     this.turns = turns;
     this.link = link;
+    this.made = made;
     this.log = logger;
   }
 
@@ -99,6 +103,7 @@ export class Children {
         this.turns.prompt(sessionId, agentPrompt(callerId, prompt));
         return this.db.session(sessionId)!;
       });
+      this.made(sessionId);
       return { child, uncommitted };
     } finally {
       this.making.set(callerId, this.making.get(callerId)! - 1);

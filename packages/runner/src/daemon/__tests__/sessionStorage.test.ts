@@ -196,6 +196,24 @@ describe.skipIf(process.platform === 'win32')('saves', () => {
     await waitUntil(() => spawnSync('git', ['-C', s.mirror, 'cat-file', '-e', `${manifest.checkpointSha}^{commit}`]).status === 0, 10_000);
   }, 30_000);
 
+  it('contains the commits that a session made on the runner started at, unless the desktop has them', async () => {
+    const s = await startSession();
+    const start = s.commit('plan.txt', 'plan\n');
+    git(s.ws, 'push', '-q', s.mirror, 'runner/s1');
+    const ws = join(s.dir, 'ws-s2');
+    git(s.dir, 'clone', '-q', s.mirror, ws);
+    git(ws, 'checkout', '-q', '-b', 'runner/s2', start);
+    git(ws, 'config', 'nimbalyst.branch', 'runner/s2');
+    mkdirSync(join(s.dir, 'home-ctr-s2', 'projects'), { recursive: true });
+    s.daemon.makeHosted('s2', { sessionId: 's1', branch: 'runner/s2' });
+    await s.rpc('session.create', { sessionId: 's2', setup: { repo: { repoId: s.base, baseSha: start, branch: 'runner/s2' } } });
+
+    const { save } = await s.rpc<{ save: SaveInfo }>('session.save', { sessionId: 's2', turn: 1 });
+    const file = await s.fetchSave('s2', save);
+    expect(file.toString('latin1')).toContain(`-${s.base}`); // the desktop has that one
+    expect(unpack(s.desktop, file).show('plan.txt')).toBe('plan');
+  }, 30_000);
+
   it('contains every turn since the last confirmed save, and leaves out what the desktop then has', async () => {
     const s = await startSession();
     s.commit('one.txt', '1\n');

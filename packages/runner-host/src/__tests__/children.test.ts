@@ -1,44 +1,30 @@
 // @vitest-environment node
 // Sessions that a session starts on its runner while no desktop is connected.
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { ClaudeScript, ScriptedClaude } from '../../../runner/src/daemon/__tests__/scriptedClaude.ts';
 import type { TransferRig } from '../../../runner/src/daemon/__tests__/transferRig.ts';
-import { CONFIG, Desktop, project, startHostRig, until } from './hostRig.ts';
+import { commit, CONFIG, Desktop, git, giveProject, project, startHostRig, until } from './hostRig.ts';
 
-const REPO = 'a'.repeat(40);
 let rig: TransferRig;
 let desktop: Desktop;
-let dir: string;
 let stop: () => Promise<void>;
-let base: string;
+let repo: ReturnType<typeof giveProject>;
 /** By the first words of the prompt; what no script is for is an update for the coordinator. */
 const scripts: Record<string, ClaudeScript> = {};
 const updates: string[] = [];
 
-const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=A', '-c', 'user.email=a@example.invalid', ...args], { cwd, stdio: 'pipe', encoding: 'utf8' }).trim();
-const commit = (ws: string, file: string) => {
-  writeFileSync(join(ws, file), file);
-  git(ws, 'add', file);
-  git(ws, 'commit', '-q', '-m', file);
-  return git(ws, 'rev-parse', 'HEAD');
-};
-
 beforeAll(async () => {
+  let dir: string;
   ({ rig, dir, stop } = await startHostRig(async (claude, prompt) => {
     const name = Object.keys(scripts).find((start) => prompt.startsWith(start));
     if (name) return scripts[name](claude, prompt);
     updates.push(prompt);
     claude.say('noted');
   }));
-  const source = join(dir, 'source');
-  mkdirSync(source);
-  git(source, 'init', '-q', '-b', 'main');
-  base = commit(source, 'first');
-  git(dir, 'clone', '-q', '--bare', source, join(rig.volume('nim-mirrors'), `${REPO}.git`));
+  repo = giveProject(rig, dir);
   await connect();
 }, 30_000);
 afterAll(async () => {
@@ -50,7 +36,7 @@ const connect = async () => (desktop = await Desktop.connect(rig, [project('/pro
 
 async function start(sessionId: string, prompt: string, script: ClaudeScript, projectPath = '/projects/one'): Promise<void> {
   scripts[prompt] = script;
-  await desktop.client.controlRpc('session.ensure', { sessionId, runnerId: desktop.runnerId, repo: { repoId: REPO, baseSha: base, branch: `runner/${sessionId}` } });
+  await desktop.client.controlRpc('session.ensure', { sessionId, runnerId: desktop.runnerId, repo: { ...repo, branch: `runner/${sessionId}` } });
   await desktop.create(sessionId, { projectPath });
   await desktop.prompt(sessionId, prompt);
 }

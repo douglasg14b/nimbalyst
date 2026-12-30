@@ -80,7 +80,7 @@ export class SessionSaver {
     }
   }
 
-  /** The session exists (again), made from commits the desktop holds. */
+  /** The session exists (again), made from commits the desktop holds, unless the turn host made it: made() says what the desktop holds then. */
   created(sessionId: string, repo: Partial<SessionRepoSpec> | undefined, turn = 0): void {
     const known = this.files.get(sessionId);
     if (!repo && !known?.purged && turn <= (known?.turn ?? 0)) return;
@@ -88,7 +88,7 @@ export class SessionSaver {
       s.purged = undefined;
       s.turn = Math.max(s.turn, turn);
       if (typeof repo?.repoId === 'string') s.repoId = repo.repoId;
-      s.have.unshift(...[repo?.checkpointSha, repo?.baseSha].filter((sha) => typeof sha === 'string'));
+      if (!s.from || turn > 0) s.have.unshift(...[repo?.checkpointSha, repo?.baseSha].filter((sha) => typeof sha === 'string'));
     });
   }
 
@@ -99,8 +99,8 @@ export class SessionSaver {
 
   /** The turn host made the session itself, for another one. */
   made(sessionId: string, from: { sessionId: string; branch: string }): void {
-    const { config } = this.files.get(from.sessionId) ?? {};
-    this.files.update(sessionId, (s) => Object.assign(s, { hosted: true, from, ...(config ? { config } : {}) }));
+    const { config, have = [] } = this.files.get(from.sessionId) ?? {};
+    this.files.update(sessionId, (s) => Object.assign(s, { hosted: true, from, have: [...have], ...(config ? { config } : {}) }));
   }
 
   /** The desktop gave the session this version of Claude's config. */

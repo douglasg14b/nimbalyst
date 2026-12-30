@@ -49,8 +49,8 @@ export interface HostedScreen<Row extends OutboxRow = OutboxRow> {
   patched(sessionId: string, patch: SessionPatch): Promise<void>;
   /** What the runner will start by itself, and when. May come twice. */
   wakeup(sessionId: string, wakeup: Wakeup | null): Promise<void>;
-  /** Something the agent wants of this computer. May come twice. */
-  task(sessionId: string, task: DesktopTask): Promise<void>;
+  /** Something the agent wants of this computer. May come twice, with the same id. */
+  task(sessionId: string, task: DesktopTask, taskId: string): Promise<void>;
   /** A turn begins on the runner, which may have to wait for room there first. */
   starting(sessionId: string): void;
   /** What one turn used. */
@@ -200,14 +200,14 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     const ends: TurnEnd[] = [];
     let patch: SessionPatch | null = null;
     let wakeup: Wakeup | null | undefined;
-    const tasks: DesktopTask[] = [];
+    const tasks: Array<{ task: DesktopTask; seq: number }> = [];
     for (const entry of entries) {
       this.note(entry);
       const { body } = entry;
       if (body.kind === 'message') messages.push({ ...body.message, at: entry.at });
       else if (body.kind === 'session' && !body.commandId) patch = merge(patch ?? {}, body.patch);
       else if (body.kind === 'wakeup') wakeup = body.wakeup;
-      else if (body.kind === 'desktop') tasks.push(body.task);
+      else if (body.kind === 'desktop') tasks.push({ task: body.task, seq: entry.seq });
       else if (body.kind === 'status') {
         if (body.promptId) started.push(body.promptId);
         if (body.end) ends.push(body.end);
@@ -218,7 +218,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
       await screen.patched(sessionId, patch);
     }
     if (wakeup !== undefined) await screen.wakeup(sessionId, wakeup);
-    for (const task of tasks) await screen.task(sessionId, task);
+    for (const { task, seq } of tasks) await screen.task(sessionId, task, `${logId}:${seq}`);
     if (started.length > 0) await outbox.started(sessionId, started);
     const to = entries.at(-1)!.seq;
     const added = await store.append(sessionId, logId, this.position!, to, messages);
@@ -444,18 +444,22 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
   /** Nothing more is sent, and what there is of the log is copied. False when the runner cannot be reached. */
   async finish(): Promise<boolean> {
     this.handing?.controller.abort();
+    if (!await this.deps.link.ready()) return false;
+    await this.copyAll();
+    return true;
+  }
+
+  /** Copies the log to its end, which is asked for: the last entries may have been sent before this session was followed, or are still on their way. */
+  async copyAll(): Promise<void> {
     const { sessionId, deps: { link } } = this;
-    if (!await link.ready()) return false;
-    // Asked for: what the runner has just sent may still be on its way.
     if (this.logId) this.position ??= await this.deps.store.position(sessionId, this.logId);
-    for (let behind = true; behind && this.logId;) {
+    for (let behind = true; behind && this.logId && !this.closed;) {
       await this.catchUp();
       if (this.position === null) throw new Error('the end of its log could not be copied');
       const { logId, entries } = await link.request('log.read', { sessionId, after: this.position });
       behind = entries.length > 0;
       for (const entry of entries) this.receive(logId, entry);
     }
-    return true;
   }
 
   close(): void {

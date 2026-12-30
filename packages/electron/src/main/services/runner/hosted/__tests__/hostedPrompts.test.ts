@@ -7,7 +7,7 @@ import { DocumentContextService } from '@nimbalyst/runtime/ai/services/DocumentC
 import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCode/dependencyInjection';
 import type { SessionData } from '@nimbalyst/runtime/ai/server/types';
 import type { QueuedPrompt } from '../../../PGLiteQueuedPromptsStore';
-import { HostedPrompts } from '../hostedPrompts';
+import { HostedPrompts, promptBetweenSessions } from '../hostedPrompts';
 import { prepareTurnContext } from '../turnContext';
 
 const session = { id: 's1', provider: 'claude-code', workspacePath: '/projects/one', mode: 'agent', metadata: {} } as unknown as SessionData;
@@ -86,4 +86,19 @@ describe('HostedPrompts', () => {
     expect(uploads).toEqual(['small']);
     expect(readdirSync(path.join(dir, 'temp'))).toEqual([]);
   });
+});
+
+it('a prompt from a session on a runner is queued once, and only in the same project', async () => {
+  const queued: string[] = [];
+  const projects: Record<string, string> = { s1: '/projects/one', here: '/projects/one', other: '/projects/two' };
+  const give = (id: string, sessionId: string) => promptBetweenSessions(id, 's1', { sessionId, text: 'look', messageKind: 'question' }, {
+    isQueued: async (promptId) => queued.some((line) => line.startsWith(promptId)),
+    session: async (of) => (projects[of] ? { ...session, id: of, workspacePath: projects[of] } : null),
+    queue: async (to, promptId, text, context) => void queued.push(`${promptId} ${to.id} ${text} ${JSON.stringify(context)}`),
+  });
+  await give('log:4', 'here');
+  await give('log:4', 'here');
+  await expect(give('log:5', 'other')).rejects.toThrow('has no session other');
+  await expect(give('log:6', 'none')).rejects.toThrow('has no session none');
+  expect(queued).toEqual(['log:4 here look {"promptProvenance":{"actor":"agent","origin":"session-orchestration","messageKind":"question","originSessionId":"s1"}}']);
 });

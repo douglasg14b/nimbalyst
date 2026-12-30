@@ -32,10 +32,11 @@ import { RUNNER_HOSTED_METADATA_KEY, RUNNER_METADATA_KEY, becomesHosted, readHos
 import { getRunnerPorts, getRunnerService, getRunnerSettingsStore, runnerLog } from '../runnerRegistration';
 import { hostedSessions, setHostedSessions } from './hostedAccess';
 import { HostedLogStore } from './hostedLogStore';
-import { HostedPrompts, type HostedPromptRow } from './hostedPrompts';
+import { HostedPrompts, promptBetweenSessions, type HostedPromptRow } from './hostedPrompts';
 import { HostedScreenOutput } from './hostedScreen';
 import { HostedSessions } from './HostedSessions';
 import { HostedTurnProvider } from './HostedTurnProvider';
+import { createMadeSession } from './madeSessions';
 
 /** Session metadata that the runner has a use for. */
 const SHARED_METADATA = ['phase', 'tags', 'claudeInstructionPreferences'];
@@ -52,6 +53,8 @@ export interface HostedApp {
   /** The prompt left the list of waiting ones. */
   onPromptTaken(sessionId: string, promptId: string): void;
   publishQueue(sessionId: string): Promise<void>;
+  /** Queues a prompt for any session, which starts with it when it is free. */
+  queuePrompt(session: SessionData, promptId: string, text: string, context: Record<string, unknown>): Promise<void>;
   /** The session rests, with nothing waiting. */
   onSettled(sessionId: string, failed: boolean): void;
 }
@@ -167,6 +170,11 @@ export function setUpHostedSessions(host: HostedApp): void {
       const { content, isError } = await dispatchSettingsTool(tool, args, sessionId, undefined);
       if (isError) throw new Error(content.map(({ text }) => text).join('\n'));
     },
+    promptSession: (promptId, fromSessionId, prompt) => promptBetweenSessions(promptId, fromSessionId, prompt, {
+      isQueued: async (id) => await getQueuedPromptsStore().get(id) !== null,
+      session: (id) => AISessionsRepository.get(id),
+      queue: host.queuePrompt,
+    }),
     turnEnded: (sessionId, _workspacePath, end) => {
       const runnerId = sessions.get(sessionId)?.runnerId;
       if (runnerId) {
@@ -190,6 +198,7 @@ export function setUpHostedSessions(host: HostedApp): void {
       }
       return readHostingRunner(session.metadata) ?? null;
     },
+    create: async (sessionId, runnerId, made) => !getRunnerService().isPurgePending(sessionId) && createMadeSession(sessionId, runnerId, made),
     all: async () => {
       const { rows } = await database.query<{ id: string; metadata: unknown }>(
         `SELECT id, metadata FROM ai_sessions WHERE metadata->>'${RUNNER_HOSTED_METADATA_KEY}' IS NOT NULL AND is_archived = $1`, [false],

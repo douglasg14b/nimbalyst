@@ -143,7 +143,7 @@ Reporting defaults to "none" (fire and forget).`,
       }),
 
     hostTool(callerId, 'send_prompt',
-      'Queue a follow-up prompt for a session on this runner. An idle session starts with it at once, a busy one reads it after its turn. Do not message the session that started you unless it asked for reports or explicitly requested an action on your return.',
+      'Queue a follow-up prompt for a session. An idle session on this runner starts with it at once, a busy one reads it after its turn. A session elsewhere, on the user\'s computer or another runner, gets it once the user\'s computer is connected, which can be hours from now. Do not message the session that started you unless it asked for reports or explicitly requested an action on your return.',
       {
         sessionId,
         prompt: z.string().min(1).describe('The follow-up prompt to send.'),
@@ -152,6 +152,10 @@ Reporting defaults to "none" (fire and forget).`,
       },
       ({ sessionId: id, prompt, messageKind = 'instruction', interrupt = false }) => {
         if (id === callerId) throw new Error('This is your own session.');
+        if (!db.session(id)) {
+          journal.write(callerId, [{ kind: 'desktop', task: { do: 'prompt', sessionId: id, text: prompt.trim(), messageKind } }]);
+          return json({ sessionId: id, delivery: "This runner does not have that session. The prompt is delivered once the user's computer is connected; if the session does not exist there, the user is told.", interrupted: false });
+        }
         const { status: before } = other(id);
         const queued = agentPrompt(callerId, prompt, messageKind);
         const stops = interrupt && before === 'running';

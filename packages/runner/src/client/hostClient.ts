@@ -31,6 +31,7 @@ export interface HostClientEvents {
   disconnected: [];
   entry: [sessionId: string, logId: string, entry: LogEntry];
   live: [sessionId: string, live: LiveUpdate];
+  made: [sessionId: string];
   /** An attempt to reach the host failed; another follows. */
   failed: [error: Error];
 }
@@ -182,7 +183,8 @@ export class HostClient extends EventEmitter<HostClientEvents> {
     if ('event' in message) {
       if (this.early) this.early.push(message);
       else if (message.event === 'entry') this.emit('entry', message.sessionId, message.logId, message.entry);
-      else this.emit('live', message.sessionId, message.live);
+      else if (message.event === 'live') this.emit('live', message.sessionId, message.live);
+      else this.emit('made', message.sessionId);
       return;
     }
     const waiting = this.waiting.get(message.id);

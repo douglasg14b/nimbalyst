@@ -71,6 +71,10 @@ export class Clients {
     this.tell({ event: 'live', sessionId, live });
   }
 
+  made(sessionId: string): void {
+    this.tell({ event: 'made', sessionId });
+  }
+
   private tell(event: HostToDesktop): void {
     for (const [clientId, client] of this.clients) if (client.ready) this.send(clientId, event);
   }

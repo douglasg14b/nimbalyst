@@ -2,7 +2,7 @@
  * All sessions of this computer that the turn host of a runner drives, and the
  * connections to those hosts. The rest of the app talks to it by session id.
  */
-import type { HostHello, HostMethods, LiveUpdate } from '@nimbalyst/runner/protocol';
+import type { HostedSummary, HostHello, HostMethods, LiveUpdate, MadeSession } from '@nimbalyst/runner/protocol';
 import type { ControlClient } from '@nimbalyst/runner/client';
 import { HostedSession, type HostedSessionDeps, type OutboxRow } from './HostedSession';
 import { RunnerLink } from './RunnerLink';
@@ -12,6 +12,11 @@ export interface HostedSessionsDeps<Row extends OutboxRow = OutboxRow> extends O
   connect(runnerId: string): Promise<ControlClient>;
   /** The runner whose host drives the session, or null. A new session of a runner is given to its host here, for good. */
   adopt(sessionId: string): Promise<string | null>;
+  /**
+   * Adds a session that another one started on the runner to this computer's. False when it is not
+   * to be here: this computer had it before, or does not have the one that started it.
+   */
+  create(sessionId: string, runnerId: string, made: MadeSession): Promise<boolean>;
   /** Every session that is driven by a host and not archived. */
   all(): Promise<Array<{ sessionId: string; runnerId: string }>>;
   /** What the runner's host has to know to run turns of these sessions by itself. */
@@ -27,6 +32,8 @@ export interface HostedSessionsDeps<Row extends OutboxRow = OutboxRow> extends O
 export class HostedSessions<Row extends OutboxRow = OutboxRow> {
   private readonly sessions = new Map<string, HostedSession<Row>>();
   private readonly links = new Map<string, RunnerLink>();
+  /** Sessions that runners made are added one after the other. */
+  private adding: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: HostedSessionsDeps<Row>) {}
 
@@ -116,6 +123,8 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
       onLive: (sessionId, live) => {
         if (this.sessions.has(sessionId)) this.deps.onLive(sessionId, live);
       },
+      // A connection that breaks here brings a hello when it is back.
+      onMade: () => void link.request('hello', {}).then((hello) => this.addMade(runnerId, hello.sessions), () => {}),
       log: this.deps.log,
       readyTimeoutMs: this.deps.readyTimeoutMs,
       retryMs: this.deps.retryMs,
@@ -130,7 +139,35 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
     // Before anything is awaited: entries follow the hello.
     for (const session of sessions) session.attach(summaries.get(session.sessionId) ?? null);
     await link.request('configure', await this.deps.configuration(sessions.map(({ sessionId }) => sessionId)));
+    void this.addMade(runnerId, hello.sessions);
     void this.catchUp(sessions.sort((a, b) => Number(b.isBusy) - Number(a.isBusy)));
+  }
+
+  /** Sessions that others started on the runner become sessions of this computer. */
+  private addMade(runnerId: string, summaries: HostedSummary[]): Promise<void> {
+    return this.adding = this.adding.then(async () => {
+      const added: Array<HostedSession<Row>> = [];
+      // Again for as long as there are new ones: the one that started a session has to be here first.
+      for (let before = -1; before < added.length;) {
+        before = added.length;
+        for (const summary of summaries) {
+          const { sessionId, made } = summary;
+          if (!made || this.sessions.has(sessionId) || !await this.deps.create(sessionId, runnerId, made)) continue;
+          const session = this.add(sessionId, runnerId);
+          session.attach(summary);
+          added.push(session);
+        }
+      }
+      void this.copyAdded(added);
+    }).catch((error: Error) => this.deps.log.error(`[runner] sessions that runner ${runnerId} started could not be added here: ${error.message}`));
+  }
+
+  private async copyAdded(sessions: Array<HostedSession<Row>>): Promise<void> {
+    for (const session of sessions) {
+      await session.copyAll().catch((error: Error) =>
+        this.deps.log.warn(`[runner] session ${session.sessionId}: the rest of its log is copied when runner ${session.runnerId} is connected again: ${error.message}`));
+      void session.flush();
+    }
   }
 
   /** One after the other: the link may be slow, and what runs or waits matters first. */

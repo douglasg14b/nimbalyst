@@ -1,0 +1,25 @@
+{
+  "name": "@nimbalyst/runner-host",
+  "version": "0.0.1",
+  "private": true,
+  "license": "MIT",
+  "description": "The session host: runs the turns of runner sessions on the runner, beside its daemon.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "node ../../scripts/tsc-native.mjs -p tsconfig.json"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.354",
+    "@nimbalyst/runner": "workspace:*",
+    "@nimbalyst/runtime": "workspace:*",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "esbuild": "^0.28.1"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

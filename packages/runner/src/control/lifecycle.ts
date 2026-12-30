@@ -546,6 +546,7 @@ export class Lifecycle {
       const leftovers = validLeftovers(item?.leftovers);
       if (leftovers.length) this.leftovers.set(sessionId, leftovers);
       else this.leftovers.delete(sessionId);
+      if (item?.hosted) this.noteTurn(sessionId, item.hosted.turn);
       if (item?.interruptedTurn !== undefined) this.noteInterrupted(sessionId, item.interruptedTurn, validSave(item.save)?.turn ?? 0);
       // A runner of another version does not report saves as this one knows them.
       if (!rt.outdated) this.reconcileSave(sessionId, validSave(item?.save), item?.saveError);
@@ -858,6 +859,33 @@ export class Lifecycle {
       r.turn -= 1;
       r.interruptedTurn = start.interruptedTurn;
     });
+  }
+
+  /**
+   * Claude started or ended in a session the runner's session host drives. No channel of
+   * it comes past here, so this is what counts its turns and shows that it is in use.
+   */
+  turnReported(runnerId: string, msg: Extract<RunnerToControl, { type: 'turn' }>): void {
+    const { sessionId, turn, state } = msg;
+    if (typeof sessionId !== 'string' || this.store.getSession(sessionId)?.runnerId !== runnerId) return;
+    this.noteTurn(sessionId, turn);
+    // Until the next inventory: a session at work must not look like one that waits for its save.
+    if (state === 'started') this.patch(sessionId, (r) => { r.processes = Math.max(1, r.processes); });
+    this.absent.delete(sessionId);
+    this.starting.delete(sessionId);
+    this.touch(sessionId);
+  }
+
+  /** The runner has counted up to this turn. */
+  private noteTurn(sessionId: string, turn: unknown): void {
+    const rec = this.store.getSession(sessionId);
+    if (!rec || !Number.isSafeInteger(turn) || (turn as number) <= rec.turn) return;
+    this.patch(sessionId, (r) => {
+      r.turn = turn as number;
+      delete r.saveError;
+      delete r.interruptedTurn;
+    });
+    this.saveRetries.delete(sessionId);
   }
 
   channelTraffic(sessionId: string, op: string): void {
@@ -1320,7 +1348,7 @@ export class Lifecycle {
         const send = async (): Promise<RunnerRpcMethods['session.create']['result']> => {
           const createStart = this.now();
           try {
-            return await this.link.call(runnerId, 'session.create', { sessionId, setup: setupSpec(repo, image as string | undefined), ...(fromBase ? { fromBase } : {}) }, this.createTimeoutMs);
+            return await this.link.call(runnerId, 'session.create', { sessionId, setup: setupSpec(repo, image as string | undefined), ...(rec.turn > 0 ? { turn: rec.turn } : {}), ...(fromBase ? { fromBase } : {}) }, this.createTimeoutMs);
           } finally {
             phases.runner_create = Math.max(0, this.now() - createStart);
           }

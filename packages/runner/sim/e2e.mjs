@@ -48,7 +48,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { DEFAULT_ENV_ALLOWLIST, ControlClient, createRunnerSpawner } from '../src/client/index.ts';
+import { ControlClient, createRunnerSpawner } from '../src/client/index.ts';
+import { DEFAULT_ENV_ALLOWLIST } from '../src/protocol/claudeEnv.ts';
 
 const simDir = dirname(fileURLToPath(import.meta.url));
 const BASES_SIM = process.argv.includes('--bases');

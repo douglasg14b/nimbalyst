@@ -34,6 +34,8 @@ export interface SessionState {
   repoId?: string;
   /** The turn whose Claude process started last; 0 before the first. */
   turn: number;
+  /** The session host drives it: no desktop starts Claude in it. */
+  hosted?: boolean;
   /** What `turn` did is in no save yet. */
   unsaved?: boolean;
   save?: StoredSave;

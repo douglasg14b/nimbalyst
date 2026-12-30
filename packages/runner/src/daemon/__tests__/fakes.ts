@@ -58,11 +58,14 @@ export class FakeBackend implements ExecBackend {
   readonly signals: { processId: string; signal: KillSignal }[] = [];
   readonly cleaned: string[] = [];
   ignoreTerm = false;
+  /** Plays the process. */
+  onSpawn: (handle: FakeHandle) => void = () => {};
 
   spawn(spec: ExecSpec): ExecHandle {
     buildDockerExec(spec, {}); // same validation as the docker backend
     const handle = new FakeHandle(spec);
     this.handles.push(handle);
+    this.onSpawn(handle);
     return handle;
   }
 

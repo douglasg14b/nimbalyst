@@ -1,0 +1,38 @@
+// What the runner daemon and its session host say to each other, over the IPC channel of
+// the host's child process (advanced serialization, so bytes travel as Uint8Array).
+// The host decides what runs; the daemon starts, saves and ends it like any other
+// Claude process, and carries the desktops' channels to the host without reading them.
+import type { RpcError } from './messages.ts';
+
+export type HostToDaemon =
+  /** The host is up and takes work. */
+  | { type: 'ready' }
+  /**
+   * From now on the host drives this session: the daemon starts Claude in it for the host
+   * only. Kept on disk with the session's other state. Answered with `reply`.
+   */
+  | { type: 'session.claim'; id: string; sessionId: string }
+  /** Starts Claude in the session's dev container. Answered with `reply`; output and exit follow under processId. */
+  | { type: 'process.start'; id: string; processId: string; sessionId: string; args: string[]; env: Record<string, string>; cwd?: string }
+  | { type: 'process.stdin'; processId: string; data: Uint8Array }
+  | { type: 'process.eof'; processId: string }
+  | { type: 'process.kill'; processId: string; signal: 'SIGTERM' | 'SIGKILL' }
+  /** Bytes for a desktop's channel. */
+  | { type: 'client.data'; clientId: string; data: Uint8Array }
+  | { type: 'client.close'; clientId: string }
+  /** Every turn is written down as cut off; answers `stop`. */
+  | { type: 'stopped' };
+
+export type DaemonToHost =
+  | { type: 'reply'; id: string; ok: true; result?: unknown }
+  | { type: 'reply'; id: string; ok: false; error: RpcError }
+  | { type: 'process.stdout'; processId: string; data: Uint8Array }
+  | { type: 'process.stderr'; processId: string; data: Uint8Array }
+  | { type: 'process.exit'; processId: string; code: number | null; signal: string | null }
+  | { type: 'client.open'; clientId: string }
+  | { type: 'client.data'; clientId: string; data: Uint8Array }
+  | { type: 'client.close'; clientId: string }
+  /** The daemon is about to end every turn and exit. Start nothing more, and answer `stopped`. */
+  | { type: 'stop' }
+  /** Every turn has ended: leave. */
+  | { type: 'exit' };

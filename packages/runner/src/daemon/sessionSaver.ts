@@ -81,28 +81,40 @@ export class SessionSaver {
   }
 
   /** The session exists (again), made from commits the desktop holds. */
-  created(sessionId: string, repo: Partial<SessionRepoSpec> | undefined): void {
-    if (!repo && !this.files.get(sessionId)?.purged) return;
+  created(sessionId: string, repo: Partial<SessionRepoSpec> | undefined, turn = 0): void {
+    const known = this.files.get(sessionId);
+    if (!repo && !known?.purged && turn <= (known?.turn ?? 0)) return;
     this.files.update(sessionId, (s) => {
       s.purged = undefined;
+      s.turn = Math.max(s.turn, turn);
       if (typeof repo?.repoId === 'string') s.repoId = repo.repoId;
       s.have.unshift(...[repo?.checkpointSha, repo?.baseSha].filter((sha) => typeof sha === 'string'));
     });
   }
 
-  /** A Claude process started. Written at once: after a crash the turn must count as not saved. */
-  started(sessionId: string, turn: number | undefined, have: string[]): void {
-    this.files.update(sessionId, (s) => {
+  /** From now on the session host drives the session. */
+  claim(sessionId: string): void {
+    if (!this.isHosted(sessionId)) this.files.update(sessionId, (s) => (s.hosted = true));
+  }
+
+  isHosted(sessionId: string): boolean {
+    return this.files.get(sessionId)?.hosted === true;
+  }
+
+  /** A Claude process started. Written at once: after a crash the turn must count as not saved. Without `turn` the runner counts. */
+  started(sessionId: string, turn: number | undefined, have: string[]): number {
+    return this.files.update(sessionId, (s) => {
       s.turn = turn ?? s.turn + 1;
       s.unsaved = true;
       s.have.unshift(...have);
       s.error = undefined;
       s.interruptedTurn = undefined;
-    });
+    }).turn;
   }
 
-  /** The daemon stops and is about to end the session's running turn. */
+  /** The daemon stops and is about to end the session's running turn. The session host continues its own turns by itself. */
   interrupted(sessionId: string): void {
+    if (this.isHosted(sessionId)) return;
     this.files.update(sessionId, (s) => (s.interruptedTurn = s.turn));
   }
 
@@ -210,14 +222,15 @@ export class SessionSaver {
 
   /** Adds saves, save errors and interrupted turns to the store's sessions, and the sessions of which only that is left. */
   inventory(sessions: RunnerInventorySession[]): RunnerInventorySession[] {
-    const report = (state: SessionState | undefined): Pick<RunnerInventorySession, 'save' | 'saveError' | 'interruptedTurn'> => ({
+    const report = (state: SessionState | undefined): Pick<RunnerInventorySession, 'save' | 'saveError' | 'interruptedTurn' | 'hosted'> => ({
+      ...(state?.hosted ? { hosted: { turn: state.turn } } : {}),
       ...(state?.save ? { save: saveInfo(state.save) } : {}),
       ...(state?.error ? { saveError: state.error } : {}),
       ...(state?.interruptedTurn !== undefined ? { interruptedTurn: state.interruptedTurn } : {}),
     });
     const known = new Set(sessions.map((s) => s.sessionId));
     const gone = this.files.all()
-      .filter((state) => !known.has(state.sessionId) && Object.keys(report(state)).length > 0)
+      .filter((state) => !known.has(state.sessionId) && (state.save || state.error || state.interruptedTurn !== undefined))
       .map((state): RunnerInventorySession => ({ sessionId: state.sessionId, hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 }));
     return [...sessions, ...gone].map((s) => ({ ...s, ...report(this.files.get(s.sessionId)) }));
   }

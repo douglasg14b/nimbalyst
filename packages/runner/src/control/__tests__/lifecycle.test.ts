@@ -1396,6 +1396,63 @@ describe('a runner that restarts', () => {
   });
 });
 
+describe('turns the runner counts (hosted sessions)', () => {
+  const hosted = (turn: number, processes = 0): RunnerInventorySession => ({ ...inv('a', 'running', { ws: 1, docker: 1 }, processes), hosted: { turn } });
+  const ensured = async (opts: Parameters<typeof rig>[0] = {}) => {
+    const r = rig(opts);
+    r.hello();
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 'a', runnerId: 'r1' });
+    return r;
+  };
+
+  it('never frees a turn it only heard of from the runner, before its save is known', async () => {
+    const r = await ensured({ budget: GB });
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 1, state: 'started' });
+    expect(await r.work('a')).toBe('working');
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 1, state: 'ended' });
+    r.inventory4([hosted(1)]);
+    expect(await r.work('a')).toBe('unsaved');
+    r.replies['session.save'] = () => { throw new ControlError('internal', 'no'); };
+    r.advance(60 * MIN);
+    for (let i = 0; i < 4; i++) {
+      await r.lifecycle.tick();
+      r.inventory4([hosted(1)]);
+    }
+    expect(r.steps()).not.toContain('session.purge:a');
+    r.saved('a');
+    expect(await r.work('a')).toBe('saved');
+  });
+
+  it('learns the turn from the inventory when it missed the message', async () => {
+    const r = await ensured();
+    r.inventory4([hosted(3)]);
+    expect(r.store.getSession('a')?.turn).toBe(3);
+    expect(await r.work('a')).toBe('unsaved');
+  });
+
+  it('starts the idle time when the turn ends, not when the session was started', async () => {
+    const r = await ensured();
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 1, state: 'started' });
+    r.inventory4([hosted(1, 1)]);
+    r.advance(60 * MIN);
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 1, state: 'ended' });
+    r.saved('a');
+    r.inventory4([hosted(1)]);
+    await r.lifecycle.tick();
+    expect(r.steps()).not.toContain('session.stop:a');
+    r.advance(16 * MIN);
+    await r.lifecycle.tick();
+    expect(r.steps()).toContain('session.stop:a');
+  });
+
+  it('tells a runner that lost the session at which turn it was', async () => {
+    const r = await ensured();
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 4, state: 'started' });
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 'a', runnerId: 'r1' });
+    expect(r.calls.filter((c) => c.method === 'session.create').map((c) => c.params.turn)).toEqual([undefined, 4]);
+  });
+});
+
 describe('runner.update', () => {
   const update = (r: ReturnType<typeof rig>, params: object = {}) => r.lifecycle.controlRpc('runner.update', { runnerId: 'r1', ...params } as { runnerId: string });
 

@@ -5,11 +5,11 @@
 import { TRANSFER_OPS, type TransferOp } from './transfer.ts';
 
 /**
- * 5: turns, saves on the runner and files that resume in both directions. The
+ * 6: the session host on the runner drives turns, and counts them. The
  * control server starts no session on a runner of another version (`outdated`),
  * and the desktop refuses a control server of another version.
  */
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 /** Stream tag inside a binary data frame. */
 export const STREAM_STDIN = 0;
@@ -168,6 +168,8 @@ export interface SessionCreateParams {
   fromBase?: string;
   /** A prebuild: put this Claude config, with its skill dependencies, into the session, so that its clones share them. */
   config?: PrebuildConfig;
+  /** The turn the control server's record is at. The runner counts on from it when it knows of fewer. */
+  turn?: number;
 }
 export interface SessionInfo {
   sessionId: string;
@@ -641,11 +643,12 @@ export interface RpcError {
  * What a channel runs (rev 3). claude: the CLI (default). port.forward: stdin and
  * stdout carry the port mux (src/protocol/portMux.ts) to loopback ports in the
  * session's dev container; it runs until the client ends stdin and is killed on
- * detach. The rest are transfers, described in transfer.ts. Every op but claude
+ * detach. host: JSON lines to and from the runner's session host (host.ts), for as
+ * long as the client is there; it needs no session. The rest are transfers, described in transfer.ts. Every op but claude
  * reports success through `exit` code 0.
  */
-export type ChannelOp = 'claude' | 'port.forward' | TransferOp;
-export const CHANNEL_OPS: readonly ChannelOp[] = ['claude', 'port.forward', ...TRANSFER_OPS];
+export type ChannelOp = 'claude' | 'port.forward' | 'host' | TransferOp;
+export const CHANNEL_OPS: readonly ChannelOp[] = ['claude', 'port.forward', 'host', ...TRANSFER_OPS];
 export interface ChannelOpArgs {
   repoId?: string;
   /** save.fetch: the save to send. */
@@ -734,6 +737,8 @@ export interface RunnerInventorySession {
   bytes: { ws: number; home: number; docker: number };
   homeInStore?: boolean;
   processes: number;
+  /** Driven by the session host, with the turn the runner has counted for it. */
+  hosted?: { turn: number };
   /** Absent when there are none, and from a runner before 0.1.21. */
   leftovers?: LeftoverProcess[];
   /** The session's save file, if one is waiting to be fetched. Also reported for a session that is otherwise gone. */
@@ -765,6 +770,8 @@ export type RunnerToControl =
        */
       restarting?: true;
     }
+  /** A Claude process of a hosted session started, or ended. The inventory repeats the turn. */
+  | { type: 'turn'; sessionId: string; turn: number; state: 'started' | 'ended' }
   /** At once when a turn's save was written or failed; the inventory repeats it. */
   | { type: 'save'; sessionId: string; turn: number; save?: SaveInfo; error?: string }
   | { type: 'event'; sessionId?: string; kind: string; detail?: Record<string, unknown> }

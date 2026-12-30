@@ -32,15 +32,15 @@
  */
 
 import {
-  DEFAULT_ENV_ALLOWLIST,
   createRunnerSpawner,
   type ControlClient,
   type RunnerProcess,
 } from '@nimbalyst/runner/client';
 import * as fs from 'fs';
 import {
+  DEFAULT_ENV_ALLOWLIST,
   MISSING_SAVE_EXIT,
-  withGithubCredentialHelper,
+  withTokens,
   type ControlBaseRecord,
   type ControlBaseState,
   type ControlEvent,
@@ -641,11 +641,10 @@ export class RunnerService {
    * - the Claude token.
    */
   private async cliEnv(repoCwd: string, claudeToken: string, githubToken: string | null): Promise<Record<string, string>> {
-    let env: Record<string, string> = { ...(await this.deps.git.commitIdentityEnv(repoCwd)) };
+    const env: Record<string, string> = { ...(await this.deps.git.commitIdentityEnv(repoCwd)) };
     const origin = await this.deps.git.githubOrigin(repoCwd);
     if (origin) env.NIM_GIT_ORIGIN = origin;
-    if (githubToken) env = { ...withGithubCredentialHelper(env), GH_TOKEN: githubToken };
-    return { ...env, CLAUDE_CODE_OAUTH_TOKEN: claudeToken };
+    return withTokens(env, claudeToken, githubToken);
   }
 
   /** The envKey at a commit; null (logged) when git cannot tell, so the session starts without a base. */

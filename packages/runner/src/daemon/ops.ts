@@ -16,8 +16,8 @@ import type { RepoStore } from './transfer/store.ts';
 
 export type DataOp = Exclude<ChannelOp, 'claude'>;
 export const DATA_OPS: readonly DataOp[] = CHANNEL_OPS.filter((op) => op !== 'claude');
-/** Ops that work on the runner's own files. They need no session, so the end of one does not end them. */
-const RUNNER_OPS: readonly ChannelOp[] = ['save.fetch', 'blob.put', 'repo.fetch', 'git.push'];
+/** Ops that work on the runner itself. They need no session, so the end of one does not end them. */
+const RUNNER_OPS: readonly ChannelOp[] = ['save.fetch', 'blob.put', 'repo.fetch', 'git.push', 'host'];
 
 /** Whether the process lives in the session's VM. */
 export function runsInSession(op: ChannelOp): boolean {
@@ -26,10 +26,11 @@ export function runsInSession(op: ChannelOp): boolean {
 
 /**
  * Ops that end with their channel. A transfer that resumes is started again at an
- * offset, and a port forward is a live TCP stream with nothing to replay.
+ * offset, a port forward is a live TCP stream with nothing to replay, and a desktop
+ * asks the session host for what it missed.
  */
 export function endsWithChannel(op: ChannelOp): boolean {
-  return op === 'port.forward' || (isTransferOp(op) && TRANSFERS[op].resumes);
+  return op === 'port.forward' || op === 'host' || (isTransferOp(op) && TRANSFERS[op].resumes);
 }
 
 export interface OpRequest {

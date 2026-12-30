@@ -1,0 +1,159 @@
+// The session host's entry point. The runner's daemon starts it (sessionHost.ts) and talks
+// to it over IPC; without that channel it has nothing to do and ends.
+//
+// Env: HOST_DIR is where its database is. Nothing else of the daemon's environment comes along.
+// Stdout: log records as JSON lines. Never session content, never a token.
+import { createLogger, errorMessage, jsonLineSink } from '@nimbalyst/runner/log';
+import type { DaemonToHost, HostToDaemon } from '@nimbalyst/runner/host-ipc';
+import { DEFAULT_ENV_ALLOWLIST, pickEnv, withTokens } from '@nimbalyst/runner/protocol';
+
+import { Clients, page, pageSize, RequestError, type Handlers } from './clients.ts';
+import { DaemonLink } from './daemonLink.ts';
+import { HostDb, type SessionState } from './db.ts';
+import { Journal } from './journal.ts';
+import { setUpProvider } from './provider.ts';
+import { Turns } from './turns.ts';
+
+/** How long the host keeps what a desktop has already copied: a second desktop may still want it. */
+const KEEP_LOG_MS = 7 * 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+const logger = createLogger({ sink: jsonLineSink({ service: 'session-host' }) });
+// The provider writes prompts and tool inputs to the console, which has no place in a runner's log.
+for (const method of ['log', 'info', 'debug', 'warn', 'error', 'trace'] as const) console[method] = () => {};
+
+const dir = process.env.HOST_DIR;
+if (!process.send || !dir) {
+  logger.error('the session host is started by the runner daemon');
+  process.exit(2);
+}
+
+const post = (msg: HostToDaemon): void => void process.send!(msg, undefined, {}, () => {});
+const db = new HostDb(dir);
+const journal = new Journal(db);
+
+const turns = new Turns({
+  journal,
+  live: (sessionId, update) => clients.live(sessionId, update),
+  claudeEnded: (sessionId) => link.claudeEnded(sessionId),
+  logger,
+});
+
+const link = new DaemonLink(post, {
+  clientOpen: (id) => clients.open(id),
+  clientData: (id, data) => clients.data(id, data),
+  clientClose: (id) => clients.close(id),
+  stop: () => {
+    turns.shutDown();
+    post({ type: 'stopped' });
+  },
+});
+
+function known(sessionId: string): SessionState {
+  const state = db.session(sessionId);
+  if (!state) throw new RequestError(`this runner's host does not have session ${sessionId}`);
+  return state;
+}
+
+const handlers: Handlers = {
+  hello: () => ({
+    hostId: db.hostId,
+    sessions: db.sessions().map(({ sessionId, logId, status }) => ({ sessionId, logId, status, lastSeq: db.lastSeq(sessionId) })),
+  }),
+  configure: ({ config, projects = [] }) => {
+    db.transaction(() => {
+      if (config) db.setConfig(config);
+      for (const project of projects) db.setProject(project);
+    });
+    return {};
+  },
+  'log.read': ({ sessionId, after, limit }) => {
+    const { logId } = known(sessionId);
+    const size = pageSize(limit);
+    return { logId, ...page(db.read(sessionId, after, size), size) };
+  },
+  'log.confirm': ({ sessionId, seq }) => {
+    db.confirm(sessionId, seq);
+    return {};
+  },
+  'session.create': async ({ commandId, session }) => {
+    const done = db.answered<{ logId: string }>(commandId);
+    if (done) return done.result;
+    await link.request('session.claim', { sessionId: session.sessionId });
+    return db.once(commandId, session.sessionId, () => ({ logId: (db.session(session.sessionId) ?? db.createSession(session)).logId }));
+  },
+  'session.prompt': ({ commandId, sessionId, prompt }) => {
+    known(sessionId);
+    return db.once(commandId, sessionId, () => {
+      turns.prompt(sessionId, prompt);
+      return {};
+    });
+  },
+  'session.answer': ({ commandId, sessionId, askId, answer }) => {
+    known(sessionId);
+    return db.once(commandId, sessionId, () => ({ accepted: turns.answer(sessionId, askId, answer) }));
+  },
+  'session.stop': ({ commandId, sessionId }) => {
+    known(sessionId);
+    return db.once(commandId, sessionId, () => ({ stopped: turns.stop(sessionId) }));
+  },
+  'session.update': ({ commandId, sessionId, patch, cwd, plugins }) => {
+    known(sessionId);
+    return db.once(commandId, sessionId, () => {
+      journal.write(sessionId, [{ kind: 'session', patch }], (state) => {
+        if (cwd) state.cwd = cwd;
+        if (plugins) state.plugins = plugins;
+      });
+      return {};
+    });
+  },
+  'session.remove': async ({ sessionId }) => {
+    await turns.remove(sessionId);
+    return { removed: db.removeSession(sessionId) };
+  },
+};
+
+const clients = new Clients({ write: (clientId, data) => post({ type: 'client.data', clientId, data }), handlers, logger });
+journal.onEntries = (sessionId, logId, entries) => clients.entries(sessionId, logId, entries);
+
+setUpProvider({
+  db,
+  journal,
+  dir,
+  execution: (sessionId) => {
+    const state = known(sessionId);
+    const { claudeToken, githubToken, settingsEnv } = db.config();
+    if (!claudeToken) throw new Error('This is a runner session, but its runner has no Claude token. Add it in Settings > Runners.');
+    const { cliEnv } = db.project(state.projectPath);
+    return {
+      cwd: state.cwd,
+      describe: 'the session VM',
+      plugins: state.plugins.map((path) => ({ type: 'local' as const, path })),
+      ...(state.turn?.prompt.notices?.length ? { notices: state.turn.prompt.notices } : {}),
+      mcpServers: () => ({}),
+      recover: turns.recovery(),
+      spawnClaudeCodeProcess: (options) => link.spawnClaude(options, {
+        sessionId,
+        cwd: state.cwd,
+        env: { ...pickEnv(options.env, [...DEFAULT_ENV_ALLOWLIST, ...Object.keys(settingsEnv)]), ...withTokens(cliEnv, claudeToken, githubToken) },
+      }),
+    };
+  },
+});
+
+const leave = (): void => {
+  db.close();
+  process.exit(0);
+};
+process.on('message', (msg) => {
+  if ((msg as DaemonToHost).type === 'exit') leave();
+  else link.handle(msg as DaemonToHost);
+});
+process.on('disconnect', leave);
+// The daemon decides when the host ends; a terminal's Ctrl+C reaches both.
+for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => {});
+process.on('unhandledRejection', (err) => logger.error(`unhandled rejection: ${errorMessage(err)}`, { stack: (err as Error)?.stack }));
+
+setInterval(() => db.prune(Date.now() - KEEP_LOG_MS), PRUNE_INTERVAL_MS).unref();
+post({ type: 'ready' });
+logger.info(`session host started with ${db.sessions().length} sessions`);

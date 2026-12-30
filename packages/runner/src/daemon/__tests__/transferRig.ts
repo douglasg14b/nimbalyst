@@ -7,18 +7,21 @@ import { join } from 'node:path';
 import { meteredLink, type MeteredLink } from '../../client/__tests__/meteredLink.ts';
 import { startControlServer } from '../../control/server.ts';
 import { encodeDataFrame } from '../../protocol/frames.ts';
-import type { RunnerToControl, SessionCreateParams } from '../../protocol/messages.ts';
+import type { ProcessInfo, RunnerToControl, SessionCreateParams } from '../../protocol/messages.ts';
+import type { Logger } from '../../log/logger.ts';
 import { runCommand } from '../command.ts';
 import type { SessionRecord } from '../containers.ts';
 import { ControlConnection } from '../controlConnection.ts';
 import { RunnerDaemon } from '../daemon.ts';
 import { DockerOps } from '../ops.ts';
 import { ProcessManager } from '../processManager.ts';
+import { SessionHost } from '../sessionHost.ts';
 import { SessionSaver } from '../sessionSaver.ts';
 import { BlobStore } from '../transfer/blobs.ts';
 import { SaveFiles } from '../transfer/saveFiles.ts';
 import { FakeBackend, FakeStore } from './fakes.ts';
 import { writeLocalDocker } from './localDocker.ts';
+import { ScriptedClaude, type ClaudeScript } from './scriptedClaude.ts';
 
 /** Sessions whose workspace is a clone of the runner's store, as nim-session-setup makes it. */
 class CloningStore extends FakeStore {
@@ -74,6 +77,12 @@ export interface TransferRig {
   stopSession(sessionId: string): Promise<void>;
   /** The runner no longer has the session or its volumes. A save that was not fetched stays, as after an eviction. */
   forgetSession(sessionId: string): Promise<void>;
+  /** With `claude`: every Claude process so far. */
+  claudes: ScriptedClaude[];
+  /** The Claude processes that run, as the runner reports them. */
+  processes(): ProcessInfo[];
+  /** The daemon's folder on the runner's own disk. */
+  dataDir: string;
   /** A Docker volume as a folder. */
   volume(name: string): string;
   /** Every docker run and exec so far. */
@@ -83,21 +92,38 @@ export interface TransferRig {
   close(): Promise<void>;
 }
 
-/** `hello` changes what the runner reports, e.g. to stand in for an older one. */
-export async function startTransferRig(dir: string, options: { hello?: (hello: RunnerToControl) => RunnerToControl } = {}): Promise<TransferRig> {
+export interface TransferRigOptions {
+  /** Changes what the runner reports, e.g. to stand in for an older one. */
+  hello?: (hello: RunnerToControl) => RunnerToControl;
+  /** What Claude does in every turn. Without it a Claude process does nothing until the test ends it. */
+  claude?: ClaudeScript;
+  /** The built session host (packages/runner-host/build.mjs), run as a process of its own like on a runner. */
+  hostFile?: string;
+  /** The control server drops a desktop that is silent this long. */
+  deadPeerMs?: number;
+  logger?: Logger;
+}
+
+export async function startTransferRig(dir: string, options: TransferRigOptions = {}): Promise<TransferRig> {
   mkdirSync(dir, { recursive: true });
   const docker = writeLocalDocker(dir);
 
-  const control = await startControlServer({ clientTokens: ['c'], runnerTokens: { r: { runnerId: 'runner-1' } }, tickIntervalMs: 0 });
+  const control = await startControlServer({
+    clientTokens: ['c'], runnerTokens: { r: { runnerId: 'runner-1' } }, tickIntervalMs: 0,
+    ...(options.deadPeerMs ? { deadPeerMs: options.deadPeerMs, pingIntervalMs: Math.ceil(options.deadPeerMs / 3) } : {}),
+  });
   const link = await meteredLink(control.port);
   // The session VMs outlive the daemon.
   const store = new CloningStore(dir);
+  const claudes: ScriptedClaude[] = [];
 
   /** A daemon on the runner's folders, connected. */
   const startDaemon = async () => {
     let connection: ControlConnection | null = null;
     const send = (m: RunnerToControl): void => void connection?.send(m);
     const backend = new FakeBackend();
+    const { claude } = options;
+    if (claude) backend.onSpawn = (handle) => void claudes.push(new ScriptedClaude(handle, claude));
     const processes = new ProcessManager({
       backend,
       sink: {
@@ -116,7 +142,16 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
     const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit) });
     const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (sessionId) => processes.hasClaude(sessionId), repos: ops.repos, send });
     saver.init();
-    const daemon = new RunnerDaemon({ store, processes, saver, saves, ops, send, name: 'runner', daemonVersion: '1' });
+    const host = options.hostFile ? new SessionHost({
+      file: options.hostFile,
+      env: { PATH: process.env.PATH ?? '', HOME: join(dir, 'data', 'host'), HOST_DIR: join(dir, 'data', 'host') },
+      processes,
+      daemon: () => daemon,
+      restartMs: 50,
+      logger: options.logger,
+    }) : undefined;
+    const daemon: RunnerDaemon = new RunnerDaemon({ store, processes, saver, saves, ops, send, name: 'runner', daemonVersion: '1', ...(host ? { host } : {}), logger: options.logger });
+    host?.start();
     await new Promise<void>((resolve) => {
       connection = new ControlConnection({
         url: `ws://127.0.0.1:${control.port}`,
@@ -129,9 +164,10 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
       });
       connection.start();
     });
-    const exit = (): void => {
+    const exit = async (): Promise<void> => {
       blobs.stop();
       connection?.stop();
+      await host?.exit();
     };
     return { backend, processes, saver, daemon, send, exit };
   };
@@ -146,7 +182,7 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
     workspace: (sessionId) => join(dir, `ws-${sessionId}`),
     stopDaemon: async () => {
       await runner.daemon.stop();
-      runner.exit();
+      await runner.exit();
     },
     startDaemon: async () => {
       runner = await startDaemon();
@@ -164,6 +200,9 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
       await store.stop(sessionId);
     },
     forgetSession: async (sessionId) => { await store.purge(sessionId); },
+    claudes,
+    processes: () => runner.processes.list(),
+    dataDir: join(dir, 'data'),
     volume: (name) => join(dir, name),
     dockerCalls: () => {
       const log = join(dir, 'docker.log');
@@ -175,7 +214,7 @@ export async function startTransferRig(dir: string, options: { hello?: (hello: R
       execFileSync('git', ['config', 'uploadpack.allowAnySHA1InWant', 'true'], { cwd: repository });
     },
     close: async () => {
-      runner.exit();
+      await runner.exit();
       await link.close();
       await control.close();
     },

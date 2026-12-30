@@ -2046,6 +2046,28 @@ importers:
         specifier: ^8.18.1
         version: 8.18.1
 
+  packages/runner-host:
+    dependencies:
+      '@anthropic-ai/claude-agent-sdk':
+        specifier: 0.3.354
+        version: 0.3.354(@anthropic-ai/sdk@0.115.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(zod@4.6.7)
+      '@nimbalyst/runner':
+        specifier: workspace:*
+        version: link:../runner
+      '@nimbalyst/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      esbuild:
+        specifier: ^0.28.1
+        version: 0.28.2
+
   packages/runtime:
     dependencies:
       '@agentclientprotocol/sdk':

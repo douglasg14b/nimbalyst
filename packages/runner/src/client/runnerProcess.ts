@@ -294,11 +294,12 @@ export class RunnerProcess extends EventEmitter<RunnerProcessEvents> implements 
 
   /**
    * The runner ends a transfer that resumes by offset when its channel drops, and
-   * keeps what it has. The caller opens it again from there, so waiting to reattach
-   * would only delay that. (port.forward handles `detached` itself.)
+   * keeps what it has; likewise a connection to the session host. The caller opens it
+   * again from there, so waiting to reattach would only delay that. (port.forward
+   * handles `detached` itself.)
    */
   private failIfResumable(): boolean {
-    if (!isTransferOp(this.op) || !TRANSFERS[this.op].resumes) return false;
+    if (this.op !== 'host' && (!isTransferOp(this.op) || !TRANSFERS[this.op].resumes)) return false;
     this.fail('interrupted', `${this.op} lost its channel`);
     return true;
   }

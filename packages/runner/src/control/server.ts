@@ -460,6 +460,9 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
       case 'save':
         lifecycle.saveReported(runner.runnerId, message);
         return;
+      case 'turn':
+        lifecycle.turnReported(runner.runnerId, message);
+        return;
       case 'event':
         lifecycle.runnerEvent(runner.runnerId, message);
         return;

@@ -19,7 +19,9 @@ import { validateBaseId, validateSessionId, type SessionRecord, type SessionStor
 import { DaemonError, toRpcError } from './errors.ts';
 import type { Inventory } from './inventory.ts';
 import { DATA_OPS, runsInSession, type DataOp, type OpRunner } from './ops.ts';
-import type { ProcessManager } from './processManager.ts';
+import type { ExecTarget } from './exec.ts';
+import type { LocalClient, ProcessManager } from './processManager.ts';
+import type { SessionHost } from './sessionHost.ts';
 import { within, type SessionSaver } from './sessionSaver.ts';
 import type { SaveFiles } from './transfer/saveFiles.ts';
 import { validateRepoId, validateShas } from './transfer/store.ts';
@@ -45,6 +47,8 @@ export interface RunnerDaemonOptions {
   updater?: Pick<Updater, 'start' | 'status'>;
   /** Channel ops and the mirror; without it every non-claude op is refused. */
   ops?: OpRunner;
+  /** Drives the hosted sessions; without it a desktop drives them all. */
+  host?: Pick<SessionHost, 'openClient' | 'stopTurns' | 'exit'>;
   send: (msg: RunnerToControl) => void;
   name: string;
   daemonVersion: string;
@@ -106,6 +110,8 @@ export class RunnerDaemon {
   async stop(): Promise<void> {
     const { processes, saver, stopReportMs = STOP_REPORT_MS, stopEndMs = STOP_END_MS } = this.opts;
     this.stopping = true;
+    // First of all: a turn that ends while its host does not know why would look like a failed one.
+    await this.opts.host?.stopTurns();
     for (const sessionId of processes.midTurn()) saver.interrupted(sessionId);
     const reported = this.inventory(true).then(this.opts.send).catch((err) => this.log.error(`the last inventory failed: ${errorMessage(err)}`, { err: errorMessage(err) }));
     if (!(await within(reported, stopReportMs))) this.log.warn('stopping without the last inventory: it takes too long');
@@ -115,6 +121,7 @@ export class RunnerDaemon {
       await saver.settled(sessionId);
     })));
     if (!(await within(ended, stopEndMs))) this.log.warn(`stopping before every turn was saved: ${saver.saving.join(', ')}`);
+    await this.opts.host?.exit();
   }
 
   hello(): RunnerToControl {
@@ -217,9 +224,12 @@ export class RunnerDaemon {
       }
       this.assertNotStopping();
       const op = msg.op ?? 'claude';
-      if (runsInSession(op) && this.opts.store.paused().includes(sessionId)) {
-        throw new DaemonError('runner_full', "the runner's session storage is almost full; its sessions are paused until there is space");
+      if (op === 'host') {
+        if (!this.opts.host) throw new DaemonError('bad_request', 'this runner has no session host');
+        this.opts.processes.spawnOp({ channelId, sessionId, op, handle: this.opts.host.openClient() });
+        return;
       }
+      if (runsInSession(op)) this.assertNotPaused(sessionId);
       if (op !== 'claude') {
         if (!DATA_OPS.includes(op as DataOp)) throw new DaemonError('bad_request', `unknown op ${String(op)}`);
         if (!this.opts.ops) throw new DaemonError('bad_request', `this runner does not support ${op}`);
@@ -229,23 +239,65 @@ export class RunnerDaemon {
         this.opts.processes.spawnOp({ channelId, sessionId, op: op as DataOp, handle });
         return;
       }
-      const args = msg.args ?? [];
-      if (!Array.isArray(args) || args.some(a => typeof a !== 'string')) throw new DaemonError('bad_request', 'args must be strings');
-      const env = msg.env ?? {};
-      if (typeof env !== 'object' || Array.isArray(env)) throw new DaemonError('bad_request', 'env must be an object');
-      if (msg.cwd !== undefined && (typeof msg.cwd !== 'string' || !msg.cwd.startsWith('/'))) {
-        throw new DaemonError('bad_request', 'cwd must be an absolute path');
-      }
+      if (this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is driven by the runner's session host`);
       if (msg.turn !== undefined && !Number.isSafeInteger(msg.turn)) throw new DaemonError('bad_request', 'turn must be an integer');
       const have = validateShas(msg.have, 'have');
-      const target = this.opts.store.execTarget(sessionId);
-      if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.create first`);
-      this.opts.processes.spawn({ channelId, sessionId, target, args, env, cwd: msg.cwd ?? target.workspaceDir });
+      this.opts.processes.spawn({ channelId, ...this.claudeSpec(sessionId, msg) });
       this.opts.saver.started(sessionId, msg.turn, have);
     } catch (err) {
       const error = toRpcError(err);
       this.log.warn(`open on channel ${channelId} failed: ${error.code} ${error.message}`, { channelId, sessionId: msg.sessionId, code: error.code, err: error.message });
       this.opts.send({ type: 'open_failed', channelId, error });
+    }
+  }
+
+  private claudeSpec(sessionId: string, { args = [], env = {}, cwd }: { args?: unknown; env?: unknown; cwd?: unknown }): { sessionId: string; target: ExecTarget; args: string[]; env: Record<string, string>; cwd: string } {
+    if (!Array.isArray(args) || args.some(a => typeof a !== 'string')) throw new DaemonError('bad_request', 'args must be strings');
+    if (typeof env !== 'object' || env === null || Array.isArray(env)) throw new DaemonError('bad_request', 'env must be an object');
+    if (cwd !== undefined && (typeof cwd !== 'string' || !cwd.startsWith('/'))) throw new DaemonError('bad_request', 'cwd must be an absolute path');
+    const target = this.opts.store.execTarget(sessionId);
+    if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.create first`);
+    return { sessionId, target, args: args as string[], env: env as Record<string, string>, cwd: (cwd as string | undefined) ?? target.workspaceDir };
+  }
+
+  /** The session host starts Claude in a session it drives. The runner counts the turn, and says so before the inventory does. */
+  startHosted(request: { processId: string; sessionId: string; args: string[]; env: Record<string, string>; cwd?: string }, client: LocalClient): void {
+    this.assertNotStopping();
+    const { saver, processes, send } = this.opts;
+    const sessionId = validateSessionId(request.sessionId);
+    if (!saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the session host`);
+    if (processes.hasClaude(sessionId)) throw new DaemonError('bad_request', `Claude is running in session ${sessionId}`);
+    this.assertNotPaused(sessionId);
+    const spec = this.claudeSpec(sessionId, request);
+    let turn = 0;
+    processes.spawnLocal({
+      ...spec,
+      processId: request.processId,
+      client: {
+        stdout: client.stdout,
+        stderr: client.stderr,
+        exit: (status) => {
+          send({ type: 'turn', sessionId, turn, state: 'ended' });
+          client.exit(status);
+        },
+      },
+    });
+    turn = saver.started(sessionId, undefined, []);
+    send({ type: 'turn', sessionId, turn, state: 'started' });
+  }
+
+  /** The session host takes the session over, once no desktop runs Claude in it. */
+  claim(rawSessionId: string): void {
+    const sessionId = validateSessionId(rawSessionId);
+    const { saver, processes } = this.opts;
+    if (!saver.isHosted(sessionId) && processes.hasClaude(sessionId)) throw new DaemonError('bad_request', `Claude is running in session ${sessionId}`);
+    saver.claim(sessionId);
+    this.opts.changed?.();
+  }
+
+  private assertNotPaused(sessionId: string): void {
+    if (this.opts.store.paused().includes(sessionId)) {
+      throw new DaemonError('runner_full', "the runner's session storage is almost full; its sessions are paused until there is space");
     }
   }
 
@@ -329,7 +381,7 @@ export class RunnerDaemon {
         const started = Date.now();
         await this.opts.repair?.(validateSessionId(create.sessionId));
         const rec = await store.create(create);
-        saver.created(rec.sessionId, create.setup?.repo);
+        saver.created(rec.sessionId, create.setup?.repo, Number.isSafeInteger(create.turn) ? create.turn : 0);
         const timings = { ...rec.timings };
         if (create.config) timings.claude_config = await this.prebuildConfig(rec.sessionId, create.config, started);
         changed();

@@ -7,7 +7,9 @@
   "type": "module",
   "exports": {
     "./protocol": "./src/protocol/index.ts",
-    "./client": "./src/client/index.ts"
+    "./client": "./src/client/index.ts",
+    "./host-ipc": "./src/protocol/hostIpc.ts",
+    "./log": "./src/log/logger.ts"
   },
   "scripts": {
     "control": "node src/control/main.ts",

@@ -387,6 +387,7 @@ async function main(): Promise<void> {
     blobs,
     saves,
     onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit),
+    onConfigApplied: (sessionId, commit) => saver.configured(sessionId, commit),
     logger,
   });
   const send = (msg: RunnerToControl): boolean => control?.send(msg) ?? false;

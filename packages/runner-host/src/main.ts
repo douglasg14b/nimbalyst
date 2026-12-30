@@ -11,6 +11,7 @@ import type { DaemonToHost, HostToDaemon } from '@nimbalyst/runner/host-ipc';
 import { DEFAULT_ENV_ALLOWLIST, pickEnv, withTokens } from '@nimbalyst/runner/protocol';
 
 import { Attachments } from './attachments.ts';
+import { Children } from './children.ts';
 import { Clients, page, pageSize, RequestError, type Handlers } from './clients.ts';
 import { DaemonLink } from './daemonLink.ts';
 import { HostDb, type SessionState } from './db.ts';
@@ -43,7 +44,11 @@ const link = new DaemonLink(post, {
   clientOpen: (id) => clients.open(id),
   clientData: (id, data) => clients.data(id, data),
   clientClose: (id) => clients.close(id),
-  sessionGone: (sessionId) => void turns.remove(sessionId).then(() => db.removeSession(sessionId)),
+  sessionGone: (sessionId) => void turns.remove(sessionId).then(() => {
+    const { origin } = db.session(sessionId) ?? {};
+    db.removeSession(sessionId);
+    if (origin) turns.report(origin.createdBy); // which may have waited for it
+  }),
   park: (sessionId) => void turns.park(sessionId).then((parked) => post({ type: 'session.parked', sessionId, parked })),
   stop: () => {
     turns.shutDown();
@@ -66,8 +71,11 @@ const turns = new Turns({
   live: (sessionId, update) => clients.live(sessionId, update),
   link,
   ahead: (sessionId, ahead, waitingSince) => post({ type: 'session.ahead', sessionId, ahead, ...(waitingSince !== undefined ? { waitingSince } : {}) }),
+  prepare: (sessionId) => children.collect(sessionId),
   logger,
 });
+
+const children = new Children({ journal, turns, link, logger });
 
 function known(sessionId: string): SessionState {
   const state = db.session(sessionId);
@@ -153,6 +161,7 @@ const clients = new Clients({ write: (clientId, data) => post({ type: 'client.da
 journal.onEntries = (sessionId, logId, entries) => {
   clients.entries(sessionId, logId, entries);
   turns.report(sessionId);
+  children.heard(sessionId);
 };
 
 setUpProvider({
@@ -172,7 +181,7 @@ setUpProvider({
       describe: 'the session VM',
       plugins: state.plugins.map((path) => ({ type: 'local' as const, path })),
       ...(state.turn?.prompt.notices?.length ? { notices: state.turn.prompt.notices } : {}),
-      mcpServers: () => toolServers(state, db.config().app, { journal, turns, images }),
+      mcpServers: () => toolServers(state, db.config().app, { journal, turns, images, children }),
       recover: turns.recovery(sessionId),
       spawnClaudeCodeProcess: (options) => link.spawnClaude(options, {
         sessionId,
@@ -201,3 +210,4 @@ setInterval(() => turns.tick(), TICK_MS);
 post({ type: 'ready' });
 logger.info(`turn host started with ${db.sessions().length} sessions`);
 turns.start();
+children.start();

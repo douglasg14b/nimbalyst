@@ -13,6 +13,7 @@ export class ScriptedClaude {
   readonly sessionId: string;
   readonly args: string[];
   readonly env: Record<string, string>;
+  readonly cwd: string;
   /** Tools of in-process MCP servers, as the SDK announced them: server -> names. */
   readonly mcpTools: Record<string, string[]> = {};
   /** The text the SDK appends to the system prompt. */
@@ -31,6 +32,7 @@ export class ScriptedClaude {
     this.handle = handle;
     this.args = handle.spec.args;
     this.env = handle.spec.env;
+    this.cwd = handle.spec.cwd;
     this.sessionId = this.args.find((arg) => arg.startsWith('--resume='))?.slice('--resume='.length)
       ?? (this.args.includes('--resume') ? this.args[this.args.indexOf('--resume') + 1] : randomUUID());
     handle.stdin.on('data', (chunk: Buffer) => {

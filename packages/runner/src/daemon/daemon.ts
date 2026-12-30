@@ -17,6 +17,7 @@ import {
   type SessionInfo,
   type SessionUsage,
 } from '../protocol/messages.ts';
+import type { PutHeadResult } from '../protocol/hostIpc.ts';
 import { takesEnv } from '../protocol/transfer.ts';
 import { validateBaseId, validateSessionId, type SessionRecord, type SessionStore } from './containers.ts';
 import { DaemonError, toRpcError } from './errors.ts';
@@ -307,12 +308,14 @@ export class RunnerDaemon {
    * The VM of a session the turn host drives is up for its next turn, and is not stopped as
    * idle before that turn starts. One that is not up is the control server's to start: it
    * knows what else needs the runner's memory. `runner_offline` when it cannot be asked now.
+   * Resolves with the folder of the checkout.
    */
-  async ensureHosted(rawSessionId: string, waitingSince: string): Promise<void> {
+  async ensureHosted(rawSessionId: string, waitingSince: string): Promise<string> {
     this.assertNotStopping();
     const sessionId = validateSessionId(rawSessionId);
     if (!this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the turn host`);
     this.assertNotPaused(sessionId);
+    const { from, turn, config } = this.opts.saver.state(sessionId)!;
     if (!this.opts.store.execTarget(sessionId) || this.ending.has(sessionId)) {
       const error = await new Promise<RpcError | undefined>((resolve) => {
         const id = randomUUID();
@@ -320,11 +323,43 @@ export class RunnerDaemon {
           this.ensures.delete(id);
           resolve(failed);
         } });
-        if (this.opts.send({ type: 'ensure', id, sessionId, waitingSince }) === false) this.ensures.get(id)!.settle(CONTROL_AWAY);
+        if (this.opts.send({ type: 'ensure', id, sessionId, waitingSince, ...(from ? { from } : {}) }) === false) this.ensures.get(id)!.settle(CONTROL_AWAY);
       });
       if (error) throw new DaemonError(error.code, error.message);
     }
     this.expected.set(sessionId, Date.now() + TURN_EXPECTED_MS);
+    const target = this.hostedTarget(sessionId);
+    // A desktop gives a session its config with every start; nobody has given this one any.
+    if (from && turn === 0 && config && this.opts.ops) {
+      await this.opts.ops.applyStoredConfig(target, sessionId, config);
+      this.expected.set(sessionId, Date.now() + TURN_EXPECTED_MS);
+    }
+    return target.workspaceDir;
+  }
+
+  /** The turn host makes a session of its own, for another one it drives. Its VM comes with its first turn. */
+  makeHosted(rawSessionId: string, from: { sessionId: string; branch: string }): void {
+    this.opts.saver.made(validateSessionId(rawSessionId), { sessionId: validateSessionId(from.sessionId), branch: from.branch });
+  }
+
+  /** Puts the commit the session's checkout is at into the runner's store, as `branch`. */
+  putHead(rawSessionId: string, branch: string): Promise<PutHeadResult> {
+    const { commits, host, sessionId, repoId } = this.checkout(rawSessionId);
+    return commits.put(host, sessionId, repoId, branch);
+  }
+
+  /** Gets a branch out of the runner's store into the session's checkout. */
+  fetchBranch(rawSessionId: string, branch: string): Promise<void> {
+    const { commits, host, repoId } = this.checkout(rawSessionId);
+    return commits.fetch(host, repoId, branch);
+  }
+
+  private checkout(rawSessionId: string) {
+    const { hostId, workspaceDir } = this.hostedTarget(rawSessionId);
+    const sessionId = validateSessionId(rawSessionId);
+    const repoId = this.opts.saver.state(sessionId)?.repoId;
+    if (!repoId || !this.opts.ops) throw new DaemonError('bad_request', 'the session has no repository');
+    return { commits: this.opts.ops.commits, host: { hostId, workspaceDir }, sessionId, repoId };
   }
 
   /** The turn that waits for the VM was stopped. */

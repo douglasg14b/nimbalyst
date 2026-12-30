@@ -2,6 +2,7 @@
 // are written together, and the desktops are told afterwards.
 import type { LogBody, LogEntry } from '@nimbalyst/runner/protocol';
 
+import { noteReport } from './childReports.ts';
 import type { HostDb, SessionState } from './db.ts';
 
 export type EntryListener = (sessionId: string, logId: string, entries: LogEntry[]) => void;
@@ -20,7 +21,10 @@ export class Journal {
       const state = this.db.session(sessionId);
       if (!state) return;
       this.db.update(sessionId, (s) => {
-        for (const body of bodies) apply(s, body);
+        for (const body of bodies) {
+          apply(s, body);
+          noteReport(s, body);
+        }
         change(s);
       });
       const { logId } = state;

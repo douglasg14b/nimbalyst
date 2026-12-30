@@ -83,6 +83,11 @@ async function hostConfig(): Promise<HostConfig> {
     claudeCode: { projectCommandsEnabled, userCommandsEnabled, promptSuggestions: ClaudeCodeDeps.promptSuggestionsEnabledLoader?.() ?? false },
     resumeAfterUsageLimit: resumesAfterUsageLimit(),
     toolGroups: getRunnerSettingsStore().toolGroups(),
+    childSessions: {
+      concurrent: getSettingsService().get('agent.maxConcurrentChildSessions'),
+      lifetime: getSettingsService().get('agent.maxLifetimeChildSessions'),
+      reports: getSettingsService().get('ai.childReportingMode') === 'automatic',
+    },
     app: appSettings(),
   };
 }

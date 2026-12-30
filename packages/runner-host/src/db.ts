@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
-import { knownToolGroups, type Ask, type AskAnswer, type HostConfig, type HostedSession, type HostedStatus, type LogBody, type LogEntry, type ProjectConfig, type QueuedPrompt, type ToolGroupId, type Wakeup } from '@nimbalyst/runner/protocol';
+import { knownToolGroups, type Ask, type AskAnswer, type HostConfig, type HostedSession, type HostedStatus, type LogBody, type LogEntry, type ProjectConfig, type QueuedPrompt, type SessionOrigin, type ToolGroupId, type TurnEnd, type Wakeup } from '@nimbalyst/runner/protocol';
 
 /** A session as the host keeps it: what the desktop knows of it, and what it has to do. */
 export interface SessionState extends HostedSession {
@@ -23,6 +23,20 @@ export interface SessionState extends HostedSession {
   answers?: string[];
   /** The decisions among them, by permissionKey: for when Claude makes the call again. */
   decisions?: Record<string, AskAnswer>;
+  /** Another session started it. */
+  origin?: SessionOrigin;
+  /** What that one has to be told of it still; see childReports.ts. */
+  report?: ChildReport;
+  /** Branches of sessions it started that its checkout does not have yet. */
+  incoming?: string[];
+}
+
+export type ChildEvent = 'session:completed' | 'session:error' | 'session:waiting' | 'session:interrupted';
+
+export interface ChildReport {
+  reportId: string;
+  event: ChildEvent;
+  error?: string;
 }
 
 const SCHEMA = `
@@ -94,6 +108,7 @@ export class HostDb {
       claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false },
       resumeAfterUsageLimit: false,
       toolGroups: [],
+      childSessions: { concurrent: 0, lifetime: 0, reports: true },
       app: { overview: {}, tools: [] },
     };
   }
@@ -132,8 +147,10 @@ export class HostDb {
     return this.states.get(sessionId);
   }
 
-  createSession(session: Omit<HostedSession, 'logId'>): SessionState {
-    const state: SessionState = { ...session, logId: randomUUID(), status: 'idle', turn: null, asks: [], queue: [], wakeup: null, toolGroups: knownToolGroups(this.config().toolGroups) };
+  createSession(session: Omit<HostedSession, 'logId'>, extra: Partial<Pick<SessionState, 'origin' | 'toolGroups'>> = {}): SessionState {
+    const state: SessionState = {
+      ...session, logId: randomUUID(), status: 'idle', turn: null, asks: [], queue: [], wakeup: null, toolGroups: knownToolGroups(this.config().toolGroups), ...extra,
+    };
     this.statement('INSERT INTO sessions (session_id, state, last_seq, confirmed_seq) VALUES (?, ?, 0, 0)').run(state.sessionId, JSON.stringify(state));
     this.states.set(state.sessionId, state);
     return state;
@@ -180,6 +197,17 @@ export class HostDb {
 
   lastMessages(sessionId: string, count: number): LogEntry[] {
     return this.entries("SELECT seq, at, body FROM log WHERE session_id = ? AND kind = 'message' ORDER BY seq DESC LIMIT ?", sessionId, count).reverse();
+  }
+
+  /** How the last turn that is over ended. */
+  lastEnd(sessionId: string): TurnEnd | undefined {
+    const [entry] = this.entries("SELECT seq, at, body FROM log WHERE session_id = ? AND kind = 'status' AND body LIKE '%\"end\":%' ORDER BY seq DESC LIMIT 1", sessionId);
+    return entry?.body.kind === 'status' ? entry.body.end : undefined;
+  }
+
+  /** When something last happened in it, epoch ms. */
+  lastActivity(sessionId: string): number | null {
+    return Number(this.statement('SELECT max(at) AS at FROM log WHERE session_id = ?').get(sessionId)?.at ?? 0) || null;
   }
 
   confirm(sessionId: string, seq: number): void {

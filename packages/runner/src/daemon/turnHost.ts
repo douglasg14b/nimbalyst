@@ -21,7 +21,7 @@ export interface TurnHostOptions {
   /** Its whole environment. HOST_DIR is where it keeps its database. */
   env: Record<string, string>;
   processes: Pick<ProcessManager, 'localStdin' | 'localEof' | 'kill' | 'killSession'>;
-  daemon: () => Pick<RunnerDaemon, 'startHosted' | 'claim' | 'hostedTarget' | 'ensureHosted' | 'cancelEnsure' | 'planned'>;
+  daemon: () => Pick<RunnerDaemon, 'startHosted' | 'claim' | 'hostedTarget' | 'ensureHosted' | 'cancelEnsure' | 'planned' | 'makeHosted' | 'putHead' | 'fetchBranch'>;
   /** The docker command. */
   docker?: string;
   /** First pause before it is started again; doubles up to RESTART_MAX_MS. */
@@ -169,6 +169,15 @@ export class TurnHost {
         return;
       case 'session.ensure':
         void this.answer(msg.id, () => this.opts.daemon().ensureHosted(msg.sessionId, msg.waitingSince));
+        return;
+      case 'session.make':
+        void this.answer(msg.id, () => this.opts.daemon().makeHosted(msg.sessionId, { sessionId: msg.from, branch: msg.branch }));
+        return;
+      case 'session.putHead':
+        void this.answer(msg.id, () => this.opts.daemon().putHead(msg.sessionId, msg.branch));
+        return;
+      case 'session.fetchBranch':
+        void this.answer(msg.id, () => this.opts.daemon().fetchBranch(msg.sessionId, msg.branch));
         return;
       case 'session.cancelEnsure':
         this.opts.daemon().cancelEnsure(msg.sessionId);

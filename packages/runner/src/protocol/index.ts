@@ -8,3 +8,4 @@ export * from './portMux.ts';
 export * from './claudeConfig.ts';
 export * from './host.ts';
 export * from './toolGroups.ts';
+export * from './branchName.ts';

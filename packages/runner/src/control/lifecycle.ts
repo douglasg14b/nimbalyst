@@ -1281,16 +1281,22 @@ export class Lifecycle {
    * A runner's turn host needs the VM of one of the sessions there. As a desktop's
    * session.ensure, from what is on record. Only while the runner has the session's disks:
    * what is on them is newer than any commit the control server knows.
+   *
+   * from: the runner made the session itself, for this one. Until its first turn it has no
+   * files, and is made like the one it is from, on a branch of its own.
    */
-  async ensureForRunner(runnerId: string, sessionId: string, waitingSince: string): Promise<void> {
-    const rec = this.store.getSession(requireSessionId(sessionId));
-    if (rec?.runnerId !== runnerId) throw new ControlError('not_found', `session ${sessionId} is not on this runner`);
+  async ensureForRunner(runnerId: string, sessionId: string, waitingSince: string, from?: { sessionId: string; branch: string }): Promise<void> {
+    const own = this.store.getSession(requireSessionId(sessionId));
+    const isNew = !!from && !own?.turn;
+    const rec = isNew ? this.store.getSession(requireSessionId(from.sessionId)) : own;
+    if (rec?.runnerId !== runnerId) throw new ControlError('not_found', `session ${isNew ? from.sessionId : sessionId} is not on this runner`);
     const gone = (): ControlError => new ControlError('not_found', 'the files of this session are not on the runner any more; your next message brings them back from your computer');
-    if (!holdsVolumes(rec.state) || (rec.state === 'failed' && totalBytes(rec) === 0)) throw gone();
-    const { repoId, baseSha, branch, checkpointSha, envKey } = rec;
-    const repo = repoId && baseSha && branch ? { repoId, baseSha, branch, ...(checkpointSha ? { checkpointSha } : {}), ...(envKey ? { envKey } : {}) } : undefined;
+    if (!isNew && (!holdsVolumes(rec.state) || (rec.state === 'failed' && totalBytes(rec) === 0))) throw gone();
+    const { repoId, baseSha, checkpointSha, envKey } = rec;
+    const branch = isNew ? from.branch : rec.branch;
+    const repo = repoId && baseSha && branch ? { repoId, baseSha, branch, ...(checkpointSha && !isNew ? { checkpointSha } : {}), ...(envKey ? { envKey } : {}) } : undefined;
     const { rebuilt } = await this.ensure({ sessionId, runnerId, waitingSince, ...(repo ? { repo } : {}) });
-    if (rebuilt) throw gone();
+    if (rebuilt && !isNew) throw gone();
   }
 
   /** The turn that an ensureForRunner was for does not start any more. */

@@ -72,6 +72,7 @@ describe('a turn while the desktop is away', () => {
     const desktop = await connect(rig);
     await desktop.create('s1');
     await desktop.prompt('s1', 'go');
+    await until('Claude runs', () => rig.processes().length === 1);
     const wake = rig.link.freeze();
     await new Promise((resolve) => setTimeout(resolve, 700));
     // Still a process somebody drives: nothing may count it as left behind.

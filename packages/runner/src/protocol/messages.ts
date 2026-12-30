@@ -787,8 +787,9 @@ export type RunnerToControl =
    * The turn host is about to start a turn in this session of the runner, and its VM is not
    * up. Answered with `ensured`, after the same waits as a desktop's session.ensure.
    * waitingSince: since when it has asked, for its place in the memory queue.
+   * from: the session for which the runner made this one, and the new one's branch.
    */
-  | { type: 'ensure'; id: string; sessionId: string; waitingSince: string }
+  | { type: 'ensure'; id: string; sessionId: string; waitingSince: string; from?: { sessionId: string; branch: string } }
   /** That turn was stopped. */
   | { type: 'cancel_ensure'; sessionId: string }
   /** At once when a turn's save was written or failed; the inventory repeats it. */

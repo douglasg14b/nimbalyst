@@ -13,10 +13,23 @@ export type HostToDaemon =
    */
   | { type: 'session.claim'; id: string; sessionId: string }
   /**
-   * Brings the session's VM up for a turn. Answered with `reply`, which can take long.
+   * Brings the session's VM up for a turn. Answered with `reply`, its result the folder of the checkout, which can take long.
    * waitingSince: when the host first asked for this turn, ISO.
    */
   | { type: 'session.ensure'; id: string; sessionId: string; waitingSince: string }
+  /**
+   * The host makes a session of its own, which `from` started: it gets a branch of its own,
+   * and Claude's config from that one. Its commit is where session.putHead put the branch.
+   */
+  | { type: 'session.make'; id: string; sessionId: string; from: string; branch: string }
+  /**
+   * Puts the commit the session's checkout is at into the runner's store for the repository,
+   * as this branch. Its VM is up. Answered with `reply`, its result a PutHeadResult; an
+   * error when the store does not have the commit afterwards.
+   */
+  | { type: 'session.putHead'; id: string; sessionId: string; branch: string }
+  /** Gets a branch out of that store into the session's checkout, as nimbalyst/<branch>. Its VM is up. Answered with `reply`. */
+  | { type: 'session.fetchBranch'; id: string; sessionId: string; branch: string }
   /** The turn that waits for it was stopped. */
   | { type: 'session.cancelEnsure'; sessionId: string }
   /** What the session has ahead of it, whenever that changes; see HostedReport. waitingSince: epoch ms. */
@@ -35,6 +48,12 @@ export type HostToDaemon =
   | { type: 'session.parked'; sessionId: string; parked: boolean }
   /** Every turn is written down as cut off; answers `stop`. */
   | { type: 'stopped' };
+
+export interface PutHeadResult {
+  commit: string;
+  /** How many files of the checkout differ from that commit. */
+  uncommitted: number;
+}
 
 export interface SessionExecResult {
   code: number;

@@ -142,7 +142,7 @@ export async function startTransferRig(dir: string, options: TransferRigOptions 
     saves.init();
     const blobs = new BlobStore({ dir: join(dir, 'data', 'blobs') });
     await blobs.init();
-    const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit) });
+    const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit), onConfigApplied: (sessionId, commit) => saver.configured(sessionId, commit) });
     const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (sessionId) => processes.hasClaude(sessionId), repos: ops.repos, send, ...(changed ? { changed } : {}) });
     saver.init();
     const host = options.hostFile ? new TurnHost({

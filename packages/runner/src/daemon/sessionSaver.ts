@@ -15,7 +15,7 @@ import { DaemonError } from './errors.ts';
 import { inHost } from './exec.ts';
 import { collectSave } from './transfer/collect.ts';
 import { saveInfo, type SaveFiles, type SessionState, type StoredSave } from './transfer/saveFiles.ts';
-import { validateShas, type RepoStore } from './transfer/store.ts';
+import { validateShas, type ConfigCommit, type RepoStore } from './transfer/store.ts';
 import { SAVE_TIMEOUT_S } from './transfer/workspace.ts';
 
 export interface SessionSaverOptions {
@@ -95,6 +95,22 @@ export class SessionSaver {
   /** From now on the turn host drives the session. */
   claim(sessionId: string): void {
     if (!this.isHosted(sessionId)) this.files.update(sessionId, (s) => (s.hosted = true));
+  }
+
+  /** The turn host made the session itself, for another one. */
+  made(sessionId: string, from: { sessionId: string; branch: string }): void {
+    const { config } = this.files.get(from.sessionId) ?? {};
+    this.files.update(sessionId, (s) => Object.assign(s, { hosted: true, from, ...(config ? { config } : {}) }));
+  }
+
+  /** The desktop gave the session this version of Claude's config. */
+  configured(sessionId: string, config: ConfigCommit): void {
+    this.files.update(sessionId, (s) => (s.config = config));
+  }
+
+  /** What is known of a session's work. */
+  state(sessionId: string): SessionState | undefined {
+    return this.files.get(sessionId);
   }
 
   isHosted(sessionId: string): boolean {

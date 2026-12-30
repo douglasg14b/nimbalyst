@@ -332,6 +332,13 @@ export class FakeOps implements OpRunner {
     this.prebuilt.push({ target, config, installSeconds });
     return [];
   }
+
+  async applyStoredConfig(): Promise<void> {}
+
+  readonly commits: OpRunner['commits'] = {
+    put: async () => ({ commit: 'c'.repeat(40), uncommitted: 0 }),
+    fetch: async () => {},
+  };
 }
 
 /** Lets stream and promise callbacks run. */

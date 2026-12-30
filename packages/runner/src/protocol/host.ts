@@ -153,6 +153,19 @@ export interface HostedSession {
   plugins: string[];
 }
 
+/** How a session came to be that another one on the same runner started, without any desktop. */
+export interface SessionOrigin {
+  /** The session that started it. */
+  createdBy: string;
+  /** Where it belongs in the tree of sessions: under that one, beside it, or on its own. */
+  place: 'under' | 'beside' | 'top';
+  /** Whether the session that started it is told when it ends a turn, waits for an answer or fails. */
+  reports: boolean;
+  /** Its own branch, and the commit that starts at. */
+  branch: string;
+  baseSha: string;
+}
+
 export interface QueuedPrompt {
   promptId: string;
   text: string;
@@ -188,6 +201,8 @@ export interface HostConfig {
   resumeAfterUsageLimit: boolean;
   /** Ids of TOOL_GROUPS that are on, for sessions made from now on. */
   toolGroups: string[];
+  /** For sessions that a session starts: how many of them may be at work at once and be made in all, and whether what they do is reported to it by itself. */
+  childSessions: { concurrent: number; lifetime: number; reports: boolean };
   /** Nimbalyst's settings as an agent may see them, and the desktop's tools that change them. */
   app: { overview: Record<string, unknown>; tools: AppTool[] };
 }

@@ -882,6 +882,28 @@ describe('a session the runner starts by itself', () => {
     expect(r.calls.at(-1)).toMatchObject({ method: 'session.create', params: { sessionId: 's1', setup: { repo } } });
   });
 
+  it('can be one that the runner made itself: it starts like the session that made it, also after a failed try', async () => {
+    const r = rig();
+    r.hello();
+    const repo = { repoId: REPO, baseSha: C1, branch: 'runner/parent' };
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo: { ...repo, envKey: ENV } });
+    const child = (from = 's1') => r.lifecycle.ensureForRunner('r1', 'child', new Date(r.now).toISOString(), { sessionId: from, branch: 'runner/child' });
+    await expect(child('unknown')).rejects.toMatchObject({ code: 'not_found' });
+
+    const create = r.replies['session.create']!;
+    r.replies['session.create'] = () => { throw new ControlError('internal', 'no luck'); };
+    await expect(child()).rejects.toMatchObject({ code: 'internal' });
+    r.replies['session.create'] = create;
+    await child();
+    expect(r.calls.at(-1)).toMatchObject({ method: 'session.create', params: { sessionId: 'child', setup: { repo: { ...repo, branch: 'runner/child' } } } });
+    expect(r.store.getSession('child')).toMatchObject({ state: 'running', envKey: ENV, branch: 'runner/child' });
+
+    // Its first turn made files that only this runner has: from now on it is a session like any other.
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'child', turn: 1, state: 'started' });
+    r.store.putSession({ ...r.store.getSession('child')!, state: 'evicted' });
+    await expect(child()).rejects.toMatchObject({ code: 'not_found', message: expect.stringContaining('your next message brings them back') });
+  });
+
   it('is never rebuilt without its files, nor started for another runner', async () => {
     const r = rig();
     r.hello();

@@ -18,6 +18,8 @@ import { dockerSkillDepsIO, installSkillDeps, SKILL_DEPS_FAILED_FILE } from './s
 
 /** For copying a config the runner already has into a prebuild's builder. */
 const PREBUILD_COPY_TIMEOUT_MS = 2 * 60_000;
+/** For applyStored, with the installs of skill dependencies. */
+const STORED_APPLY_TIMEOUT_MS = 15 * 60_000;
 
 export class ClaudeConfigImport {
   private readonly docker: string;
@@ -47,6 +49,17 @@ export class ClaudeConfigImport {
     });
   }
 
+  /** The same from the store alone, with the project's memory: for a session that no desktop prepares. */
+  applyStored(target: ExecTarget, sessionId: string, commit: ConfigCommit): Promise<void> {
+    return this.imports.run(sessionId, async () => {
+      let said = '';
+      const stderr = new Writable({ write: (chunk, _encoding, done) => { said += String(chunk); done(); } });
+      const io: BlobIO = { stdout: new PassThrough().resume(), stderr, signal: AbortSignal.timeout(STORED_APPLY_TIMEOUT_MS) };
+      const code = await this.store.read(commit, io, (tar) => this.extract(target, { ...io, stdin: tar }));
+      if ((code || await this.prepare(target, io)) !== 0) throw new Error(`Claude's config was not copied into the session: ${said.trim()}`);
+    });
+  }
+
   /**
    * Puts a config the store has into a prebuild's builder, the way apply() does, so
    * that the sessions cloned from it start with its skill dependencies installed.
@@ -54,13 +67,14 @@ export class ClaudeConfigImport {
    * match. Resolves with what could not be checked or installed. Throws when the
    * config could not be copied, and then leaves nothing of it behind.
    */
-  async prebuild(target: ExecTarget, config: ConfigCommit, installSeconds: number): Promise<string[]> {
+  async prebuild(target: ExecTarget, { storeId, commit }: ConfigCommit, installSeconds: number): Promise<string[]> {
     const { docker, run } = this;
     let said = '';
     const stderr = new Writable({ write: (chunk, _encoding, done) => { said += String(chunk); done(); } });
     const io: BlobIO = { stdout: new PassThrough().resume(), stderr, signal: AbortSignal.timeout(PREBUILD_COPY_TIMEOUT_MS) };
     const remove = (...names: string[]) => run(docker, ['exec', target.hostId, 'sh', '-c', 'cd "$1" && shift && rm -rf "$@" .config-import.*', 'sh', HOST_CLAUDE_HOME, ...names], { timeoutMs: 60_000 });
-    const code = await this.store.read(config, io, (tar) => this.extract(target, { ...io, stdin: tar }));
+    // Without the project's memory: each clone gets that itself.
+    const code = await this.store.read({ storeId, commit }, io, (tar) => this.extract(target, { ...io, stdin: tar }));
     if (code !== 0) {
       await remove(...CLAUDE_CONFIG_ENTRIES);
       throw new Error(`the Claude config was not copied (exit ${code}): ${said.trim()}`);

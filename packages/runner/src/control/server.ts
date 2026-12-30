@@ -466,7 +466,7 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
       case 'ensure': {
         const { id } = message;
         const reply = (error?: RpcError): void => send(runner.ws, { type: 'ensured', id, ...(error ? { error } : {}) });
-        lifecycle.ensureForRunner(runner.runnerId, message.sessionId, message.waitingSince).then(() => reply(), (err: unknown) => {
+        lifecycle.ensureForRunner(runner.runnerId, message.sessionId, message.waitingSince, message.from).then(() => reply(), (err: unknown) => {
           const { code, message: text } = toControlError(err);
           reply({ code, message: text });
         });

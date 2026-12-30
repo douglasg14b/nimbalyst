@@ -29,6 +29,8 @@ export interface TurnsOptions {
   link: Pick<DaemonLink, 'vmReady' | 'claudeEnded' | 'endClaude'>;
   /** Tells the runner what the session has ahead of it. waitingSince: epoch ms. */
   ahead: (sessionId: string, ahead: boolean, waitingSince: number | undefined) => void;
+  /** Before each turn, once the VM is up. Resolves with what did not work, one line each. */
+  prepare: (sessionId: string) => Promise<string[]>;
   logger: Logger;
 }
 
@@ -52,6 +54,7 @@ export class Turns {
   private readonly live: TurnsOptions['live'];
   private readonly link: TurnsOptions['link'];
   private readonly ahead: TurnsOptions['ahead'];
+  private readonly prepare: TurnsOptions['prepare'];
   private readonly log: Logger;
   private readonly running = new Map<string, Running>();
   /** The ends of turns whose background work goes on; written with what comes next. */
@@ -64,12 +67,13 @@ export class Turns {
   private readonly forms = new Map<string, (answer: AskAnswer) => void>();
   private stopping = false;
 
-  constructor({ journal, attachments, live, link, ahead, logger }: TurnsOptions) {
+  constructor({ journal, attachments, live, link, ahead, prepare, logger }: TurnsOptions) {
     this.journal = journal;
     this.attachments = attachments;
     this.live = live;
     this.link = link;
     this.ahead = ahead;
+    this.prepare = prepare;
     this.log = logger;
   }
 
@@ -84,7 +88,7 @@ export class Turns {
     const { queue, wakeup } = this.db.session(sessionId)!;
     this.journal.write(sessionId, [
       // The user goes on without waiting for the limit.
-      ...(wakeup?.kind === 'usage_limit' ? [NO_WAKEUP] : []),
+      ...(wakeup?.kind === 'usage_limit' && !prompt.own ? [NO_WAKEUP] : []),
       { kind: 'queue', prompts: [...queue, prompt] },
     ]);
     this.db.afterCommit(() => this.next(sessionId));
@@ -97,12 +101,11 @@ export class Turns {
     this.journal.write(sessionId, [{ kind: 'queue', prompts: [...queue.filter((p) => p.own), ...named] }]);
   }
 
-  /** Ends the turn and drops what waits, the wakeup too, except the prompts and the wakeup with `keepQueue`. False when nothing ran. */
+  /** Ends the turn and drops what waits, the wakeup too; with `keepQueue`, only news of the turn's own background work. False when nothing ran. */
   stop(sessionId: string, keepQueue = false): boolean {
     const state = this.db.session(sessionId);
     if (!state) return false;
-    // News of background work is always part of what is stopped.
-    const kept = keepQueue ? state.queue.filter((p) => !p.own) : [];
+    const kept = keepQueue ? state.queue.filter((p) => p.origin !== WAKE_ORIGIN) : [];
     this.journal.write(sessionId, [
       ...(kept.length < state.queue.length ? [{ kind: 'queue', prompts: kept } satisfies LogBody] : []),
       ...(state.wakeup && !keepQueue ? [NO_WAKEUP] : []),
@@ -269,12 +272,17 @@ export class Turns {
   report(sessionId: string): void {
     const state = this.db.session(sessionId);
     if (!state) return;
-    const { turn, queue, asks, wakeup, waitingSince } = state;
-    const ahead = !!turn || queue.length > 0 || asks.length > 0 || !!wakeup;
-    const told = `${ahead} ${waitingSince}`;
+    const ahead = this.hasAhead(state);
+    const told = `${ahead} ${state.waitingSince}`;
     if (this.reported.get(sessionId) === told) return;
     this.reported.set(sessionId, told);
-    this.ahead(sessionId, ahead, waitingSince);
+    this.ahead(sessionId, ahead, state.waitingSince);
+  }
+
+  /** Also while a session that reports to it is at work. */
+  private hasAhead({ sessionId, turn, queue, asks, wakeup, report }: SessionState): boolean {
+    return !!turn || queue.length > 0 || asks.length > 0 || !!wakeup || !!report
+      || this.db.sessions().some((s) => s.origin?.createdBy === sessionId && s.origin.reports && this.hasAhead(s));
   }
 
   // ---------- turns ----------
@@ -322,10 +330,13 @@ export class Turns {
     try {
       if (!inPlace) {
         await this.link.claudeEnded(sessionId);
-        await this.link.vmReady(sessionId, running.abort.signal);
+        const cwd = await this.link.vmReady(sessionId, running.abort.signal);
         if (this.stopping) return; // `turn` stays: the next host sees that it was cut off
         if (running.stopped) return this.rest(sessionId, { outcome: 'stopped' });
+        if (cwd && cwd !== state.cwd) this.db.update(sessionId, (s) => (s.cwd = cwd));
       }
+      const problems = await this.prepare(sessionId);
+      if (problems.length > 0) this.db.update(sessionId, ({ turn }) => { if (turn) turn.prompt = { ...turn.prompt, notices: [...turn.prompt.notices ?? [], ...problems] }; });
       await provider.initialize({
         model: state.model,
         ...(state.effortLevel ? { effortLevel: state.effortLevel } : {}),

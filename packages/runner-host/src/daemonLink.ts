@@ -9,7 +9,7 @@ import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sd
 import type { DaemonToHost, HostToDaemon, SessionExecResult } from '@nimbalyst/runner/host-ipc';
 import type { RpcError } from '@nimbalyst/runner/protocol';
 
-type RequestType = 'session.claim' | 'session.ensure' | 'session.exec' | 'process.start';
+type RequestType = 'session.claim' | 'session.ensure' | 'session.exec' | 'session.make' | 'session.putHead' | 'session.fetchBranch' | 'process.start';
 type Request<T extends RequestType> = Omit<Extract<HostToDaemon, { type: T }>, 'type' | 'id'>;
 
 export interface DaemonLinkEvents {
@@ -34,6 +34,11 @@ export class DaemonRefusal extends Error {
     super(error.message);
     this.code = error.code;
   }
+}
+
+/** The session's VM is not up, and vmReady may bring it up. */
+export function isVmAway(error: unknown): boolean {
+  return error instanceof DaemonRefusal && (error.code === 'not_found' || MAY_COME.has(error.code));
 }
 
 export class DaemonLink {
@@ -131,20 +136,21 @@ export class DaemonLink {
     return [...this.processes.values()].filter((child) => child.sessionId === sessionId);
   }
 
-  /** The session's VM is up, however long that takes. Also resolves when `signal` aborts: nobody needs it any more. */
-  async vmReady(sessionId: string, signal: AbortSignal): Promise<void> {
+  /** The session's VM is up, however long that takes: the folder of its checkout. Also resolves when `signal` aborts: nobody needs it any more. */
+  async vmReady(sessionId: string, signal: AbortSignal): Promise<string | undefined> {
     const waitingSince = new Date().toISOString();
     const aborted = new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
     for (let pause = RETRY_MIN_MS; !signal.aborted; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
       try {
-        await Promise.race([this.request('session.ensure', { sessionId, waitingSince }), aborted]);
-        break;
+        const cwd = await Promise.race([this.request('session.ensure', { sessionId, waitingSince }), aborted]) as string | undefined;
+        if (!signal.aborted) return cwd;
       } catch (error) {
         if (!(error instanceof DaemonRefusal) || !MAY_COME.has(error.code)) throw error;
       }
       await sleep(pause, undefined, { signal }).catch(() => {});
     }
-    if (signal.aborted) this.post({ type: 'session.cancelEnsure', sessionId });
+    this.post({ type: 'session.cancelEnsure', sessionId });
+    return undefined;
   }
 }
 

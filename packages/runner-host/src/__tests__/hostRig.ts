@@ -21,6 +21,7 @@ export const CONFIG: HostConfig = {
   claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false },
   resumeAfterUsageLimit: false,
   toolGroups: [...DEFAULT_TOOL_GROUPS],
+  childSessions: { concurrent: 4, lifetime: 50, reports: true },
   app: {
     overview: { theme: 'dark' },
     tools: [{ name: 'appearance_set_theme', description: 'Set the theme.', inputSchema: { type: 'object', properties: { theme: { type: 'string' } }, required: ['theme'] } }],

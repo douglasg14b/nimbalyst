@@ -37,7 +37,8 @@ export type AskAnswer =
   | { kind: 'question'; answers: Record<string, string> }
   | { kind: 'permission'; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always' | 'always-all' }
   | { kind: 'plan'; approved: boolean; clearContext?: boolean; feedback?: string }
-  | { kind: 'form'; values: Record<string, unknown> }
+  /** By field id. */
+  | { kind: 'form'; answers: Record<string, unknown> }
   /** Closed without an answer. */
   | { kind: 'dismissed' };
 
@@ -108,7 +109,17 @@ export type LogBody =
   /** The whole queue, in order. */
   | { kind: 'queue'; prompts: QueuedPrompt[] }
   /** null: it was carried out or cancelled. */
-  | { kind: 'wakeup'; wakeup: Wakeup | null };
+  | { kind: 'wakeup'; wakeup: Wakeup | null }
+  /** For the desktop to do when it copies this entry, which can be much later. */
+  | { kind: 'desktop'; task: DesktopTask };
+
+/** Something an agent wants that only the user's computer can do. Doing it twice must not matter, or its id has to prevent that. */
+export type DesktopTask =
+  | { do: 'notify'; title: string; body: string }
+  /** Makes a port of the session's dev container reachable on the user's computer. */
+  | { do: 'port'; port: number }
+  /** Calls one of the tools the desktop described in HostConfig.app. */
+  | { do: 'setting'; tool: string; args: Record<string, unknown> };
 
 export interface LogEntry {
   /** 1, 2, 3, ... in each session. */
@@ -175,6 +186,17 @@ export interface HostConfig {
   claudeCode: { projectCommandsEnabled: boolean; userCommandsEnabled: boolean; promptSuggestions: boolean };
   /** Sessions that a usage limit stopped go on by themselves when it is over. */
   resumeAfterUsageLimit: boolean;
+  /** Ids of TOOL_GROUPS that are on, for sessions made from now on. */
+  toolGroups: string[];
+  /** Nimbalyst's settings as an agent may see them, and the desktop's tools that change them. */
+  app: { overview: Record<string, unknown>; tools: AppTool[] };
+}
+
+export interface AppTool {
+  name: string;
+  description: string;
+  /** JSON Schema of an object. */
+  inputSchema: Record<string, unknown>;
 }
 
 export interface ProjectConfig {

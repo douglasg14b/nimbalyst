@@ -16,6 +16,8 @@ import { DaemonLink } from './daemonLink.ts';
 import { HostDb, type SessionState } from './db.ts';
 import { Journal } from './journal.ts';
 import { setUpProvider } from './provider.ts';
+import { toolServers } from './tools/index.ts';
+import { ShownImages } from './tools/shownImages.ts';
 import { Turns } from './turns.ts';
 
 /** How long the host keeps what a desktop has already copied: a second desktop may still want it. */
@@ -55,6 +57,8 @@ const attachments = new Attachments({
   writeInSession: async (sessionId, path, data) =>
     void await link.exec(sessionId, ['sh', '-c', 'mkdir -p "$(dirname "$1")" && cat > "$1"', 'sh', path], data),
 });
+
+const images = new ShownImages((sessionId, path) => link.exec(sessionId, ['cat', '--', path]));
 
 const turns = new Turns({
   journal,
@@ -155,6 +159,7 @@ setUpProvider({
   db,
   journal,
   attachments,
+  images,
   turns,
   dir,
   execution: (sessionId) => {
@@ -167,7 +172,7 @@ setUpProvider({
       describe: 'the session VM',
       plugins: state.plugins.map((path) => ({ type: 'local' as const, path })),
       ...(state.turn?.prompt.notices?.length ? { notices: state.turn.prompt.notices } : {}),
-      mcpServers: () => ({}),
+      mcpServers: () => toolServers(state, db.config().app, { journal, turns, images }),
       recover: turns.recovery(sessionId),
       spawnClaudeCodeProcess: (options) => link.spawnClaude(options, {
         sessionId,

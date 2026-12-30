@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
-import type { Ask, AskAnswer, HostConfig, HostedSession, HostedStatus, LogBody, LogEntry, ProjectConfig, QueuedPrompt, Wakeup } from '@nimbalyst/runner/protocol';
+import { knownToolGroups, type Ask, type AskAnswer, type HostConfig, type HostedSession, type HostedStatus, type LogBody, type LogEntry, type ProjectConfig, type QueuedPrompt, type ToolGroupId, type Wakeup } from '@nimbalyst/runner/protocol';
 
 /** A session as the host keeps it: what the desktop knows of it, and what it has to do. */
 export interface SessionState extends HostedSession {
@@ -17,6 +17,8 @@ export interface SessionState extends HostedSession {
   waitingSince?: number;
   queue: QueuedPrompt[];
   wakeup: Wakeup | null;
+  /** The groups of tools it started with. */
+  toolGroups: ToolGroupId[];
   /** What the answers that came after their turn was over say; the next turn starts with them when no ask is left. */
   answers?: string[];
   /** The decisions among them, by permissionKey: for when Claude makes the call again. */
@@ -91,6 +93,8 @@ export class HostDb {
       settingsEnv: {},
       claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false },
       resumeAfterUsageLimit: false,
+      toolGroups: [],
+      app: { overview: {}, tools: [] },
     };
   }
 
@@ -129,7 +133,7 @@ export class HostDb {
   }
 
   createSession(session: Omit<HostedSession, 'logId'>): SessionState {
-    const state: SessionState = { ...session, logId: randomUUID(), status: 'idle', turn: null, asks: [], queue: [], wakeup: null };
+    const state: SessionState = { ...session, logId: randomUUID(), status: 'idle', turn: null, asks: [], queue: [], wakeup: null, toolGroups: knownToolGroups(this.config().toolGroups) };
     this.statement('INSERT INTO sessions (session_id, state, last_seq, confirmed_seq) VALUES (?, ?, 0, 0)').run(state.sessionId, JSON.stringify(state));
     this.states.set(state.sessionId, state);
     return state;

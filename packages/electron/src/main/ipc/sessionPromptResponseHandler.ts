@@ -16,6 +16,7 @@ import { setSessionPendingPrompt } from "../services/ai/pendingPromptPersistence
 import { deliverCodexQuestionAnswer } from "../services/ai/codexQuestionDelivery";
 import { isInteractivePromptClosed } from "../services/ai/questionTerminalResultLookup";
 import { settleOrphanedRequestUserInput } from "../services/ai/requestUserInputOrphanedAnswer";
+import { answerHostedForm } from "../services/runner/hosted/hostedAccess";
 import {
   getRequestUserInputFallbackResponseChannel,
   getRequestUserInputResponseChannel,
@@ -64,6 +65,9 @@ export function registerSessionPromptResponseHandler(): void {
             });
           }
           return result;
+        }
+        if (promptType === "request_user_input_request" && answerHostedForm(sessionId, promptId, response)) {
+          return { success: true };
         }
         // A form closed by a newer user turn (or already answered) must not be
         // answered again, and must never reach the session fallback channel

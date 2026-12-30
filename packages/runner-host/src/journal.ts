@@ -57,5 +57,6 @@ function apply(state: SessionState, body: LogBody): void {
       state.queue = body.prompts;
       return;
     case 'message':
+    case 'desktop':
   }
 }

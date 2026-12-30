@@ -512,7 +512,7 @@ if (phases.includes('host')) {
       client: control, runnerId: RUNNER_ID,
       onHello: async hello => {
         await host.request('configure', {
-          config: { claudeToken: 'sim', githubToken: null, settingsEnv: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${API_PORT}` }, claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false }, resumeAfterUsageLimit: false },
+          config: { claudeToken: 'sim', githubToken: null, settingsEnv: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${API_PORT}` }, claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false }, resumeAfterUsageLimit: false, toolGroups: ['session', 'display', 'forms', 'sessions', 'wakeups', 'browser', 'ports', 'settings'], app: { overview: {}, tools: [] } },
           projects: [{ projectPath: '/e2e', trust: { trusted: true, mode: 'bypass-all' }, allowRules: [], localAllowRules: [], cliEnv: {} }],
         });
         if (!hello.sessions.some(s => s.sessionId === S)) return;
@@ -586,6 +586,27 @@ if (phases.includes('host')) {
   await startApi();
   await until('the answer goes on in a new turn', async () => ends().length === 5, 5 * 60_000);
   check('an answer starts the stopped VM', ends()[4].outcome === 'completed' && [...entries.values()].some(e => JSON.stringify(e.body).includes('Which colour?: Amber')), JSON.stringify(ends()[4]));
+
+  // The real Claude Code calls Nimbalyst's tools, which run in the turn host outside of the VM.
+  inDev('-i', ['sh', '-c', `printf not-really-a-png > ${info.workspaceDir}/shot.png`]);
+  await host.command('session.prompt', {
+    sessionId: S,
+    prompt: { promptId: 'p5', text: `CALLS ${JSON.stringify([
+      ['mcp__nimbalyst__update_session_meta', { name: 'Named by its agent', add: ['sim'], phase: 'validating' }],
+      ['mcp__nimbalyst__display_to_user', { items: [{ description: 'A shot', image: { path: `${info.workspaceDir}/shot.png` } }] }],
+      ['mcp__nimbalyst-host__forward_port', { port: 5173 }],
+      ['mcp__nimbalyst__PromptForUserInput', { title: 'Release', fields: [{ type: 'confirm', id: 'go', label: 'Go?' }] }],
+    ])}` },
+  });
+  const form = await until('the form', async () => [...entries.values()].find(e => e.body.kind === 'ask' && e.body.ask.kind === 'form')?.body.ask);
+  await host.command('session.answer', { sessionId: S, askId: form.askId, answer: { kind: 'form', answers: { go: true } } });
+  await until('the turn with the tools', async () => ends().length === 6);
+  const bodies = [...entries.values()].map(e => e.body);
+  check('the agent names its session', bodies.some(b => b.kind === 'session' && b.patch.title === 'Named by its agent'));
+  check('an image of the workspace is in the log', bodies.some(b => b.kind === 'message' && b.message.content.includes(Buffer.from('not-really-a-png').toString('base64'))));
+  check('a port is handed to the desktop', bodies.some(b => b.kind === 'desktop' && b.task.port === 5173));
+  check('a form is answered within the turn', bodies.some(b => b.kind === 'message' && b.message.content.includes('\\"go\\":true')) && ends()[5].outcome === 'completed', JSON.stringify(ends()[5]));
+
   await purge(S, 'e2e host done');
   await until('the host forgets the purged session', async () =>
     host.request('log.read', { sessionId: S, after: 0 }).then(() => false, (err) => /does not have session/.test(err.message)));

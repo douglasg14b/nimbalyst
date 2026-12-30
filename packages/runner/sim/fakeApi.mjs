@@ -6,6 +6,7 @@
 //   RUN <n> <command>    calls Bash with the command n times, one after the other, then says "finished"
 //   COUNT                says how many tools were called in the conversation so far
 //   ASK                  asks the user which colour, then says "finished"
+//   CALLS <json>         calls the tools of [[name, input], ...] one after the other, then says "finished"
 //   anything else        is answered with "ok"
 import { createServer } from 'node:http';
 
@@ -14,12 +15,23 @@ const blocks = (message) => (typeof message.content === 'string' ? [{ type: 'tex
 /** The answer's one content block. */
 function answer({ messages, tools = [] }) {
   const all = messages.flatMap((message) => blocks(message).map((block) => ({ role: message.role, block })));
-  const command = /(?:^|\n)(RUN (\d+) (.+)|COUNT|ASK)\s*$/;
+  const command = /(?:^|\n)(RUN (\d+) (.+)|COUNT|ASK|CALLS (.+))\s*$/;
   const at = all.findLastIndex(({ role, block }) => role === 'user' && block.type === 'text' && command.test(block.text));
   if (at < 0 || !tools.some((tool) => tool.name === 'Bash')) return { type: 'text', text: 'ok' };
   // A later prompt that is no command, such as "Continue.", is answered with "ok".
-  if (all.slice(at + 1).some(({ role, block }) => role === 'user' && block.type === 'text' && /^(Continue\.|\[Resuming)/m.test(block.text))) return { type: 'text', text: 'ok' };
-  const [, what, times, script] = command.exec(all[at].block.text);
+  if (all.slice(at + 1).some(({ role, block }) => role === 'user' && block.type === 'text' && /^(Continue\.|\[Resuming|\[Child Session Update\])/m.test(block.text))) return { type: 'text', text: 'ok' };
+  const [, what, times, script, calls] = command.exec(all[at].block.text);
+  if (calls) {
+    const made = all.slice(at).filter(({ block }) => block.type === 'tool_use');
+    const own = made.filter(({ block }) => block.name !== 'ToolSearch');
+    const next = JSON.parse(calls)[own.length];
+    if (!next) return { type: 'text', text: 'finished' };
+    const [name, input] = next;
+    const id = `toolu_${Date.now().toString(36)}${made.length}`;
+    // The real model looks up a tool whose description is not in the request yet.
+    const known = tools.some((tool) => tool.name === name && !tool.defer_loading) || all.some(({ block }) => block.name === 'ToolSearch' && block.input.query === `select:${name}`);
+    return known ? { type: 'tool_use', id, name, input } : { type: 'tool_use', id, name: 'ToolSearch', input: { query: `select:${name}`, max_results: 1 } };
+  }
   if (what === 'ASK') {
     if (all.slice(at).some(({ block }) => block.type === 'tool_result')) return { type: 'text', text: 'finished' };
     const options = ['Teal', 'Amber'].map((label) => ({ label, description: label }));

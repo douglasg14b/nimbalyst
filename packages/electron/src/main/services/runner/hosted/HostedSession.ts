@@ -9,7 +9,7 @@
  *   runs them. They go to the runner as soon as it can be reached.
  */
 import type {
-  Ask, AskAnswer, HostedSession as HostedSessionState, HostedStatus, HostMethods, HostedSummary, LogEntry, QueuedPrompt, SessionPatch, TurnEnd, TurnUsage, Wakeup,
+  Ask, AskAnswer, DesktopTask, HostedSession as HostedSessionState, HostedStatus, HostMethods, HostedSummary, LogEntry, QueuedPrompt, SessionPatch, TurnEnd, TurnUsage, Wakeup,
 } from '@nimbalyst/runner/protocol';
 import type { RunnerLog } from '../RunnerService';
 import type { HostedLogStore, StampedMessage } from './hostedLogStore';
@@ -49,6 +49,8 @@ export interface HostedScreen<Row extends OutboxRow = OutboxRow> {
   patched(sessionId: string, patch: SessionPatch): Promise<void>;
   /** What the runner will start by itself, and when. May come twice. */
   wakeup(sessionId: string, wakeup: Wakeup | null): Promise<void>;
+  /** Something the agent wants of this computer. May come twice. */
+  task(sessionId: string, task: DesktopTask): Promise<void>;
   /** A turn begins on the runner, which may have to wait for room there first. */
   starting(sessionId: string): void;
   /** What one turn used. */
@@ -198,12 +200,14 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     const ends: TurnEnd[] = [];
     let patch: SessionPatch | null = null;
     let wakeup: Wakeup | null | undefined;
+    const tasks: DesktopTask[] = [];
     for (const entry of entries) {
       this.note(entry);
       const { body } = entry;
       if (body.kind === 'message') messages.push({ ...body.message, at: entry.at });
       else if (body.kind === 'session' && !body.commandId) patch = merge(patch ?? {}, body.patch);
       else if (body.kind === 'wakeup') wakeup = body.wakeup;
+      else if (body.kind === 'desktop') tasks.push(body.task);
       else if (body.kind === 'status') {
         if (body.promptId) started.push(body.promptId);
         if (body.end) ends.push(body.end);
@@ -214,6 +218,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
       await screen.patched(sessionId, patch);
     }
     if (wakeup !== undefined) await screen.wakeup(sessionId, wakeup);
+    for (const task of tasks) await screen.task(sessionId, task);
     if (started.length > 0) await outbox.started(sessionId, started);
     const to = entries.at(-1)!.seq;
     const added = await store.append(sessionId, logId, this.position!, to, messages);

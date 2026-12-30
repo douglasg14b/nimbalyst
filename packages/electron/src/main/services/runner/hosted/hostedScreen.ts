@@ -4,7 +4,7 @@
  * does the same for a turn whose provider runs here.
  */
 import { BrowserWindow } from 'electron';
-import type { Ask, AskAnswer, HostedStatus, LiveUpdate, SessionPatch, TurnEnd, TurnUsage, Wakeup } from '@nimbalyst/runner/protocol';
+import type { Ask, AskAnswer, DesktopTask, HostedStatus, LiveUpdate, SessionPatch, TurnEnd, TurnUsage, Wakeup } from '@nimbalyst/runner/protocol';
 import { resolveClaudeCodeParentContextWindow } from '@nimbalyst/runtime/ai/modelConstants';
 import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
 import type { SessionManager } from '@nimbalyst/runtime/ai/server/SessionManager';
@@ -44,6 +44,10 @@ export interface HostedScreenDeps {
   active(sessionId: string): void;
   /** Puts what a slow start waits for into the transcript, until the returned function is called. */
   followStart(sessionId: string): () => void;
+  /** Makes a port of the session's dev container reachable on this computer. */
+  forwardPort(sessionId: string, port: number): Promise<unknown>;
+  /** Calls one of the tools for the app's settings. Fails when that refuses. */
+  changeSetting(sessionId: string, tool: string, args: Record<string, unknown>): Promise<void>;
   /** The last turn is over. */
   turnEnded(sessionId: string, workspacePath: string, end: TurnEnd): void;
 }
@@ -80,15 +84,28 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
   }
 
   async unreachable(sessionId: string, problem: string | null): Promise<void> {
-    await this.addRow(sessionId, {
-      direction: 'output',
-      content: JSON.stringify({
-        type: 'system', subtype: 'informational', level: 'notice',
-        content: `The runner of this session cannot be reached now${problem ? ` (${problem})` : ''}. Your message waits here and is sent as soon as the runner is back.`,
-      }),
-    });
+    await this.addNotice(sessionId, `The runner of this session cannot be reached now${problem ? ` (${problem})` : ''}. Your message waits here and is sent as soon as the runner is back.`);
     broadcast('ai:queuedPromptsReceived', { sessionId, promptCount: 1 });
     broadcast('ai:streamResponse', { sessionId, content: '', isComplete: true });
+  }
+
+  /** The agent was told that it is done later, so the user hears of it when that fails. */
+  async task(sessionId: string, task: DesktopTask): Promise<void> {
+    try {
+      if (task.do === 'port') await this.deps.forwardPort(sessionId, task.port);
+      else if (task.do === 'setting') await this.deps.changeSetting(sessionId, task.tool, task.args);
+      else await this.notify(sessionId, task.title, task.body);
+    } catch (error) {
+      const what = { port: 'open a port of its dev container here', setting: 'change a setting of Nimbalyst', notify: 'send you a notification' }[task.do];
+      await this.addNotice(sessionId, `The agent wanted to ${what}, which failed: ${(error as Error).message}`);
+    }
+  }
+
+  private async notify(sessionId: string, title: string, body: string): Promise<void> {
+    const { workspacePath, title: sourceLabel } = await this.session(sessionId);
+    await notificationService.showNotification({
+      title: composeNotificationTitle(sourceLabel, title), body, kind: 'agent-complete', sessionId, workspacePath, sourceLabel, provider: 'agent',
+    });
   }
 
   starting(sessionId: string): void {
@@ -167,6 +184,7 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
     if (kind === 'question') broadcast('ai:askUserQuestion', payload);
     else if (kind === 'plan') broadcast('ai:exitPlanModeConfirm', payload);
     else if (kind === 'permission') broadcast('ai:toolPermission', payload);
+    else broadcast('ai:requestUserInput', { sessionId, promptId: askId, args: data });
     openPrompt(sessionId, askId, kind === 'permission' ? 'approval' : 'decision');
     await getSessionStateManager().updateActivity({ sessionId, status: 'waiting_for_input' });
     if (kind === 'permission') SoundNotificationService.getInstance().playPermissionSound(workspacePath);
@@ -183,7 +201,7 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
     } else if (kind === 'permission') {
       const response = answer?.kind === 'permission' ? { decision: answer.decision, scope: answer.scope } : { decision: 'deny', scope: 'once' };
       broadcast('ai:toolPermissionResolved', { requestId: askId, sessionId, workspacePath, response, timestamp: Date.now() });
-    }
+    } else if (kind === 'form') broadcast('ai:requestUserInputResolved', { sessionId, promptId: askId });
     resolvePrompt(sessionId, askId);
   }
 
@@ -252,6 +270,10 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
     if (!session?.workspacePath) throw new Error('the session is not on this computer any more');
     const metadata = session.metadata as { tokenUsage?: SessionData['tokenUsage'] } | undefined;
     return { ...session, workspacePath: session.workspacePath, title: session.title || 'AI Session', tokenUsage: session.tokenUsage ?? metadata?.tokenUsage };
+  }
+
+  private addNotice(sessionId: string, text: string): Promise<void> {
+    return this.addRow(sessionId, { direction: 'output', content: JSON.stringify({ type: 'system', subtype: 'informational', level: 'notice', content: text }) });
   }
 
   private async addRow(

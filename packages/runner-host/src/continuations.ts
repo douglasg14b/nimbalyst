@@ -67,6 +67,10 @@ export function answerText({ kind, data }: Ask, answer: AskAnswer): string {
       ? `The user allowed this ${toolName} call. Make it again: ${rawCommand}`
       : `The user did not allow this ${toolName} call: ${rawCommand}`;
   }
+  if (kind === 'form') {
+    const form = typeof data.title === 'string' ? `the form "${data.title}"` : 'your form';
+    return answer.kind === 'form' ? `The user filled in ${form}. By field id: ${JSON.stringify(answer.answers)}` : `The user closed ${form} without an answer.`;
+  }
   const questions = (data.questions ?? []) as Array<{ question: string }>;
   return Object.entries(answer.kind === 'question' ? answer.answers : Object.fromEntries(questions.map(({ question }) => [question, DISMISSED_ANSWER_TEXT])))
     .map(([question, text]) => `${question}: ${text}`)

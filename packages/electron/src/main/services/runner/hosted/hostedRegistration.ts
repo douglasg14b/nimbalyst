@@ -6,7 +6,7 @@
 import * as path from 'path';
 import { app } from 'electron';
 import type { ControlClient } from '@nimbalyst/runner/client';
-import type { HostConfig, HostMethods, ProjectConfig, SessionPatch } from '@nimbalyst/runner/protocol';
+import type { AppTool, HostConfig, HostMethods, ProjectConfig, SessionPatch } from '@nimbalyst/runner/protocol';
 import { ProviderFactory } from '@nimbalyst/runtime/ai/server/ProviderFactory';
 import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCode/dependencyInjection';
 import type { SessionManager } from '@nimbalyst/runtime/ai/server/SessionManager';
@@ -17,17 +17,19 @@ import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AI
 import type { UpdateSessionMetadataPayload } from '@nimbalyst/runtime/ai/adapters/sessionStore';
 import { database } from '../../../database/PGLiteDatabaseWorker';
 import { logger } from '../../../utils/logger';
-import { getClaudeCodeSettings } from '../../../utils/store';
+import { dispatchSettingsTool, settingsToolSchemas } from '../../../mcp/settingsServer';
+import { getClaudeCodeSettings, isSettingsAgentToolsDisabled } from '../../../utils/store';
 import { broadcastMessageLogged } from '../../ai/claudeCliUserPromptLog';
 import { ClaudeSettingsManager } from '../../ClaudeSettingsManager';
 import { getPermissionService } from '../../PermissionService';
 import { onSessionMetadataWritten } from '../../PGLiteSessionStore';
 import { getQueuedPromptsStore } from '../../RepositoryManager';
+import { SettingsControlService } from '../../SettingsControlService';
 import { getSettingsService } from '../../SettingsService';
 import { decryptMobileAttachments } from '../../SyncManager';
 import { forwardsSettingsEnv } from '../claudeConfig/settings';
 import { RUNNER_HOSTED_METADATA_KEY, RUNNER_METADATA_KEY, becomesHosted, readHostingRunner, readRunnerIdFromMetadata } from '../runnerMetadata';
-import { getRunnerService, getRunnerSettingsStore, runnerLog } from '../runnerRegistration';
+import { getRunnerPorts, getRunnerService, getRunnerSettingsStore, runnerLog } from '../runnerRegistration';
 import { hostedSessions, setHostedSessions } from './hostedAccess';
 import { HostedLogStore } from './hostedLogStore';
 import { HostedPrompts, type HostedPromptRow } from './hostedPrompts';
@@ -36,7 +38,9 @@ import { HostedSessions } from './HostedSessions';
 import { HostedTurnProvider } from './HostedTurnProvider';
 
 /** Session metadata that the runner has a use for. */
-const SHARED_METADATA = ['phase', 'tags'];
+const SHARED_METADATA = ['phase', 'tags', 'claudeInstructionPreferences'];
+/** Settings tools whose use is their answer. */
+const READING_SETTINGS_TOOLS = ['settings_get_overview', 'extensions_list'];
 /** Fields whose change the runner has to hear of while a turn runs. */
 const SHARED_FIELDS = ['title', 'hasBeenNamed', 'model', 'mode'];
 
@@ -78,7 +82,20 @@ async function hostConfig(): Promise<HostConfig> {
     settingsEnv: Object.fromEntries(Object.entries(env).filter(([name]) => forwardsSettingsEnv(name))),
     claudeCode: { projectCommandsEnabled, userCommandsEnabled, promptSuggestions: ClaudeCodeDeps.promptSuggestionsEnabledLoader?.() ?? false },
     resumeAfterUsageLimit: resumesAfterUsageLimit(),
+    toolGroups: getRunnerSettingsStore().toolGroups(),
+    app: appSettings(),
   };
+}
+
+/** What agents may see of the app's settings, and the tools that change them. */
+function appSettings(): HostConfig['app'] {
+  // Who is signed in is nothing an agent on a runner needs.
+  const { stytch: _, ...overview } = SettingsControlService.getInstance().getOverview(undefined);
+  if (isSettingsAgentToolsDisabled()) return { overview, tools: [] };
+  const tools = (settingsToolSchemas as unknown as AppTool[]).filter(({ name, inputSchema }) =>
+    // The projects on this computer are not the session's to open or to change.
+    !READING_SETTINGS_TOOLS.includes(name) && !['workspacePath', 'targetPath'].some((key) => key in (inputSchema.properties as object)));
+  return { overview, tools };
 }
 
 function resumesAfterUsageLimit(): boolean {
@@ -138,6 +155,12 @@ export function setUpHostedSessions(host: HostedApp): void {
     followStart: (sessionId) => {
       const runnerId = sessions.get(sessionId)?.runnerId;
       return runnerId ? getRunnerService().followStart(sessionId, runnerId, (text) => void addProgress(sessionId, text)) : () => {};
+    },
+    forwardPort: (sessionId, port) => getRunnerPorts().forward(sessionId, port),
+    changeSetting: async (sessionId, tool, args) => {
+      if (!appSettings().tools.some(({ name }) => name === tool)) throw new Error(`agents cannot use ${tool}`);
+      const { content, isError } = await dispatchSettingsTool(tool, args, sessionId, undefined);
+      if (isError) throw new Error(content.map(({ text }) => text).join('\n'));
     },
     turnEnded: (sessionId, _workspacePath, end) => {
       const runnerId = sessions.get(sessionId)?.runnerId;

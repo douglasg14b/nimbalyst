@@ -15,6 +15,7 @@ import type { ClaudeScript } from '../../../../../../../runner/src/daemon/__test
 import type { TransferRig } from '../../../../../../../runner/src/daemon/__tests__/transferRig';
 import { CONFIG, project, startHostRig, until } from '../../../../../../../runner-host/src/__tests__/hostRig';
 import { SQLiteDatabase } from '../../../../database/sqlite/SQLiteDatabase';
+import { answerHostedForm, setHostedSessions } from '../hostedAccess';
 import { HostedLogStore } from '../hostedLogStore';
 import { HostedSessions } from '../HostedSessions';
 import { RunnerLink } from '../RunnerLink';
@@ -113,6 +114,7 @@ class App {
           this.wakeup = wakeup;
           this.told.push(wakeup ? `wakes up: ${wakeup.prompt}` : 'no wakeup');
         },
+        task: async (_sessionId, task) => { this.told.push(`task: ${task.do}`); },
         starting: () => {},
         used: async (_sessionId, { usage }) => { this.usage += Number(usage?.output_tokens ?? 0); },
         status: async (_sessionId, status, end) => { this.told.push(end ? `${status}: ${end.outcome}${end.summary ? `, ${end.summary}` : ''}` : status); },
@@ -365,7 +367,54 @@ describe('a changed setting', () => {
   });
 });
 
+describe('what an agent asks of this computer', () => {
+  it('is done once, in order, also when the app was closed then', async () => {
+    let gone = false;
+    const rig = await start(async (claude) => {
+      await until('the app is closed', () => gone);
+      await claude.mcp('nimbalyst-host', 'appearance_set_theme', { theme: 'dark' });
+      await claude.mcp('nimbalyst-host', 'notify_user', { title: 'Done', body: 'Have a look' });
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await until('the runner has the prompt', () => rig.processes().length > 0 && disk.rows[0].state === 'completed');
+    await app.quit();
+    gone = true;
+    await until('the turn is over on the runner', () => rig.processes().length === 0);
+
+    const next = new App(rig);
+    await next.hosted.start();
+    await next.untilTold('idle: completed');
+    expect(next.told).toEqual(['task: setting', 'task: notify', 'idle: completed']);
+    await next.quit();
+    const third = new App(rig);
+    await third.hosted.start();
+    await third.hosted.get(SESSION)!.catchUp();
+    expect(third.told).toEqual([]);
+  }, 30_000);
+});
+
 describe('what a turn waits for', () => {
+  it('can be a form, whose answer goes to the runner and not to a tool call of this app', async () => {
+    let result = '';
+    const rig = await start(async (claude) => {
+      result = await claude.mcp('nimbalyst', 'PromptForUserInput', { fields: [{ type: 'confirm', id: 'go', label: 'Go?' }] });
+    });
+    const app = new App(rig);
+    setHostedSessions(app.hosted as unknown as Parameters<typeof setHostedSessions>[0]);
+    await app.hosted.start();
+    await app.send('go');
+    await app.untilTold('asked: form');
+    const askId = app.hosted.get(SESSION)!['asks'].keys().next().value!;
+    expect(answerHostedForm(SESSION, 'another form', { answers: {} })).toBe(false);
+    expect(answerHostedForm('another session', askId, { answers: {} })).toBe(false);
+    expect(answerHostedForm(SESSION, askId, { answers: { go: true } })).toBe(true);
+    await app.untilTold('idle: completed');
+    expect(JSON.parse(result).answers).toEqual({ go: true });
+    expect(app.told).toContain('answered: form form');
+  }, 30_000);
+
   it('is shown again after the app was closed, and the answer reaches Claude', async () => {
     const rig = await start(async (claude) => {
       const { behavior } = await claude.bash('make', { ask: true });

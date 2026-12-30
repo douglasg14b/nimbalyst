@@ -111,6 +111,19 @@ describe('RunnerSettingsStore', () => {
     expect(store.get().clientToken).toBe('from-file');
   });
 
+  it('keeps the choice of tool groups, and tells nobody that connections must be made again', () => {
+    const store = new RunnerSettingsStore(backend());
+    const changed = vi.fn();
+    store.onChange(changed);
+    expect(store.toolGroups()).toContain('browser');
+    const view = store.setToolGroup('browser', false);
+    expect(view.toolGroups.find(({ id }) => id === 'browser')?.enabled).toBe(false);
+    expect(store.toolGroups()).not.toContain('browser');
+    expect(store.toolGroups()).toContain('display');
+    expect(() => store.setToolGroup('nonsense', true)).toThrow('no tool group');
+    expect(changed).not.toHaveBeenCalled();
+  });
+
   it('reports an unreadable token file instead of a token', () => {
     const store = new RunnerSettingsStore(backend());
     const view = store.update({ clientTokenFile: '~/missing' });
@@ -139,6 +152,7 @@ describe('RunnerSettingsStore', () => {
       clientTokenFile: '',
       claudeTokenFile: '',
       githubTokenFile: '',
+      toolGroups: expect.any(Array),
     });
     expect(JSON.stringify(view)).not.toContain('secret');
     expect(store.get()).toEqual({ controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth', githubToken: null });

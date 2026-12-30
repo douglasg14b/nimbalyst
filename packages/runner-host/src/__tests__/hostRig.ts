@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { HostConfig, HostedSession, HostHello, LogBody, LogEntry, ProjectConfig, QueuedPrompt } from '@nimbalyst/runner/protocol';
+import { DEFAULT_TOOL_GROUPS, type HostConfig, type HostedSession, type HostHello, type LogBody, type LogEntry, type ProjectConfig, type QueuedPrompt } from '@nimbalyst/runner/protocol';
 import { buildHost } from '../../build.mjs';
 import { ControlClient } from '../../../runner/src/client/controlClient.ts';
 import { HostClient } from '../../../runner/src/client/hostClient.ts';
@@ -20,6 +20,11 @@ export const CONFIG: HostConfig = {
   settingsEnv: {},
   claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false },
   resumeAfterUsageLimit: false,
+  toolGroups: [...DEFAULT_TOOL_GROUPS],
+  app: {
+    overview: { theme: 'dark' },
+    tools: [{ name: 'appearance_set_theme', description: 'Set the theme.', inputSchema: { type: 'object', properties: { theme: { type: 'string' } }, required: ['theme'] } }],
+  },
 };
 
 let built: Promise<string> | undefined;

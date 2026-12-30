@@ -60,6 +60,8 @@ export class Turns {
   private readonly providers = new Map<string, HostedProvider>();
   /** What `ahead` was last told. */
   private readonly reported = new Map<string, string>();
+  /** The tool calls that wait for a form's answer, by ask. */
+  private readonly forms = new Map<string, (answer: AskAnswer) => void>();
   private stopping = false;
 
   constructor({ journal, attachments, live, link, ahead, logger }: TurnsOptions) {
@@ -149,8 +151,21 @@ export class Turns {
   }
 
   /** Claude asks to be woken; a later wish replaces an earlier one. */
-  schedule(sessionId: string, { prompt, reason, delaySeconds }: { prompt: string; reason: string; delaySeconds: number }): void {
-    this.journal.write(sessionId, [{ kind: 'wakeup', wakeup: { wakeupId: randomUUID(), kind: 'agent', prompt, reason, fireAt: Date.now() + delaySeconds * 1000 } }]);
+  schedule(sessionId: string, { prompt, reason, delaySeconds }: { prompt: string; reason: string; delaySeconds: number }): Wakeup {
+    const wakeup: Wakeup = { wakeupId: randomUUID(), kind: 'agent', prompt, reason, fireAt: Date.now() + delaySeconds * 1000 };
+    this.journal.write(sessionId, [{ kind: 'wakeup', wakeup }]);
+    return wakeup;
+  }
+
+  /** A form that a tool call shows. Resolves when it is answered, however long that takes; not when its Claude is ended first. */
+  form(sessionId: string, askId: string, data: Record<string, unknown>, signal: AbortSignal): Promise<AskAnswer> {
+    return new Promise((resolve) => {
+      this.forms.set(askId, resolve);
+      signal.addEventListener('abort', () => {
+        if (this.forms.delete(askId) && !this.isCutOff(sessionId)) this.close(sessionId, askId, null);
+      }, { once: true });
+      this.ask(sessionId, 'form', askId, data);
+    });
   }
 
   /** The session is gone: archived or deleted. */
@@ -391,6 +406,7 @@ export class Turns {
   /** The turn is over. Questions nobody can answer any more are closed. */
   private rest(sessionId: string, end: TurnEnd): void {
     const asks = this.db.session(sessionId)?.asks ?? [];
+    for (const { askId } of asks) this.forms.delete(askId);
     const whole = { ...this.ends.get(sessionId), ...end };
     this.ends.delete(sessionId);
     this.db.transaction(() => {
@@ -416,7 +432,7 @@ export class Turns {
   private provider(sessionId: string): HostedProvider {
     let provider = this.providers.get(sessionId);
     if (!provider) {
-      provider = new HostedProvider();
+      provider = new HostedProvider(this.db.session(sessionId)!.toolGroups.includes('session'));
       this.listen(provider);
       this.providers.set(sessionId, provider);
     }
@@ -490,6 +506,11 @@ export class Turns {
   }
 
   private deliver(sessionId: string, kind: AskKind, askId: string, answer: AskAnswer): void {
+    if (kind === 'form') {
+      this.forms.get(askId)?.(answer);
+      this.forms.delete(askId);
+      return;
+    }
     const provider = this.providers.get(sessionId);
     if (!provider) return;
     if (kind === 'question') {

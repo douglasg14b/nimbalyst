@@ -85,18 +85,18 @@ export class ScriptedClaude {
     };
   }
 
-  /** Calls a tool of one of the SDK's in-process servers; its text result. */
-  async mcp(server: string, name: string, args: Json): Promise<string> {
+  /** Calls a tool of one of the SDK's in-process servers; its text result, or why it was not allowed. */
+  async mcp(server: string, name: string, args: Json, options: { ask?: boolean } = {}): Promise<string> {
     let text = '';
-    await this.tool(`mcp__${server}__${name}`, args, async () => {
+    const decision = await this.tool(`mcp__${server}__${name}`, args, async (input, id) => {
       const { mcp_response } = await this.request({
         subtype: 'mcp_message', server_name: server,
-        message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+        message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: input, _meta: { 'claudecode/toolUseId': id } } },
       });
       text = (mcp_response.result?.content ?? []).map((part: Json) => part.text ?? `[${part.type}]`).join('\n') || JSON.stringify(mcp_response.error ?? {});
       return text;
-    });
-    return text;
+    }, options.ask);
+    return decision.behavior === 'allow' ? text : decision.message;
   }
 
   say(text: string): void {
@@ -122,13 +122,13 @@ export class ScriptedClaude {
     this.handle.stdout.write(`${JSON.stringify(message)}\n`);
   }
 
-  private async tool(name: string, input: Json, run: (input: Json) => Promise<string>, ask = false): Promise<Json> {
+  private async tool(name: string, input: Json, run: (input: Json, id: string) => Promise<string>, ask = false): Promise<Json> {
     const id = `toolu_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
     this.assistant([{ type: 'tool_use', id, name, input }]);
     const decision = await this.hook('PreToolUse', { tool_name: name, tool_input: input, tool_use_id: id })
       ?? (ask ? await this.request({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id: id }) : { behavior: 'allow', updatedInput: input });
     const allowed = decision.behavior === 'allow';
-    const content = allowed ? await run(decision.updatedInput ?? input) : decision.message;
+    const content = allowed ? await run(decision.updatedInput ?? input, id) : decision.message;
     if (allowed) await this.hook('PostToolUse', { tool_name: name, tool_input: input, tool_use_id: id, tool_response: content });
     this.send({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: !allowed }] }, parent_tool_use_id: null, session_id: this.sessionId, uuid: randomUUID() });
     await this.hook('PostToolBatch', { tool_use_ids: [id] });

@@ -7,7 +7,12 @@ export type Handlers = { [M in Exclude<HostMethod, 'watch'>]: (params: HostMetho
 
 /** An error the desktop shows as it is; anything else is the host's own fault, and `internal`. */
 export class RequestError extends Error {
-  readonly code = 'bad_request';
+  readonly code: 'bad_request' | 'not_found';
+
+  constructor(message: string, code: 'bad_request' | 'not_found' = 'bad_request') {
+    super(message);
+    this.code = code;
+  }
 }
 
 interface Client {
@@ -19,6 +24,8 @@ interface Client {
 
 export class Clients {
   private readonly clients = new Map<string, Client>();
+  /** The last request of each session that has one. */
+  private readonly busy = new Map<string, Promise<void>>();
   private readonly write: (clientId: string, data: Uint8Array) => void;
   private readonly handlers: Handlers;
   private readonly log: Logger;
@@ -40,7 +47,21 @@ export class Clients {
   data(clientId: string, data: Uint8Array): void {
     const client = this.clients.get(clientId);
     if (!client) return;
-    for (const request of client.lines.push(data)) void this.request(clientId, client, request);
+    for (const request of client.lines.push(data)) {
+      const { params } = request;
+      this.inOrder('session' in params ? params.session.sessionId : 'sessionId' in params ? params.sessionId : null, () => this.request(clientId, client, request));
+    }
+  }
+
+  /** What is asked of one session is done one after the other: some of it takes a while. */
+  private inOrder(sessionId: string | null, work: () => Promise<void>): void {
+    const before = sessionId === null ? undefined : this.busy.get(sessionId);
+    const done = before ? before.then(work) : work();
+    if (sessionId === null) return;
+    this.busy.set(sessionId, done);
+    void done.then(() => {
+      if (this.busy.get(sessionId) === done) this.busy.delete(sessionId);
+    });
   }
 
   entries(sessionId: string, logId: string, entries: LogEntry[]): void {

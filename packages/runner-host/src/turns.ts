@@ -6,6 +6,7 @@ import type { DocumentContext, StreamChunk } from '@nimbalyst/runtime/ai/server/
 import type { AskAnswer, AskKind, LiveUpdate, LogBody, QueuedPrompt, TurnEnd } from '@nimbalyst/runner/protocol';
 import type { Logger } from '@nimbalyst/runner/log';
 
+import type { Attachments } from './attachments.ts';
 import type { SessionState } from './db.ts';
 import type { Journal } from './journal.ts';
 import { HostedProvider } from './provider.ts';
@@ -17,6 +18,7 @@ const WAKE_ORIGIN = 'background_task';
 
 export interface TurnsOptions {
   journal: Journal;
+  attachments: Attachments;
   live: (sessionId: string, update: LiveUpdate) => void;
   /** Resolves when no Claude process of the session is left. */
   claudeEnded: (sessionId: string) => Promise<void>;
@@ -32,6 +34,7 @@ interface Running {
 
 export class Turns {
   private readonly journal: Journal;
+  private readonly attachments: Attachments;
   private readonly live: TurnsOptions['live'];
   private readonly claudeEnded: TurnsOptions['claudeEnded'];
   private readonly log: Logger;
@@ -40,8 +43,9 @@ export class Turns {
   private readonly providers = new Map<string, HostedProvider>();
   private stopping = false;
 
-  constructor({ journal, live, claudeEnded, logger }: TurnsOptions) {
+  constructor({ journal, attachments, live, claudeEnded, logger }: TurnsOptions) {
     this.journal = journal;
+    this.attachments = attachments;
     this.live = live;
     this.claudeEnded = claudeEnded;
     this.log = logger;
@@ -60,17 +64,28 @@ export class Turns {
     this.db.afterCommit(() => this.next(sessionId));
   }
 
-  /** False when nothing ran. */
-  stop(sessionId: string): boolean {
+  /** The waiting prompts become these, in this order. Part of the caller's transaction. */
+  setQueue(sessionId: string, promptIds: string[]): void {
+    const { queue } = this.db.session(sessionId)!;
+    const named = promptIds.flatMap((id) => queue.filter((p) => p.promptId === id && !isWake(p)));
+    this.journal.write(sessionId, [{ kind: 'queue', prompts: [...queue.filter(isWake), ...named] }]);
+  }
+
+  /** Ends the turn and drops what waits, except the prompts with `keepQueue`. False when nothing ran. */
+  stop(sessionId: string, keepQueue = false): boolean {
     const state = this.db.session(sessionId);
     if (!state) return false;
-    // News of background work is part of what is stopped.
-    if (state.queue.some(isWake)) this.journal.write(sessionId, [{ kind: 'queue', prompts: state.queue.filter((p) => !isWake(p)) }]);
+    // News of background work is always part of what is stopped.
+    const kept = keepQueue ? state.queue.filter((p) => !isWake(p)) : [];
+    if (kept.length < state.queue.length) this.journal.write(sessionId, [{ kind: 'queue', prompts: kept }]);
     const running = this.running.get(sessionId);
     if (running) running.stopped = true;
     else if (state.status === 'idle') return false;
     this.providers.get(sessionId)?.abort();
-    if (!running) this.rest(sessionId, { outcome: 'stopped' });
+    if (!running) {
+      this.rest(sessionId, { outcome: 'stopped' });
+      this.db.afterCommit(() => this.next(sessionId));
+    }
     return true;
   }
 
@@ -89,6 +104,7 @@ export class Turns {
     await this.running.get(sessionId)?.done;
     this.providers.get(sessionId)?.destroy();
     this.providers.delete(sessionId);
+    this.attachments.remove(sessionId);
   }
 
   /** The daemon is about to end every Claude process: nothing new starts, and what runs is cut off, not failed. */
@@ -115,7 +131,10 @@ export class Turns {
     const running: Running = { stopped: false, text: '', done: Promise.resolve() };
     this.running.set(sessionId, running);
     running.done = this.run(state, prompt, running)
-      .catch((err: Error) => this.log.error(`session ${sessionId}: ${err.message}`, { sessionId, stack: err.stack }))
+      .catch((err: Error) => {
+        this.log.error(`session ${sessionId}: ${err.message}`, { sessionId, stack: err.stack });
+        if (this.db.session(sessionId)?.turn && !this.stopping) this.rest(sessionId, { outcome: 'failed', error: err.message });
+      })
       .finally(() => {
         this.running.delete(sessionId);
         this.next(sessionId);
@@ -147,7 +166,7 @@ export class Turns {
       if (this.stopping) return;
       if (running.stopped) return this.rest(sessionId, { outcome: 'stopped' });
       // Read to its end: the last messages are written after `complete`.
-      for await (const chunk of provider.sendMessage(prompt.text, context, sessionId, [], state.projectPath, prompt.attachments ?? [])) {
+      for await (const chunk of provider.sendMessage(prompt.text, context, sessionId, [], state.projectPath, this.attachments.forProvider(sessionId, prompt.attachments))) {
         this.chunk(sessionId, chunk, running, end);
         if (chunk.type !== 'complete' || end.outcome !== 'completed' || running.stopped || this.stopping || this.goesOn(provider)) continue;
         // Claude has answered. What is left is its process's end, which nobody has to wait for.

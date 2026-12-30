@@ -286,6 +286,15 @@ export class RunnerDaemon {
     send({ type: 'turn', sessionId, turn, state: 'started' });
   }
 
+  /** Where a command of the turn host runs in a session it drives. */
+  hostedTarget(rawSessionId: string): ExecTarget {
+    this.assertNotStopping();
+    const sessionId = validateSessionId(rawSessionId);
+    if (!this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the turn host`);
+    this.assertNotPaused(sessionId);
+    return this.claudeSpec(sessionId, {}).target;
+  }
+
   /** The turn host takes the session over, once no desktop runs Claude in it. */
   claim(rawSessionId: string): void {
     const sessionId = validateSessionId(rawSessionId);

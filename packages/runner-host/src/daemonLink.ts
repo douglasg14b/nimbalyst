@@ -5,10 +5,10 @@ import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import type { DaemonToHost, HostToDaemon } from '@nimbalyst/runner/host-ipc';
+import type { DaemonToHost, HostToDaemon, SessionExecResult } from '@nimbalyst/runner/host-ipc';
 import type { RpcError } from '@nimbalyst/runner/protocol';
 
-type RequestType = 'session.claim' | 'process.start';
+type RequestType = 'session.claim' | 'session.exec' | 'process.start';
 type Request<T extends RequestType> = Omit<Extract<HostToDaemon, { type: T }>, 'type' | 'id'>;
 
 export interface DaemonLinkEvents {
@@ -39,16 +39,19 @@ export class DaemonLink {
     this.events = events;
   }
 
-  send(msg: HostToDaemon): void {
-    this.post(msg);
-  }
-
   request<T extends RequestType>(type: T, params: Request<T>): Promise<unknown> {
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       this.waiting.set(id, { resolve, reject });
       this.post({ type, id, ...params } as unknown as HostToDaemon);
     });
+  }
+
+  /** Runs a short command in the session's dev container; fails when it does. */
+  async exec(sessionId: string, command: string[], input?: Uint8Array): Promise<Buffer> {
+    const { code, stdout, stderr } = await this.request('session.exec', { sessionId, command, ...(input ? { input } : {}) }) as SessionExecResult;
+    if (code !== 0) throw new Error(stderr.trim() || `${command[0]} ended with code ${code}`);
+    return Buffer.from(stdout);
   }
 
   handle(msg: DaemonToHost): void {

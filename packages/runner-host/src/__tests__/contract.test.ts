@@ -24,8 +24,7 @@ afterAll(async () => {
 
 /** Waits for the session's `nth` question and checks that the turn waits with it. */
 async function asked(sessionId: string, nth: number) {
-  await until(`question ${nth} is asked`, () => desktop.bodies(sessionId, 'ask').length === nth);
-  expect(desktop.bodies(sessionId, 'status').at(-1)).toMatchObject({ status: 'waiting' });
+  await until(`question ${nth} is asked`, () => desktop.bodies(sessionId, 'ask').length === nth && desktop.bodies(sessionId, 'status').at(-1)?.status === 'waiting');
   return desktop.bodies(sessionId, 'ask')[nth - 1].ask;
 }
 
@@ -127,6 +126,29 @@ describe('the provider, as the turn host uses it', () => {
     await desktop.prompt('s7', 'say hello');
     await over('s7', 2);
     expect(desktop.ends('s7')[1].outcome).toBe('completed');
+  });
+
+  it('drops the waiting prompts on a stop, or runs the next of them when it keeps them', async () => {
+    scripts['wait here'] = async (claude) => void await claude.askUser('Stay?', ['Yes']);
+    await desktop.create('q1');
+    await desktop.prompt('q1', 'wait here');
+    await asked('q1', 1);
+    for (const text of ['say hello a', 'say hello b', 'say hello c']) await desktop.prompt('q1', text);
+    await desktop.host.command('session.queue', { sessionId: 'q1', promptIds: ['say hello c', 'say hello a'] });
+    const waiting = () => desktop.bodies('q1', 'queue').at(-1)!.prompts.map((p) => p.promptId);
+    expect(waiting()).toEqual(['say hello c', 'say hello a']);
+
+    await desktop.host.command('session.stop', { sessionId: 'q1', keepQueue: true });
+    await over('q1', 3);
+    expect(desktop.bodies('q1', 'status').flatMap(({ promptId }) => promptId ?? [])).toEqual(['wait here', 'say hello c', 'say hello a']);
+
+    await desktop.prompt('q1', 'wait here');
+    await asked('q1', 2);
+    await desktop.prompt('q1', 'say hello never');
+    await desktop.host.command('session.stop', { sessionId: 'q1' });
+    await over('q1', 4);
+    expect(waiting()).toEqual([]);
+    expect(desktop.bodies('q1', 'status').at(-1)).toMatchObject({ status: 'idle' });
   });
 
   it('says so when the usage limit or Claude itself ends the turn', async () => {

@@ -1,12 +1,16 @@
 // The turn host's entry point. The runner's daemon starts it (turnHost.ts) and talks
 // to it over IPC; without that channel it has nothing to do and ends.
 //
-// Env: HOST_DIR is where its database is. Nothing else of the daemon's environment comes along.
+// Env: HOST_DIR is where it keeps what it knows, UPLOADS_DIR where desktops put files. Nothing
+// else of the daemon's environment comes along.
 // Stdout: log records as JSON lines. Never session content, never a token.
+import { join } from 'node:path';
+
 import { createLogger, errorMessage, jsonLineSink } from '@nimbalyst/runner/log';
 import type { DaemonToHost, HostToDaemon } from '@nimbalyst/runner/host-ipc';
 import { DEFAULT_ENV_ALLOWLIST, pickEnv, withTokens } from '@nimbalyst/runner/protocol';
 
+import { Attachments } from './attachments.ts';
 import { Clients, page, pageSize, RequestError, type Handlers } from './clients.ts';
 import { DaemonLink } from './daemonLink.ts';
 import { HostDb, type SessionState } from './db.ts';
@@ -22,8 +26,8 @@ const logger = createLogger({ sink: jsonLineSink({ service: 'turn-host' }) });
 // The provider writes prompts and tool inputs to the console, which has no place in a runner's log.
 for (const method of ['log', 'info', 'debug', 'warn', 'error', 'trace'] as const) console[method] = () => {};
 
-const dir = process.env.HOST_DIR;
-if (!process.send || !dir) {
+const { HOST_DIR: dir, UPLOADS_DIR: uploads } = process.env;
+if (!process.send || !dir || !uploads) {
   logger.error('the turn host is started by the runner daemon');
   process.exit(2);
 }
@@ -32,8 +36,16 @@ const post = (msg: HostToDaemon): void => void process.send!(msg, undefined, {},
 const db = new HostDb(dir);
 const journal = new Journal(db);
 
+const attachments = new Attachments({
+  dir: join(dir, 'attachments'),
+  uploads,
+  writeInSession: async (sessionId, path, data) =>
+    void await link.exec(sessionId, ['sh', '-c', 'mkdir -p "$(dirname "$1")" && cat > "$1"', 'sh', path], data),
+});
+
 const turns = new Turns({
   journal,
+  attachments,
   live: (sessionId, update) => clients.live(sessionId, update),
   claudeEnded: (sessionId) => link.claudeEnded(sessionId),
   logger,
@@ -58,7 +70,9 @@ function known(sessionId: string): SessionState {
 const handlers: Handlers = {
   hello: () => ({
     hostId: db.hostId,
-    sessions: db.sessions().map(({ sessionId, logId, status }) => ({ sessionId, logId, status, lastSeq: db.lastSeq(sessionId) })),
+    sessions: db.sessions().map(({ sessionId, logId, status, turn, asks }) => ({
+      sessionId, logId, status, asks, promptId: turn?.prompt.promptId ?? null, lastSeq: db.lastSeq(sessionId),
+    })),
   }),
   configure: ({ config, projects = [] }) => {
     db.transaction(() => {
@@ -85,7 +99,15 @@ const handlers: Handlers = {
   'session.prompt': ({ commandId, sessionId, prompt }) => {
     known(sessionId);
     return db.once(commandId, sessionId, () => {
+      attachments.keep(sessionId, prompt.attachments);
       turns.prompt(sessionId, prompt);
+      return {};
+    });
+  },
+  'session.queue': ({ commandId, sessionId, promptIds }) => {
+    known(sessionId);
+    return db.once(commandId, sessionId, () => {
+      turns.setQueue(sessionId, promptIds);
       return {};
     });
   },
@@ -93,14 +115,14 @@ const handlers: Handlers = {
     known(sessionId);
     return db.once(commandId, sessionId, () => ({ accepted: turns.answer(sessionId, askId, answer) }));
   },
-  'session.stop': ({ commandId, sessionId }) => {
+  'session.stop': ({ commandId, sessionId, keepQueue }) => {
     known(sessionId);
-    return db.once(commandId, sessionId, () => ({ stopped: turns.stop(sessionId) }));
+    return db.once(commandId, sessionId, () => ({ stopped: turns.stop(sessionId, keepQueue) }));
   },
   'session.update': ({ commandId, sessionId, patch, cwd, plugins }) => {
     known(sessionId);
     return db.once(commandId, sessionId, () => {
-      journal.write(sessionId, [{ kind: 'session', patch }], (state) => {
+      journal.write(sessionId, [{ kind: 'session', patch, commandId }], (state) => {
         if (cwd) state.cwd = cwd;
         if (plugins) state.plugins = plugins;
       });
@@ -119,6 +141,7 @@ journal.onEntries = (sessionId, logId, entries) => clients.entries(sessionId, lo
 setUpProvider({
   db,
   journal,
+  attachments,
   dir,
   execution: (sessionId) => {
     const state = known(sessionId);

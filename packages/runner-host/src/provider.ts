@@ -10,6 +10,7 @@ import { setHostEnvironment } from '@nimbalyst/runtime/host/hostEnvironment';
 import { AgentMessagesRepository } from '@nimbalyst/runtime/storage/repositories/AgentMessagesRepository';
 import type { LogEntry, SessionPatch } from '@nimbalyst/runner/protocol';
 
+import { STAGING, type Attachments } from './attachments.ts';
 import type { HostDb, SessionState } from './db.ts';
 import type { Journal } from './journal.ts';
 
@@ -23,24 +24,31 @@ export class HostedProvider extends ClaudeCodeProvider {
 export interface ProviderSetup {
   db: HostDb;
   journal: Journal;
+  attachments: Attachments;
   /** The host's own folder; the provider reads nothing from it. */
   dir: string;
   execution: (sessionId: string) => RunnerExecution;
 }
 
 /** The provider's surroundings are static, so once per process. */
-export function setUpProvider({ db, journal, dir, execution }: ProviderSetup): void {
+export function setUpProvider(setup: ProviderSetup): void {
+  const { db, journal, attachments, dir, execution } = setup;
   // Without `agentConfiguration: 'explicit-only'`: CLAUDE.md, hooks, skills and plugins of the project count.
   setHostEnvironment({ isPackaged: () => false, getAppPath: () => dir });
   AgentMessagesRepository.setStore({
-    create: async (message) => writeMessages(db, journal, [message]),
-    createMany: async (messages) => writeMessages(db, journal, messages),
+    create: async (message) => writeMessages(setup, [message]),
+    createMany: async (messages) => writeMessages(setup, messages),
     list: async (sessionId, options) => visible(db.messages(sessionId, options?.limit, options?.offset), sessionId, options?.includeHidden),
     listTail: async (sessionId, limit, options) => visible(db.lastMessages(sessionId, limit), sessionId, options?.includeHidden),
   });
   setSessionStore(sessionStore(db, journal));
 
-  ClaudeCodeProvider.setRunnerExecutionLoader(async ({ sessionId }) => execution(sessionId));
+  ClaudeCodeProvider.setAttachmentStagingLoader(() => STAGING);
+  // The turn's attachments are prepared by now.
+  ClaudeCodeProvider.setRunnerExecutionLoader(async ({ sessionId }) => {
+    await attachments.sendStaged(sessionId);
+    return execution(sessionId);
+  });
   ClaudeCodeProvider.setMCPConfigLoader(async () => ({}));
   ClaudeCodeProvider.setClaudeSettingsEnvLoader(async () => db.config().settingsEnv);
   ClaudeCodeProvider.setClaudeCodeSettingsLoader(async () => db.config().claudeCode);
@@ -60,9 +68,10 @@ export function setUpProvider({ db, journal, dir, execution }: ProviderSetup): v
   });
 }
 
-function writeMessages(db: HostDb, journal: Journal, messages: CreateAgentMessageInput[]): void {
+function writeMessages({ db, journal, attachments }: ProviderSetup, messages: CreateAgentMessageInput[]): void {
   db.transaction(() => {
-    for (const { sessionId, createdAt, ...message } of messages) {
+    for (const { sessionId, createdAt, ...input } of messages) {
+      const message = input.direction === 'input' ? attachments.shown(sessionId, input, db.session(sessionId)?.turn?.prompt.attachments) : input;
       journal.write(sessionId, [{ kind: 'message', message }], undefined, createdAt ? new Date(createdAt).getTime() : undefined);
     }
   });

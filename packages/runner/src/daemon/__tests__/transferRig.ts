@@ -144,7 +144,8 @@ export async function startTransferRig(dir: string, options: TransferRigOptions 
     saver.init();
     const host = options.hostFile ? new TurnHost({
       file: options.hostFile,
-      env: { PATH: process.env.PATH ?? '', HOME: join(dir, 'data', 'host'), HOST_DIR: join(dir, 'data', 'host') },
+      env: { PATH: process.env.PATH ?? '', HOME: join(dir, 'data', 'host'), HOST_DIR: join(dir, 'data', 'host'), UPLOADS_DIR: join(dir, 'data', 'blobs') },
+      docker,
       processes,
       daemon: () => daemon,
       restartMs: 50,

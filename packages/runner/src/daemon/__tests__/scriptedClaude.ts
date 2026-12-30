@@ -17,6 +17,8 @@ export class ScriptedClaude {
   readonly mcpTools: Record<string, string[]> = {};
   /** The text the SDK appends to the system prompt. */
   systemPrompt = '';
+  /** The last prompt as it arrived, images and files included. */
+  content: string | Json[] = '';
   private readonly handle: FakeHandle;
   private hooks: Record<string, Array<{ hookCallbackIds: string[] }>> = {};
   private readonly answers = new Map<string, (response: Json) => void>();
@@ -149,7 +151,8 @@ export class ScriptedClaude {
     this.send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
   }
 
-  private async turn(script: ClaudeScript, content: string | Array<{ type: string; text?: string }>): Promise<void> {
+  private async turn(script: ClaudeScript, content: string | Json[]): Promise<void> {
+    this.content = content;
     this.send({
       type: 'system', subtype: 'init', session_id: this.sessionId, uuid: randomUUID(), cwd: this.handle.spec.cwd, tools: [], mcp_servers: [], model: 'claude-haiku-5-5',
       permissionMode: 'default', apiKeySource: 'none', slash_commands: [], output_style: 'default', claude_code_version: '2.1.0', skills: [], plugins: [],

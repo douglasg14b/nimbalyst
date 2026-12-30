@@ -14,6 +14,8 @@ export type HostToDaemon =
   | { type: 'session.claim'; id: string; sessionId: string }
   /** Starts Claude in the session's dev container. Answered with `reply`; output and exit follow under processId. */
   | { type: 'process.start'; id: string; processId: string; sessionId: string; args: string[]; env: Record<string, string>; cwd?: string }
+  /** Runs a short command in the session's dev container, as its user. Answered with `reply`, its result a SessionExecResult. */
+  | { type: 'session.exec'; id: string; sessionId: string; command: string[]; input?: Uint8Array }
   | { type: 'process.stdin'; processId: string; data: Uint8Array }
   | { type: 'process.eof'; processId: string }
   | { type: 'process.kill'; processId: string; signal: 'SIGTERM' | 'SIGKILL' }
@@ -22,6 +24,12 @@ export type HostToDaemon =
   | { type: 'client.close'; clientId: string }
   /** Every turn is written down as cut off; answers `stop`. */
   | { type: 'stopped' };
+
+export interface SessionExecResult {
+  code: number;
+  stdout: Uint8Array;
+  stderr: string;
+}
 
 export type DaemonToHost =
   | { type: 'reply'; id: string; ok: true; result?: unknown }

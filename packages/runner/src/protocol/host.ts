@@ -82,7 +82,8 @@ export interface SessionPatch {
 
 export type LogBody =
   | { kind: 'message'; message: LogMessage }
-  | { kind: 'session'; patch: SessionPatch }
+  /** commandId: the session.update it comes from. */
+  | { kind: 'session'; patch: SessionPatch; commandId?: string }
   /** promptId: a turn started with this prompt. end: a turn ended. */
   | { kind: 'status'; status: HostedStatus; promptId?: string; end?: TurnEnd }
   | { kind: 'ask'; ask: Ask }
@@ -137,12 +138,10 @@ export interface QueuedPrompt {
 }
 
 export interface PromptAttachment {
-  id: string;
-  filename: string;
-  mimeType: string;
   /** SHA-256 of the file, uploaded with `blob.put`. */
   blobId: string;
-  size: number;
+  /** The desktop's own record of it, which the transcript shows. Its file path means nothing on the runner. */
+  shown: { filename: string; [field: string]: unknown };
 }
 
 /** What the host needs of the user's settings. The host works with the last one it was given. */
@@ -183,10 +182,14 @@ export interface HostMethods {
   // Commands: each has a commandId and is carried out once.
   /** The session is up on the runner. From now on this host drives it. */
   'session.create': { params: Command & { session: Omit<HostedSession, 'logId'> }; result: { logId: string } };
+  /** Runs the prompt, or puts it behind the ones before it. Fails with `not_found` when one of its files is not uploaded. */
   'session.prompt': { params: Command & { sessionId: string; prompt: QueuedPrompt }; result: Record<string, never> };
+  /** The waiting prompts become these, in this order; one that is not named is dropped. Leaves prompts of the host's own alone. */
+  'session.queue': { params: Command & { sessionId: string; promptIds: string[] }; result: Record<string, never> };
   /** accepted: false when it is no longer open. */
   'session.answer': { params: Command & { sessionId: string; askId: string; answer: AskAnswer }; result: { accepted: boolean } };
-  'session.stop': { params: Command & { sessionId: string }; result: { stopped: boolean } };
+  /** Ends the turn and drops the waiting prompts. keepQueue: the next of them runs instead. stopped: false when nothing ran. */
+  'session.stop': { params: Command & { sessionId: string; keepQueue?: boolean }; result: { stopped: boolean } };
   'session.update': { params: Command & { sessionId: string; patch: SessionPatch; cwd?: string; plugins?: string[] }; result: Record<string, never> };
   /** Archived or deleted: the host forgets it, its log too. */
   'session.remove': { params: Command & { sessionId: string }; result: { removed: boolean } };
@@ -198,10 +201,21 @@ export interface Command {
   commandId: string;
 }
 
+/** Where a session stands, for a desktop that was away. */
+export interface HostedSummary {
+  sessionId: string;
+  logId: string;
+  lastSeq: number;
+  status: HostedStatus;
+  /** The prompt of the turn that runs. */
+  promptId: string | null;
+  asks: Ask[];
+}
+
 export interface HostHello {
   /** Made with the host's database. */
   hostId: string;
-  sessions: Array<{ sessionId: string; logId: string; lastSeq: number; status: HostedStatus }>;
+  sessions: HostedSummary[];
 }
 
 // ---------- the wire ----------

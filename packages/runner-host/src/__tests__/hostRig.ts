@@ -1,5 +1,7 @@
 // The real control server, daemon and turn host, with a scripted Claude, and a desktop
 // that only has the host's protocol.
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,6 +80,19 @@ export class Desktop {
 
   async prompt(sessionId: string, text: string, extra: Partial<QueuedPrompt> = {}): Promise<void> {
     await this.host.command('session.prompt', { sessionId, prompt: { promptId: text, text, ...extra } });
+  }
+
+  /** Puts a file on the runner, for a prompt. */
+  async upload(sessionId: string, data: Buffer): Promise<string> {
+    const blobId = createHash('sha256').update(data).digest('hex');
+    const { session } = await this.client.controlRpc('session.ensure', { sessionId, runnerId: this.runnerId });
+    const channel = this.client.openProcess({ runnerId: this.runnerId, sessionId: session.sessionId, op: 'blob.put', opArgs: { blobId, offset: 0, size: data.length } });
+    channel.stdout.resume();
+    channel.stderr.resume();
+    channel.stdin.end(data);
+    const [code] = await once(channel, 'exit');
+    if (code !== 0) throw new Error(`the upload ended with code ${code}`);
+    return blobId;
   }
 
   bodies<K extends LogBody['kind']>(sessionId: string, kind: K): Array<Extract<LogBody, { kind: K }>> {

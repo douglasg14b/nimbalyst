@@ -1,10 +1,12 @@
 // @vitest-environment node
 // Runner sessions driven by the turn host: the real control server, daemon, host and
 // provider, with a scripted Claude, and a desktop that comes and goes.
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { ProjectConfig } from '@nimbalyst/runner/protocol';
 import type { ClaudeScript, ScriptedClaude } from '../../../runner/src/daemon/__tests__/scriptedClaude.ts';
 import type { TransferRig, TransferRigOptions } from '../../../runner/src/daemon/__tests__/transferRig.ts';
 import { CONFIG, Desktop, project, startHostRig, until } from './hostRig.ts';
@@ -20,8 +22,8 @@ async function start(claude: ClaudeScript, options: Omit<TransferRigOptions, 'cl
   return rest;
 }
 
-async function connect(rig: TransferRig, ...args: Parameters<typeof Desktop.connect> extends [unknown, ...infer R] ? R : never): Promise<Desktop> {
-  const desktop = await Desktop.connect(rig, ...args);
+async function connect(rig: TransferRig, projects?: ProjectConfig[]): Promise<Desktop> {
+  const desktop = await Desktop.connect(rig, projects);
   cleanups.push(() => desktop.close());
   return desktop;
 }
@@ -80,6 +82,41 @@ describe('a turn while the desktop is away', () => {
     await until('the desktop is back and has it', () => desktop.ends('s1').length === 1);
     expect(texts(desktop, 's1')).toContain('all ten are done');
     expect(await desktop.client.controlRpc('state.sessions', {})).toMatchObject([{ sessionId: 's1', turn: 1 }]);
+  }, 30_000);
+});
+
+describe('a prompt with files', () => {
+  it('gives Claude the image in the prompt and the long text as a file, and shows the desktop its own files', async () => {
+    let read = '';
+    const { rig, dir } = await start(async (claude, prompt) => {
+      const [, path] = /\/tmp\/nimbalyst-attachments(\/\S+)/.exec(prompt) ?? [];
+      read = readFileSync(files(dir).find((file) => file.endsWith(path!))!, 'utf8'); // in the container's folder
+      claude.say('seen');
+    });
+    const desktop = await connect(rig);
+    const sessionId = `files-${randomUUID()}`;
+    cleanups.push(async () => rmSync(`/tmp/nimbalyst-attachments/large/${sessionId}`, { recursive: true, force: true }));
+    await desktop.create(sessionId);
+    const image = Buffer.from('not really a png');
+    const text = `start ${'x'.repeat(50_000)} end`;
+    const shown = [
+      { id: 'a', filename: 'shot.png', filepath: 'C:\\Users\\doug\\shot.png', mimeType: 'image/png', size: image.length, type: 'image' },
+      { id: 'b', filename: 'notes.txt', filepath: '/home/doug/notes.txt', mimeType: 'text/plain', size: text.length, type: 'document' },
+    ];
+    const missing = createHash('sha256').update('never sent').digest('hex');
+    await expect(desktop.prompt(sessionId, 'look', { attachments: [{ blobId: missing, shown: shown[0] }] })).rejects.toMatchObject({ code: 'not_found' });
+
+    const blobs = [await desktop.upload(sessionId, image), await desktop.upload(sessionId, Buffer.from(text))];
+    await desktop.prompt(sessionId, 'look', { attachments: shown.map((s, i) => ({ blobId: blobs[i], shown: s })) });
+    await until('the turn is over', () => desktop.ends(sessionId).length === 1);
+    expect(desktop.ends(sessionId)[0]).toMatchObject({ outcome: 'completed', summary: 'seen' });
+    expect(read).toBe(text);
+    expect(rig.claudes[0].content).toContainEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: image.toString('base64') } });
+    const row = desktop.bodies(sessionId, 'message').find(({ message }) => message.direction === 'input')!;
+    expect(row.message.metadata?.attachments).toEqual(shown);
+
+    await desktop.host.command('session.remove', { sessionId });
+    expect(files(join(rig.dataDir, 'host')).filter((file) => blobs.some((id) => file.includes(id)))).toEqual([]);
   }, 30_000);
 });
 

@@ -439,12 +439,12 @@ async function main(): Promise<void> {
   const hostDir = join(dataDir, 'host');
   const host = existsSync(hostFile) ? new TurnHost({
     file: hostFile,
-    env: { PATH: process.env.PATH ?? '', HOME: hostDir, HOST_DIR: hostDir },
+    env: { PATH: process.env.PATH ?? '', HOME: hostDir, HOST_DIR: hostDir, UPLOADS_DIR: join(dataDir, 'blobs') },
     processes,
     daemon: () => daemon,
     logger,
   }) : undefined;
-  if (!host) logger.error(`the turn host is missing (${hostFile}): this runner takes no new sessions`, { file: hostFile });
+  if (!host) logger.error(`the turn host is missing (${hostFile}): this runner cannot run turns by itself`, { file: hostFile });
   const updater = new Updater({ run: runCommand });
   // Whoever asked for an update sees each step, not only what the next regular inventory finds.
   watchFile(updater.statusFile, { interval: 2000, persistent: false }, () => reporter?.poke());

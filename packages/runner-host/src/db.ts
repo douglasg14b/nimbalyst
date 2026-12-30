@@ -41,10 +41,7 @@ export class HostDb {
     chmodSync(file, 0o600);
     // FULL: a desktop must never hold an entry that the runner forgot in a crash.
     this.db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; ${SCHEMA}`);
-    for (const row of this.all('SELECT state FROM sessions')) {
-      const state = JSON.parse(row.state as string) as SessionState;
-      this.states.set(state.sessionId, state);
-    }
+    this.loadStates();
     this.hostId = this.setting<string>('hostId') ?? this.setSetting('hostId', randomUUID());
   }
 
@@ -64,12 +61,7 @@ export class HostDb {
     } catch (err) {
       this.db.exec('ROLLBACK');
       this.after = [];
-      // What the failed work changed in memory.
-      this.states.clear();
-      for (const row of this.all('SELECT state FROM sessions')) {
-        const state = JSON.parse(row.state as string) as SessionState;
-        this.states.set(state.sessionId, state);
-      }
+      this.loadStates(); // without what the failed work changed
       throw err;
     } finally {
       this.depth--;
@@ -203,6 +195,14 @@ export class HostDb {
   answered<T>(commandId: string): { result: T } | undefined {
     const row = this.statement('SELECT result FROM commands WHERE command_id = ?').get(commandId);
     return row ? { result: JSON.parse(row.result as string) as T } : undefined;
+  }
+
+  private loadStates(): void {
+    this.states.clear();
+    for (const row of this.all('SELECT state FROM sessions')) {
+      const state = JSON.parse(row.state as string) as SessionState;
+      this.states.set(state.sessionId, state);
+    }
   }
 
   private entries(sql: string, ...params: Array<string | number>): LogEntry[] {

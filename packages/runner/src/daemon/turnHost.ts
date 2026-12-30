@@ -13,6 +13,7 @@ import type { RunnerDaemon } from './daemon.ts';
 import { DaemonError, toRpcError } from './errors.ts';
 import type { ExecHandle, ExitStatus } from './exec.ts';
 import type { ProcessManager } from './processManager.ts';
+import { runInSession } from './sessionExec.ts';
 
 export interface TurnHostOptions {
   /** The host's one file; run with this Node. */
@@ -20,7 +21,9 @@ export interface TurnHostOptions {
   /** Its whole environment. HOST_DIR is where it keeps its database. */
   env: Record<string, string>;
   processes: Pick<ProcessManager, 'localStdin' | 'localEof' | 'kill' | 'killSession'>;
-  daemon: () => Pick<RunnerDaemon, 'startHosted' | 'claim'>;
+  daemon: () => Pick<RunnerDaemon, 'startHosted' | 'claim' | 'hostedTarget'>;
+  /** The docker command. */
+  docker?: string;
   /** First pause before it is started again; doubles up to RESTART_MAX_MS. */
   restartMs?: number;
   logger?: Logger;
@@ -141,10 +144,13 @@ export class TurnHost {
         this.log.info('turn host is ready');
         return;
       case 'session.claim':
-        this.answer(msg.id, () => this.opts.daemon().claim(msg.sessionId));
+        void this.answer(msg.id, () => this.opts.daemon().claim(msg.sessionId));
         return;
       case 'process.start':
-        this.answer(msg.id, () => this.startProcess(msg));
+        void this.answer(msg.id, () => this.startProcess(msg));
+        return;
+      case 'session.exec':
+        void this.answer(msg.id, () => runInSession(this.opts.docker ?? 'docker', this.opts.daemon().hostedTarget(msg.sessionId), msg));
         return;
       case 'process.stdin':
         this.opts.processes.localStdin(msg.processId, Buffer.from(msg.data));
@@ -182,10 +188,12 @@ export class TurnHost {
     this.owned.set(processId, sessionId);
   }
 
-  private answer(id: string, work: () => void): void {
+  private async answer(id: string, work: () => unknown): Promise<void> {
     try {
-      work();
-      this.send({ type: 'reply', id, ok: true });
+      const done = work();
+      // Without a pause for what is done at once: output of a process never overtakes the reply to its start.
+      const result = done instanceof Promise ? await done : done;
+      this.send({ type: 'reply', id, ok: true, result });
     } catch (err) {
       const error = toRpcError(err);
       this.log.warn(`turn host asked for something that failed: ${error.message}`, { code: error.code, err: error.message });

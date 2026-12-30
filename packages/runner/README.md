@@ -394,7 +394,7 @@ The desktop passes the Claude token to the session's CLI as `CLAUDE_CODE_OAUTH_T
 - **The exception.** When a session's CLI saves a login or an MCP server's credentials, it replaces the link with a real file on the session's home disk. That file includes the Claude token and stays until the session's disks are removed. The runner never overwrites a real file, so from then on a changed token does not reach nested sessions there.
 - **Who does not get it.** Processes of another user (root included, unless it reads the file itself), containers started inside the session, and dev container lifecycle commands that run before the first CLI start.
 - **When it cannot be written** (no `/dev/shm`), the session starts as usual and nested sessions have no login.
-- **Unverified.** Checked with a fake token against a fake API: nested CLIs 2.1.354 and 2.1.358 use the file. Not yet run in a real runner session, with a real token, or with the CLI that `versions.env` pins.
+- **Unverified.** Checked with a fake token against a fake API: nested CLIs 2.1.354 and 2.1.358 use the file. Not yet run in a real runner session or with a real token.
 
 ## GitHub access in sessions
 

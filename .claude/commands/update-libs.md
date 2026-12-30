@@ -108,7 +108,7 @@ Ask (AskUserQuestion) whether to proceed with Phase 2 for the in-scope library/l
 Do not start until the user has explicitly approved. Only touch the packages they confirmed.
 
 1. **Update versions** in the respective package.json files:
-  - `@anthropic-ai/claude-agent-sdk`: update the workspace dependency entries AND the `overrides` pin in root `pnpm-workspace.yaml` (exact version, no caret, for the override).
+  - `@anthropic-ai/claude-agent-sdk`: update the workspace dependency entries AND the `overrides` pin in root `pnpm-workspace.yaml` (exact version, no caret, for the override). Where `packages/runner` exists, set the same version in `versions.env` (with the integrity from `node packages/runner/release/build-bundle.mjs --verify-pins-only`), `docker/runner.Dockerfile` and `installer/install-runner.sh`; it reaches runners with the next runner release.
   - `@modelcontextprotocol/sdk`: in `packages/electron/package.json` (caret prefix).
   - `@openai/codex-sdk`: in `packages/runtime/package.json` and `packages/electron/package.json` if present (caret prefix).
   - `@agentclientprotocol/sdk` (Gemini): in `packages/runtime/package.json` and any other actual workspace declarations discovered in Phase 1; retain the existing version-range convention.

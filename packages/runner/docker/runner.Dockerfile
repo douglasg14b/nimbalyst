@@ -15,7 +15,6 @@
 # context in /opt/session-host, and the daemon builds it on the runner's engine on
 # first use (tag nim-session-host:<hash of that directory>).
 
-# Like the CLAUDE_SDK_VERSION of versions.env.
 ARG CLAUDE_SDK_VERSION=0.3.354
 # The GitHub CLI pin from versions.env (GH_VERSION, GH_SHA256, GH_SHA256_ARM64); keep them in step.
 ARG GH_VERSION=2.106.0

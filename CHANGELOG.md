@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Runner sessions in Auto mode stop far less often on "Classifier unavailable" permission prompts: runners now use the same Claude Code version as the desktop. Needs an updated runner.
 - The input, output and cache token totals of a Claude Agent session no longer leave out subagents, helper models and turns that were stopped, failed or finished while a runner was disconnected. Existing sessions are recounted once after the update.
 - A runner whose storage fills up no longer damages running sessions or gets stuck refusing new ones: it cleans up earlier, a new session waits for the space it needs, and running sessions pause until there is space.
 - A runner that is low on memory no longer starts a session it has no room for, which could make that session or a running one fail with "session host dockerd did not start". The session says how much memory is left and how much it needs, waits while idle sessions are stopped for it, and then starts. Needs an updated control server and runner.

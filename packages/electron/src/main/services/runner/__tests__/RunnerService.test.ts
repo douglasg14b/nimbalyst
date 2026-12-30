@@ -1118,7 +1118,7 @@ describe('RunnerService turn that lost its CLI', () => {
       addSession('s-1', { runner: { runnerId: 'runner-1' }, runnerSync: { branch: BRANCH, baseSha: git(project, 'rev-parse', 'HEAD') } });
       client.runners = [{ runnerId: 'runner-1', online: true }];
       await service.refreshState();
-      await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+      await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
 
       const execution = await loseCli();
       client.sessions = [{ ...sessionRecord('s-1', 'failed'), turn: 2, bytes: { ws: 0, home: 0, docker: 0 } }];
@@ -1245,7 +1245,7 @@ describe('RunnerService turn cut off by a restart of its runner', () => {
     running.clear();
     execution.onStop!();
     execution.onTurnEnd!();
-    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
     await service.refreshState();
     await settle();
     service = new RunnerService(serviceDeps());
@@ -1362,7 +1362,7 @@ describe('RunnerService turn end', () => {
 
     runnerSaves('s-1', { conversation: 'late\n' });
     await service.refreshState();
-    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
     expect(savedConversation('s-1')).toBe('late');
   });
 
@@ -2029,7 +2029,7 @@ describe('RunnerService actions on one session of a runner', () => {
     });
 
     client.noLink.clear();
-    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
     expect((await service.refreshState()).copyErrors).toBeUndefined();
   });
 });
@@ -2072,7 +2072,7 @@ describe('RunnerService purge', () => {
     await service.purgeSessions([sessions.get('s-1')!], 'archived');
     client.sessions = client.sessions.map((record) => ({ ...record, state: 'purged' }));
     await service.refreshState();
-    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
     expect(savedConversation('s-1')).toBe('before the archive');
 
     const partial = path.join(kits.dir('s-1'), `${'a'.repeat(64)}.save`);

@@ -1,7 +1,7 @@
 // @vitest-environment node
 // Nimbalyst's tools in a runner session, called by a scripted Claude through the SDK's
 // in-process servers, with a desktop that copies the log.
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -136,6 +136,99 @@ describe('the tools of a runner session', () => {
     ]);
     expect(results[0]).toContain('http://localhost:5173/');
     expect(results[4]).toContain('"theme": "dark"');
+  });
+});
+
+describe('the browser of a runner session', () => {
+  /** Speaks as much of the DevTools protocol as the tools need, and notes when it starts, ends and what it is sent. */
+  const BROWSER = `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const note = (what) => appendFileSync(__dirname + '/browser.log', JSON.stringify(what) + '\\n');
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\0');
+note('started ' + process.argv[2]);
+let buffered = '', targets = 0;
+const loaded = (sessionId) => send({ sessionId, method: 'Page.loadEventFired', params: {} });
+const answers = {
+  'Target.createTarget': () => ({ targetId: 't' + ++targets }),
+  'Target.attachToTarget': ({ targetId }) => ({ sessionId: 's-' + targetId }),
+  'Target.getTargets': () => ({ targetInfos: Array.from({ length: targets }, (_, i) => ({ targetId: 't' + (i + 1), url: 'http://localhost/', title: 'Page ' + (i + 1) })) }),
+  'Page.navigate': ({ url }, sessionId) => {
+    if (url.includes('refused')) return { errorText: 'net::ERR_CONNECTION_REFUSED' };
+    if (url.includes('files.localhost')) send({ sessionId, method: 'Fetch.requestPaused', params: { requestId: 'r', request: { url } } });
+    else loaded(sessionId);
+    return { loaderId: 'l' };
+  },
+  'Fetch.fulfillRequest': (params, sessionId) => (loaded(sessionId), {}),
+  'Input.dispatchMouseEvent': ({ type }) => {
+    if (type === 'mouseReleased') send({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 't' + ++targets, type: 'page', openerId: 't1' } } });
+    return {};
+  },
+  'Page.captureScreenshot': ({ format }) => ({ data: Buffer.from(format === 'png' ? 'x'.repeat(2 * 1024 * 1024) : 'a jpeg').toString('base64') }),
+  'Runtime.evaluate': ({ expression }) => expression.includes('getBoundingClientRect') ? { result: { value: { x: 5, y: 6 } } } : { result: {}, exceptionDetails: { exception: { description: 'ReferenceError: nope' } } },
+};
+process.stdin.on('data', (chunk) => {
+  buffered += chunk;
+  for (let end; (end = buffered.indexOf('\\0')) >= 0; buffered = buffered.slice(end + 1)) {
+    const { id, method, params, sessionId } = JSON.parse(buffered.slice(0, end));
+    note({ method, params });
+    send({ id, sessionId, result: answers[method] ? answers[method](params, sessionId) : {} });
+  }
+});
+process.stdin.on('end', () => note('ended'));
+`;
+  const noted = (): Array<string | { method: string; params: Record<string, unknown> }> =>
+    readFileSync(rig.volume('browser.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const install = () => writeFileSync(rig.volume('nim-browser'), BROWSER, { mode: 0o755 });
+
+  it('shows what it sees to Claude and the user, and is gone with the turn', async () => {
+    install();
+    const results: string[] = [];
+    await run('b1', 'look at it', async (claude) => {
+      const call = async (name: string, args = {}) => void results.push(await claude.mcp('nimbalyst-browser', name, args));
+      await call('browser_screenshot');
+      await call('browser_open_session', { url: 'http://localhost:5173/' });
+      await call('browser_open_session', { url: 'http://refused/' });
+      await call('browser_click', { selector: '#new' });
+      await call('browser_evaluate', { script: 'nope' });
+      await call('browser_screenshot', { label: 'My page', sessionId: 'page-1' });
+      claude.say('seen');
+    });
+    await over('b1');
+    expect(results[0]).toContain('no page is open');
+    expect(JSON.parse(results[1])).toEqual({ sessionId: 'page-1', url: 'http://localhost/', title: 'Page 1' });
+    expect(results[2]).toContain('ERR_CONNECTION_REFUSED');
+    expect(results[3]).toContain('page-3');
+    expect(results[4]).toContain('ReferenceError: nope');
+    // Too big as a PNG, so it is a JPEG.
+    const [, path] = /Screenshot saved to (\/tmp\/nimbalyst-screenshots\/My-page-\d+\.jpg)\n\[image\]/.exec(results[5])!;
+    expect(readFileSync(path, 'utf8')).toBe('a jpeg');
+    rmSync(path);
+    await until('the browser has ended', () => noted().at(-1) === 'ended');
+    expect(noted().filter((what) => typeof what === 'string')).toHaveLength(2);
+  });
+
+  it('opens files of the workspace, which it does not have itself', async () => {
+    install();
+    mkdirSync(rig.workspace('b2'), { recursive: true });
+    writeFileSync(join(rig.workspace('b2'), 'my page.html'), '<h1>Hello</h1>');
+    const results: string[] = [];
+    await run('b2', 'open the file', async (claude) => {
+      results.push(await claude.mcp('nimbalyst-browser', 'browser_open_local_preview', { filePath: 'my page.html' }));
+      results.push(await claude.mcp('nimbalyst-browser', 'browser_open_local_preview', { filePath: '/workspaces/b2/none.html' }));
+    });
+    await over('b2');
+    expect(JSON.parse(results[0])).toMatchObject({ sessionId: 'page-1' });
+    expect(results[1]).toContain('Error');
+    const [answer] = noted().flatMap((what) => (typeof what === 'object' && what.method === 'Fetch.fulfillRequest' ? [what.params] : []));
+    expect(answer).toMatchObject({ responseCode: 200, body: Buffer.from('<h1>Hello</h1>').toString('base64') });
+  });
+
+  it('says so when the VM is from before there was one', async () => {
+    rmSync(rig.volume('nim-browser'));
+    let result = '';
+    await run('b3', 'look in vain', async (claude) => void (result = await claude.mcp('nimbalyst-browser', 'browser_open_session', { url: 'http://localhost/' })));
+    await over('b3');
+    expect(result).toContain('it has one after its next start');
   });
 });
 

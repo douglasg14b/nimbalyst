@@ -779,8 +779,8 @@ install_session_host() {
   local ctx="$SESSION_HOST_DIR"
   local from="$RELEASES_DIR/$VERSION/docker"
   mkdir -p "$ctx"
-  cp "$from/session-host.Dockerfile" "$from/session-host-entrypoint.sh" "$from/nim-session-setup.mjs" "$ctx/"
-  sed -i 's/\r$//' "$ctx/session-host-entrypoint.sh" "$ctx/nim-session-setup.mjs"
+  cp "$from/session-host.Dockerfile" "$from/session-host-entrypoint.sh" "$from/nim-session-setup.mjs" "$from/nim-browser.sh" "$ctx/"
+  sed -i 's/\r$//' "$ctx/session-host-entrypoint.sh" "$ctx/nim-session-setup.mjs" "$ctx/nim-browser.sh"
   [ -z "$TEST_SKIP_SYSTEM" ] || return 0
   # The daemon hashes every file in the context into the image tag, so the version marker lives elsewhere.
   mkdir -p "$CONFIG_DIR"

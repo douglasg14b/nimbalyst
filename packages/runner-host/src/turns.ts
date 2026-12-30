@@ -26,7 +26,7 @@ export interface TurnsOptions {
   journal: Journal;
   attachments: Attachments;
   live: (sessionId: string, update: LiveUpdate) => void;
-  link: Pick<DaemonLink, 'vmReady' | 'claudeEnded' | 'endClaude'>;
+  link: Pick<DaemonLink, 'vmReady' | 'claudeEnded' | 'endClaude' | 'endBrowser'>;
   /** Tells the runner what the session has ahead of it. waitingSince: epoch ms. */
   ahead: (sessionId: string, ahead: boolean, waitingSince: number | undefined) => void;
   /** Before each turn, once the VM is up. Resolves with what did not work, one line each. */
@@ -312,6 +312,7 @@ export class Turns {
       .finally(() => {
         if (!this.isCurrent(sessionId, running)) return;
         this.running.delete(sessionId);
+        this.link.endBrowser(sessionId); // it would keep memory of the VM while nothing uses it
         this.next(sessionId);
       });
   }

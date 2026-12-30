@@ -83,7 +83,7 @@ COPY dist/host.mjs ./dist/host.mjs
 # Build context for the session host image.
 COPY --from=claude /pack/package/claude /opt/session-host/claude
 COPY --from=gh /pack/gh /opt/session-host/gh
-COPY docker/session-host.Dockerfile docker/session-host-entrypoint.sh docker/nim-session-setup.mjs /opt/session-host/
+COPY docker/session-host.Dockerfile docker/session-host-entrypoint.sh docker/nim-session-setup.mjs docker/nim-browser.sh /opt/session-host/
 ENV SESSION_HOST_CONTEXT=/opt/session-host
 
 COPY docker/runner-entrypoint.sh /usr/local/bin/runner-entrypoint.sh

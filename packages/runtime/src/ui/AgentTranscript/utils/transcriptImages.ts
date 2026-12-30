@@ -69,8 +69,18 @@ export function hasViewableImage(attachment: Pick<ChatAttachment, 'filepath' | '
 
 export function screenshotFileName(message: TranscriptViewMessage): string {
   const args = message.toolCall?.arguments as Record<string, unknown> | undefined;
-  const filePath = (args?.file_path || args?.filePath || '') as string;
+  const filePath = (args?.file_path || args?.filePath || args?.label || '') as string;
   return filePath.split('/').pop() || 'screenshot';
+}
+
+/**
+ * A screenshot by the browser of a runner session, whose result is the picture.
+ * The desktop's own `browser_screenshot` returns only a file path.
+ */
+export function isBrowserScreenshot(toolCall: NonNullable<TranscriptViewMessage['toolCall']>): boolean {
+  const { result } = toolCall as { result?: unknown };
+  return bareToolName(toolCall) === 'browser_screenshot'
+    && (typeof result === 'string' ? result.includes('"type":"image"') : Array.isArray(result) && result.some((block) => block?.type === 'image'));
 }
 
 function bareToolName(toolCall: NonNullable<TranscriptViewMessage['toolCall']>): string {
@@ -96,7 +106,7 @@ function collectFromMessage(message: TranscriptViewMessage, out: TranscriptImage
   const toolCall = message.toolCall;
   if (toolCall) {
     const tool = bareToolName(toolCall);
-    if (tool === 'capture_editor_screenshot') {
+    if (tool === 'capture_editor_screenshot' || isBrowserScreenshot(toolCall)) {
       if (toolCall.result && !message.isError && !toolCall.isError) {
         out.push({ key: screenshotImageKey(message.id), label: screenshotFileName(message), kind: 'screenshot', message });
       }

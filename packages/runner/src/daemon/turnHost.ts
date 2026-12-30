@@ -11,7 +11,7 @@ import { errorMessage, isLogLevel, noopLogger, type Logger } from '../log/logger
 import type { DaemonToHost, HostToDaemon } from '../protocol/hostIpc.ts';
 import type { RunnerDaemon } from './daemon.ts';
 import { DaemonError, toRpcError } from './errors.ts';
-import type { ExecHandle, ExitStatus } from './exec.ts';
+import { handleFromChild, type ExecHandle, type ExitStatus } from './exec.ts';
 import type { ProcessManager } from './processManager.ts';
 import { runInSession } from './sessionExec.ts';
 
@@ -49,6 +49,8 @@ export class TurnHost {
   private readonly clients = new Map<string, Client>();
   /** Its Claude processes: process -> session. */
   private readonly owned = new Map<string, string>();
+  /** Its browsers, by process. They are not turns: nothing is saved when one ends. */
+  private readonly browsers = new Map<string, ExecHandle>();
   /** Whoever waits for a session to be parked. */
   private readonly parking = new Map<string, Array<(parked: boolean) => void>>();
   private restartTimer: ReturnType<typeof setTimeout> | undefined;
@@ -194,12 +196,21 @@ export class TurnHost {
       case 'session.exec':
         void this.answer(msg.id, () => runInSession(this.opts.docker ?? 'docker', this.opts.daemon().hostedTarget(msg.sessionId), msg));
         return;
-      case 'process.stdin':
-        this.opts.processes.localStdin(msg.processId, Buffer.from(msg.data));
+      case 'browser.start':
+        void this.answer(msg.id, () => this.startBrowser(msg));
         return;
-      case 'process.eof':
-        this.opts.processes.localEof(msg.processId);
+      case 'process.stdin': {
+        const browser = this.browsers.get(msg.processId);
+        if (browser) browser.stdin.write(msg.data);
+        else this.opts.processes.localStdin(msg.processId, Buffer.from(msg.data));
         return;
+      }
+      case 'process.eof': {
+        const browser = this.browsers.get(msg.processId);
+        if (browser) browser.stdin.end();
+        else this.opts.processes.localEof(msg.processId);
+        return;
+      }
       case 'process.kill':
         this.opts.processes.kill(msg.processId, msg.signal);
         return;
@@ -230,6 +241,19 @@ export class TurnHost {
     this.owned.set(processId, sessionId);
   }
 
+  private startBrowser({ processId, sessionId }: Extract<HostToDaemon, { type: 'browser.start' }>): void {
+    const { hostId, containerId } = this.opts.daemon().hostedTarget(sessionId);
+    const browser = handleFromChild(spawn(this.opts.docker ?? 'docker', ['exec', '-i', hostId, 'nim-browser', containerId], { stdio: 'pipe', windowsHide: true }));
+    this.browsers.set(processId, browser);
+    browser.stdout.on('data', (data: Buffer) => this.send({ type: 'process.stdout', processId, data }));
+    browser.stderr.on('data', (data: Buffer) => this.send({ type: 'process.stderr', processId, data }));
+    browser.stdin.on('error', () => {}); // it has ended, which `closed` tells
+    void browser.closed.then((status) => {
+      this.browsers.delete(processId);
+      this.send({ type: 'process.exit', processId, ...status });
+    });
+  }
+
   private async answer(id: string, work: () => unknown): Promise<void> {
     try {
       const done = work();
@@ -248,6 +272,7 @@ export class TurnHost {
     this.ready = false;
     this.onStopped?.();
     for (const client of [...this.clients.values()]) client.end();
+    for (const { stdin } of this.browsers.values()) stdin.end();
     for (const sessionId of [...this.parking.keys()]) this.parked(sessionId, false);
     if (this.stopping) return;
     this.log.error(`the turn host ended (${signal ?? `code ${code}`}); its turns are ended, and it is started again`, { code, signal });

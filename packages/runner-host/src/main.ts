@@ -11,6 +11,7 @@ import type { DaemonToHost, HostToDaemon } from '@nimbalyst/runner/host-ipc';
 import { DEFAULT_ENV_ALLOWLIST, pickEnv, withTokens, type MadeSession } from '@nimbalyst/runner/protocol';
 
 import { Attachments } from './attachments.ts';
+import { Browsers } from './browser.ts';
 import { Children } from './children.ts';
 import { Clients, page, pageSize, RequestError, type Handlers } from './clients.ts';
 import { DaemonLink } from './daemonLink.ts';
@@ -56,14 +57,13 @@ const link = new DaemonLink(post, {
   },
 });
 
-const attachments = new Attachments({
-  dir: join(dir, 'attachments'),
-  uploads,
-  writeInSession: async (sessionId, path, data) =>
-    void await link.exec(sessionId, ['sh', '-c', 'mkdir -p "$(dirname "$1")" && cat > "$1"', 'sh', path], data),
-});
+const readInSession = (sessionId: string, path: string): Promise<Buffer> => link.exec(sessionId, ['cat', '--', path]);
+const writeInSession = async (sessionId: string, path: string, data: Buffer): Promise<void> =>
+  void await link.exec(sessionId, ['sh', '-c', 'mkdir -p "$(dirname "$1")" && cat > "$1"', 'sh', path], data);
 
-const images = new ShownImages((sessionId, path) => link.exec(sessionId, ['cat', '--', path]));
+const attachments = new Attachments({ dir: join(dir, 'attachments'), uploads, writeInSession });
+const images = new ShownImages(readInSession);
+const browsers = new Browsers({ spawn: (sessionId) => link.spawnBrowser(sessionId), readFile: readInSession });
 
 const turns = new Turns({
   journal,
@@ -190,7 +190,7 @@ setUpProvider({
       describe: 'the session VM',
       plugins: state.plugins.map((path) => ({ type: 'local' as const, path })),
       ...(state.turn?.prompt.notices?.length ? { notices: state.turn.prompt.notices } : {}),
-      mcpServers: () => toolServers(state, db.config().app, { journal, turns, images, children }),
+      mcpServers: () => toolServers(state, db.config().app, { journal, turns, images, children, browsers, writeInSession }),
       recover: turns.recovery(sessionId),
       spawnClaudeCodeProcess: (options) => link.spawnClaude(options, {
         sessionId,

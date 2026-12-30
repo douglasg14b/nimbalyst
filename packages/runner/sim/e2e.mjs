@@ -640,7 +640,7 @@ if (phases.includes('coordinator')) {
   const repo = mkdtempSync(join(tmpdir(), 'nim-coordinator-'));
   const logs = new Map();
   const desktop = control => hostDesktop(control, logs, {
-    trust: { trusted: true, mode: 'ask' }, allowRules: ['Bash', 'mcp__nimbalyst-host__spawn_session'],
+    trust: { trusted: true, mode: 'ask' }, allowRules: ['Bash', 'mcp__nimbalyst-host__spawn_session', 'mcp__nimbalyst-browser__browser_open_session'],
     cliEnv: { GIT_AUTHOR_NAME: 'sim', GIT_AUTHOR_EMAIL: 'sim@example.invalid', GIT_COMMITTER_NAME: 'sim', GIT_COMMITTER_EMAIL: 'sim@example.invalid' },
   });
   const spawned = () => [...logs.keys()].filter(id => logs.get(id).size > 0 && id !== S && !id.startsWith('e2e-'));
@@ -687,6 +687,9 @@ if (phases.includes('coordinator')) {
       then: [
         ['Bash', { command: "git merge -q --no-edit $(git for-each-ref --format='%(refname)' refs/remotes/nimbalyst)", description: 'Merge both' }],
         worker('Part three', save('three.txt', 'ls')),
+        ['Bash', { command: `node -e "require('http').createServer((_, res) => res.end('<!doctype html><meta charset=utf-8><title>Parts</title><body style=background:teal><h1>All parts 🎉</h1>')).listen(5199, '127.0.0.1')" >/dev/null 2>&1 & sleep 1`, description: 'Start a dev server' }],
+        ['mcp__nimbalyst-browser__browser_open_session', { url: 'http://localhost:5199/' }],
+        ['mcp__nimbalyst-browser__browser_screenshot', { label: 'parts' }],
       ],
     };
     await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'c1', text: `COORDINATE ${JSON.stringify(plan)}` } });
@@ -706,14 +709,21 @@ if (phases.includes('coordinator')) {
     }, 5 * 60_000);
     const inCheckout = script => inDevOf(S, '-i', ['sh', '-c', `cd ${session.workspaceDir} && g() { git -c "safe.directory=*" "$@"; } && ${script}`]);
     await until('the last of them', async () => inCheckout('g for-each-ref refs/remotes/nimbalyst').split('\n').length === 3, 60_000);
-    await until('the coordinator to rest', async () => !(await sessionsById()).get(S).processes);
     const second = await secondClient();
     host = await desktop(second);
+    // The last branch is there before the turn that tells of it.
+    await until('the coordinator to rest', async () => endsOf(logOf(logs, S)).length === 4, 60_000);
     const third = [...served].at(-1);
     const show = file => inCheckout(`g show $(g for-each-ref --format='%(refname)' 'refs/remotes/nimbalyst/runner/part-three-*'):${file}`);
     check('coordinator: the third works on what the first two made', ['plan.txt', 'one.txt', 'two.txt'].every(file => show('three.txt').split('\n').includes(file)), show('three.txt').replaceAll('\n', ' '));
     check("coordinator: they have the user's Claude config", show('two.txt') === 'Written by the user.', show('two.txt'));
     check('coordinator: it was told of each', endsOf(logOf(logs, S)).length === 4 && endsOf(logOf(logs, S)).every(end => end.outcome === 'completed'), JSON.stringify(endsOf(logOf(logs, S))));
+    const results = [...logOf(logs, S).values()].flatMap(({ body }) => (body.kind === 'message' && body.message.content.includes('"tool_result"') ? JSON.parse(body.message.content).message?.content ?? [] : []));
+    check('coordinator: the browser opened its dev server', results.some(({ content }) => JSON.stringify(content)?.includes('\\"title\\": \\"Parts\\"')));
+    const shot = Buffer.from(results.flatMap(({ content }) => (Array.isArray(content) ? content : [])).find(({ type }) => type === 'image')?.source.data ?? '', 'base64');
+    writeFileSync(join(tmpdir(), 'nim-e2e-screenshot.png'), shot);
+    check('coordinator: the desktop has its screenshot', shot.toString('latin1', 1, 4) === 'PNG' && shot.readUInt32BE(16) === 1280 && shot.readUInt32BE(20) === 800, `${shot.length} bytes, in ${join(tmpdir(), 'nim-e2e-screenshot.png')}`);
+    check('coordinator: nothing is left of the browser', inHost(S, 'pgrep headless-shell || true; grep -c /opt/chromium/ /proc/mounts || true') === '0');
     check('coordinator: nothing waited for a permission', [...logs.values()].every(entries => ![...entries.values()].some(e => e.body.kind === 'ask')));
     check('coordinator: the desktop gets the logs of the new sessions', spawned().length === 3 && endsOf(logOf(logs, third))[0]?.summary === 'finished', String(spawned().length));
     host.close();

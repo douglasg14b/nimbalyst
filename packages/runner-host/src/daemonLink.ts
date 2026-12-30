@@ -1,5 +1,6 @@
 // The host's side of the IPC channel to the runner's daemon (hostIpc.ts): Claude processes
-// in session VMs, as the Agent SDK wants them, and the desktops' connections.
+// in session VMs, as the Agent SDK wants them, the browsers beside them, and the desktops'
+// connections.
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
@@ -9,7 +10,7 @@ import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sd
 import type { DaemonToHost, HostToDaemon, SessionExecResult } from '@nimbalyst/runner/host-ipc';
 import type { RpcError } from '@nimbalyst/runner/protocol';
 
-type RequestType = 'session.claim' | 'session.ensure' | 'session.exec' | 'session.make' | 'session.putHead' | 'session.fetchBranch' | 'process.start';
+type RequestType = 'session.claim' | 'session.ensure' | 'session.exec' | 'session.make' | 'session.putHead' | 'session.fetchBranch' | 'process.start' | 'browser.start';
 type Request<T extends RequestType> = Omit<Extract<HostToDaemon, { type: T }>, 'type' | 'id'>;
 
 export interface DaemonLinkEvents {
@@ -25,6 +26,7 @@ export interface DaemonLinkEvents {
 const MAY_COME: ReadonlySet<string> = new Set(['queued', 'restarting', 'runner_full', 'runner_offline', 'timeout']);
 const RETRY_MIN_MS = 1000;
 const RETRY_MAX_MS = 60_000;
+const COMPLAINT_CHARS = 2000;
 
 /** A request the daemon refused; `code` is one of the runner protocol. */
 export class DaemonRefusal extends Error {
@@ -45,7 +47,7 @@ export class DaemonLink {
   private readonly post: (msg: HostToDaemon) => void;
   private readonly events: DaemonLinkEvents;
   private readonly waiting = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-  private readonly processes = new Map<string, ClaudeProcess>();
+  private readonly processes = new Map<string, SessionProcess>();
 
   constructor(post: (msg: HostToDaemon) => void, events: DaemonLinkEvents) {
     this.post = post;
@@ -80,7 +82,8 @@ export class DaemonLink {
         this.processes.get(msg.processId)?.stdout.write(msg.data);
         return;
       case 'process.stderr':
-        return; // Claude's own diagnostics; errors that matter arrive as messages
+        this.processes.get(msg.processId)?.complained(msg.data);
+        return;
       case 'process.exit':
         this.processes.get(msg.processId)?.exited(msg.code, msg.signal);
         this.processes.delete(msg.processId);
@@ -107,13 +110,8 @@ export class DaemonLink {
 
   /** Starts Claude in the session's dev container. The SDK's own command, folder and environment stay here. */
   spawnClaude(options: SpawnOptions, target: { sessionId: string; cwd: string; env: Record<string, string> }): SpawnedProcess {
-    const processId = randomUUID();
-    const child = new ClaudeProcess(processId, target.sessionId, (msg) => this.post(msg));
-    this.processes.set(processId, child);
-    this.request('process.start', { processId, sessionId: target.sessionId, args: options.args, env: target.env, cwd: target.cwd }).catch((error: Error) => {
-      this.processes.delete(processId);
-      child.failed(error);
-    });
+    const { sessionId, env, cwd } = target;
+    const child = this.start(sessionId, 'claude', (processId) => this.request('process.start', { processId, sessionId, args: options.args, env, cwd }));
     const abort = (): void => void child.kill('SIGTERM');
     if (options.signal.aborted) abort();
     else {
@@ -123,17 +121,37 @@ export class DaemonLink {
     return child;
   }
 
+  /** Starts the browser of the session's VM: the DevTools protocol on stdin and stdout. */
+  spawnBrowser(sessionId: string): SessionProcess {
+    return this.start(sessionId, 'browser', (processId) => this.request('browser.start', { processId, sessionId }));
+  }
+
+  endBrowser(sessionId: string): void {
+    for (const child of this.processesOf(sessionId, 'browser')) child.stdin.end();
+  }
+
   /** Until no Claude process of the session is left: after a Stop, one still takes a moment to end. */
   async claudeEnded(sessionId: string): Promise<void> {
-    await Promise.all(this.claudes(sessionId).map((child) => child.ended));
+    await Promise.all(this.processesOf(sessionId, 'claude').map((child) => child.ended));
   }
 
   endClaude(sessionId: string): void {
-    for (const child of this.claudes(sessionId)) child.kill('SIGTERM');
+    for (const child of this.processesOf(sessionId, 'claude')) child.kill('SIGTERM');
   }
 
-  private claudes(sessionId: string): ClaudeProcess[] {
-    return [...this.processes.values()].filter((child) => child.sessionId === sessionId);
+  private start(sessionId: string, kind: SessionProcess['kind'], request: (processId: string) => Promise<unknown>): SessionProcess {
+    const processId = randomUUID();
+    const child = new SessionProcess(processId, sessionId, kind, (msg) => this.post(msg));
+    this.processes.set(processId, child);
+    request(processId).catch((error: Error) => {
+      this.processes.delete(processId);
+      child.failed(error);
+    });
+    return child;
+  }
+
+  private processesOf(sessionId: string, kind: SessionProcess['kind']): SessionProcess[] {
+    return [...this.processes.values()].filter((child) => child.sessionId === sessionId && child.kind === kind);
   }
 
   /** The session's VM is up, however long that takes: the folder of its checkout. Also resolves when `signal` aborts: nobody needs it any more. */
@@ -154,21 +172,26 @@ export class DaemonLink {
   }
 }
 
-class ClaudeProcess extends EventEmitter implements SpawnedProcess {
+/** A process in a session's VM that the daemon runs for the host. */
+export class SessionProcess extends EventEmitter implements SpawnedProcess {
   readonly stdin: Writable;
   readonly stdout = new PassThrough();
   killed = false;
   exitCode: number | null = null;
+  /** The end of what it wrote to stderr, or why it did not start. What Claude writes there is for diagnosis only. */
+  complaint = '';
   readonly sessionId: string;
+  readonly kind: 'claude' | 'browser';
   readonly ended: Promise<void>;
   private end!: () => void;
   private readonly processId: string;
   private readonly post: (msg: HostToDaemon) => void;
 
-  constructor(processId: string, sessionId: string, post: (msg: HostToDaemon) => void) {
+  constructor(processId: string, sessionId: string, kind: SessionProcess['kind'], post: (msg: HostToDaemon) => void) {
     super();
     this.processId = processId;
     this.sessionId = sessionId;
+    this.kind = kind;
     this.post = post;
     this.ended = new Promise((resolve) => (this.end = resolve));
     this.stdin = new Writable({
@@ -189,6 +212,10 @@ class ClaudeProcess extends EventEmitter implements SpawnedProcess {
     return true;
   }
 
+  complained(data: Uint8Array): void {
+    this.complaint = (this.complaint + Buffer.from(data).toString('utf8')).slice(-COMPLAINT_CHARS);
+  }
+
   exited(code: number | null, signal: string | null): void {
     this.exitCode = code;
     this.end();
@@ -197,6 +224,7 @@ class ClaudeProcess extends EventEmitter implements SpawnedProcess {
   }
 
   failed(error: Error): void {
+    this.complaint = error.message;
     this.end();
     this.stdout.end();
     // The SDK listens; without a listener an 'error' event would end the host.

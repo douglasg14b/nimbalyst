@@ -99,12 +99,10 @@ vi.mock('../../protocols/nimPreviewProtocol', () => ({
 vi.mock('../../mediaPermissionGate', () => ({ installMicrophoneGate: vi.fn() }));
 
 import { BrowserWindow } from 'electron';
+import { clearEventsFor, clickEvents, keyEventsForText } from '@nimbalyst/runtime/ai/server/browserPage';
 import {
   BrowserSessionService,
   clampBounds,
-  clearEventsFor,
-  clickEvents,
-  keyEventsForText,
   isAllowedBrowserUrl,
   liesAboveOrLeftOfWindow,
   resolveBrowserJarProject,

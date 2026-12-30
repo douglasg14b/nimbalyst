@@ -79,11 +79,14 @@ export function registerWakeupHandlers(): void {
     try {
       if (typeof enabled !== 'boolean') throw new Error('enabled must be a boolean');
       const hosted = current ? hostedSessions()?.get(current.sessionId) : null;
+      // The runner of a hosted session makes its wakeup.
       const plan = await setUsageLimitAutoResume(enabled, hosted ? undefined : current);
       await hostedSessions()?.configure();
-      if (!enabled || !current || !hosted) return plan;
-      await hosted.resumeAfterLimit(current.resetsAtMs);
-      return planUsageLimitResume({ resetsAtMs: current.resetsAtMs, now: Date.now(), otherPendingResumes: 0 });
+      if (enabled && current && hosted) {
+        await hosted.changeWakeup({ do: 'resume', resetsAtMs: current.resetsAtMs });
+        return planUsageLimitResume({ resetsAtMs: current.resetsAtMs, now: Date.now(), otherPendingResumes: 0 });
+      }
+      return plan;
     } catch (error) {
       logger.error('wakeup:set-usage-limit-auto-resume failed', error);
       throw error;

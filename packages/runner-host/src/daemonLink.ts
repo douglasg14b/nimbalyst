@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { DaemonToHost, HostToDaemon, SessionExecResult } from '@nimbalyst/runner/host-ipc';
@@ -141,9 +142,7 @@ export class DaemonLink {
       } catch (error) {
         if (!(error instanceof DaemonRefusal) || !MAY_COME.has(error.code)) throw error;
       }
-      let timer: ReturnType<typeof setTimeout>;
-      await Promise.race([new Promise((resolve) => (timer = setTimeout(resolve, pause))), aborted]);
-      clearTimeout(timer!);
+      await sleep(pause, undefined, { signal }).catch(() => {});
     }
     if (signal.aborted) this.post({ type: 'session.cancelEnsure', sessionId });
   }

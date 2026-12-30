@@ -8,8 +8,9 @@ import type { Ask, AskAnswer, LogMessage, QueuedPrompt, Wakeup } from '@nimbalys
 
 /** `origin` of a prompt the provider itself asked for: a background task or teammate has news. */
 export const WAKE_ORIGIN = 'background_task';
-/** The provider's and the transcript's names for the other two. */
+/** Of the prompt of a wakeup that came due; the transcript shows such a prompt as one. */
 export const WAKEUP_ORIGIN = 'wakeup_resume';
+/** Of the prompt that carries late answers. */
 const ANSWER_ORIGIN = 'interactive-question';
 
 const CONTINUE_PROMPT =

@@ -65,8 +65,10 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
   /** The user changed a setting that the runners work with. One that is away gets it when it is back. */
   async configure(): Promise<void> {
     const configuration = await this.deps.configuration([]);
-    for (const link of this.links.values()) {
-      if (link.isConnected) await link.request('configure', configuration);
+    for (const [runnerId, link] of this.links) {
+      if (!link.isConnected) continue;
+      await link.request('configure', configuration).catch((error: Error) =>
+        this.deps.log.warn(`[runner] runner ${runnerId} did not get the changed settings, and gets them when it connects again: ${error.message}`));
     }
   }
 

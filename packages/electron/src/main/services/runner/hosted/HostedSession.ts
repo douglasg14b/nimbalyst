@@ -9,7 +9,7 @@
  *   runs them. They go to the runner as soon as it can be reached.
  */
 import type {
-  Ask, AskAnswer, HostedSession as HostedSessionState, HostedStatus, HostedSummary, LogEntry, QueuedPrompt, SessionPatch, TurnEnd, TurnUsage, Wakeup,
+  Ask, AskAnswer, HostedSession as HostedSessionState, HostedStatus, HostMethods, HostedSummary, LogEntry, QueuedPrompt, SessionPatch, TurnEnd, TurnUsage, Wakeup,
 } from '@nimbalyst/runner/protocol';
 import type { RunnerLog } from '../RunnerService';
 import type { HostedLogStore, StampedMessage } from './hostedLogStore';
@@ -416,20 +416,10 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
   }
 
   /** Fails without a connection: the wakeup may be carried out before the runner hears of it. */
-  async changeWakeup(wakeupId: string, action: 'cancel' | 'run'): Promise<void> {
-    await this.reach();
-    await this.deps.link.command('session.wakeup', { sessionId: this.sessionId, action: { do: action, wakeupId } });
-  }
-
-  /** The session goes on by itself once its usage limit is over. */
-  async resumeAfterLimit(resetsAtMs: number): Promise<void> {
-    await this.reach();
-    await this.deps.link.command('session.wakeup', { sessionId: this.sessionId, action: { do: 'resume', resetsAtMs } });
-  }
-
-  private async reach(): Promise<void> {
+  async changeWakeup(action: HostMethods['session.wakeup']['params']['action']): Promise<void> {
     const { link } = this.deps;
     if (!await link.ready()) throw new Error(`The runner of this session cannot be reached now${link.problem ? ` (${link.problem})` : ''}.`);
+    await link.command('session.wakeup', { sessionId: this.sessionId, action });
   }
 
   openAsk(askId: string): Ask | undefined {

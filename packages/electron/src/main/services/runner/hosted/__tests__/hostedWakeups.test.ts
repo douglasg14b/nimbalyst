@@ -41,5 +41,5 @@ it('lists the wakeups that sessions carry, and has the runner change the one tha
   expect(await changeHostedWakeup('of-this-app', 'cancel')).toBeNull();
   expect(changeWakeup).not.toHaveBeenCalled();
   expect(await changeHostedWakeup('w1', 'cancel')).toMatchObject({ id: 'w1', status: 'cancelled' });
-  expect(changeWakeup).toHaveBeenCalledWith('w1', 'cancel');
+  expect(changeWakeup).toHaveBeenCalledWith({ do: 'cancel', wakeupId: 'w1' });
 });

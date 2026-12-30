@@ -238,7 +238,11 @@ export function canIdleStop(s: SessionFacts, now: number, idleStopMs: number): b
   return s.state === 'running' && quiet(s) && now - ms(s.lastActiveAt) > idleStopMs;
 }
 
-/** A running session that loses nothing when it is freed, and that is complete, or idle or parked for EARLY_STOP_IDLE_MS. */
+/**
+ * A running session that loses nothing when it is freed, and that is complete, or idle or parked for
+ * EARLY_STOP_IDLE_MS. Also with work ahead: a stop frees memory and keeps the disks. Only a stop that
+ * leads to an eviction leaves those out.
+ */
 export function canStopEarly(s: SessionFacts, now: number): boolean {
   return s.state === 'running' && quiet(s) && canFree(s) && !s.starting
     && (isCompleted(s) || waitsLong(s) || now - ms(s.lastActiveAt) > EARLY_STOP_IDLE_MS);

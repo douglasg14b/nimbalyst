@@ -399,12 +399,15 @@ export class RunnerService {
     return this.starting(session, runnerId, ctx, (queue) => this.startTurn(session, runnerId, ctx, queue));
   }
 
-  /** For a session its runner's turn host drives: brings it up there, with its conversation and the user's Claude config. */
-  async prepareHosted(ctx: RunnerExecutionContext, { waitsForLimit = false }: { /** At the usage limit the runner keeps the prompt, and goes on when it is over. */ waitsForLimit?: boolean } = {}): Promise<PreparedSession> {
+  /**
+   * For a session its runner's turn host drives: brings it up there, with its conversation and the user's Claude config.
+   * waitsForLimit: at the usage limit the runner keeps the prompt, and goes on when it is over.
+   */
+  async prepareHosted(ctx: RunnerExecutionContext, { waitsForLimit = false }: { waitsForLimit?: boolean } = {}): Promise<PreparedSession> {
     const session = await this.deps.sessions.get(ctx.sessionId);
     const runnerId = readRunnerIdFromMetadata(session?.metadata);
     if (!session || !runnerId) throw new Error(`Session ${ctx.sessionId} is not a runner session.`);
-    return this.starting(session, runnerId, ctx, (queue) => this.prepareSession(session, runnerId, ctx, queue, !waitsForLimit));
+    return this.starting(session, runnerId, ctx, (queue) => this.prepareSession(session, runnerId, ctx, queue, { waitsForLimit }));
   }
 
   /** Reports what a start waits for that the runner began by itself, until the returned function is called. */
@@ -486,7 +489,7 @@ export class RunnerService {
   }
 
   /** Sends the project's commits and brings the session up on the runner: a new one, a stopped one, or one that has to be rebuilt. */
-  private async prepareSession(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, queue: QueuedStart, refusesAtLimit = true): Promise<PreparedSession> {
+  private async prepareSession(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, queue: QueuedStart, { waitsForLimit = false }: { waitsForLimit?: boolean } = {}): Promise<PreparedSession> {
     const sessionId = session.id;
     const settings = this.deps.settings.get();
     if (!settings.claudeToken) {
@@ -501,7 +504,7 @@ export class RunnerService {
     if (newSession && !settings.githubToken) {
       throw new Error('This is a new runner session, but no GitHub token for runner sessions is saved, or its token file cannot be read. Add it in Settings > Runners.');
     }
-    if (newSession && refusesAtLimit && this.deps.usageGate) {
+    if (newSession && !waitsForLimit && this.deps.usageGate) {
       const limit = await this.deps.usageGate.check(claudeToken);
       if (limit) {
         if (ctx.prompt) await this.deps.sessions.mergeMetadata(sessionId, { [RUNNER_REFUSED_PROMPT_METADATA_KEY]: ctx.prompt });

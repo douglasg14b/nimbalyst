@@ -20,6 +20,7 @@ import { HostedProvider } from './provider.ts';
 const SUMMARY_CHARS = 500;
 /** A turn that waits this long for a person is parked, also when nobody needs its VM. */
 const PARK_AFTER_MS = 24 * 60 * 60 * 1000;
+const NO_WAKEUP: LogBody = { kind: 'wakeup', wakeup: null };
 
 export interface TurnsOptions {
   journal: Journal;
@@ -81,7 +82,7 @@ export class Turns {
     const { queue, wakeup } = this.db.session(sessionId)!;
     this.journal.write(sessionId, [
       // The user goes on without waiting for the limit.
-      ...(wakeup?.kind === 'usage_limit' ? [{ kind: 'wakeup', wakeup: null } satisfies LogBody] : []),
+      ...(wakeup?.kind === 'usage_limit' ? [NO_WAKEUP] : []),
       { kind: 'queue', prompts: [...queue, prompt] },
     ]);
     this.db.afterCommit(() => this.next(sessionId));
@@ -102,7 +103,7 @@ export class Turns {
     const kept = keepQueue ? state.queue.filter((p) => !p.own) : [];
     this.journal.write(sessionId, [
       ...(kept.length < state.queue.length ? [{ kind: 'queue', prompts: kept } satisfies LogBody] : []),
-      ...(state.wakeup && !keepQueue ? [{ kind: 'wakeup', wakeup: null } satisfies LogBody] : []),
+      ...(state.wakeup && !keepQueue ? [NO_WAKEUP] : []),
     ], (s) => {
       if (s.turn) s.turn.stopped = true;
     });
@@ -137,13 +138,13 @@ export class Turns {
     if (action.do === 'resume') this.resumeAfterLimit(sessionId, action.resetsAtMs);
     else if (wakeup?.wakeupId !== action.wakeupId) return;
     else if (action.do === 'run') this.fire(sessionId, wakeup);
-    else this.journal.write(sessionId, [{ kind: 'wakeup', wakeup: null }]);
+    else this.journal.write(sessionId, [NO_WAKEUP]);
   }
 
   /** The user no longer wants sessions to go on by themselves after a usage limit. */
   cancelResumes(): void {
     for (const { sessionId, wakeup } of this.db.sessions()) {
-      if (wakeup?.kind === 'usage_limit') this.journal.write(sessionId, [{ kind: 'wakeup', wakeup: null }]);
+      if (wakeup?.kind === 'usage_limit') this.journal.write(sessionId, [NO_WAKEUP]);
     }
   }
 
@@ -227,7 +228,7 @@ export class Turns {
     if (this.stopping) return;
     for (const { sessionId, wakeup, waitingSince } of this.db.sessions()) {
       if (wakeup && wakeup.fireAt <= now) this.fire(sessionId, wakeup);
-      if (waitingSince !== undefined && now - waitingSince > PARK_AFTER_MS && this.running.has(sessionId)) void this.park(sessionId);
+      if (waitingSince !== undefined && now - waitingSince > PARK_AFTER_MS && this.running.get(sessionId)?.parked === false) void this.park(sessionId);
       if (this.running.get(sessionId)?.answered) this.next(sessionId); // its Claude may take a prompt by now
     }
   }
@@ -238,7 +239,7 @@ export class Turns {
     this.journal.write(sessionId, [
       // First: with neither the session would look as if it had nothing to do.
       { kind: 'queue', prompts: kind === 'usage_limit' ? [due, ...queue] : [...queue, due] },
-      { kind: 'wakeup', wakeup: null },
+      NO_WAKEUP,
     ]);
     this.db.afterCommit(() => this.next(sessionId));
   }

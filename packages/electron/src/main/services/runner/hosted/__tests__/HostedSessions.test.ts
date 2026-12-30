@@ -8,7 +8,7 @@
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ControlClient } from '@nimbalyst/runner/client';
 import type { AskAnswer, Wakeup } from '@nimbalyst/runner/protocol';
 import type { ClaudeScript } from '../../../../../../../runner/src/daemon/__tests__/scriptedClaude';
@@ -17,6 +17,7 @@ import { CONFIG, project, startHostRig, until } from '../../../../../../../runne
 import { SQLiteDatabase } from '../../../../database/sqlite/SQLiteDatabase';
 import { HostedLogStore } from '../hostedLogStore';
 import { HostedSessions } from '../HostedSessions';
+import { RunnerLink } from '../RunnerLink';
 
 interface Row {
   id: string;
@@ -337,7 +338,7 @@ describe('a wakeup that the runner keeps', () => {
     await next.hosted.start();
     await until('it is connected', () => next.hosted.get(SESSION)!['logId'] !== null);
     expect(next.told).toEqual([]); // the app has it with the session
-    await next.hosted.get(SESSION)!.changeWakeup(app.wakeup!.wakeupId, 'run');
+    await next.hosted.get(SESSION)!.changeWakeup({ do: 'run', wakeupId: app.wakeup!.wakeupId });
     await next.untilTold('idle: completed, look again');
     expect(next.told).toContain('no wakeup');
 
@@ -347,6 +348,21 @@ describe('a wakeup that the runner keeps', () => {
     next.hosted.get(SESSION)!.stop();
     await next.untilTold('no wakeup', 2);
   }, 30_000);
+});
+
+describe('a changed setting', () => {
+  it('is saved also when a runner does not take it now', async () => {
+    const app = new App(await start(async (claude) => claude.say('done')));
+    await app.hosted.start();
+    await until('it is connected', () => [...app.hosted['links'].values()].some((link) => link.isConnected));
+    const request = vi.spyOn(RunnerLink.prototype, 'request').mockRejectedValue(new Error('the connection was lost'));
+    try {
+      await expect(app.hosted.configure()).resolves.toBeUndefined();
+      expect(request).toHaveBeenCalledWith('configure', expect.anything());
+    } finally {
+      request.mockRestore();
+    }
+  });
 });
 
 describe('what a turn waits for', () => {

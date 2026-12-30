@@ -12,7 +12,7 @@ import { hostedSessions } from './hostedAccess';
 /** Session metadata: the wakeup as the runner's log last had it, or null. */
 export const HOSTED_WAKEUP_METADATA_KEY = 'runnerWakeup';
 
-/** As the renderer knows wakeups. */
+/** As the renderer knows wakeups. Nothing shows when one was made, and the runner does not say. */
 export function wakeupRow(sessionId: string, workspacePath: string, wakeup: Wakeup, status: 'pending' | 'fired' | 'cancelled' = 'pending'): SessionWakeup {
   const { wakeupId, prompt, reason, fireAt } = wakeup;
   return { id: wakeupId, sessionId, workspaceId: workspacePath, prompt, reason, fireAt, status, createdAt: fireAt, firedAt: null, error: null };
@@ -34,6 +34,6 @@ export async function changeHostedWakeup(wakeupId: string, action: 'cancel' | 'r
   if (!row) return null;
   const session = hostedSessions()?.get(row.sessionId);
   if (!session) throw new Error('the runner of this session is not known here');
-  await session.changeWakeup(wakeupId, action);
+  await session.changeWakeup({ do: action, wakeupId });
   return { ...row, status: action === 'run' ? 'fired' : 'cancelled' };
 }

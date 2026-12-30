@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
-- New sessions on a remote runner keep working while Nimbalyst is closed or your computer sleeps or is offline, and the transcript has everything they did once it is back. Needs an updated control server and runner.
+- New sessions on a remote runner keep working while Nimbalyst is closed or your computer sleeps or is offline, and the transcript has everything they did once it is back. Queued prompts, scheduled wakeups, the resume after a usage limit and turns that a runner restart cut off go on there too. Needs an updated control server and runner.
 - Runner sessions give memory they no longer use back to the runner, so it runs more of them at once. Settings > Runners shows what a runner's memory is used and reserved for, what each session takes, and what the sessions of each repository have needed so far. Needs an updated control server and runner.
 - A runner session that finds no free memory on its runner is queued and starts by itself when there is room, first come, first served, instead of failing after 10 minutes. The transcript and the session list show that it is queued, and the agent that started it is told when it is queued and when it starts. Needs an updated control server.
 - A runner session that waits for its dev container to be built says so in the transcript, with the current build step and how long the build took. The steps need an updated runner; an older one shows only that a build is running and when it is done.

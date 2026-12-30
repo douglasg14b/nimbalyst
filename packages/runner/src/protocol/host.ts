@@ -41,7 +41,10 @@ export type AskAnswer =
   /** Closed without an answer. */
   | { kind: 'dismissed' };
 
-/** waiting: a turn runs and has an open ask. */
+/**
+ * waiting: the session has an open ask. Its turn waits for the answer, or was parked to
+ * free its VM, and then the answer starts a new one.
+ */
 export type HostedStatus = 'idle' | 'running' | 'waiting';
 
 /** How a turn ended. interrupted: the runner restarted or the host ended; the host continues it by itself. */
@@ -52,7 +55,8 @@ export interface TurnEnd {
   /** failed, usage_limit: what to show. */
   error?: string;
   isAuthError?: boolean;
-  /** usage_limit: when it ends (epoch ms), when known. */
+  /** usage_limit: which one, as Claude names it, and when it ends (epoch ms), when known. */
+  limitType?: string;
   resetsAtMs?: number;
   /** The last text Claude wrote, shortened, for a notification. */
   summary?: string;
@@ -66,6 +70,17 @@ export interface TurnUsage {
   modelUsage?: Record<string, unknown>;
   contextFillTokens?: number;
   contextCompacted?: boolean;
+}
+
+/** A turn the host will start by itself at a time. A session has one at most. */
+export interface Wakeup {
+  wakeupId: string;
+  /** agent: Claude asked for it. usage_limit: the session goes on when the limit that stopped it is over; its other prompts wait for that too. */
+  kind: 'agent' | 'usage_limit';
+  prompt: string;
+  reason: string;
+  /** Epoch ms. */
+  fireAt: number;
 }
 
 /** The parts of a session that change; absent means unchanged, null cleared. `metadata` is merged key by key. */
@@ -91,7 +106,9 @@ export type LogBody =
   /** answer: null when the turn ended before there was one. */
   | { kind: 'answered'; askId: string; answer: AskAnswer | null }
   /** The whole queue, in order. */
-  | { kind: 'queue'; prompts: QueuedPrompt[] };
+  | { kind: 'queue'; prompts: QueuedPrompt[] }
+  /** null: it was carried out or cancelled. */
+  | { kind: 'wakeup'; wakeup: Wakeup | null };
 
 export interface LogEntry {
   /** 1, 2, 3, ... in each session. */
@@ -156,6 +173,8 @@ export interface HostConfig {
   settingsEnv: Record<string, string>;
   /** Nimbalyst's settings for Claude Code sessions. */
   claudeCode: { projectCommandsEnabled: boolean; userCommandsEnabled: boolean; promptSuggestions: boolean };
+  /** Sessions that a usage limit stopped go on by themselves when it is over. */
+  resumeAfterUsageLimit: boolean;
 }
 
 export interface ProjectConfig {
@@ -192,6 +211,14 @@ export interface HostMethods {
   /** Ends the turn and drops the waiting prompts. keepQueue: the next of them runs instead. stopped: false when nothing ran. */
   'session.stop': { params: Command & { sessionId: string; keepQueue?: boolean }; result: { stopped: boolean } };
   'session.update': { params: Command & { sessionId: string; patch: SessionPatch; cwd?: string; plugins?: string[] }; result: Record<string, never> };
+  /**
+   * cancel, run: the wakeup with this id, dropped or carried out now; nothing when the session
+   * does not have it any more. resume: the session goes on after its usage limit, whatever the setting.
+   */
+  'session.wakeup': {
+    params: Command & { sessionId: string; action: { do: 'cancel' | 'run'; wakeupId: string } | { do: 'resume'; resetsAtMs: number } };
+    result: Record<string, never>;
+  };
   // No command removes a session: the host forgets one, its log too, when the runner purges it.
 }
 export type HostMethod = keyof HostMethods;
@@ -212,6 +239,7 @@ export interface HostedSummary {
   /** The desktops' prompts that wait, by id, in order. */
   queue: string[];
   asks: Ask[];
+  wakeup: Wakeup | null;
 }
 
 export interface HostHello {

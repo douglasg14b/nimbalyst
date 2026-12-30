@@ -512,7 +512,7 @@ if (phases.includes('host')) {
       client: control, runnerId: RUNNER_ID,
       onHello: async hello => {
         await host.request('configure', {
-          config: { claudeToken: 'sim', githubToken: null, settingsEnv: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${API_PORT}` }, claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false } },
+          config: { claudeToken: 'sim', githubToken: null, settingsEnv: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${API_PORT}` }, claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false }, resumeAfterUsageLimit: false },
           projects: [{ projectPath: '/e2e', trust: { trusted: true, mode: 'bypass-all' }, allowRules: [], localAllowRules: [], cliEnv: {} }],
         });
         if (!hello.sessions.some(s => s.sessionId === S)) return;
@@ -534,8 +534,13 @@ if (phases.includes('host')) {
   // The dev container has a network of its own, so the API runs in it, not beside it.
   const inDev = (flag, command, input) => execFileSync('docker',
     ['exec', '-i', SIM.runnerContainer, 'docker', 'exec', '-i', `nim-host-${S}`, 'docker', 'exec', flag, 'nim-dev', ...command], { encoding: 'utf8', input }).trim();
-  inDev('-i', ['sh', '-c', 'cat > /tmp/fakeApi.mjs'], readFileSync(join(simDir, 'fakeApi.mjs')));
-  inDev('-d', ['node', '/tmp/fakeApi.mjs', String(API_PORT)]);
+  /** Ends with the VM. */
+  const startApi = async () => until('the dev container', async () => {
+    inDev('-i', ['sh', '-c', 'cat > /tmp/fakeApi.mjs'], readFileSync(join(simDir, 'fakeApi.mjs')));
+    inDev('-d', ['node', '/tmp/fakeApi.mjs', String(API_PORT)]);
+    return true;
+  });
+  await startApi();
   const first = await secondClient();
   let host = await desktop(first);
   await host.command('session.create', {
@@ -563,6 +568,24 @@ if (phases.includes('host')) {
   await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'p2', text: 'COUNT' } });
   await until('the second turn', async () => ends().length === 2);
   check('the next turn continues the conversation', ends()[1].summary === '6', ends()[1].summary);
+
+  await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'p3', text: 'RUN 40 sleep 3; echo again >> again.txt' } });
+  await until('it works again', async () => inDev('-i', ['sh', '-c', `cat ${info.workspaceDir}/again.txt || true`]) !== '');
+  log('host', 'restarting the runner in the middle of the turn');
+  execFileSync('docker', ['compose', '-f', SIM.compose, 'restart', 'runner'], { stdio: 'ignore' });
+  await startApi();
+  await until('the turn that was cut off is continued', async () => ends().length === 4, 5 * 60_000);
+  check('a restart of the runner does not end the work', ends()[2].outcome === 'interrupted' && ends()[3].outcome === 'completed', JSON.stringify(ends().slice(2)));
+
+  await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'p4', text: 'ASK' } });
+  const ask = await until('the question', async () => [...entries.values()].find(e => e.body.kind === 'ask')?.body.ask);
+  const { parked } = await client.rpc(RUNNER_ID, 'session.park', { sessionId: S });
+  await client.rpc(RUNNER_ID, 'session.stop', { sessionId: S });
+  check('the VM of a session that waits for a person can stop', parked && !(await sessionsById()).get(S).processes, `parked=${parked}`);
+  await host.command('session.answer', { sessionId: S, askId: ask.askId, answer: { kind: 'question', answers: { 'Which colour?': 'Amber' } } });
+  await startApi();
+  await until('the answer goes on in a new turn', async () => ends().length === 5, 5 * 60_000);
+  check('an answer starts the stopped VM', ends()[4].outcome === 'completed' && [...entries.values()].some(e => JSON.stringify(e.body).includes('Which colour?: Amber')), JSON.stringify(ends()[4]));
   await purge(S, 'e2e host done');
   await until('the host forgets the purged session', async () =>
     host.request('log.read', { sessionId: S, after: 0 }).then(() => false, (err) => /does not have session/.test(err.message)));

@@ -111,6 +111,9 @@ export interface SessionFacts extends ControlSessionRecord {
   starting?: boolean;
   /** The last inventory did not list the save on record: nothing may be freed on its word. */
   saveMissing?: boolean;
+  /** From the runner's turn host, as of the last inventory; see HostedReport. */
+  workAhead?: boolean;
+  waitingMs?: number;
   /** Inventories in a row that had nothing of it. */
   absentCount?: number;
   /** Its Claude processes without a client, as of the last inventory. */
@@ -216,8 +219,9 @@ export function canArchive(s: SessionFacts): boolean {
   return canFree(s) || (!s.busy && isGone(s));
 }
 
+/** Not with work ahead: no desktop may be there to rebuild it for its next turn. */
 export function canEvict(s: SessionFacts): boolean {
-  return (s.state === 'stopped' || s.state === 'slim') && quiet(s) && canFree(s) && totalBytes(s) > 0;
+  return (s.state === 'stopped' || s.state === 'slim') && quiet(s) && canFree(s) && !s.workAhead && totalBytes(s) > 0;
 }
 
 /** The runner saves by itself when Claude ends; this is for what it could not save. */
@@ -234,9 +238,15 @@ export function canIdleStop(s: SessionFacts, now: number, idleStopMs: number): b
   return s.state === 'running' && quiet(s) && now - ms(s.lastActiveAt) > idleStopMs;
 }
 
-/** A running session that loses nothing when it is freed, and that is complete or idle for EARLY_STOP_IDLE_MS. */
+/** A running session that loses nothing when it is freed, and that is complete, or idle or parked for EARLY_STOP_IDLE_MS. */
 export function canStopEarly(s: SessionFacts, now: number): boolean {
-  return s.state === 'running' && quiet(s) && canFree(s) && !s.starting && (isCompleted(s) || now - ms(s.lastActiveAt) > EARLY_STOP_IDLE_MS);
+  return s.state === 'running' && quiet(s) && canFree(s) && !s.starting
+    && (isCompleted(s) || waitsLong(s) || now - ms(s.lastActiveAt) > EARLY_STOP_IDLE_MS);
+}
+
+/** It asked a person something, who does not seem to be there. */
+function waitsLong(s: SessionFacts): boolean {
+  return (s.waitingMs ?? 0) > EARLY_STOP_IDLE_MS;
 }
 
 /**
@@ -419,7 +429,7 @@ function projected(runner: CleanupRunner, freed: Space, config: CleanupConfig): 
 function planEarlyStops(runner: CleanupRunner, sessions: SessionFacts[], freed: Space, now: number, config: CleanupConfig): { stops: SessionFacts[]; freed: Space } {
   const stops: SessionFacts[] = [];
   const total = { store: freed.store + (runner.stopping?.store ?? 0), system: freed.system + (runner.stopping?.system ?? 0) };
-  const idle = sessions.filter((s) => canStopEarly(s, now)).sort(stopOrder);
+  const idle = sessions.filter((s) => canStopEarly(s, now) && !s.workAhead).sort(stopOrder);
   for (const s of idle) {
     const { overBudget, belowFloor } = projected(runner, total, config);
     const space = sessionSpace('evict', s, !!runner.store);
@@ -434,6 +444,13 @@ function planEarlyStops(runner: CleanupRunner, sessions: SessionFacts[], freed: 
 /** The idle session to stop next when a VM does not fit into the runner's memory. */
 export function nextStopForMemory(sessions: SessionFacts[], runnerId: string, now: number): SessionFacts | undefined {
   return sessions.filter((s) => s.runnerId === runnerId && !isBuilderSession(s.sessionId) && canStopEarly(s, now) && isDue(s.stepRetryAt, now)).sort(stopOrder)[0];
+}
+
+/** When no session is idle: the one whose turn has waited longest for a person. Parked, it can be stopped. */
+export function nextParkForMemory(sessions: SessionFacts[], runnerId: string, now: number): SessionFacts | undefined {
+  return sessions
+    .filter((s) => s.runnerId === runnerId && s.state === 'running' && !s.busy && s.processes > 0 && waitsLong(s) && isDue(s.stepRetryAt, now))
+    .sort((a, b) => b.waitingMs! - a.waitingMs!)[0];
 }
 
 /** Every step the policy wants now, across runners. */

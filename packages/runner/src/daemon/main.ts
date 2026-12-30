@@ -389,9 +389,7 @@ async function main(): Promise<void> {
     onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit),
     logger,
   });
-  const send = (msg: RunnerToControl): void => {
-    control?.send(msg);
-  };
+  const send = (msg: RunnerToControl): boolean => control?.send(msg) ?? false;
   const saver = new SessionSaver({
     run: runCommand,
     files: saves,

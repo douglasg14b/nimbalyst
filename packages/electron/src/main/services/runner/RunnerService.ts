@@ -73,7 +73,7 @@ import type { RunnerKitStore } from './runnerKitStore';
 import { missedMessages } from './missedMessages';
 import { InterruptedTurns, RESTARTED_NOTICE, isCutOff } from './interruptedTurns';
 import { QueuedStart, type RunnerQueueNews } from './runnerQueue';
-import { RunnerStartProgress, SETUP_PROGRESS_EVENT, WAITING_FOR_RESTART } from './runnerStartProgress';
+import { RunnerStartProgress, SETUP_PROGRESS_EVENT, WAITING_FOR_RESTART, type RunnerStartProgressDeps } from './runnerStartProgress';
 import { ClaudeConfigSync, isSessionStopped, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
 import { SaveQueue, type SaveJob, type SaveQueueDeps } from './saveQueue';
@@ -400,11 +400,26 @@ export class RunnerService {
   }
 
   /** For a session its runner's turn host drives: brings it up there, with its conversation and the user's Claude config. */
-  async prepareHosted(ctx: RunnerExecutionContext): Promise<PreparedSession> {
+  async prepareHosted(ctx: RunnerExecutionContext, { waitsForLimit = false }: { /** At the usage limit the runner keeps the prompt, and goes on when it is over. */ waitsForLimit?: boolean } = {}): Promise<PreparedSession> {
     const session = await this.deps.sessions.get(ctx.sessionId);
     const runnerId = readRunnerIdFromMetadata(session?.metadata);
     if (!session || !runnerId) throw new Error(`Session ${ctx.sessionId} is not a runner session.`);
-    return this.starting(session, runnerId, ctx, (queue) => this.prepareSession(session, runnerId, ctx, queue));
+    return this.starting(session, runnerId, ctx, (queue) => this.prepareSession(session, runnerId, ctx, queue, !waitsForLimit));
+  }
+
+  /** Reports what a start waits for that the runner began by itself, until the returned function is called. */
+  followStart(sessionId: string, runnerId: string, report: (text: string) => void): () => void {
+    const progress = new RunnerStartProgress(sessionId, this.startProgress(sessionId, async () => this.connectedClient(runnerId), report));
+    return () => progress.stop();
+  }
+
+  private startProgress(sessionId: string, client: () => Promise<RunnerControlPort>, report: (text: string) => void): RunnerStartProgressDeps {
+    return {
+      events: async (id) => (await client()).controlRpc('state.events', { sessionId: id, limit: 50 }, { timeoutMs: START_PROGRESS_TIMEOUT_MS }),
+      report,
+      onError: (error) => this.deps.log.warn(`[runner] session ${sessionId}: cannot read the progress of its start: ${message(error)}`),
+      ...this.deps.startProgressPoll,
+    };
   }
 
   private async starting<T>(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, start: (queue: QueuedStart) => Promise<T>): Promise<T> {
@@ -471,7 +486,7 @@ export class RunnerService {
   }
 
   /** Sends the project's commits and brings the session up on the runner: a new one, a stopped one, or one that has to be rebuilt. */
-  private async prepareSession(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, queue: QueuedStart): Promise<PreparedSession> {
+  private async prepareSession(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, queue: QueuedStart, refusesAtLimit = true): Promise<PreparedSession> {
     const sessionId = session.id;
     const settings = this.deps.settings.get();
     if (!settings.claudeToken) {
@@ -486,7 +501,7 @@ export class RunnerService {
     if (newSession && !settings.githubToken) {
       throw new Error('This is a new runner session, but no GitHub token for runner sessions is saved, or its token file cannot be read. Add it in Settings > Runners.');
     }
-    if (newSession && this.deps.usageGate) {
+    if (newSession && refusesAtLimit && this.deps.usageGate) {
       const limit = await this.deps.usageGate.check(claudeToken);
       if (limit) {
         if (ctx.prompt) await this.deps.sessions.mergeMetadata(sessionId, { [RUNNER_REFUSED_PROMPT_METADATA_KEY]: ctx.prompt });
@@ -520,15 +535,12 @@ export class RunnerService {
     let started = false;
     // A new environment's prebuild can take up to 30 minutes, then a cold create up to 30 more.
     const progress = ctx.onProgress && new RunnerStartProgress(sessionId, {
-      events: (id) => client.controlRpc('state.events', { sessionId: id, limit: 50 }, { timeoutMs: START_PROGRESS_TIMEOUT_MS }),
-      report: ctx.onProgress,
+      ...this.startProgress(sessionId, async () => client, ctx.onProgress),
       onQueue: (place) => {
         if (started) return;
         if (place) queue.enter(place);
         else queue.gotIn();
       },
-      onError: (error) => this.deps.log.warn(`[runner] session ${sessionId}: cannot read the progress of its start: ${message(error)}`),
-      ...this.deps.startProgressPoll,
     });
     const setUp = async () => {
       started = false;
@@ -859,8 +871,10 @@ export class RunnerService {
     this.turnEnds.set(sessionId, end);
   }
 
-  /** A turn that the runner's turn host drove has ended. */
-  async hostedTurnEnded(sessionId: string, runnerId: string): Promise<void> {
+  /** A turn that the runner's turn host drove has ended. limit: the usage limit that stopped it. */
+  async hostedTurnEnded(sessionId: string, runnerId: string, limit?: BlockingUsageLimit): Promise<void> {
+    const { claudeToken } = this.deps.settings.get();
+    if (limit && claudeToken) this.deps.usageGate?.remember(claudeToken, limit);
     this.turnEnded(await this.connectedClient(runnerId), runnerId, sessionId);
   }
 

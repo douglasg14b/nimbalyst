@@ -21,6 +21,7 @@ import { Turns } from './turns.ts';
 /** How long the host keeps what a desktop has already copied: a second desktop may still want it. */
 const KEEP_LOG_MS = 7 * 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const TICK_MS = 1000;
 
 const logger = createLogger({ sink: jsonLineSink({ service: 'turn-host' }) });
 // The provider writes prompts and tool inputs to the console, which has no place in a runner's log.
@@ -36,6 +37,18 @@ const post = (msg: HostToDaemon): void => void process.send!(msg, undefined, {},
 const db = new HostDb(dir);
 const journal = new Journal(db);
 
+const link = new DaemonLink(post, {
+  clientOpen: (id) => clients.open(id),
+  clientData: (id, data) => clients.data(id, data),
+  clientClose: (id) => clients.close(id),
+  sessionGone: (sessionId) => void turns.remove(sessionId).then(() => db.removeSession(sessionId)),
+  park: (sessionId) => void turns.park(sessionId).then((parked) => post({ type: 'session.parked', sessionId, parked })),
+  stop: () => {
+    turns.shutDown();
+    post({ type: 'stopped' });
+  },
+});
+
 const attachments = new Attachments({
   dir: join(dir, 'attachments'),
   uploads,
@@ -47,19 +60,9 @@ const turns = new Turns({
   journal,
   attachments,
   live: (sessionId, update) => clients.live(sessionId, update),
-  claudeEnded: (sessionId) => link.claudeEnded(sessionId),
+  link,
+  ahead: (sessionId, ahead, waitingSince) => post({ type: 'session.ahead', sessionId, ahead, ...(waitingSince !== undefined ? { waitingSince } : {}) }),
   logger,
-});
-
-const link = new DaemonLink(post, {
-  clientOpen: (id) => clients.open(id),
-  clientData: (id, data) => clients.data(id, data),
-  clientClose: (id) => clients.close(id),
-  sessionGone: (sessionId) => void turns.remove(sessionId).then(() => db.removeSession(sessionId)),
-  stop: () => {
-    turns.shutDown();
-    post({ type: 'stopped' });
-  },
 });
 
 function known(sessionId: string): SessionState {
@@ -71,13 +74,16 @@ function known(sessionId: string): SessionState {
 const handlers: Handlers = {
   hello: () => ({
     hostId: db.hostId,
-    sessions: db.sessions().map(({ sessionId, logId, status, turn, asks, queue }) => ({
-      sessionId, logId, status, asks, promptId: turn?.prompt.promptId ?? null, queue: queue.flatMap(({ promptId, own }) => own ? [] : [promptId]), lastSeq: db.lastSeq(sessionId),
+    sessions: db.sessions().map(({ sessionId, logId, status, turn, asks, queue, wakeup }) => ({
+      sessionId, logId, status, asks, wakeup, promptId: turn?.prompt.promptId ?? null, queue: queue.flatMap(({ promptId, own }) => own ? [] : [promptId]), lastSeq: db.lastSeq(sessionId),
     })),
   }),
   configure: ({ config, projects = [] }) => {
     db.transaction(() => {
-      if (config) db.setConfig(config);
+      if (config) {
+        if (db.config().resumeAfterUsageLimit && !config.resumeAfterUsageLimit) turns.cancelResumes();
+        db.setConfig(config);
+      }
       for (const project of projects) db.setProject(project);
     });
     return {};
@@ -120,6 +126,13 @@ const handlers: Handlers = {
     known(sessionId);
     return db.once(commandId, sessionId, () => ({ stopped: turns.stop(sessionId, keepQueue) }));
   },
+  'session.wakeup': ({ commandId, sessionId, action }) => {
+    known(sessionId);
+    return db.once(commandId, sessionId, () => {
+      turns.wakeup(sessionId, action);
+      return {};
+    });
+  },
   'session.update': ({ commandId, sessionId, patch, cwd, plugins }) => {
     known(sessionId);
     return db.once(commandId, sessionId, () => {
@@ -133,12 +146,16 @@ const handlers: Handlers = {
 };
 
 const clients = new Clients({ write: (clientId, data) => post({ type: 'client.data', clientId, data }), handlers, logger });
-journal.onEntries = (sessionId, logId, entries) => clients.entries(sessionId, logId, entries);
+journal.onEntries = (sessionId, logId, entries) => {
+  clients.entries(sessionId, logId, entries);
+  turns.report(sessionId);
+};
 
 setUpProvider({
   db,
   journal,
   attachments,
+  turns,
   dir,
   execution: (sessionId) => {
     const state = known(sessionId);
@@ -151,7 +168,7 @@ setUpProvider({
       plugins: state.plugins.map((path) => ({ type: 'local' as const, path })),
       ...(state.turn?.prompt.notices?.length ? { notices: state.turn.prompt.notices } : {}),
       mcpServers: () => ({}),
-      recover: turns.recovery(),
+      recover: turns.recovery(sessionId),
       spawnClaudeCodeProcess: (options) => link.spawnClaude(options, {
         sessionId,
         cwd: state.cwd,
@@ -175,5 +192,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => {}
 process.on('unhandledRejection', (err) => logger.error(`unhandled rejection: ${errorMessage(err)}`, { stack: (err as Error)?.stack }));
 
 setInterval(() => db.prune(Date.now() - KEEP_LOG_MS), PRUNE_INTERVAL_MS).unref();
+setInterval(() => turns.tick(), TICK_MS);
 post({ type: 'ready' });
 logger.info(`turn host started with ${db.sessions().length} sessions`);
+turns.start();

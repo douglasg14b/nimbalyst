@@ -75,6 +75,8 @@ export interface TransferRig {
   endTurn(sessionId: string): Promise<void>;
   /** Ends the session's CLI, waits for its save and stops its VM, as the runner does with a session nobody came back to. */
   stopSession(sessionId: string): Promise<void>;
+  /** With `hostFile`: the turn ends if it waits for a person, as when others need the VM. */
+  parkSession(sessionId: string): Promise<boolean>;
   /** The runner no longer has the session or its volumes. A save that was not fetched stays, as after an eviction. */
   forgetSession(sessionId: string): Promise<void>;
   /** With `claude`: every Claude process so far. */
@@ -120,7 +122,8 @@ export async function startTransferRig(dir: string, options: TransferRigOptions 
   /** A daemon on the runner's folders, connected. */
   const startDaemon = async () => {
     let connection: ControlConnection | null = null;
-    const send = (m: RunnerToControl): void => void connection?.send(m);
+    const send = (m: RunnerToControl): boolean => connection?.send(m) ?? false;
+    const changed = options.hostFile ? (): void => void daemon.inventory().then(send) : undefined;
     const backend = new FakeBackend();
     const { claude } = options;
     if (claude) backend.onSpawn = (handle) => void claudes.push(new ScriptedClaude(handle, claude));
@@ -140,7 +143,7 @@ export async function startTransferRig(dir: string, options: TransferRigOptions 
     const blobs = new BlobStore({ dir: join(dir, 'data', 'blobs') });
     await blobs.init();
     const ops = new DockerOps({ run: runCommand, docker, helperImage: async () => 'host-image', saves, blobs, onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit) });
-    const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (sessionId) => processes.hasClaude(sessionId), repos: ops.repos, send });
+    const saver = new SessionSaver({ run: runCommand, docker, files: saves, store, hasClaude: (sessionId) => processes.hasClaude(sessionId), repos: ops.repos, send, ...(changed ? { changed } : {}) });
     saver.init();
     const host = options.hostFile ? new TurnHost({
       file: options.hostFile,
@@ -170,7 +173,7 @@ export async function startTransferRig(dir: string, options: TransferRigOptions 
       connection?.stop();
       await host?.exit();
     };
-    return { backend, processes, saver, daemon, send, exit };
+    return { backend, processes, saver, daemon, host, send, exit };
   };
   let runner = await startDaemon();
 
@@ -199,7 +202,9 @@ export async function startTransferRig(dir: string, options: TransferRigOptions 
       await runner.processes.killSession(sessionId);
       await runner.saver.settled(sessionId);
       await store.stop(sessionId);
+      runner.send(await runner.daemon.inventory());
     },
+    parkSession: async (sessionId) => await runner.host!.park(sessionId),
     forgetSession: async (sessionId) => { await store.purge(sessionId); },
     claudes,
     processes: () => runner.processes.list(),

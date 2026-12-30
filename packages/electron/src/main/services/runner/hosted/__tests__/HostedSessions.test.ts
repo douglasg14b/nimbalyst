@@ -10,7 +10,7 @@ import { tmpdir } from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ControlClient } from '@nimbalyst/runner/client';
-import type { AskAnswer } from '@nimbalyst/runner/protocol';
+import type { AskAnswer, Wakeup } from '@nimbalyst/runner/protocol';
 import type { ClaudeScript } from '../../../../../../../runner/src/daemon/__tests__/scriptedClaude';
 import type { TransferRig } from '../../../../../../../runner/src/daemon/__tests__/transferRig';
 import { CONFIG, project, startHostRig, until } from '../../../../../../../runner-host/src/__tests__/hostRig';
@@ -65,6 +65,7 @@ class App {
   /** Resolves before the session counts as up. */
   preparation: Promise<void> = Promise.resolve();
   usage = 0;
+  wakeup: Wakeup | null = null;
 
   constructor(private readonly rig: TransferRig, private readonly known = true) {
     this.hosted = new HostedSessions<Row>({
@@ -107,6 +108,11 @@ class App {
           if (providerSessionId !== undefined) disk.session.providerSessionId = providerSessionId;
           if (mode !== undefined) disk.session.mode = mode;
         },
+        wakeup: async (_sessionId, wakeup) => {
+          this.wakeup = wakeup;
+          this.told.push(wakeup ? `wakes up: ${wakeup.prompt}` : 'no wakeup');
+        },
+        starting: () => {},
         used: async (_sessionId, { usage }) => { this.usage += Number(usage?.output_tokens ?? 0); },
         status: async (_sessionId, status, end) => { this.told.push(end ? `${status}: ${end.outcome}${end.summary ? `, ${end.summary}` : ''}` : status); },
         asked: async (_sessionId, ask) => { this.told.push(`asked: ${ask.kind}`); },
@@ -311,6 +317,35 @@ describe('the prompts of a session', () => {
     await app.send('runs');
     await app.untilTold('idle: completed, runs');
     expect(ran).toEqual(['runs']);
+  }, 30_000);
+});
+
+describe('a wakeup that the runner keeps', () => {
+  it('is known here also after the app was closed, can be run at once, and ends with a stop', async () => {
+    const rig = await start(async (claude, prompt) => {
+      if (prompt !== 'look again') await claude.wakeMeUp(3600, 'look again');
+      claude.say(prompt);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('one');
+    await app.untilTold('wakes up: look again');
+    await app.untilTold('idle: completed, one');
+    await app.quit();
+
+    const next = new App(rig);
+    await next.hosted.start();
+    await until('it is connected', () => next.hosted.get(SESSION)!['logId'] !== null);
+    expect(next.told).toEqual([]); // the app has it with the session
+    await next.hosted.get(SESSION)!.changeWakeup(app.wakeup!.wakeupId, 'run');
+    await next.untilTold('idle: completed, look again');
+    expect(next.told).toContain('no wakeup');
+
+    await next.send('two');
+    await next.untilTold('idle: completed, two');
+    expect(next.told).toContain('wakes up: look again');
+    next.hosted.get(SESSION)!.stop();
+    await next.untilTold('no wakeup', 2);
   }, 30_000);
 });
 

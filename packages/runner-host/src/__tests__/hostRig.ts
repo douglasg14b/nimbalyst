@@ -19,6 +19,7 @@ export const CONFIG: HostConfig = {
   githubToken: 'ghp_test',
   settingsEnv: {},
   claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false },
+  resumeAfterUsageLimit: false,
 };
 
 let built: Promise<string> | undefined;

@@ -5,6 +5,7 @@
 // What the "model" does is in the last prompt:
 //   RUN <n> <command>    calls Bash with the command n times, one after the other, then says "finished"
 //   COUNT                says how many tools were called in the conversation so far
+//   ASK                  asks the user which colour, then says "finished"
 //   anything else        is answered with "ok"
 import { createServer } from 'node:http';
 
@@ -13,10 +14,17 @@ const blocks = (message) => (typeof message.content === 'string' ? [{ type: 'tex
 /** The answer's one content block. */
 function answer({ messages, tools = [] }) {
   const all = messages.flatMap((message) => blocks(message).map((block) => ({ role: message.role, block })));
-  const command = /(?:^|\n)(RUN (\d+) (.+)|COUNT)\s*$/;
+  const command = /(?:^|\n)(RUN (\d+) (.+)|COUNT|ASK)\s*$/;
   const at = all.findLastIndex(({ role, block }) => role === 'user' && block.type === 'text' && command.test(block.text));
   if (at < 0 || !tools.some((tool) => tool.name === 'Bash')) return { type: 'text', text: 'ok' };
-  const [, , times, script] = command.exec(all[at].block.text);
+  // A later prompt that is no command, such as "Continue.", is answered with "ok".
+  if (all.slice(at + 1).some(({ role, block }) => role === 'user' && block.type === 'text' && /^(Continue\.|\[Resuming)/m.test(block.text))) return { type: 'text', text: 'ok' };
+  const [, what, times, script] = command.exec(all[at].block.text);
+  if (what === 'ASK') {
+    if (all.slice(at).some(({ block }) => block.type === 'tool_result')) return { type: 'text', text: 'finished' };
+    const options = ['Teal', 'Amber'].map((label) => ({ label, description: label }));
+    return { type: 'tool_use', id: `toolu_${Date.now().toString(36)}`, name: 'AskUserQuestion', input: { questions: [{ question: 'Which colour?', header: 'Colour', multiSelect: false, options }] } };
+  }
   if (!times) return { type: 'text', text: String(all.filter(({ block }) => block.type === 'tool_use').length) };
   const done = all.slice(at).filter(({ block }) => block.type === 'tool_result').length;
   if (done >= Number(times)) return { type: 'text', text: 'finished' };

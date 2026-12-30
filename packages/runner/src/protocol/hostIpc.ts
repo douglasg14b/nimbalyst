@@ -12,6 +12,15 @@ export type HostToDaemon =
    * only. Kept on disk with the session's other state. Answered with `reply`.
    */
   | { type: 'session.claim'; id: string; sessionId: string }
+  /**
+   * Brings the session's VM up for a turn. Answered with `reply`, which can take long.
+   * waitingSince: when the host first asked for this turn, ISO.
+   */
+  | { type: 'session.ensure'; id: string; sessionId: string; waitingSince: string }
+  /** The turn that waits for it was stopped. */
+  | { type: 'session.cancelEnsure'; sessionId: string }
+  /** What the session has ahead of it, whenever that changes; see HostedReport. waitingSince: epoch ms. */
+  | { type: 'session.ahead'; sessionId: string; ahead: boolean; waitingSince?: number }
   /** Starts Claude in the session's dev container. Answered with `reply`; output and exit follow under processId. */
   | { type: 'process.start'; id: string; processId: string; sessionId: string; args: string[]; env: Record<string, string>; cwd?: string }
   /** Runs a short command in the session's dev container, as its user. Answered with `reply`, its result a SessionExecResult. */
@@ -22,6 +31,8 @@ export type HostToDaemon =
   /** Bytes for a desktop's channel. */
   | { type: 'client.data'; clientId: string; data: Uint8Array }
   | { type: 'client.close'; clientId: string }
+  /** Answers `session.park`, once the turn has ended. */
+  | { type: 'session.parked'; sessionId: string; parked: boolean }
   /** Every turn is written down as cut off; answers `stop`. */
   | { type: 'stopped' };
 
@@ -40,6 +51,8 @@ export type DaemonToHost =
   | { type: 'client.open'; clientId: string }
   | { type: 'client.data'; clientId: string; data: Uint8Array }
   | { type: 'client.close'; clientId: string }
+  /** Its VM is needed for others: end its turn if that waits for a person. Answered with `session.parked`. */
+  | { type: 'session.park'; sessionId: string }
   /** The runner has purged the session (archived or deleted), its save too: forget it. */
   | { type: 'session.gone'; sessionId: string }
   /** The daemon is about to end every turn and exit. Start nothing more, and answer `stopped`. */

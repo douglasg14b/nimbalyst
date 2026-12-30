@@ -1,6 +1,8 @@
 // Dispatches control server messages to the session store (RPCs), the process
 // manager (channels) and the session saver, in the order a session's work needs:
 // its processes end, its work is saved, then its VM may go.
+import { randomUUID } from 'node:crypto';
+
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { decodeDataFrame } from '../protocol/frames.ts';
 import {
@@ -8,6 +10,7 @@ import {
   STREAM_STDIN,
   type ControlToRunner,
   type PrebuildConfig,
+  type RpcError,
   type RunnerRpcMethod,
   type RunnerToControl,
   type SessionCreateParams,
@@ -48,8 +51,9 @@ export interface RunnerDaemonOptions {
   /** Channel ops and the mirror; without it every non-claude op is refused. */
   ops?: OpRunner;
   /** Drives the hosted sessions; without it a desktop drives them all. */
-  host?: Pick<TurnHost, 'openClient' | 'gone' | 'stopTurns' | 'exit'>;
-  send: (msg: RunnerToControl) => void;
+  host?: Pick<TurnHost, 'openClient' | 'gone' | 'park' | 'stopTurns' | 'exit'>;
+  /** false: it was dropped, the control server is not connected. */
+  send: (msg: RunnerToControl) => boolean | void;
   name: string;
   daemonVersion: string;
   capacity?: () => Record<string, number>;
@@ -77,6 +81,10 @@ const PREBUILD_INSTALL_SECONDS = 10 * 60;
 /** When a prebuild's session.create stops installing: the control server gives the whole call 30 minutes. */
 const PREBUILD_CREATE_MS = 25 * 60_000;
 
+/** How long a VM that was brought up for a turn of the host waits for that turn. */
+const TURN_EXPECTED_MS = 60_000;
+const CONTROL_AWAY: RpcError = { code: 'runner_offline', message: 'the runner has no connection to its control server' };
+
 type OpenMessage = Extract<ControlToRunner, { type: 'open' }>;
 
 /** A channel id that fits the u32 of a binary data frame. */
@@ -90,6 +98,10 @@ export class RunnerDaemon {
   private inflight = 0;
   /** Sessions in which everything is being ended; see beforeVmEnds(). */
   private readonly ending = new Set<string>();
+  /** The control server's answers to `ensure` that are awaited. */
+  private readonly ensures = new Map<string, { sessionId: string; settle: (error?: RpcError) => void }>();
+  /** Sessions whose VM the turn host was promised for a turn -> until when it has to start. */
+  private readonly expected = new Map<string, number>();
   private stopping = false;
 
   constructor(opts: RunnerDaemonOptions) {
@@ -153,6 +165,9 @@ export class RunnerDaemon {
         if (msg.type === 'eof') this.opts.processes.eof(msg.channelId);
         else this.opts.processes.detach(msg.channelId);
         return;
+      case 'ensured':
+        this.ensures.get(msg.id)?.settle(msg.error);
+        return;
       case 'welcome':
         return;
       default:
@@ -209,6 +224,7 @@ export class RunnerDaemon {
   /** The control server connection is gone: keep every process, buffer its output. */
   handleDisconnect(): void {
     this.opts.processes.detachAll();
+    for (const { settle } of [...this.ensures.values()]) settle(CONTROL_AWAY);
   }
 
   private handleOpen(msg: OpenMessage): void {
@@ -269,6 +285,7 @@ export class RunnerDaemon {
     if (processes.hasClaude(sessionId)) throw new DaemonError('bad_request', `Claude is running in session ${sessionId}`);
     this.assertNotPaused(sessionId);
     const spec = this.claudeSpec(sessionId, request);
+    this.expected.delete(sessionId);
     let turn = 0;
     processes.spawnLocal({
       ...spec,
@@ -284,6 +301,41 @@ export class RunnerDaemon {
     });
     turn = saver.started(sessionId, undefined, []);
     send({ type: 'turn', sessionId, turn, state: 'started' });
+  }
+
+  /**
+   * The VM of a session the turn host drives is up for its next turn, and is not stopped as
+   * idle before that turn starts. One that is not up is the control server's to start: it
+   * knows what else needs the runner's memory. `runner_offline` when it cannot be asked now.
+   */
+  async ensureHosted(rawSessionId: string, waitingSince: string): Promise<void> {
+    this.assertNotStopping();
+    const sessionId = validateSessionId(rawSessionId);
+    if (!this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the turn host`);
+    this.assertNotPaused(sessionId);
+    if (!this.opts.store.execTarget(sessionId) || this.ending.has(sessionId)) {
+      const error = await new Promise<RpcError | undefined>((resolve) => {
+        const id = randomUUID();
+        this.ensures.set(id, { sessionId, settle: (failed) => {
+          this.ensures.delete(id);
+          resolve(failed);
+        } });
+        if (this.opts.send({ type: 'ensure', id, sessionId, waitingSince }) === false) this.ensures.get(id)!.settle(CONTROL_AWAY);
+      });
+      if (error) throw new DaemonError(error.code, error.message);
+    }
+    this.expected.set(sessionId, Date.now() + TURN_EXPECTED_MS);
+  }
+
+  /** The turn that waits for the VM was stopped. */
+  cancelEnsure(sessionId: string): void {
+    this.expected.delete(sessionId);
+    if ([...this.ensures.values()].some((ensure) => ensure.sessionId === sessionId)) this.opts.send({ type: 'cancel_ensure', sessionId });
+  }
+
+  /** What the turn host has ahead with a session; the inventory tells the control server. */
+  planned(sessionId: string, ahead: boolean, waitingSince: number | undefined): void {
+    this.opts.saver.planned(sessionId, ahead, waitingSince);
   }
 
   /** Where a command of the turn host runs in a session it drives. */
@@ -418,6 +470,7 @@ export class RunnerDaemon {
       }
       case 'session.stop': {
         const sessionId = validateSessionId(params.sessionId);
+        if ((this.expected.get(sessionId) ?? 0) > Date.now()) throw new DaemonError('bad_request', `a turn is about to start in session ${sessionId}`);
         const stopped = await this.beforeVmEnds(sessionId, async () => {
           await processes.killSession(sessionId);
           await Promise.all([saver.settled(sessionId), this.usage(sessionId)]);
@@ -442,6 +495,16 @@ export class RunnerDaemon {
         if (!evicted) this.opts.host?.gone(sessionId);
         changed();
         return { freedBytes };
+      }
+      case 'session.park': {
+        const sessionId = validateSessionId(params.sessionId);
+        const parked = await this.opts.host?.park(sessionId) ?? false;
+        if (parked) {
+          await saver.settled(sessionId);
+          // Before the reply: the control server decides with it whether the VM can stop.
+          this.opts.send(await this.inventory(true));
+        }
+        return { parked };
       }
       case 'session.save':
         return { save: await saver.save(validateSessionId(params.sessionId), params.turn, params.have, params.full === true) };

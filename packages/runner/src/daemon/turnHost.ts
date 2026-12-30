@@ -21,7 +21,7 @@ export interface TurnHostOptions {
   /** Its whole environment. HOST_DIR is where it keeps its database. */
   env: Record<string, string>;
   processes: Pick<ProcessManager, 'localStdin' | 'localEof' | 'kill' | 'killSession'>;
-  daemon: () => Pick<RunnerDaemon, 'startHosted' | 'claim' | 'hostedTarget'>;
+  daemon: () => Pick<RunnerDaemon, 'startHosted' | 'claim' | 'hostedTarget' | 'ensureHosted' | 'cancelEnsure' | 'planned'>;
   /** The docker command. */
   docker?: string;
   /** First pause before it is started again; doubles up to RESTART_MAX_MS. */
@@ -49,6 +49,8 @@ export class TurnHost {
   private readonly clients = new Map<string, Client>();
   /** Its Claude processes: process -> session. */
   private readonly owned = new Map<string, string>();
+  /** Whoever waits for a session to be parked. */
+  private readonly parking = new Map<string, Array<(parked: boolean) => void>>();
   private restartTimer: ReturnType<typeof setTimeout> | undefined;
   private pause: number;
   private stopping = false;
@@ -108,6 +110,20 @@ export class TurnHost {
     this.send({ type: 'session.gone', sessionId });
   }
 
+  /** Ends the session's turn if that waits for a person. False when it does not, or the host is away. */
+  park(sessionId: string): Promise<boolean> {
+    if (!this.ready || this.stopping) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      this.parking.set(sessionId, [...this.parking.get(sessionId) ?? [], resolve]);
+      this.send({ type: 'session.park', sessionId });
+    });
+  }
+
+  private parked(sessionId: string, parked: boolean): void {
+    for (const resolve of this.parking.get(sessionId) ?? []) resolve(parked);
+    this.parking.delete(sessionId);
+  }
+
   /** The daemon stops: the host starts nothing more and writes down which turns are about to be cut off. */
   async stopTurns(): Promise<void> {
     this.stopping = true;
@@ -150,6 +166,18 @@ export class TurnHost {
         return;
       case 'session.claim':
         void this.answer(msg.id, () => this.opts.daemon().claim(msg.sessionId));
+        return;
+      case 'session.ensure':
+        void this.answer(msg.id, () => this.opts.daemon().ensureHosted(msg.sessionId, msg.waitingSince));
+        return;
+      case 'session.cancelEnsure':
+        this.opts.daemon().cancelEnsure(msg.sessionId);
+        return;
+      case 'session.ahead':
+        this.opts.daemon().planned(msg.sessionId, msg.ahead, msg.waitingSince);
+        return;
+      case 'session.parked':
+        this.parked(msg.sessionId, msg.parked);
         return;
       case 'process.start':
         void this.answer(msg.id, () => this.startProcess(msg));
@@ -211,6 +239,7 @@ export class TurnHost {
     this.ready = false;
     this.onStopped?.();
     for (const client of [...this.clients.values()]) client.end();
+    for (const sessionId of [...this.parking.keys()]) this.parked(sessionId, false);
     if (this.stopping) return;
     this.log.error(`the turn host ended (${signal ?? `code ${code}`}); its turns are ended, and it is started again`, { code, signal });
     await Promise.all([...new Set(this.owned.values())].map((sessionId) => this.opts.processes.killSession(sessionId)))

@@ -13,6 +13,7 @@ import type { LogEntry, SessionPatch } from '@nimbalyst/runner/protocol';
 import { STAGING, type Attachments } from './attachments.ts';
 import type { HostDb, SessionState } from './db.ts';
 import type { Journal } from './journal.ts';
+import type { Turns } from './turns.ts';
 
 export class HostedProvider extends ClaudeCodeProvider {
   /** Every message so far is in the log. */
@@ -25,6 +26,7 @@ export interface ProviderSetup {
   db: HostDb;
   journal: Journal;
   attachments: Attachments;
+  turns: Pick<Turns, 'isUntrue' | 'schedule'>;
   /** The host's own folder; the provider reads nothing from it. */
   dir: string;
   execution: (sessionId: string) => RunnerExecution;
@@ -32,7 +34,7 @@ export interface ProviderSetup {
 
 /** The provider's surroundings are static, so once per process. */
 export function setUpProvider(setup: ProviderSetup): void {
-  const { db, journal, attachments, dir, execution } = setup;
+  const { db, journal, attachments, turns, dir, execution } = setup;
   // Without `agentConfiguration: 'explicit-only'`: CLAUDE.md, hooks, skills and plugins of the project count.
   setHostEnvironment({ isPackaged: () => false, getAppPath: () => dir });
   AgentMessagesRepository.setStore({
@@ -53,6 +55,7 @@ export function setUpProvider(setup: ProviderSetup): void {
   ClaudeCodeProvider.setClaudeSettingsEnvLoader(async () => db.config().settingsEnv);
   ClaudeCodeProvider.setClaudeCodeSettingsLoader(async () => db.config().claudeCode);
   ClaudeCodeProvider.setPromptSuggestionsEnabledLoader(() => db.config().claudeCode.promptSuggestions);
+  ClaudeCodeProvider.setScheduleWakeupHandler(async ({ sessionId, ...wish }) => turns.schedule(sessionId, wish));
 
   // The paths below are the desktop's path of the project, as the key of its settings.
   ClaudeCodeProvider.setTrustChecker((projectPath) => db.project(projectPath).trust);
@@ -68,9 +71,10 @@ export function setUpProvider(setup: ProviderSetup): void {
   });
 }
 
-function writeMessages({ db, journal, attachments }: ProviderSetup, messages: CreateAgentMessageInput[]): void {
+function writeMessages({ db, journal, attachments, turns }: ProviderSetup, messages: CreateAgentMessageInput[]): void {
   db.transaction(() => {
     for (const { sessionId, createdAt, ...input } of messages) {
+      if (turns.isUntrue(sessionId, input.content)) continue;
       const turn = input.direction === 'input' ? db.session(sessionId)?.turn : undefined;
       // The first is the prompt itself; its id tells the desktop which row it may have shown already.
       const message = turn

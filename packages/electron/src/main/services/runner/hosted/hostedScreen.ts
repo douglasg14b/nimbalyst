@@ -4,7 +4,7 @@
  * does the same for a turn whose provider runs here.
  */
 import { BrowserWindow } from 'electron';
-import type { Ask, AskAnswer, HostedStatus, LiveUpdate, SessionPatch, TurnEnd, TurnUsage } from '@nimbalyst/runner/protocol';
+import type { Ask, AskAnswer, HostedStatus, LiveUpdate, SessionPatch, TurnEnd, TurnUsage, Wakeup } from '@nimbalyst/runner/protocol';
 import { resolveClaudeCodeParentContextWindow } from '@nimbalyst/runtime/ai/modelConstants';
 import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
 import type { SessionManager } from '@nimbalyst/runtime/ai/server/SessionManager';
@@ -30,6 +30,7 @@ import { toolCallMatcher } from '../../ToolCallMatcher';
 import type { HostedScreen } from './HostedSession';
 import type { StampedMessage } from './hostedLogStore';
 import type { HostedPromptRow } from './hostedPrompts';
+import { HOSTED_WAKEUP_METADATA_KEY, wakeupRow } from './hostedWakeups';
 
 /** Edits are matched to their tool calls once messages stop coming in for this long. */
 const MATCH_AFTER_MS = 2_000;
@@ -41,6 +42,8 @@ export interface HostedScreenDeps {
   promptRow(sessionId: string, row: HostedPromptRow): Promise<{ content: string; metadata: Record<string, unknown> }>;
   /** The runner has work of this session, or waits for an answer: calls to its provider go there. */
   active(sessionId: string): void;
+  /** Puts what a slow start waits for into the transcript, until the returned function is called. */
+  followStart(sessionId: string): () => void;
   /** The last turn is over. */
   turnEnded(sessionId: string, workspacePath: string, end: TurnEnd): void;
 }
@@ -54,6 +57,8 @@ function broadcast(channel: string, ...args: unknown[]): void {
 export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
   /** Sessions with a turn -> stops its sign of life. */
   private readonly running = new Map<string, () => void>();
+  /** Sessions whose turn has said nothing yet -> stops following their start. */
+  private readonly starts = new Map<string, () => void>();
   /** Answers as far as they were written. */
   private readonly partial = new Map<string, string>();
   private readonly matching = new Map<string, ReturnType<typeof setTimeout>>();
@@ -86,7 +91,26 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
     broadcast('ai:streamResponse', { sessionId, content: '', isComplete: true });
   }
 
+  starting(sessionId: string): void {
+    this.started(sessionId);
+    this.starts.set(sessionId, this.deps.followStart(sessionId));
+  }
+
+  private started(sessionId: string): void {
+    this.starts.get(sessionId)?.();
+    this.starts.delete(sessionId);
+  }
+
+  async wakeup(sessionId: string, wakeup: Wakeup | null): Promise<void> {
+    const { workspacePath, metadata } = await this.session(sessionId);
+    const before = (metadata as Record<string, unknown> | undefined)?.[HOSTED_WAKEUP_METADATA_KEY] as Wakeup | null | undefined;
+    await AISessionsRepository.updateMetadata(sessionId, { metadata: { [HOSTED_WAKEUP_METADATA_KEY]: wakeup } });
+    if (wakeup) broadcast('wakeup:changed', wakeupRow(sessionId, workspacePath, wakeup));
+    else if (before) broadcast('wakeup:changed', wakeupRow(sessionId, workspacePath, before, 'fired'));
+  }
+
   async messages(sessionId: string, added: StampedMessage[]): Promise<void> {
+    this.started(sessionId);
     publishStoredMessages(added.map(({ at, ...message }) => ({ ...message, sessionId, createdAt: new Date(at) })));
     await this.showRows(sessionId);
     this.partial.delete(sessionId);
@@ -186,6 +210,7 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
 
   private async rest(sessionId: string, end: TurnEnd | null): Promise<void> {
     const state = getSessionStateManager();
+    this.started(sessionId);
     this.running.get(sessionId)?.();
     this.running.delete(sessionId);
     this.partial.delete(sessionId);

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { canArchive, canFree, checkAdmission, cleaningNow, leftoverReason, nextStopForMemory, planPolicy, retryPauseMs, workState, type BaseFacts, type PolicyAction, type PolicyConfig, type ProcessAction, type RunnerFacts, type SessionFacts } from '../policy.ts';
+import { canArchive, canFree, checkAdmission, cleaningNow, leftoverReason, nextParkForMemory, nextStopForMemory, planPolicy, retryPauseMs, workState, type BaseFacts, type PolicyAction, type PolicyConfig, type ProcessAction, type RunnerFacts, type SessionFacts } from '../policy.ts';
 import type { LeftoverProcess } from '../../protocol/messages.ts';
 import { isCompleted } from '../../protocol/records.ts';
 
@@ -94,6 +94,31 @@ describe('nextStopForMemory', () => {
     expect(next([...left, idle('b', 5), idle('a', 9), idle('done', 0, DONE)])).toBe('done');
     expect(next([...left, idle('b', 5), idle('a', 9)])).toBe('a');
     expect(next(left)).toBeUndefined();
+  });
+});
+
+describe('sessions the turn host drives', () => {
+  const MIN = 60_000;
+
+  it('parks the one that has waited longest for a person, and stops it at once after that', () => {
+    const waits = (id: string, minutes: number, over: Partial<SessionFacts> = {}) => session(id, { state: 'running', processes: 1, waitingMs: minutes * MIN, lastActiveAt: ago(0), ...over });
+    const next = (sessions: SessionFacts[]) => nextParkForMemory(sessions, 'r1', NOW)?.sessionId;
+    expect(next([waits('asked-now', 1), session('works', { state: 'running', processes: 1 }), waits('a', 5), waits('b', 9), waits('elsewhere', 60, { runnerId: 'r2' })])).toBe('b');
+    expect(next([waits('asked-now', 1), waits('refused', 9, { stepRetryAt: NOW + 1 })])).toBeUndefined();
+    const parked = waits('b', 9, { processes: 0, ...SAVED });
+    expect(next([parked])).toBeUndefined();
+    expect(nextStopForMemory([parked], 'r1', NOW)?.sessionId).toBe('b');
+  });
+
+  it('keeps the disks of one with work ahead, which nobody else could rebuild', () => {
+    const copied = (id: string, over: Partial<SessionFacts> = {}) => session(id, { ...COPIED, state: 'stopped', ...ws(30), ...over });
+    const evicted = (over: Partial<SessionFacts>) => kinds(plan([storeRunner(92)], [copied('s', over)]));
+    expect(evicted({})).toEqual(['evict:s']);
+    expect(evicted({ workAhead: true })).not.toContain('evict:s');
+    // Nor is its VM stopped early for space that would then not be freed.
+    const running = { state: 'running' as const, lastActiveAt: ago(9) };
+    expect(evicted(running)).toEqual(['stop:s']);
+    expect(evicted({ ...running, workAhead: true })).toEqual([]);
   });
 });
 

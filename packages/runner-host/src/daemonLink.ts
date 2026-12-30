@@ -8,7 +8,7 @@ import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sd
 import type { DaemonToHost, HostToDaemon, SessionExecResult } from '@nimbalyst/runner/host-ipc';
 import type { RpcError } from '@nimbalyst/runner/protocol';
 
-type RequestType = 'session.claim' | 'session.exec' | 'process.start';
+type RequestType = 'session.claim' | 'session.ensure' | 'session.exec' | 'process.start';
 type Request<T extends RequestType> = Omit<Extract<HostToDaemon, { type: T }>, 'type' | 'id'>;
 
 export interface DaemonLinkEvents {
@@ -16,8 +16,14 @@ export interface DaemonLinkEvents {
   clientData: (clientId: string, data: Uint8Array) => void;
   clientClose: (clientId: string) => void;
   sessionGone: (sessionId: string) => void;
+  park: (sessionId: string) => void;
   stop: () => void;
 }
+
+/** Why a VM may be there later though it is not now. */
+const MAY_COME: ReadonlySet<string> = new Set(['queued', 'restarting', 'runner_full', 'runner_offline', 'timeout']);
+const RETRY_MIN_MS = 1000;
+const RETRY_MAX_MS = 60_000;
 
 /** A request the daemon refused; `code` is one of the runner protocol. */
 export class DaemonRefusal extends Error {
@@ -85,6 +91,9 @@ export class DaemonLink {
       case 'session.gone':
         this.events.sessionGone(msg.sessionId);
         return;
+      case 'session.park':
+        this.events.park(msg.sessionId);
+        return;
       case 'stop':
         this.events.stop();
     }
@@ -110,7 +119,33 @@ export class DaemonLink {
 
   /** Until no Claude process of the session is left: after a Stop, one still takes a moment to end. */
   async claudeEnded(sessionId: string): Promise<void> {
-    await Promise.all([...this.processes.values()].filter((child) => child.sessionId === sessionId).map((child) => child.ended));
+    await Promise.all(this.claudes(sessionId).map((child) => child.ended));
+  }
+
+  endClaude(sessionId: string): void {
+    for (const child of this.claudes(sessionId)) child.kill('SIGTERM');
+  }
+
+  private claudes(sessionId: string): ClaudeProcess[] {
+    return [...this.processes.values()].filter((child) => child.sessionId === sessionId);
+  }
+
+  /** The session's VM is up, however long that takes. Also resolves when `signal` aborts: nobody needs it any more. */
+  async vmReady(sessionId: string, signal: AbortSignal): Promise<void> {
+    const waitingSince = new Date().toISOString();
+    const aborted = new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    for (let pause = RETRY_MIN_MS; !signal.aborted; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
+      try {
+        await Promise.race([this.request('session.ensure', { sessionId, waitingSince }), aborted]);
+        break;
+      } catch (error) {
+        if (!(error instanceof DaemonRefusal) || !MAY_COME.has(error.code)) throw error;
+      }
+      let timer: ReturnType<typeof setTimeout>;
+      await Promise.race([new Promise((resolve) => (timer = setTimeout(resolve, pause))), aborted]);
+      clearTimeout(timer!);
+    }
+    if (signal.aborted) this.post({ type: 'session.cancelEnsure', sessionId });
   }
 }
 

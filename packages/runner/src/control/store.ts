@@ -348,7 +348,8 @@ export class ControlStore {
   /**
    * Internal to the control server (not part of ControlSessionRecord): the session
    * came back with fresh volumes and the desktop has not yet run a conversation.restore
-   * that exited 0. session.ensure keeps reporting `rebuilt: true` while it is set.
+   * that exited 0, nor has the turn host started a turn in it. session.ensure keeps
+   * reporting `rebuilt: true` while it is set.
    */
   setRestorePending(sessionId: string, pending: boolean): void {
     this.db.prepare('UPDATE sessions SET kit_import_pending = ? WHERE session_id = ?').run(pending ? 1 : 0, sessionId);

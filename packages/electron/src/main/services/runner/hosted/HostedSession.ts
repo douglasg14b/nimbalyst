@@ -9,7 +9,7 @@
  *   runs them. They go to the runner as soon as it can be reached.
  */
 import type {
-  Ask, AskAnswer, HostedSession as HostedSessionState, HostedStatus, HostedSummary, LogEntry, QueuedPrompt, SessionPatch, TurnEnd, TurnUsage,
+  Ask, AskAnswer, HostedSession as HostedSessionState, HostedStatus, HostedSummary, LogEntry, QueuedPrompt, SessionPatch, TurnEnd, TurnUsage, Wakeup,
 } from '@nimbalyst/runner/protocol';
 import type { RunnerLog } from '../RunnerService';
 import type { HostedLogStore, StampedMessage } from './hostedLogStore';
@@ -47,6 +47,10 @@ export interface HostedScreen<Row extends OutboxRow = OutboxRow> {
   messages(sessionId: string, added: StampedMessage[]): Promise<void>;
   /** The runner changed the session. May come twice. */
   patched(sessionId: string, patch: SessionPatch): Promise<void>;
+  /** What the runner will start by itself, and when. May come twice. */
+  wakeup(sessionId: string, wakeup: Wakeup | null): Promise<void>;
+  /** A turn begins on the runner, which may have to wait for room there first. */
+  starting(sessionId: string): void;
   /** What one turn used. */
   used(sessionId: string, usage: TurnUsage): Promise<void>;
   /** end: of the last turn since the previous call, when one ended. */
@@ -89,6 +93,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
   private asks = new Map<string, Ask>();
   /** The prompts from here that wait on the runner, in order. */
   private queue: string[] = [];
+  private hasWakeup = false;
   /** Prompts that turns started with. */
   private readonly begun = new Set<string>();
   private readonly answers = new Map<string, AskAnswer | null>();
@@ -126,7 +131,9 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     this.status = summary?.status ?? 'idle';
     this.asks = new Map(summary?.asks.map((ask) => [ask.askId, ask]));
     this.queue = summary?.queue ?? [];
+    this.hasWakeup = !!summary?.wakeup;
     if (summary?.promptId) this.begun.add(summary.promptId);
+    if (this.status === 'running') this.deps.screen.starting(this.sessionId);
     this.known = {};
     // The end of a turn is told with its messages; that one runs or waits need not wait for them.
     if (this.status !== 'idle' || !summary) this.show();
@@ -137,6 +144,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     this.arrived.set(entry.seq, entry);
     this.last = Math.max(this.last, entry.seq);
     this.note(entry);
+    if (entry.body.kind === 'status' && entry.body.promptId) this.deps.screen.starting(this.sessionId);
     void this.catchUp();
   }
 
@@ -189,11 +197,13 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     const started: string[] = [];
     const ends: TurnEnd[] = [];
     let patch: SessionPatch | null = null;
+    let wakeup: Wakeup | null | undefined;
     for (const entry of entries) {
       this.note(entry);
       const { body } = entry;
       if (body.kind === 'message') messages.push({ ...body.message, at: entry.at });
       else if (body.kind === 'session' && !body.commandId) patch = merge(patch ?? {}, body.patch);
+      else if (body.kind === 'wakeup') wakeup = body.wakeup;
       else if (body.kind === 'status') {
         if (body.promptId) started.push(body.promptId);
         if (body.end) ends.push(body.end);
@@ -203,6 +213,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
       this.known = merge(this.known, patch);
       await screen.patched(sessionId, patch);
     }
+    if (wakeup !== undefined) await screen.wakeup(sessionId, wakeup);
     if (started.length > 0) await outbox.started(sessionId, started);
     const to = entries.at(-1)!.seq;
     const added = await store.append(sessionId, logId, this.position!, to, messages);
@@ -220,6 +231,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     this.noted = seq;
     if (body.kind === 'status') this.status = body.status;
     else if (body.kind === 'queue') this.queue = body.prompts.flatMap(({ promptId, own }) => (own ? [] : [promptId]));
+    else if (body.kind === 'wakeup') this.hasWakeup = body.wakeup !== null;
     else if (body.kind === 'ask') this.asks.set(body.ask.askId, body.ask);
     else if (body.kind === 'answered') this.asks.delete(body.askId);
   }
@@ -392,7 +404,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     const { sessionId, deps: { link } } = this;
     const busy = this.isBusy;
     if (!keepQueue) this.handing?.controller.abort();
-    if (this.logId && (this.status !== 'idle' || (!keepQueue && (this.queue.length > 0 || this.handing)))) {
+    if (this.logId && (this.status !== 'idle' || (!keepQueue && (this.queue.length > 0 || this.hasWakeup || this.handing)))) {
       this.tell(link.command('session.stop', { sessionId, keepQueue }), 'the stop');
     }
     return busy;
@@ -401,6 +413,23 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
   /** The runner closes the question when it has the answer. */
   answer(askId: string, answer: AskAnswer): void {
     this.tell(this.deps.link.command('session.answer', { sessionId: this.sessionId, askId, answer }), 'an answer');
+  }
+
+  /** Fails without a connection: the wakeup may be carried out before the runner hears of it. */
+  async changeWakeup(wakeupId: string, action: 'cancel' | 'run'): Promise<void> {
+    await this.reach();
+    await this.deps.link.command('session.wakeup', { sessionId: this.sessionId, action: { do: action, wakeupId } });
+  }
+
+  /** The session goes on by itself once its usage limit is over. */
+  async resumeAfterLimit(resetsAtMs: number): Promise<void> {
+    await this.reach();
+    await this.deps.link.command('session.wakeup', { sessionId: this.sessionId, action: { do: 'resume', resetsAtMs } });
+  }
+
+  private async reach(): Promise<void> {
+    const { link } = this.deps;
+    if (!await link.ready()) throw new Error(`The runner of this session cannot be reached now${link.problem ? ` (${link.problem})` : ''}.`);
   }
 
   openAsk(askId: string): Ask | undefined {

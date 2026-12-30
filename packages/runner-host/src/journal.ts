@@ -44,9 +44,14 @@ function apply(state: SessionState, body: LogBody): void {
       return;
     case 'ask':
       state.asks.push(body.ask);
+      state.waitingSince ??= Date.now();
       return;
     case 'answered':
       state.asks = state.asks.filter((ask) => ask.askId !== body.askId);
+      if (state.asks.length === 0) delete state.waitingSince;
+      return;
+    case 'wakeup':
+      state.wakeup = body.wakeup;
       return;
     case 'queue':
       state.queue = body.prompts;

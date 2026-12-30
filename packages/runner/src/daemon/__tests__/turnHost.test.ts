@@ -79,7 +79,7 @@ async function setup() {
   };
   const puppet = await connect();
   const start = (processId: string) => puppet.tell({ type: 'process.start', id: `start-${processId}`, processId, sessionId: 's1', args: ['-p'], env: {} });
-  return { backend, processes, saver, daemon, sent, puppet, connect, start };
+  return { backend, store, processes, saver, daemon, sent, puppet, connect, start };
 }
 
 describe('a session the host drives', () => {
@@ -137,6 +137,43 @@ describe('a session the host drives', () => {
     const next = await connect();
     next.tell({ type: 'process.start', id: 's', processId: 'p2', sessionId: 's1', args: [], env: {} });
     expect(await next.reply('s')).toMatchObject({ ok: true });
+  });
+
+  it('has a stopped VM started by the control server, and an idle one kept for the turn that is about to start', async () => {
+    const { store, daemon, sent, puppet, start } = await setup();
+    puppet.tell({ type: 'session.claim', id: 'c', sessionId: 's1' });
+    await puppet.reply('c');
+    const ensure = (id: string) => puppet.tell({ type: 'session.ensure', id, sessionId: 's1', waitingSince: '2026-12-29T00:00:00.000Z' });
+    const asked = () => sent.filter((m) => m.type === 'ensure');
+    const stop = async (id: string) => {
+      daemon.handleMessage({ type: 'rpc', id, method: 'session.stop', params: { sessionId: 's1' } });
+      await waitUntil(() => sent.some((m) => m.type === 'rpc_result' && m.id === id));
+      return sent.find((m) => m.type === 'rpc_result' && m.id === id);
+    };
+
+    ensure('up');
+    expect(await puppet.reply('up')).toMatchObject({ ok: true });
+    expect(asked()).toEqual([]);
+    expect(await stop('r1')).toMatchObject({ ok: false });
+    puppet.tell({ type: 'session.cancelEnsure', sessionId: 's1' });
+    ensure('again');
+    await puppet.reply('again');
+    start('p1');
+    await puppet.reply('start-p1');
+    expect(await stop('r2')).toMatchObject({ ok: true });
+
+    await store.stop('s1');
+    ensure('down');
+    await waitUntil(() => asked().length === 1);
+    expect(asked()[0]).toMatchObject({ sessionId: 's1', waitingSince: '2026-12-29T00:00:00.000Z' });
+    daemon.handleMessage({ type: 'ensured', id: (asked()[0] as { id: string }).id, error: { code: 'queued', message: 'later' } });
+    expect(await puppet.reply('down')).toMatchObject({ ok: false, error: { code: 'queued' } });
+
+    // The connection goes while it is asked.
+    ensure('lost');
+    await waitUntil(() => asked().length === 2);
+    daemon.handleDisconnect();
+    expect(await puppet.reply('lost')).toMatchObject({ ok: false, error: { code: 'runner_offline' } });
   });
 
   it('is told before its turns are ended when the daemon stops', async () => {

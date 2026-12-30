@@ -237,6 +237,8 @@ export interface RunnerRpcMethods {
   'session.save': { params: { sessionId: string; turn: number; have?: string[]; full?: boolean }; result: { save: SaveInfo } };
   /** The desktop holds this save: delete the file and leave its commits out of the next one. */
   'session.saveCopied': { params: { sessionId: string; saveId: string }; result: { dropped: boolean } };
+  /** Ends and saves the turn of a hosted session that waits for a person, so that its VM can stop. parked: false when it does not wait any more. */
+  'session.park': { params: { sessionId: string }; result: { parked: boolean } };
   /** The largest folders of a session: read now when its VM runs, else as of its last stop. `not_found` when never read. */
   'session.usage': { params: { sessionId: string }; result: SessionUsage };
   /** How many bytes of an uploaded file the runner holds (blob.put sends the rest). */
@@ -727,6 +729,16 @@ export type ControlToClient =
 
 // ---------- Runner <-> control server ----------
 
+/** A session that the turn host drives. */
+export interface HostedReport {
+  /** The turn the runner has counted for it. */
+  turn: number;
+  /** The host will start a turn in it by itself: a prompt, a timer or an answer is due. Its disks have to stay, since only a desktop could rebuild them. */
+  ahead?: true;
+  /** It has waited this long for a person to answer. Its turn can be parked: the answer then starts a new one. */
+  waitingMs?: number;
+}
+
 export interface RunnerInventorySession {
   sessionId: string;
   hostState: 'running' | 'stopped' | 'absent';
@@ -737,8 +749,7 @@ export interface RunnerInventorySession {
   bytes: { ws: number; home: number; docker: number };
   homeInStore?: boolean;
   processes: number;
-  /** Driven by the turn host, with the turn the runner has counted for it. */
-  hosted?: { turn: number };
+  hosted?: HostedReport;
   /** Absent when there are none, and from a runner before 0.1.21. */
   leftovers?: LeftoverProcess[];
   /** The session's save file, if one is waiting to be fetched. Also reported for a session that is otherwise gone. */
@@ -772,6 +783,14 @@ export type RunnerToControl =
     }
   /** A Claude process of a hosted session started, or ended. The inventory repeats the turn. */
   | { type: 'turn'; sessionId: string; turn: number; state: 'started' | 'ended' }
+  /**
+   * The turn host is about to start a turn in this session of the runner, and its VM is not
+   * up. Answered with `ensured`, after the same waits as a desktop's session.ensure.
+   * waitingSince: since when it has asked, for its place in the memory queue.
+   */
+  | { type: 'ensure'; id: string; sessionId: string; waitingSince: string }
+  /** That turn was stopped. */
+  | { type: 'cancel_ensure'; sessionId: string }
   /** At once when a turn's save was written or failed; the inventory repeats it. */
   | { type: 'save'; sessionId: string; turn: number; save?: SaveInfo; error?: string }
   | { type: 'event'; sessionId?: string; kind: string; detail?: Record<string, unknown> }
@@ -784,6 +803,8 @@ export type RunnerToControl =
 export type ControlToRunner =
   | { type: 'welcome'; protocolVersion: number; role: 'runner'; runnerId: string }
   | { type: 'rpc'; id: string; method: RunnerRpcMethod; params: unknown }
+  /** Answers `ensure`; without an error the VM is up. */
+  | { type: 'ensured'; id: string; error?: RpcError }
   | {
       type: 'open';
       channelId: number;

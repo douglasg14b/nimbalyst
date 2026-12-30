@@ -516,6 +516,13 @@ describe('RunnerService turn start', () => {
     await expect(service.refusedStartPrompt('s-1')).resolves.toBeNull();
   });
 
+  it('starts a new session at the usage limit when its runner keeps the prompt until that is over', async () => {
+    addSession('s-1');
+    usageGate = { check: vi.fn(async () => ({ limitType: 'five_hour', resetsAtMs: 1_800_000_000_000 })), remember: vi.fn() };
+    await expect(service.prepareHosted(ctx('s-1'))).rejects.toThrow(/usage limit reached/);
+    await expect(service.prepareHosted(ctx('s-1'), { waitsForLimit: true })).resolves.toMatchObject({ cwd: expect.any(String) });
+  });
+
   it('checks a fork\'s first turn but never a turn that continues the session\'s own conversation, and remembers a limit a runner turn hit', async () => {
     addSession('fork-1');
     usageGate = { check: vi.fn(async () => ({ limitType: 'seven_day', resetsAtMs: null })), remember: vi.fn() };

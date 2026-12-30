@@ -867,6 +867,46 @@ describe('making room for a new session', () => {
   });
 });
 
+describe('a session the runner starts by itself', () => {
+  const ensure = (r: ReturnType<typeof rig>, runnerId = 'r1') => r.lifecycle.ensureForRunner(runnerId, 's1', new Date(r.now).toISOString());
+
+  it('gets its stopped VM back with what is on record', async () => {
+    const r = rig();
+    r.hello();
+    const repo = { repoId: REPO, baseSha: C1, branch: 'main' };
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo: { ...repo, envKey: ENV } });
+    r.inventory([inv('s1', 'stopped', { ws: 1 })]);
+    r.replies['session.create'] = (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: false });
+    await ensure(r);
+    expect(r.store.getSession('s1')!.state).toBe('running');
+    expect(r.calls.at(-1)).toMatchObject({ method: 'session.create', params: { sessionId: 's1', setup: { repo } } });
+  });
+
+  it('is never rebuilt without its files, nor started for another runner', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('s1', 'stopped', { ws: 1 })]);
+    await expect(ensure(r, 'r2')).rejects.toMatchObject({ code: 'not_found' });
+    r.store.putSession({ ...r.store.getSession('s1')!, state: 'evicted' });
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'not_found', message: expect.stringContaining('your next message brings them back') });
+    expect(r.steps()).toEqual([]);
+  });
+
+  it('counts as made ready once a turn ran after a rebuild, also when there was no conversation to restore', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('s1', 'stopped', { ws: 1 })]);
+    r.store.putSession({ ...r.store.getSession('s1')!, state: 'evicted' });
+    const desktop = await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1' });
+    expect(desktop.rebuilt).toBe(true);
+    r.replies['session.create'] = (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: false });
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'not_found' });
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 's1', turn: r.store.getSession('s1')!.turn + 1, state: 'started' });
+    await ensure(r);
+    expect(r.store.getSession('s1')!.state).toBe('running');
+  });
+});
+
 describe('a runner without memory for the VM', () => {
   const LOW = "The runner is low on memory: 4 GB of its 56 GB is left, and this session's VM needs 6 GB.";
   const ensure = (r: ReturnType<typeof rig>, sessionId = 'new') => r.lifecycle.controlRpc('session.ensure', { sessionId, runnerId: 'r1' });
@@ -972,6 +1012,21 @@ describe('a runner without memory for the VM', () => {
     await report();
     await Promise.all([second, third]);
     expect(r.kinds('c').at(-1)).toBe('session.created');
+  });
+
+  it('ends the turn of a session that waits for a person when nothing is idle, and stops its VM', async () => {
+    const r = rig();
+    r.hello();
+    const waiting = (over: Partial<RunnerInventorySession>) => r.inventory([{ ...inv('asks', 'running', { ws: 1 }, 1), ...over }]);
+    waiting({ hosted: { turn: 1, waitingMs: 3 * MIN } });
+    r.replies['session.park'] = () => {
+      waiting({ processes: 0, save: save(1, 'asks'), hosted: { turn: 1, ahead: true, waitingMs: 3 * MIN } });
+      return { parked: true };
+    };
+    lowUntil(r, () => r.steps().includes('session.stop:asks'));
+    await ensure(r);
+    expect(r.steps().filter((step) => step !== 'session.create:new')).toEqual(['session.park:asks', 'session.stop:asks']);
+    expect(r.kinds('asks')).toContain('session.parked');
   });
 
   it('does not queue a session whose VM is up', async () => {

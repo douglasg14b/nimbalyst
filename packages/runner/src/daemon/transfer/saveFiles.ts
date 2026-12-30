@@ -36,6 +36,9 @@ export interface SessionState {
   turn: number;
   /** The turn host drives it: no desktop starts Claude in it. */
   hosted?: boolean;
+  /** What the turn host said last of its plans with it; see HostedReport. waitingSince: epoch ms. */
+  ahead?: boolean;
+  waitingSince?: number;
   /** What `turn` did is in no save yet. */
   unsaved?: boolean;
   save?: StoredSave;

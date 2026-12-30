@@ -24,6 +24,8 @@ export class ScriptedClaude {
   private readonly answers = new Map<string, (response: Json) => void>();
   private buffered = '';
   private failure = '';
+  /** Its turns so far are over. */
+  private ready: Promise<void> = Promise.resolve();
 
   constructor(handle: FakeHandle, script: ClaudeScript) {
     this.handle = handle;
@@ -31,7 +33,6 @@ export class ScriptedClaude {
     this.env = handle.spec.env;
     this.sessionId = this.args.find((arg) => arg.startsWith('--resume='))?.slice('--resume='.length)
       ?? (this.args.includes('--resume') ? this.args[this.args.indexOf('--resume') + 1] : randomUUID());
-    let turn = Promise.resolve();
     handle.stdin.on('data', (chunk: Buffer) => {
       this.buffered += chunk.toString('utf8');
       for (let nl = this.buffered.indexOf('\n'); nl !== -1; nl = this.buffered.indexOf('\n')) {
@@ -41,11 +42,11 @@ export class ScriptedClaude {
         const message = JSON.parse(line) as Json;
         if (message.type === 'control_response') this.answers.get(message.response.request_id)?.(message.response);
         else if (message.type === 'control_request') this.control(message);
-        else if (message.type === 'user') turn = turn.then(() => this.turn(script, message.message.content));
+        else if (message.type === 'user') this.ready = this.ready.then(() => this.turn(script, message.message.content));
       }
     });
     // stdin's end means: finish what you do, then leave.
-    handle.stdin.on('end', () => void turn.then(() => handle.exit(0)));
+    handle.stdin.on('end', () => void this.ready.then(() => handle.exit(0)));
   }
 
   /** Runs a command: hooks, permission when `ask`, and its result. */
@@ -63,6 +64,25 @@ export class ScriptedClaude {
   /** Presents a plan. The decision says whether to build it. */
   async exitPlan(plan: string): Promise<Json> {
     return this.tool('ExitPlanMode', { plan, planFilePath: '/tmp/plan.md' }, async () => 'approved', true);
+  }
+
+  /** Asks to be started again with this prompt. */
+  async wakeMeUp(delaySeconds: number, prompt: string): Promise<Json> {
+    return this.tool('ScheduleWakeup', { delaySeconds, prompt, reason: 'to look again' }, async () => 'scheduled');
+  }
+
+  /** Starts a command that outlives the turn. The returned function ends it, and Claude tells of it in a turn of its own. */
+  async inBackground(command: string): Promise<(news: string) => void> {
+    const task_id = `task-${randomUUID().slice(0, 8)}`;
+    const about = { task_id, session_id: this.sessionId };
+    await this.tool('Bash', { command, run_in_background: true }, async () => {
+      this.send({ type: 'system', subtype: 'task_started', task_type: 'local_bash', description: command, uuid: randomUUID(), ...about });
+      return `Command running in background with ID: ${task_id}`;
+    });
+    return (news) => {
+      this.send({ type: 'system', subtype: 'task_notification', status: 'completed', summary: command, output_file: `/tmp/${task_id}`, uuid: randomUUID(), ...about });
+      this.ready = this.ready.then(() => this.turn(async () => this.say(news), ''));
+    };
   }
 
   /** Calls a tool of one of the SDK's in-process servers; its text result. */

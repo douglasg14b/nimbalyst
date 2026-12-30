@@ -463,6 +463,18 @@ export async function startControlServer(config: ControlServerConfig): Promise<C
       case 'turn':
         lifecycle.turnReported(runner.runnerId, message);
         return;
+      case 'ensure': {
+        const { id } = message;
+        const reply = (error?: RpcError): void => send(runner.ws, { type: 'ensured', id, ...(error ? { error } : {}) });
+        lifecycle.ensureForRunner(runner.runnerId, message.sessionId, message.waitingSince).then(() => reply(), (err: unknown) => {
+          const { code, message: text } = toControlError(err);
+          reply({ code, message: text });
+        });
+        return;
+      }
+      case 'cancel_ensure':
+        lifecycle.cancelForRunner(runner.runnerId, message.sessionId);
+        return;
       case 'event':
         lifecycle.runnerEvent(runner.runnerId, message);
         return;

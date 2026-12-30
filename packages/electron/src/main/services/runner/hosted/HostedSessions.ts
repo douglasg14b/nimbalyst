@@ -62,6 +62,14 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
       this.deps.log.warn(`[runner] session ${sessionId}: a change was not sent to its runner: ${error.message}`));
   }
 
+  /** The user changed a setting that the runners work with. One that is away gets it when it is back. */
+  async configure(): Promise<void> {
+    const configuration = await this.deps.configuration([]);
+    for (const link of this.links.values()) {
+      if (link.isConnected) await link.request('configure', configuration);
+    }
+  }
+
   /**
    * Archived: the rest of its log is copied before the runner purges it. When the runner
    * cannot be reached the session stays, since the purge is tried again as well.

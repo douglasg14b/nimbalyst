@@ -4,9 +4,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { ProjectConfig } from '@nimbalyst/runner/protocol';
+import type { AskAnswer, ProjectConfig } from '@nimbalyst/runner/protocol';
 import type { ClaudeScript, ScriptedClaude } from '../../../runner/src/daemon/__tests__/scriptedClaude.ts';
 import type { TransferRig, TransferRigOptions } from '../../../runner/src/daemon/__tests__/transferRig.ts';
 import { CONFIG, Desktop, project, startHostRig, until } from './hostRig.ts';
@@ -82,6 +83,199 @@ describe('a turn while the desktop is away', () => {
     await until('the desktop is back and has it', () => desktop.ends('s1').length === 1);
     expect(texts(desktop, 's1')).toContain('all ten are done');
     expect(await desktop.client.controlRpc('state.sessions', {})).toMatchObject([{ sessionId: 's1', turn: 1 }]);
+  }, 30_000);
+});
+
+describe('what starts a turn while no desktop is there', () => {
+  const started = (rig: TransferRig): string[] => rig.claudes.map(({ content }) => (typeof content === 'string' ? content : content.map((part) => part.text ?? '').join('')));
+  const later = async (rig: TransferRig, desktop: Desktop): Promise<Desktop> => {
+    await desktop.close();
+    return connect(rig);
+  };
+  const asks = (sessionId: string, desktop: Desktop) => until('it asks', () => desktop.bodies(sessionId, 'ask').length > desktop.bodies(sessionId, 'answered').length);
+
+  it('runs the waiting prompts one after the other', async () => {
+    let go = false;
+    const { rig } = await start(async (claude, prompt) => {
+      await until('the desktop is gone', () => go);
+      claude.say(`did ${prompt}`);
+    });
+    const desktop = await connect(rig);
+    await desktop.create('s1');
+    for (const prompt of ['one', 'two', 'three']) await desktop.prompt('s1', prompt);
+    await desktop.close();
+    go = true;
+    await until('all three ran', () => started(rig).length === 3 && rig.processes().length === 0);
+
+    const back = await connect(rig);
+    await until('the desktop has them', () => back.ends('s1').length === 3);
+    expect(back.ends('s1').map(({ summary }) => summary)).toEqual(['did one', 'did two', 'did three']);
+  }, 30_000);
+
+  it('starts the stopped VM when a wakeup is due, and not when it was cancelled', async () => {
+    const { rig } = await start(async (claude, prompt) => {
+      if (prompt.startsWith('watch')) await claude.wakeMeUp(prompt === 'watch' ? 60 : 3600, 'look again');
+      claude.say('ok');
+    });
+    const desktop = await connect(rig);
+    await desktop.create('s1');
+    await desktop.create('s2');
+    await desktop.prompt('s1', 'watch');
+    await desktop.prompt('s2', 'watch later');
+    await until('both turns are over', () => desktop.ends('s1').length === 1 && desktop.ends('s2').length === 1);
+    const wakeup = desktop.bodies('s1', 'wakeup')[0].wakeup!;
+    expect(wakeup).toMatchObject({ kind: 'agent', prompt: 'look again', reason: 'to look again' });
+    expect(wakeup.fireAt - Date.now()).toBeGreaterThan(50_000);
+
+    const { wakeupId } = desktop.bodies('s2', 'wakeup')[0].wakeup!;
+    await desktop.host.command('session.wakeup', { sessionId: 's2', action: { do: 'cancel', wakeupId } });
+    await until('it is cancelled', () => desktop.bodies('s2', 'wakeup').length === 2);
+    await rig.stopSession('s1');
+    const vm = async () => (await desktop.client.controlRpc('state.sessions', {})).find(({ sessionId }) => sessionId === 's1')?.state;
+    expect(await vm()).toBe('stopped');
+    await rig.stopDaemon();
+    const db = new DatabaseSync(join(rig.dataDir, 'host', 'host.sqlite'));
+    db.prepare("UPDATE sessions SET state = json_set(state, '$.wakeup.fireAt', 1) WHERE session_id = 's1'").run(); // the minute passes
+    db.close();
+    await rig.startDaemon();
+    await until('it ran', () => desktop.ends('s1').length === 2);
+    expect(desktop.ends('s1')[1].outcome).toBe('completed');
+    expect(await vm()).toBe('running');
+    expect(desktop.bodies('s1', 'wakeup').at(-1)).toEqual({ kind: 'wakeup', wakeup: null });
+    expect(started(rig).filter((prompt) => prompt.includes('look again'))).toHaveLength(1);
+  }, 30_000);
+
+  it('goes on with a turn that a restart of the runner cut off, and with the prompts behind it', async () => {
+    let restarted = false;
+    const { rig } = await start(async (claude, prompt) => {
+      if (prompt === 'long work') await claude.bash('sleep 1000', { output: await until('never', () => false, 20_000).then(() => '', () => '') });
+      claude.say(restarted ? 'went on' : 'too early');
+    });
+    const desktop = await connect(rig);
+    await desktop.create('s1');
+    await desktop.prompt('s1', 'long work');
+    await desktop.prompt('s1', 'then this');
+    await until('it works', () => rig.claudes[0]?.content !== '' && rig.claudes.length === 1);
+    await until('its prompt is written down', () => desktop.bodies('s1', 'message').length > 0);
+    await desktop.close();
+    await rig.stopDaemon();
+    restarted = true;
+    await rig.startDaemon();
+
+    const back = await connect(rig);
+    await until('both are done', () => back.ends('s1').length === 3);
+    expect(back.ends('s1').map(({ outcome }) => outcome)).toEqual(['interrupted', 'completed', 'completed']);
+    expect(started(rig)[1]).toContain('was restarted');
+    expect(started(rig)[2]).toContain('then this');
+    expect(rig.claudes[1].sessionId).toBe(rig.claudes[0].sessionId);
+  }, 40_000);
+
+  it('keeps a question open while its VM is released or its runner restarts, and goes on with the answer', async () => {
+    const { rig } = await start(async (claude, prompt) => {
+      if (prompt === 'choose') await claude.askUser('Which colour?', ['Teal', 'Amber']);
+      else if (prompt === 'plan') await claude.exitPlan('build it');
+      claude.say(`heard: ${prompt}`);
+    });
+    let desktop = await connect(rig);
+    await desktop.create('s1');
+    await desktop.create('s2', { mode: 'planning' });
+    await desktop.prompt('s1', 'choose');
+    await desktop.prompt('s2', 'plan');
+    await asks('s1', desktop);
+    await asks('s2', desktop);
+    expect(await rig.parkSession('s1')).toBe(true);
+    await until('its Claude is gone', () => rig.processes().every(({ sessionId }) => sessionId !== 's1'));
+    await rig.stopSession('s1');
+    await rig.stopDaemon();
+    await rig.startDaemon();
+
+    desktop = await later(rig, desktop);
+    for (const id of ['s1', 's2']) {
+      expect(desktop.hello!.sessions.find(({ sessionId }) => sessionId === id)).toMatchObject({ status: 'waiting', asks: [{}] });
+      expect(texts(desktop, id)).not.toContain('cancelled');
+      expect(desktop.ends(id)).toEqual([]);
+    }
+    const answer = (sessionId: string, given: AskAnswer) =>
+      desktop.host.command('session.answer', { sessionId, askId: desktop.bodies(sessionId, 'ask')[0].ask.askId, answer: given });
+    expect(await answer('s1', { kind: 'question', answers: { 'Which colour?': 'Amber' } })).toEqual({ accepted: true });
+    expect(await answer('s2', { kind: 'plan', approved: true })).toEqual({ accepted: true });
+    await until('both went on', () => desktop.ends('s1').length === 1 && desktop.ends('s2').length === 1);
+    expect(texts(desktop, 's1')).toContain('Which colour?: Amber');
+    expect(desktop.ends('s2')[0].summary).toContain('approved your plan');
+    expect(desktop.bodies('s2', 'session').map(({ patch }) => patch.mode)).toContain('agent');
+  }, 40_000);
+
+  it('remembers a permission that was given after the turn was parked for the call it was about', async () => {
+    const { rig } = await start(async (claude) => {
+      const { behavior } = await claude.bash('make', { ask: true });
+      claude.say(`make: ${behavior}`);
+    });
+    const desktop = await connect(rig, [project('/projects/one', { trust: { trusted: true, mode: 'ask' } })]);
+    await desktop.create('s1');
+    await desktop.prompt('s1', 'go');
+    await asks('s1', desktop);
+    expect(await rig.parkSession('s1')).toBe(true);
+    await desktop.host.command('session.answer', { sessionId: 's1', askId: desktop.bodies('s1', 'ask')[0].ask.askId, answer: { kind: 'permission', decision: 'allow', scope: 'once' } });
+    await until('it went on', () => desktop.ends('s1').length === 1);
+    expect(desktop.ends('s1')[0].summary).toBe('make: allow');
+    expect(desktop.bodies('s1', 'ask')).toHaveLength(1);
+  }, 30_000);
+
+  it('closes the question of a parked turn when the user stops it', async () => {
+    const { rig } = await start(async (claude) => void await claude.askUser('Stay?', ['Yes']));
+    const desktop = await connect(rig);
+    await desktop.create('s1');
+    await desktop.prompt('s1', 'go');
+    await asks('s1', desktop);
+    await rig.parkSession('s1');
+    expect(await desktop.host.command('session.stop', { sessionId: 's1' })).toEqual({ stopped: true });
+    await until('it is over', () => desktop.ends('s1').length === 1);
+    expect(desktop.ends('s1')[0].outcome).toBe('stopped');
+    expect(texts(desktop, 's1')).toContain('cancelled');
+  }, 30_000);
+
+  it('gives Claude the next prompt while its background work goes on, and then the news of that', async () => {
+    let finish: ((news: string) => void) | undefined;
+    const { rig } = await start(async (claude, prompt) => {
+      if (prompt === 'build') finish = await claude.inBackground('make all');
+      claude.say(`did ${prompt}`);
+    });
+    const desktop = await connect(rig);
+    await desktop.create('s1');
+    await desktop.prompt('s1', 'build');
+    await until('it builds', () => finish !== undefined);
+    await desktop.prompt('s1', 'meanwhile');
+    await until('the second is answered', () => texts(desktop, 's1').includes('did meanwhile'));
+    expect(rig.claudes).toHaveLength(1);
+    expect(desktop.bodies('s1', 'status').at(-1)).not.toMatchObject({ status: 'idle' });
+    finish!('the build is done');
+    await until('it is over', () => desktop.bodies('s1', 'status').at(-1)?.status === 'idle');
+    expect(texts(desktop, 's1')).toContain('the build is done');
+    expect(desktop.ends('s1').at(-1)!.outcome).toBe('completed');
+    expect(desktop.ends('s1')[0]).toMatchObject({ outcome: 'completed', summary: 'did build', usage: {} });
+  }, 40_000);
+
+  it('goes on after a usage limit when the user wants that, before the prompts that waited', async () => {
+    const resetsAt = Math.floor(Date.now() / 1000) - 58; // over: 2 seconds are left of the minute after it
+    let limited = true;
+    const { rig } = await start(async (claude, prompt) => {
+      if (!limited) return claude.say(`did ${prompt.split('\n')[0]}`);
+      claude.send({ type: 'rate_limit_event', session_id: claude.sessionId, uuid: randomUUID(), rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: 'five_hour' } });
+      claude.fail("You've hit your session limit", { error: 'rate_limit' });
+    });
+    const desktop = await connect(rig);
+    await desktop.host.request('configure', { config: { ...CONFIG, resumeAfterUsageLimit: true } });
+    await desktop.create('s1');
+    await desktop.prompt('s1', 'one');
+    await desktop.prompt('s1', 'two');
+    await until('the limit stops it', () => desktop.ends('s1').length === 1);
+    await until('it waits for the reset', () => desktop.bodies('s1', 'wakeup').length === 1);
+    expect(desktop.bodies('s1', 'wakeup')[0].wakeup).toMatchObject({ kind: 'usage_limit' });
+    limited = false;
+    const { wakeupId } = desktop.bodies('s1', 'wakeup')[0].wakeup!;
+    await desktop.host.command('session.wakeup', { sessionId: 's1', action: { do: 'run', wakeupId } });
+    await until('both are done', () => desktop.ends('s1').length === 3);
+    expect(desktop.ends('s1').slice(1).map(({ summary }) => summary)).toEqual(['did Continue.', 'did two']);
   }, 30_000);
 });
 

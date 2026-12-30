@@ -101,6 +101,13 @@ export class SessionSaver {
     return this.files.get(sessionId)?.hosted === true;
   }
 
+  /** What the turn host has ahead with a session it drives. Kept: the control server asks before a restarted host has said it again. */
+  planned(sessionId: string, ahead: boolean, waitingSince: number | undefined): void {
+    if (!this.isHosted(sessionId)) return;
+    this.files.update(sessionId, (s) => Object.assign(s, { ahead, waitingSince }));
+    this.opts.changed?.();
+  }
+
   /** A Claude process started. Written at once: after a crash the turn must count as not saved. Without `turn` the runner counts. */
   started(sessionId: string, turn: number | undefined, have: string[]): number {
     return this.files.update(sessionId, (s) => {
@@ -223,7 +230,11 @@ export class SessionSaver {
   /** Adds saves, save errors and interrupted turns to the store's sessions, and the sessions of which only that is left. */
   inventory(sessions: RunnerInventorySession[]): RunnerInventorySession[] {
     const report = (state: SessionState | undefined): Pick<RunnerInventorySession, 'save' | 'saveError' | 'interruptedTurn' | 'hosted'> => ({
-      ...(state?.hosted ? { hosted: { turn: state.turn } } : {}),
+      ...(state?.hosted ? { hosted: {
+        turn: state.turn,
+        ...(state.ahead ? { ahead: true as const } : {}),
+        ...(state.waitingSince !== undefined ? { waitingMs: Math.max(0, Date.now() - state.waitingSince) } : {}),
+      } } : {}),
       ...(state?.save ? { save: saveInfo(state.save) } : {}),
       ...(state?.error ? { saveError: state.error } : {}),
       ...(state?.interruptedTurn !== undefined ? { interruptedTurn: state.interruptedTurn } : {}),

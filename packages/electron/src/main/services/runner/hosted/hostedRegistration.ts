@@ -23,6 +23,7 @@ import { ClaudeSettingsManager } from '../../ClaudeSettingsManager';
 import { getPermissionService } from '../../PermissionService';
 import { onSessionMetadataWritten } from '../../PGLiteSessionStore';
 import { getQueuedPromptsStore } from '../../RepositoryManager';
+import { getSettingsService } from '../../SettingsService';
 import { decryptMobileAttachments } from '../../SyncManager';
 import { forwardsSettingsEnv } from '../claudeConfig/settings';
 import { RUNNER_HOSTED_METADATA_KEY, RUNNER_METADATA_KEY, becomesHosted, readHostingRunner, readRunnerIdFromMetadata } from '../runnerMetadata';
@@ -76,7 +77,12 @@ async function hostConfig(): Promise<HostConfig> {
     githubToken,
     settingsEnv: Object.fromEntries(Object.entries(env).filter(([name]) => forwardsSettingsEnv(name))),
     claudeCode: { projectCommandsEnabled, userCommandsEnabled, promptSuggestions: ClaudeCodeDeps.promptSuggestionsEnabledLoader?.() ?? false },
+    resumeAfterUsageLimit: resumesAfterUsageLimit(),
   };
+}
+
+function resumesAfterUsageLimit(): boolean {
+  return getSettingsService().get('ai.usageLimitAutoResumeEnabled');
 }
 
 async function projectConfig(projectPath: string, cliEnv?: Record<string, string>): Promise<ProjectConfig> {
@@ -129,10 +135,15 @@ export function setUpHostedSessions(host: HostedApp): void {
       if (!session || ProviderFactory.getProvider('claude-code', sessionId) instanceof HostedTurnProvider) return;
       ProviderFactory.adoptProvider('claude-code', sessionId, new HostedTurnProvider(session));
     },
+    followStart: (sessionId) => {
+      const runnerId = sessions.get(sessionId)?.runnerId;
+      return runnerId ? getRunnerService().followStart(sessionId, runnerId, (text) => void addProgress(sessionId, text)) : () => {};
+    },
     turnEnded: (sessionId, _workspacePath, end) => {
       const runnerId = sessions.get(sessionId)?.runnerId;
       if (runnerId) {
-        getRunnerService().hostedTurnEnded(sessionId, runnerId).catch((error: Error) =>
+        const limit = end.limitType ? { limitType: end.limitType, resetsAtMs: end.resetsAtMs ?? null } : undefined;
+        getRunnerService().hostedTurnEnded(sessionId, runnerId, limit).catch((error: Error) =>
           runnerLog.warn(`[runner] session ${sessionId}: its save is fetched later: ${error.message}`));
       }
       host.onSettled(sessionId, end.outcome === 'failed' || end.outcome === 'usage_limit');
@@ -169,9 +180,9 @@ export function setUpHostedSessions(host: HostedApp): void {
         resumesConversation: !!(session.providerSessionId || session.branchedFromProviderSessionId),
         signal,
         onProgress: (text) => {
-          if (!signal.aborted) void addProgress(sessionId, session.workspacePath ?? '', text);
+          if (!signal.aborted) void addProgress(sessionId, text);
         },
-      });
+      }, { waitsForLimit: resumesAfterUsageLimit() });
       signal.throwIfAborted();
       await configure({ config: await hostConfig(), projects: [await projectConfig(projectPathOf(session), cliEnv)] });
       return { cwd, plugins, notices };
@@ -217,8 +228,9 @@ function concernsRunner(update: UpdateSessionMetadataPayload): boolean {
 }
 
 /** A line about a slow start, of the kind the transcript replaces with the next one. */
-async function addProgress(sessionId: string, workspacePath: string, text: string): Promise<void> {
+async function addProgress(sessionId: string, text: string): Promise<void> {
   try {
+    const { workspacePath = '' } = await sessionOf(sessionId);
     await AgentMessagesRepository.create({
       sessionId, source: 'claude-code', direction: 'output', hidden: false, createdAt: new Date(),
       content: JSON.stringify({ type: 'system', subtype: 'informational', level: 'notice', content: text }),

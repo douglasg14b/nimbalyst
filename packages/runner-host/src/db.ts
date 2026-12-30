@@ -5,15 +5,22 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
-import type { Ask, HostConfig, HostedSession, HostedStatus, LogBody, LogEntry, ProjectConfig, QueuedPrompt } from '@nimbalyst/runner/protocol';
+import type { Ask, AskAnswer, HostConfig, HostedSession, HostedStatus, LogBody, LogEntry, ProjectConfig, QueuedPrompt, Wakeup } from '@nimbalyst/runner/protocol';
 
 /** A session as the host keeps it: what the desktop knows of it, and what it has to do. */
 export interface SessionState extends HostedSession {
   status: HostedStatus;
-  /** The turn that runs. Still here when a new host starts: that turn was cut off. */
-  turn: { prompt: QueuedPrompt; startedAt: number; promptLogged?: boolean } | null;
+  /** The turn that runs. Still here when a new host starts: that turn was cut off. stopped: by the user, while it ran. */
+  turn: { prompt: QueuedPrompt; startedAt: number; promptLogged?: boolean; stopped?: boolean } | null;
   asks: Ask[];
+  /** Epoch ms: since when it has open asks. */
+  waitingSince?: number;
   queue: QueuedPrompt[];
+  wakeup: Wakeup | null;
+  /** What the answers that came after their turn was over say; the next turn starts with them when no ask is left. */
+  answers?: string[];
+  /** The decisions among them, by permissionKey: for when Claude makes the call again. */
+  decisions?: Record<string, AskAnswer>;
 }
 
 const SCHEMA = `
@@ -83,6 +90,7 @@ export class HostDb {
       githubToken: null,
       settingsEnv: {},
       claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false },
+      resumeAfterUsageLimit: false,
     };
   }
 
@@ -121,7 +129,7 @@ export class HostDb {
   }
 
   createSession(session: Omit<HostedSession, 'logId'>): SessionState {
-    const state: SessionState = { ...session, logId: randomUUID(), status: 'idle', turn: null, asks: [], queue: [] };
+    const state: SessionState = { ...session, logId: randomUUID(), status: 'idle', turn: null, asks: [], queue: [], wakeup: null };
     this.statement('INSERT INTO sessions (session_id, state, last_seq, confirmed_seq) VALUES (?, ?, 0, 0)').run(state.sessionId, JSON.stringify(state));
     this.states.set(state.sessionId, state);
     return state;

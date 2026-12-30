@@ -236,8 +236,10 @@ describe.skipIf(process.platform !== 'linux')('a session\'s turns', () => {
     progress = [];
     notices = [];
     sent = [];
+    // Read once: a state read that outlives its test must not connect to the next test's server, as a second computer would.
+    const { url: controlUrl, clientToken } = rig;
     service = new RunnerService({
-      settings: { get: () => ({ controlUrl: rig.url, clientToken: rig.clientToken, claudeToken: 'oauth-secret', githubToken: 'github-secret' }) },
+      settings: { get: () => ({ controlUrl, clientToken, claudeToken: 'oauth-secret', githubToken: 'github-secret' }) },
       createClient: () => new ControlClient(),
       sessions: {
         get: async (id) => sessions.get(id) ?? null,

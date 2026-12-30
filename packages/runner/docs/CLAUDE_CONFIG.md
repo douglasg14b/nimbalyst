@@ -61,7 +61,7 @@ An environment is not rebuilt when only the config changes: its key does not con
 
 On Windows, with Claude Code 2.1.341 on 2026-12-10, a `UserPromptSubmit` hook whose command does not exist ran through Git Bash (`bash -c`). It exited 127, the CLI reported `outcome: "error"`, and the turn went on.
 
-On Linux, the runner's pinned CLI (`@anthropic-ai/claude-agent-sdk-linux-x64` 0.3.329, probed in `node:24-bookworm-slim` on 2026-12-10) behaves as follows. The hooks reference agrees: "`sh -c` on macOS and Linux".
+On Linux, Claude Code 2.1.329 (`@anthropic-ai/claude-agent-sdk-linux-x64` 0.3.329, probed in `node:24-bookworm-slim` on 2026-12-10) behaves as follows. The hooks reference agrees: "`sh -c` on macOS and Linux".
 - **Shell form:** the command runs as `/bin/sh -c <command>`. That is dash on Debian and busybox ash on Alpine. It stays `/bin/sh` with `SHELL=/bin/bash`, with `SHELL=/usr/bin/zsh`, and with bash removed from the image.
 - **Exec form:** a hook with `args` is spawned directly, with no shell.
 - **`"shell": "powershell"`:** without PowerShell it fails with "no PowerShell executable (pwsh or powershell) was found on PATH".

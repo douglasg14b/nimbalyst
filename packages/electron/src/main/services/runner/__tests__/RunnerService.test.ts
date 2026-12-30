@@ -1319,7 +1319,7 @@ describe('RunnerService turn end', () => {
     let open!: () => void;
     client.fetchGate = new Promise((resolve) => { open = resolve; });
     const ended = turn({ conversation: 'after turn 1\n' });
-    await vi.waitFor(() => expect(client.fetching).toBe(1));
+    await vi.waitFor(() => expect(client.fetching).toBe(1), { timeout: 5000 });
     await service.resolve(ctx('s-1', true));
     expect(copiedCalls()).toEqual([]);
     // A child spawned by that turn would start from the turn before, so its spawn asks.

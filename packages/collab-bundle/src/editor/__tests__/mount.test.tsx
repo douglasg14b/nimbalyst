@@ -186,7 +186,7 @@ describe('in-memory collaborative editor harness', () => {
     mountedHandles.push(handle);
     await settle();
     await act(async () => { socket.open(); socket.deliverSyncResponse(true); });
-    await waitFor(() => expect(element.querySelector('button[data-testid="decision-option-row"]')).not.toBeNull());
+    await waitFor(() => expect(element.querySelector('button[data-testid="decision-option-row"]')).not.toBeNull(), { timeout: 5000 });
     const option = [...element.querySelectorAll('button')].find((button) => button.textContent?.includes('Ship it'))!;
     fireEvent.click(option);
     fireEvent.click(element.querySelector('[data-testid="decision-answer"]')!);

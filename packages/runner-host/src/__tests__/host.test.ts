@@ -1,13 +1,13 @@
 // @vitest-environment node
 // Runner sessions driven by the turn host: the real control server, daemon, host and
 // provider, with a scripted Claude, and a desktop that comes and goes.
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { AskAnswer, ProjectConfig } from '@nimbalyst/runner/protocol';
+import type { AskAnswer } from '@nimbalyst/runner/protocol';
 import type { ClaudeScript, ScriptedClaude } from '../../../runner/src/daemon/__tests__/scriptedClaude.ts';
 import type { TransferRig, TransferRigOptions } from '../../../runner/src/daemon/__tests__/transferRig.ts';
 import { CONFIG, Desktop, project, startHostRig, until } from './hostRig.ts';
@@ -23,8 +23,8 @@ async function start(claude: ClaudeScript, options: Omit<TransferRigOptions, 'cl
   return rest;
 }
 
-async function connect(rig: TransferRig, projects?: ProjectConfig[]): Promise<Desktop> {
-  const desktop = await Desktop.connect(rig, projects);
+async function connect(...args: Parameters<typeof Desktop.connect>): Promise<Desktop> {
+  const desktop = await Desktop.connect(...args);
   cleanups.push(() => desktop.close());
   return desktop;
 }
@@ -84,6 +84,32 @@ describe('a turn while the desktop is away', () => {
     await until('the desktop is back and has it', () => desktop.ends('s1').length === 1);
     expect(texts(desktop, 's1')).toContain('all ten are done');
     expect(await desktop.client.controlRpc('state.sessions', {})).toMatchObject([{ sessionId: 's1', turn: 1 }]);
+  }, 30_000);
+
+  it('costs a desktop that is back what it missed, and nothing for what it has', async () => {
+    const KB = 1024;
+    const { rig } = await start(async (claude) => {
+      for (let i = 0; i < 4; i++) await claude.bash('cat noise', { output: randomBytes(150 * KB).toString('base64') });
+    });
+    let desktop = await connect(rig);
+    await desktop.create('s1');
+    await desktop.prompt('s1', 'go');
+    await until('the first turn is over', () => desktop.ends('s1').length === 1);
+    const { logs } = desktop;
+    const comeBack = async (): Promise<number> => {
+      const before = rig.link.down();
+      desktop = await connect(rig, undefined, logs);
+      await until('it has all', () => logs.get('s1')!.at(-1)!.seq === desktop.hello?.sessions[0].lastSeq);
+      return rig.link.down() - before;
+    };
+    await desktop.close();
+    expect(await comeBack()).toBeLessThan(10 * KB);
+
+    await desktop.prompt('s1', 'and again');
+    await desktop.close();
+    await until('the second turn is over on the runner', () => rig.claudes.length === 2 && rig.processes().length === 0);
+    expect(await comeBack()).toBeLessThan(1000 * KB); // 600 KB of noise, once, a third larger as base64
+    expect(desktop.ends('s1')).toHaveLength(2);
   }, 30_000);
 });
 

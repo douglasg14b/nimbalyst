@@ -72,8 +72,22 @@ const transcript = async (sessionId) => JSON.stringify((await invoke('ai:loadSes
 const times = (text, part) => text.split(part).length - 1;
 const inDev = (sessionId, flag, command, input) => execFileSync('docker',
   ['exec', '-i', RUNNER.container, 'docker', 'exec', '-i', `nim-host-${sessionId}`, 'docker', 'exec', flag, 'nim-dev', ...command], { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'ignore'] }).trim();
+/** The dev container has a network of its own, so the API runs in it. Claude tries again until it is there. */
+const startApiIn = (id) => until(`the dev container of ${id}`, () => {
+  try {
+    inDev(id, '-i', ['sh', '-c', 'cat > /tmp/fakeApi.mjs'], readFileSync(join(simDir, 'fakeApi.mjs')));
+    inDev(id, '-d', ['node', '/tmp/fakeApi.mjs', String(API_PORT)]);
+    return true;
+  } catch {
+    return false;
+  }
+}, 10 * 60_000);
+/** The sessions that have a VM on the runner. */
+const onRunner = () => execFileSync('docker', ['exec', RUNNER.container, 'docker', 'ps', '--filter', 'name=nim-host-', '--format', '{{.Names}}'], { encoding: 'utf8' })
+  .split('\n').filter(Boolean).map((name) => name.slice('nim-host-'.length));
 
 let sessionId;
+let childId;
 try {
   await startApp();
   const saved = await invoke('runner:save-settings', {
@@ -86,16 +100,7 @@ try {
   sessionId = (await invoke('ai:createSession', 'claude-code', undefined, project, 'claude-code:haiku', 'session')).id;
   await invoke('sessions:update-metadata', sessionId, { metadata: { runner: { runnerId: RUNNER.id } } });
   await invoke('ai:sendMessage', 'RUN 6 sleep 3; date +%s%3N >> times.txt', undefined, sessionId, project);
-  // The dev container has a network of its own, so the API runs in it. Claude tries again until it is there.
-  await until('the dev container', () => {
-    try {
-      inDev(sessionId, '-i', ['sh', '-c', 'cat > /tmp/fakeApi.mjs'], readFileSync(join(simDir, 'fakeApi.mjs')));
-      inDev(sessionId, '-d', ['node', '/tmp/fakeApi.mjs', String(API_PORT)]);
-      return true;
-    } catch {
-      return false;
-    }
-  }, 10 * 60_000);
+  await startApiIn(sessionId);
   await until('the first tool call', async () => times(await transcript(sessionId), 'times.txt') > 1); // the prompt names it too
   await page.screenshot({ path: join(dir, 'running.png') });
 
@@ -119,6 +124,53 @@ try {
   // The stand-in for the API counts the tool results of the whole conversation.
   await until('the next prompt to continue the conversation', async () => /"6"/.test(await transcript(sessionId)));
 
+  // The agent starts another session and looks at its own dev server, and the app is closed again.
+  const others = new Set(onRunner());
+  const plan = {
+    start: [
+      ['Bash', { command: `node -e "require('http').createServer((_, res) => res.end('<!doctype html><meta charset=utf-8><title>Shop</title><body style=font-family:sans-serif;background:#fde68a><h1>The shop is open 🎉</h1><button>Buy</button>')).listen(5199, '127.0.0.1')" >/dev/null 2>&1 & sleep 1`, description: 'Start the dev server' }],
+      ['mcp__nimbalyst-browser__browser_open_session', { url: 'http://localhost:5199/' }],
+      ['mcp__nimbalyst-browser__browser_screenshot', { label: 'Start page' }],
+      ['mcp__nimbalyst-host__spawn_session', { title: 'Beside it', prompt: 'RUN 1 echo made beside it', reporting: 'final' }],
+    ],
+    updates: 1,
+    then: [],
+  };
+  await invoke('ai:sendMessage', `COORDINATE ${JSON.stringify(plan)}`, undefined, sessionId, project);
+  await until('the turn on the runner', async () => new Set((await transcript(sessionId)).match(/toolu_[a-z0-9]+/g)).size > 6);
+  await app.close();
+  childId = await until('a session of the agent', () => onRunner().find((id) => !others.has(id)), 5 * 60_000);
+  await startApiIn(childId);
+  await sleep(10_000);
+  await startApp();
+  const child = await until('the session in the list', async () => (await invoke('sessions:list', project)).sessions.find(({ id }) => id === childId));
+  check('a session that the agent started while the app was closed is in the list', child.title === 'Beside it', child.title);
+  await until("the other session's transcript", async () => (await transcript(childId)).includes('made beside it') && (await transcript(childId)).includes('finished'));
+  await until('the update about it', async () => (await transcript(sessionId)).includes('[Child Session Update]'));
+  check('the screenshot is in the transcript', times(await transcript(sessionId), 'iVBORw0KGgo') === 1);
+  await page.locator('[data-mode="agent"]').click();
+  // The app opens where it was left, and its session and the new one are tabs beside each other.
+  await page.locator('.session-tab', { hasText: 'Beside it' }).click();
+  await sleep(1_000);
+  await page.screenshot({ path: join(dir, 'child.png') });
+  await page.locator('.session-tab').first().click();
+  const picture = page.locator('.editor-screenshot-widget img');
+  await picture.waitFor({ timeout: 10_000 }).catch(() => {});
+  check('and shown there', await picture.count() === 1);
+  await picture.scrollIntoViewIfNeeded();
+  await sleep(500);
+  await page.screenshot({ path: join(dir, 'screenshot.png') });
+  await app.evaluate(({ Menu }) => {
+    const items = (menu) => menu.items.flatMap((item) => [item, ...(item.submenu ? items(item.submenu) : [])]);
+    items(Menu.getApplicationMenu()).find(({ label }) => /^(Settings|Preferences)/.test(label)).click();
+  });
+  await page.getByTestId('settings-route-runners').click();
+  const tools = page.getByTestId('runners-tools-browser');
+  await tools.scrollIntoViewIfNeeded();
+  await sleep(500);
+  await page.screenshot({ path: join(dir, 'settings.png') });
+  await page.locator('[data-mode="agent"]').click();
+
   // Stop, and a prompt that waited behind the stopped one.
   await invoke('ai:sendMessage', 'RUN 50 sleep 1', undefined, sessionId, project);
   await until('the long turn', async () => (await transcript(sessionId)).includes('"sleep 1"'));
@@ -135,7 +187,7 @@ try {
   log('FAIL', error.message);
   await page?.screenshot({ path: join(dir, 'failed.png') }).catch(() => {});
 } finally {
-  if (sessionId) await invoke('sessions:delete', sessionId).catch(() => {});
+  for (const id of [childId, sessionId]) if (id) await invoke('sessions:delete', id).catch(() => {});
   await sleep(2_000);
   await app?.close().catch(() => {});
 }

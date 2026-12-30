@@ -40,12 +40,13 @@ export class Desktop {
   readonly client: ControlClient;
   readonly host: HostClient;
   /** What it was sent and what it read, by session, without doubles. */
-  readonly logs = new Map<string, LogEntry[]>();
+  readonly logs: Map<string, LogEntry[]>;
   readonly runnerId: string;
   hello: HostHello | undefined;
 
-  constructor(client: ControlClient, runnerId: string, projects: ProjectConfig[]) {
+  constructor(client: ControlClient, runnerId: string, projects: ProjectConfig[], logs: Map<string, LogEntry[]>) {
     this.client = client;
+    this.logs = logs;
     this.runnerId = runnerId;
     this.host = new HostClient({
       client, runnerId, retryMs: 20,
@@ -58,10 +59,11 @@ export class Desktop {
     this.host.on('entry', (sessionId, _logId, entry) => this.add(sessionId, [entry]));
   }
 
-  static async connect(rig: TransferRig, projects: ProjectConfig[] = [project('/projects/one')]): Promise<Desktop> {
+  /** logs: what it has from before, when it is one that was there already. */
+  static async connect(rig: TransferRig, projects: ProjectConfig[] = [project('/projects/one')], logs = new Map<string, LogEntry[]>()): Promise<Desktop> {
     const client = new ControlClient({ reconnectMinMs: 20, reconnectMaxMs: 100 });
     await client.connect(rig.url, rig.clientToken);
-    const desktop = new Desktop(client, rig.runnerId, projects);
+    const desktop = new Desktop(client, rig.runnerId, projects, logs);
     await new Promise<void>((resolve) => desktop.host.once('connected', resolve));
     return desktop;
   }

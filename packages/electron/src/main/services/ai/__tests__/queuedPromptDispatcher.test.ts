@@ -7,7 +7,7 @@ import {
   type ClaimedQueuedPrompt,
   type QueuedPromptStoreLike,
 } from '../queuedPromptDispatcher';
-import { MAX_COALESCED_PROMPTS, mergeClaimedRun } from '../coalesceQueuedPrompts';
+import { MAX_COALESCED_PROMPTS, mergeClaimedRun } from '@nimbalyst/runtime/ai/server/services/coalesceQueuedPrompts';
 import { beginSessionStop } from '../sessionStopGeneration';
 import { QUEUED_PROMPT_STOPPED_MESSAGE } from '../../PGLiteQueuedPromptsStore';
 

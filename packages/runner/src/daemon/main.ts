@@ -440,7 +440,7 @@ async function main(): Promise<void> {
     file: hostFile,
     env: { PATH: process.env.PATH ?? '', HOME: hostDir, HOST_DIR: hostDir, UPLOADS_DIR: join(dataDir, 'blobs') },
     processes,
-    daemon: () => daemon,
+    sessions: () => daemon.hosted,
     logger,
   }) : undefined;
   if (!host) logger.error(`the turn host is missing (${hostFile}): this runner cannot run turns by itself`, { file: hostFile });

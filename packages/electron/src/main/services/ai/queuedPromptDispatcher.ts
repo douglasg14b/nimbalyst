@@ -1,6 +1,6 @@
 import type { DocumentContext } from '@nimbalyst/runtime/ai/server/types';
 import { releaseUndeliveredClaim } from './releaseUndeliveredClaim';
-import { mergeClaimedRun, selectCoalescibleRun } from './coalesceQueuedPrompts';
+import { mergeClaimedRun, selectCoalescibleRun } from '@nimbalyst/runtime/ai/server/services/coalesceQueuedPrompts';
 import {
   isSessionStopping,
   runWhenSessionStopEnds,

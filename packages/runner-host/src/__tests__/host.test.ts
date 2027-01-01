@@ -139,6 +139,30 @@ describe('what starts a turn while no desktop is there', () => {
     expect(back.ends('s1').map(({ summary }) => summary)).toEqual(['did one', 'did two', 'did three']);
   }, 30_000);
 
+  it('gives the prompts that waited to one turn, as the desktop does for its own sessions', async () => {
+    const seen: string[] = [];
+    let go = false;
+    const { rig } = await start(async (claude, prompt) => {
+      seen.push(prompt);
+      await until('all of them wait', () => go);
+      claude.say('done');
+    });
+    const desktop = await connect(rig);
+    await desktop.create('s1');
+    await desktop.create('s2', { title: 'Worker' });
+    const from = (actor: 'human' | 'agent') => ({ context: { promptProvenance: { actor, ...(actor === 'agent' ? { originSessionId: 's2' } : {}) } } });
+    await desktop.prompt('s1', 'one', from('human'));
+    await desktop.prompt('s1', 'two', from('human'));
+    await desktop.prompt('s1', 'three', { ...from('agent'), queuedAt: new Date().setHours(8, 5) });
+    await desktop.prompt('s1', '/compact', from('human'));
+    await desktop.prompt('s1', 'four', from('human'));
+    go = true;
+    await until('all of them ran', () => desktop.ends('s1').length === 4);
+    expect(seen[1]).toMatch(/^\[\d\d:\d\d · user\]\ntwo\n\n\[08:05 · session: Worker \(s2\)\]\nthree/);
+    expect([seen[0], ...seen.slice(2)].map((text) => text.split('\n')[0])).toEqual(['one', '/compact', 'four']);
+    expect(desktop.bodies('s1', 'status').flatMap(({ promptId, others }) => (promptId ? [[promptId, ...others ?? []].join()] : []))).toEqual(['one', 'two,three', '/compact', 'four']);
+  }, 30_000);
+
   it('starts the stopped VM when a wakeup is due, and not when it was cancelled', async () => {
     const { rig } = await start(async (claude, prompt) => {
       if (prompt.startsWith('watch')) await claude.wakeMeUp(prompt === 'watch' ? 60 : 3600, 'look again');

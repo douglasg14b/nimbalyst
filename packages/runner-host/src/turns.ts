@@ -1,20 +1,22 @@
 // Runs the sessions' turns: takes the next prompt, drives the provider through it, and
 // writes down what it says. Everything that starts a turn comes together here: prompts,
-// timers, news of background work, late answers and what a restart cut off. The desktop's
-// counterpart for its own sessions is MessageStreamingHandler; this one needs no window
-// and no desktop.
+// timers, news of background work, late answers and what a restart cut off. What a turn
+// asks a person is in asks.ts. The desktop's counterpart for its own sessions is
+// MessageStreamingHandler; this one needs no window and no desktop.
 import { randomUUID } from 'node:crypto';
 
 import type { RunnerExecution } from '@nimbalyst/runtime/ai/server/providers/claudeCode/runnerExecution';
 import type { DocumentContext, StreamChunk } from '@nimbalyst/runtime/ai/server/types';
-import type { Ask, AskAnswer, AskKind, HostMethods, LiveUpdate, LogBody, QueuedPrompt, TurnEnd, Wakeup } from '@nimbalyst/runner/protocol';
+import type { HostMethods, LiveUpdate, LogBody, QueuedPrompt, TurnEnd, Wakeup } from '@nimbalyst/runner/protocol';
 import type { Logger } from '@nimbalyst/runner/log';
 
+import { Asks } from './asks.ts';
 import type { Attachments } from './attachments.ts';
-import { answerRow, answersPrompt, answerText, closesOne, continuation, own, permissionKey, usageLimitWakeup, WAKE_ORIGIN, WAKEUP_ORIGIN } from './continuations.ts';
+import { closesOne, continuation, own, usageLimitWakeup, WAKE_ORIGIN, WAKEUP_ORIGIN } from './continuations.ts';
 import type { DaemonLink } from './daemonLink.ts';
 import type { SessionState } from './db.ts';
 import type { Journal } from './journal.ts';
+import { nextPrompt } from './nextPrompt.ts';
 import { HostedProvider } from './provider.ts';
 
 const SUMMARY_CHARS = 500;
@@ -35,10 +37,8 @@ export interface TurnsOptions {
 }
 
 interface Running {
-  /** By the user. */
-  stopped: boolean;
-  /** Its Claude was ended while it waited for a person: the questions stay open. */
-  parked: boolean;
+  /** user: stopped. runner: its Claude was ended while it waited for a person, and the questions stay open. */
+  endedBy: 'user' | 'runner' | null;
   /** Claude has answered, and only background work goes on. */
   answered: boolean;
   /** Ends the wait for the VM. */
@@ -63,8 +63,7 @@ export class Turns {
   private readonly providers = new Map<string, HostedProvider>();
   /** What `ahead` was last told. */
   private readonly reported = new Map<string, string>();
-  /** The tool calls that wait for a form's answer, by ask. */
-  private readonly forms = new Map<string, (answer: AskAnswer) => void>();
+  readonly asks: Asks;
   private stopping = false;
 
   constructor({ journal, attachments, live, link, ahead, prepare, logger }: TurnsOptions) {
@@ -75,6 +74,16 @@ export class Turns {
     this.ahead = ahead;
     this.prepare = prepare;
     this.log = logger;
+    this.asks = new Asks({
+      journal,
+      turn: (sessionId) => {
+        const running = this.running.get(sessionId);
+        return !running || running.endedBy === 'runner' ? 'none' : running.endedBy === 'user' ? 'stopped' : 'waits';
+      },
+      isCutOff: (sessionId) => this.isCutOff(sessionId),
+      provider: (sessionId) => this.providers.get(sessionId),
+      next: (sessionId) => this.next(sessionId),
+    });
   }
 
   private get db(): Journal['db'] {
@@ -89,7 +98,7 @@ export class Turns {
     this.journal.write(sessionId, [
       // The user goes on without waiting for the limit.
       ...(wakeup?.kind === 'usage_limit' && !prompt.own ? [NO_WAKEUP] : []),
-      { kind: 'queue', prompts: [...queue, prompt] },
+      { kind: 'queue', prompts: [...queue, { queuedAt: Date.now(), ...prompt }] },
     ]);
     this.db.afterCommit(() => this.next(sessionId));
   }
@@ -115,7 +124,7 @@ export class Turns {
     const running = this.running.get(sessionId);
     if (!running && state.status === 'idle') return false;
     if (running) {
-      running.stopped = true;
+      running.endedBy = 'user';
       running.abort.abort();
     }
     this.providers.get(sessionId)?.abort();
@@ -123,18 +132,6 @@ export class Turns {
       this.rest(sessionId, { outcome: 'stopped' });
       this.db.afterCommit(() => this.next(sessionId));
     }
-    return true;
-  }
-
-  /** False when the question is no longer open. Part of the caller's transaction. */
-  answer(sessionId: string, askId: string, answer: AskAnswer): boolean {
-    const ask = this.db.session(sessionId)?.asks.find((a) => a.askId === askId);
-    if (!ask) return false;
-    const running = this.running.get(sessionId);
-    if (running && !running.parked) {
-      this.close(sessionId, askId, answer);
-      this.db.afterCommit(() => this.deliver(sessionId, ask.kind, askId, answer));
-    } else this.answerLate(sessionId, ask, answer);
     return true;
   }
 
@@ -158,17 +155,6 @@ export class Turns {
     const wakeup: Wakeup = { wakeupId: randomUUID(), kind: 'agent', prompt, reason, fireAt: Date.now() + delaySeconds * 1000 };
     this.journal.write(sessionId, [{ kind: 'wakeup', wakeup }]);
     return wakeup;
-  }
-
-  /** A form that a tool call shows. Resolves when it is answered, however long that takes; not when its Claude is ended first. */
-  form(sessionId: string, askId: string, data: Record<string, unknown>, signal: AbortSignal): Promise<AskAnswer> {
-    return new Promise((resolve) => {
-      this.forms.set(askId, resolve);
-      signal.addEventListener('abort', () => {
-        if (this.forms.delete(askId) && !this.isCutOff(sessionId)) this.close(sessionId, askId, null);
-      }, { once: true });
-      this.ask(sessionId, 'form', askId, data);
-    });
   }
 
   /** The session is gone: archived or deleted. */
@@ -220,14 +206,14 @@ export class Turns {
   }
 
   private leaveOpen(sessionId: string, running: Running): void {
-    running.parked = true;
+    running.endedBy = 'runner';
     this.db.update(sessionId, (s) => (s.turn = null));
   }
 
   /** The runner ends the session's Claude, not the user and not Claude itself. Or has ended it: the provider may notice later. */
   private isCutOff(sessionId: string): boolean {
     const running = this.running.get(sessionId);
-    return this.stopping || (running ? running.parked : !this.db.session(sessionId)?.turn);
+    return this.stopping || (running ? running.endedBy === 'runner' : !this.db.session(sessionId)?.turn);
   }
 
   /** What the provider writes about a question because its Claude was ended: the question is still open. */
@@ -246,7 +232,7 @@ export class Turns {
     if (this.stopping) return;
     for (const { sessionId, wakeup, waitingSince } of this.db.sessions()) {
       if (wakeup && wakeup.fireAt <= now) this.fire(sessionId, wakeup);
-      if (waitingSince !== undefined && now - waitingSince > PARK_AFTER_MS && this.running.get(sessionId)?.parked === false) void this.park(sessionId);
+      if (waitingSince !== undefined && now - waitingSince > PARK_AFTER_MS && this.running.get(sessionId)?.endedBy === null) void this.park(sessionId);
       if (this.running.get(sessionId)?.answered) this.next(sessionId); // its Claude may take a prompt by now
     }
   }
@@ -293,16 +279,16 @@ export class Turns {
     if (!state || this.stopping || state.queue.length === 0 || state.asks.length > 0 || state.wakeup?.kind === 'usage_limit') return;
     const before = this.running.get(sessionId);
     // Claude has answered, and takes the next prompt while its background work goes on.
-    if (before && (before.stopped || !before.answered || !this.providers.get(sessionId)?.canTakeIdleWakeNow())) return;
-    const [prompt, ...rest] = state.queue;
+    if (before && (before.endedBy === 'user' || !before.answered || !this.providers.get(sessionId)?.canTakeIdleWakeNow())) return;
+    const { prompt, others } = nextPrompt(state.queue, (id) => this.db.session(id)?.title);
     const end = this.ends.get(sessionId);
     this.ends.delete(sessionId);
     // In this order: at no entry does the session look as if it had nothing to do.
     this.journal.write(sessionId, [
-      { kind: 'status', status: 'running', promptId: prompt.promptId, ...(end ? { end } : {}) },
-      { kind: 'queue', prompts: rest },
-    ], (s) => (s.turn = { prompt, startedAt: Date.now() }));
-    const running: Running = { stopped: false, parked: false, answered: false, abort: new AbortController(), text: '', done: Promise.resolve() };
+      { kind: 'status', status: 'running', promptId: prompt.promptId, ...(others.length > 0 ? { others } : {}), ...(end ? { end } : {}) },
+      { kind: 'queue', prompts: state.queue.slice(1 + others.length) },
+    ], (s) => (s.turn = { prompt, ...(others.length > 0 ? { merged: true } : {}), startedAt: Date.now() }));
+    const running: Running = { endedBy: null, answered: false, abort: new AbortController(), text: '', done: Promise.resolve() };
     this.running.set(sessionId, running);
     running.done = this.run(state, prompt, running, before !== undefined)
       .catch((err: Error) => {
@@ -333,7 +319,7 @@ export class Turns {
         await this.link.claudeEnded(sessionId);
         const cwd = await this.link.vmReady(sessionId, running.abort.signal);
         if (this.stopping) return; // `turn` stays: the next host sees that it was cut off
-        if (running.stopped) return this.rest(sessionId, { outcome: 'stopped' });
+        if (running.endedBy === 'user') return this.rest(sessionId, { outcome: 'stopped' });
         if (cwd && cwd !== state.cwd) this.db.update(sessionId, (s) => (s.cwd = cwd));
       }
       const problems = await this.prepare(sessionId);
@@ -357,7 +343,7 @@ export class Turns {
       for await (const chunk of provider.sendMessage(prompt.text, context, sessionId, [], state.projectPath, this.attachments.forProvider(sessionId, prompt.attachments))) {
         if (!this.isCurrent(sessionId, running)) continue;
         this.chunk(sessionId, chunk, running, end);
-        if (chunk.type !== 'complete' || end.outcome !== 'completed' || running.stopped || over || this.isCutOff(sessionId)) continue;
+        if (chunk.type !== 'complete' || end.outcome !== 'completed' || running.endedBy === 'user' || over || this.isCutOff(sessionId)) continue;
         await provider.flush();
         const whole = { ...end, ...summary(running.text) };
         if (this.goesOn(provider)) {
@@ -375,8 +361,8 @@ export class Turns {
       Object.assign(end, { outcome: 'failed', error: (err as Error).message });
     }
     await provider.flush();
-    if (over || running.parked || !this.isCurrent(sessionId, running)) return;
-    if (running.stopped) end.outcome = 'stopped';
+    if (over || running.endedBy === 'runner' || !this.isCurrent(sessionId, running)) return;
+    if (running.endedBy === 'user') end.outcome = 'stopped';
     else if (this.stopping) return;
     else if (end.outcome === 'completed' && this.goesOn(provider)) return;
     this.rest(sessionId, { ...end, ...summary(running.text) });
@@ -417,13 +403,11 @@ export class Turns {
 
   /** The turn is over. Questions nobody can answer any more are closed. */
   private rest(sessionId: string, end: TurnEnd): void {
-    const asks = this.db.session(sessionId)?.asks ?? [];
-    for (const { askId } of asks) this.forms.delete(askId);
     const whole = { ...this.ends.get(sessionId), ...end };
     this.ends.delete(sessionId);
     this.db.transaction(() => {
       this.journal.write(sessionId, [
-        ...asks.flatMap((ask): LogBody[] => [{ kind: 'answered', askId: ask.askId, answer: null }, { kind: 'message', message: answerRow(ask, null) }]),
+        ...this.asks.abandon(sessionId),
         { kind: 'status', status: 'idle', end: whole },
       ], (s) => {
         s.turn = null;
@@ -459,13 +443,10 @@ export class Turns {
     on('session:providerSessionReceived', (d) => this.journal.write(d.sessionId, [{ kind: 'session', patch: { providerSessionId: d.providerSessionId as string } }]));
     on('session:providerSessionExpired', (d) => this.journal.write(d.sessionId, [{ kind: 'session', patch: { providerSessionId: null } }]));
 
-    on('askUserQuestion:pending', (d) => this.ask(d.sessionId, 'question', d.questionId as string, d));
-    on('exitPlanMode:confirm', (d) => this.ask(d.sessionId, 'plan', d.requestId as string, d));
-    on('toolPermission:pending', (d) => this.ask(d.sessionId, 'permission', d.requestId as string, d));
-    // Also after an answer from here, which has closed it already.
-    const closed = (id: 'questionId' | 'requestId') => (d: Payload): void => {
-      if (!this.isCutOff(d.sessionId)) this.close(d.sessionId, d[id] as string, null);
-    };
+    on('askUserQuestion:pending', (d) => this.asks.open(d.sessionId, 'question', d.questionId as string, d));
+    on('exitPlanMode:confirm', (d) => this.asks.open(d.sessionId, 'plan', d.requestId as string, d));
+    on('toolPermission:pending', (d) => this.asks.open(d.sessionId, 'permission', d.requestId as string, d));
+    const closed = (id: 'questionId' | 'requestId') => (d: Payload): void => this.asks.closed(d.sessionId, d[id] as string);
     on('askUserQuestion:answered', closed('questionId'));
     on('askUserQuestion:cancelled', closed('questionId'));
     on('exitPlanMode:resolved', closed('requestId'));
@@ -475,7 +456,8 @@ export class Turns {
     const settled = (d: Payload): void => {
       if (!d.sessionId || this.running.has(d.sessionId) || this.stopping || provider.isLeadBusy()) return;
       const state = this.db.session(d.sessionId);
-      if (state && state.status !== 'idle' && state.queue.length === 0) this.rest(d.sessionId, { outcome: 'completed' });
+      // Without a turn it was parked: its question stays open.
+      if (state?.turn && state.status !== 'idle' && state.queue.length === 0) this.rest(d.sessionId, { outcome: 'completed' });
     };
     on('subagents:drainSettled', settled);
     on('teammates:allCompleted', settled);
@@ -489,69 +471,6 @@ export class Turns {
     if (state.asks.length > 0) provider.onIdleWakeHeld();
     // After the provider's own work on the event.
     setImmediate(() => this.next(sessionId));
-  }
-
-  // ---------- questions ----------
-
-  private ask(sessionId: string, kind: AskKind, askId: string, data: Record<string, unknown>): void {
-    const { decisions } = this.db.session(sessionId) ?? {};
-    const key = kind === 'permission' && decisions ? permissionKey(data) : '';
-    const decided = decisions?.[key];
-    if (decided) {
-      this.db.update(sessionId, (s) => delete s.decisions![key]);
-      setImmediate(() => this.deliver(sessionId, kind, askId, decided)); // the provider waits for it from now on
-      return;
-    }
-    this.journal.write(sessionId, [{ kind: 'status', status: 'waiting' }, { kind: 'ask', ask: { askId, kind, data } }]);
-  }
-
-  private close(sessionId: string, askId: string, answer: AskAnswer | null): void {
-    const state = this.db.session(sessionId);
-    if (!state?.asks.some((ask) => ask.askId === askId)) return;
-    const goesOn = state.status === 'waiting' && state.asks.length === 1 && !this.running.get(sessionId)?.stopped;
-    this.journal.write(sessionId, [
-      { kind: 'answered', askId, answer },
-      ...(goesOn ? [{ kind: 'status', status: 'running' } satisfies LogBody] : []),
-    ]);
-    // News of background work, held for the question.
-    if (goesOn) this.db.afterCommit(() => this.next(sessionId));
-  }
-
-  private deliver(sessionId: string, kind: AskKind, askId: string, answer: AskAnswer): void {
-    if (kind === 'form') {
-      this.forms.get(askId)?.(answer);
-      this.forms.delete(askId);
-      return;
-    }
-    const provider = this.providers.get(sessionId);
-    if (!provider) return;
-    if (kind === 'question') {
-      if (answer.kind === 'question') provider.resolveAskUserQuestion(askId, answer.answers, sessionId);
-      else provider.rejectAskUserQuestion(askId, new Error('User cancelled'));
-    } else if (kind === 'permission') {
-      provider.resolveToolPermission(askId, answer.kind === 'permission' ? { decision: answer.decision, scope: answer.scope } : { decision: 'deny', scope: 'once' }, sessionId);
-    } else if (kind === 'plan') {
-      const { approved, clearContext, feedback } = answer.kind === 'plan' ? answer : { approved: false, clearContext: undefined, feedback: undefined };
-      provider.resolveExitPlanModeConfirmation(askId, { approved, clearContext, feedback }, sessionId);
-    }
-  }
-
-  /** No turn waits for it any more: once every question is answered, a new turn starts with what was said. */
-  private answerLate(sessionId: string, ask: Ask, answer: AskAnswer): void {
-    const { asks, queue, answers = [] } = this.db.session(sessionId)!;
-    const said = [...answers, answerText(ask, answer)];
-    const isLast = asks.length === 1;
-    this.journal.write(sessionId, [
-      ...(isLast ? [{ kind: 'queue', prompts: [answersPrompt(said), ...queue] } satisfies LogBody] : []),
-      { kind: 'message', message: answerRow(ask, answer) },
-      ...(answer.kind === 'plan' && answer.approved ? [{ kind: 'session', patch: { mode: 'agent' } } satisfies LogBody] : []),
-      { kind: 'answered', askId: ask.askId, answer },
-    ], (s) => {
-      if (isLast) delete s.answers;
-      else s.answers = said;
-      if (ask.kind === 'permission' && answer.kind === 'permission') s.decisions = { ...s.decisions, [permissionKey(ask.data)]: answer };
-    });
-    this.db.afterCommit(() => this.next(sessionId));
   }
 }
 

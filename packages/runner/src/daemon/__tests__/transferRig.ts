@@ -150,7 +150,7 @@ export async function startTransferRig(dir: string, options: TransferRigOptions 
       env: { PATH: process.env.PATH ?? '', HOME: join(dir, 'data', 'host'), HOST_DIR: join(dir, 'data', 'host'), UPLOADS_DIR: join(dir, 'data', 'blobs') },
       docker,
       processes,
-      daemon: () => daemon,
+      sessions: () => daemon.hosted,
       restartMs: 50,
       logger: options.logger,
     }) : undefined;

@@ -18,10 +18,11 @@ const updates: string[] = [];
 
 beforeAll(async () => {
   let dir: string;
-  ({ rig, dir, stop } = await startHostRig(async (claude, prompt) => {
+  ({ rig, dir, stop } = await startHostRig(async (claude, labelled) => {
+    const prompt = labelled.replace(/^\[\d\d:\d\d · session: .*\]\n/, ''); // who gave it
     const name = Object.keys(scripts).find((start) => prompt.startsWith(start));
     if (name) return scripts[name](claude, prompt);
-    updates.push(prompt);
+    updates.push(...prompt.split(/(?=\[Child Session Update\])/).filter((part) => part.startsWith('[Child'))); // one turn may have several
     claude.say('noted');
   }));
   repo = giveProject(rig, dir);
@@ -76,7 +77,7 @@ describe('a session that starts others', () => {
     };
     await connect();
     await desktop.prompt('boss', 'what came of it');
-    await until('it is read', () => results.length === 3 && desktop.ends('boss').length === 4);
+    await until('it is read', () => results.length === 3 && desktop.ends('boss').at(-1)?.summary === 'all read');
 
     expect(spawned.map(({ startsAt }) => startsAt)).toEqual([made, made]);
     expect(spawned[0].warning).toContain('1 files of your checkout are not committed');
@@ -88,11 +89,11 @@ describe('a session that starts others', () => {
       expect(update).toContain(`Branch: ${branch} at `);
       expect(update).toContain(`- Assistant: ${part} is done: make part ${part}`);
       expect(git(rig.workspace('boss'), 'show', '--stat', '--format=%P', `refs/remotes/${branch}`)).toContain(made);
-      expect(JSON.parse(results[i])).toMatchObject({ sessionId, status: 'idle', originalPrompt: `make part ${part}`, fullResponse: `${part} is done: make part ${part}`, pendingPrompt: null });
+      expect(JSON.parse(results[i])).toMatchObject({ sessionId, status: 'idle', originalPrompt: expect.stringContaining(`\nmake part ${part}`), fullResponse: `${part} is done: make part ${part}`, pendingPrompt: null });
     }
     expect(JSON.parse(results[2]).map(({ title }: { title: string }) => title)).toEqual(['Part one', 'Part two']);
     const shown = desktop.bodies('boss', 'message').map(({ message }) => message).filter(({ content, direction }) => direction === 'input' && content.includes('Child Session Update'));
-    expect(shown).toHaveLength(2);
+    expect(shown.length).toBeGreaterThan(0);
     expect(shown[0].metadata).toMatchObject({ promptProvenance: { actor: 'agent', origin: 'child-session-update', messageKind: 'report' } });
   }, 60_000);
 
@@ -183,7 +184,7 @@ describe('a session that starts others', () => {
     expect(said[2]).toBe('claude-code:haiku');
     expect(said[3]).toContain('Too many child sessions running at once (1/1');
     expect(interrupted).toMatchObject({ statusBeforeQueue: 'running', interrupted: true });
-    expect(said[4]).toContain('2. "do this instead"');
+    expect(said[4]).toMatch(/2\. "\[\d\d:\d\d · session: strict \(strict\)\]\s+do this instead"/);
     expect(said[4]).toContain('"done instead"');
     expect(said[5]).toContain('has started 1 sessions');
     expect(said[6]).toContain('not found on this runner'); // of another project

@@ -1,5 +1,6 @@
-// The one way anything about a session changes: its state and the log entries that say so
-// are written together, and the desktops are told afterwards.
+// The one way anything that a desktop sees of a session changes: its state and the log
+// entries that say so are written together, and the desktops are told afterwards. What only
+// the host needs to remember is written with HostDb.update.
 import type { LogBody, LogEntry } from '@nimbalyst/runner/protocol';
 
 import { noteReport } from './childReports.ts';
@@ -62,5 +63,8 @@ function apply(state: SessionState, body: LogBody): void {
       return;
     case 'message':
     case 'desktop':
+      return;
+    default:
+      body satisfies never;
   }
 }

@@ -119,7 +119,7 @@ describe('the tools of a runner session', () => {
     await run('t1', 'tell the desktop', async (claude) => {
       await until('the desktop is away', () => away);
       results.push(await claude.mcp('nimbalyst-host', 'forward_port', { port: 5173 }));
-      results.push(await claude.mcp('nimbalyst-host', 'notify_user', { title: 'Done', body: 'Have a look' }));
+      results.push(await claude.mcp('nimbalyst-host', 'notify_user', { title: 'Done', body: 'Have a look', urgency: 'critical' }));
       results.push(await claude.mcp('nimbalyst-host', 'appearance_set_theme', { theme: 'light' }));
       results.push(await claude.mcp('nimbalyst-host', 'appearance_set_theme', {}));
       results.push(await claude.mcp('nimbalyst-host', 'settings_get_overview', {}));
@@ -131,7 +131,7 @@ describe('the tools of a runner session', () => {
     await over('t1');
     expect(desktop.bodies('t1', 'desktop').map(({ task }) => task)).toEqual([
       { do: 'port', port: 5173 },
-      { do: 'notify', title: 'Done', body: 'Have a look' },
+      { do: 'notify', title: 'Done', body: 'Have a look', urgency: 'critical' },
       { do: 'setting', tool: 'appearance_set_theme', args: { theme: 'light' } },
     ]);
     expect(results[0]).toContain('http://localhost:5173/');
@@ -253,6 +253,14 @@ describe('a form', () => {
     await over('f1');
     expect(JSON.parse(result)).toMatchObject({ answers: { go: true } });
     expect(desktop.bodies('f1', 'status').map(({ status }) => status)).toEqual(['running', 'waiting', 'running', 'idle']);
+  });
+
+  it('is refused when a field lacks what its widget needs', async () => {
+    let result = '';
+    await run('f0', 'ask badly', async (claude) => void (result = await claude.mcp('nimbalyst', 'PromptForUserInput', { fields: [{ type: 'editText', id: 'draft', label: 'Edit it' }] })));
+    await over('f0');
+    expect(result).toContain('editText needs initialText');
+    expect(desktop.bodies('f0', 'ask')).toEqual([]);
   });
 
   it('stays open when its turn is parked, and the answer goes on with it', async () => {

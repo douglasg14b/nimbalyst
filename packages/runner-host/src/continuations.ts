@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 
 import { exitPlanModeDenialReason } from '@nimbalyst/runtime/ai/exitPlanModeDeferral';
 import { DISMISSED_ANSWER_TEXT } from '@nimbalyst/runtime/ai/server/providers/claudeCode/askUserQuestion';
+import { planUsageLimitResume, USAGE_LIMIT_RESUME_PROMPT, USAGE_LIMIT_RESUME_REASON } from '@nimbalyst/runtime/ai/server/services/usageLimitResume';
 import type { Ask, AskAnswer, LogMessage, QueuedPrompt, Wakeup } from '@nimbalyst/runner/protocol';
 
 /** `origin` of a prompt the provider itself asked for: a background task or teammate has news. */
@@ -18,16 +19,6 @@ const CONTINUE_PROMPT =
   + 'Your files and this conversation are intact. Shell commands and servers you had running in the background have ended: '
   + 'start them again if you still need them. Pick up where you left off.</NIMBALYST_SYSTEM_MESSAGE>';
 
-const USAGE_LIMIT_PROMPT =
-  'Continue.\n\n<NIMBALYST_SYSTEM_MESSAGE>Your previous turn stopped because the Claude usage limit was reached. '
-  + 'The limit has now reset. Pick up where you left off.</NIMBALYST_SYSTEM_MESSAGE>';
-
-/** Let the limit actually clear before the first request. */
-const RESUME_BUFFER_MS = 60_000;
-/** Sessions stopped by the same limit go on one after another, not all at once. */
-const RESUME_STAGGER_MS = 30_000;
-const MAX_RESUME_AHEAD_MS = 7 * 24 * 60 * 60 * 1000;
-
 export function own(text: string, origin?: string, promptId: string = randomUUID()): QueuedPrompt {
   return { promptId, text, ...(origin ? { origin } : {}), own: true };
 }
@@ -38,15 +29,10 @@ export function continuation({ prompt, promptLogged }: { prompt: QueuedPrompt; p
 }
 
 /** `others`: sessions that wait for the limit already. Null: the reset is too far away. */
-export function usageLimitWakeup(resetsAtMs: number, others: number, now = Date.now()): Wakeup | null {
-  if (!Number.isFinite(resetsAtMs) || resetsAtMs - now > MAX_RESUME_AHEAD_MS) return null;
-  return {
-    wakeupId: randomUUID(),
-    kind: 'usage_limit',
-    prompt: USAGE_LIMIT_PROMPT,
-    reason: 'Resuming after the usage limit reset',
-    fireAt: Math.max(resetsAtMs, now) + RESUME_BUFFER_MS + others * RESUME_STAGGER_MS,
-  };
+export function usageLimitWakeup(resetsAtMs: number, others: number): Wakeup | null {
+  const plan = planUsageLimitResume({ resetsAtMs, now: Date.now(), otherPendingResumes: others });
+  if ('skip' in plan) return null;
+  return { wakeupId: randomUUID(), kind: 'usage_limit', prompt: USAGE_LIMIT_RESUME_PROMPT, reason: USAGE_LIMIT_RESUME_REASON, fireAt: plan.fireAt };
 }
 
 /** All of a session's late answers in one prompt. */

@@ -8,10 +8,10 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 
 import { errorMessage, isLogLevel, noopLogger, type Logger } from '../log/logger.ts';
-import type { DaemonToHost, HostToDaemon } from '../protocol/hostIpc.ts';
-import type { RunnerDaemon } from './daemon.ts';
+import type { DaemonToHost, HostRequest, HostRequests, HostToDaemon } from '../protocol/hostIpc.ts';
 import { DaemonError, toRpcError } from './errors.ts';
 import { handleFromChild, type ExecHandle, type ExitStatus } from './exec.ts';
+import type { HostedSessions } from './hostedSessions.ts';
 import type { ProcessManager } from './processManager.ts';
 import { runInSession } from './sessionExec.ts';
 
@@ -21,7 +21,7 @@ export interface TurnHostOptions {
   /** Its whole environment. HOST_DIR is where it keeps its database. */
   env: Record<string, string>;
   processes: Pick<ProcessManager, 'localStdin' | 'localEof' | 'kill' | 'killSession'>;
-  daemon: () => Pick<RunnerDaemon, 'startHosted' | 'claim' | 'hostedTarget' | 'ensureHosted' | 'cancelEnsure' | 'planned' | 'makeHosted' | 'putHead' | 'fetchBranch'>;
+  sessions: () => HostedSessions;
   /** The docker command. */
   docker?: string;
   /** First pause before it is started again; doubles up to RESTART_MAX_MS. */
@@ -167,37 +167,37 @@ export class TurnHost {
         this.log.info('turn host is ready');
         return;
       case 'session.claim':
-        void this.answer(msg.id, () => this.opts.daemon().claim(msg.sessionId));
+        void this.answer(msg, () => this.opts.sessions().claim(msg.sessionId));
         return;
       case 'session.ensure':
-        void this.answer(msg.id, () => this.opts.daemon().ensureHosted(msg.sessionId, msg.waitingSince));
+        void this.answer(msg, () => this.opts.sessions().ensure(msg.sessionId, msg.waitingSince));
         return;
       case 'session.make':
-        void this.answer(msg.id, () => this.opts.daemon().makeHosted(msg.sessionId, { sessionId: msg.from, branch: msg.branch }));
+        void this.answer(msg, () => this.opts.sessions().make(msg.sessionId, { sessionId: msg.from, branch: msg.branch }));
         return;
       case 'session.putHead':
-        void this.answer(msg.id, () => this.opts.daemon().putHead(msg.sessionId, msg.branch));
+        void this.answer(msg, () => this.opts.sessions().putHead(msg.sessionId, msg.branch));
         return;
       case 'session.fetchBranch':
-        void this.answer(msg.id, () => this.opts.daemon().fetchBranch(msg.sessionId, msg.branch));
+        void this.answer(msg, () => this.opts.sessions().fetchBranch(msg.sessionId, msg.branch));
         return;
       case 'session.cancelEnsure':
-        this.opts.daemon().cancelEnsure(msg.sessionId);
+        this.opts.sessions().cancelEnsure(msg.sessionId);
         return;
       case 'session.ahead':
-        this.opts.daemon().planned(msg.sessionId, msg.ahead, msg.waitingSince);
+        this.opts.sessions().planned(msg.sessionId, msg.ahead, msg.waitingSince);
         return;
       case 'session.parked':
         this.parked(msg.sessionId, msg.parked);
         return;
       case 'process.start':
-        void this.answer(msg.id, () => this.startProcess(msg));
+        void this.answer(msg, () => this.startProcess(msg));
         return;
       case 'session.exec':
-        void this.answer(msg.id, () => runInSession(this.opts.docker ?? 'docker', this.opts.daemon().hostedTarget(msg.sessionId), msg));
+        void this.answer(msg, () => runInSession(this.opts.docker ?? 'docker', this.opts.sessions().target(msg.sessionId), msg));
         return;
       case 'browser.start':
-        void this.answer(msg.id, () => this.startBrowser(msg));
+        void this.answer(msg, () => this.startBrowser(msg));
         return;
       case 'process.stdin': {
         const browser = this.browsers.get(msg.processId);
@@ -224,13 +224,14 @@ export class TurnHost {
         this.onStopped?.();
         return;
       default:
+        msg satisfies never;
         this.log.warn(`ignored a message of the turn host: ${(msg as { type: string }).type}`);
     }
   }
 
   private startProcess(msg: Extract<HostToDaemon, { type: 'process.start' }>): void {
     const { processId, sessionId } = msg;
-    this.opts.daemon().startHosted(msg, {
+    this.opts.sessions().start(msg, {
       stdout: (data) => this.send({ type: 'process.stdout', processId, data }),
       stderr: (data) => this.send({ type: 'process.stderr', processId, data }),
       exit: (status) => {
@@ -242,7 +243,7 @@ export class TurnHost {
   }
 
   private startBrowser({ processId, sessionId }: Extract<HostToDaemon, { type: 'browser.start' }>): void {
-    const { hostId, containerId } = this.opts.daemon().hostedTarget(sessionId);
+    const { hostId, containerId } = this.opts.sessions().target(sessionId);
     const browser = handleFromChild(spawn(this.opts.docker ?? 'docker', ['exec', '-i', hostId, 'nim-browser', containerId], { stdio: 'pipe', windowsHide: true }));
     this.browsers.set(processId, browser);
     browser.stdout.on('data', (data: Buffer) => this.send({ type: 'process.stdout', processId, data }));
@@ -254,7 +255,7 @@ export class TurnHost {
     });
   }
 
-  private async answer(id: string, work: () => unknown): Promise<void> {
+  private async answer<T extends keyof HostRequests>({ id }: { type: T } & HostRequest, work: () => HostRequests[T]['result'] | Promise<HostRequests[T]['result']>): Promise<void> {
     try {
       const done = work();
       // Without a pause for what is done at once: output of a process never overtakes the reply to its start.

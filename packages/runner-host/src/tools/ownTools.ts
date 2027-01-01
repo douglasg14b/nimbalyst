@@ -17,7 +17,7 @@ const LATER = "It is done as soon as the user's computer is connected, which may
 
 export interface OwnToolDeps {
   journal: Journal;
-  turns: Pick<Turns, 'schedule' | 'form'>;
+  turns: Pick<Turns, 'schedule' | 'asks'>;
   images: ShownImages;
 }
 
@@ -102,13 +102,14 @@ Prefer this tool over AskUserQuestion when input is richer than a flat list of o
   },
   async (args, { callId, signal }) => {
     const ids = new Set<string>();
-    for (const { id, type, items, options } of args.fields) {
+    for (const { id, type, items, options, initialText } of args.fields) {
       if (ids.has(id)) throw new Error(`two fields have the id "${id}"`);
       ids.add(id);
       if ((type === 'multiSelect' || type === 'reorder') && !items?.length) throw new Error(`field "${id}": ${type} needs items`);
+      if (type === 'editText' && initialText === undefined) throw new Error(`field "${id}": editText needs initialText, which may be empty`);
       if (type === 'singleSelect' && !options?.length) throw new Error(`field "${id}": singleSelect needs options`);
     }
-    const answer = await turns.form(sessionId, callId, args, signal);
+    const answer = await turns.asks.form(sessionId, callId, args, signal);
     const at = { respondedBy: 'desktop', respondedAt: Date.now() };
     return answer.kind === 'form'
       ? JSON.stringify({ answers: answer.answers, ...at })
@@ -140,9 +141,10 @@ Prefer this tool over AskUserQuestion when input is richer than a flat list of o
     {
       title: z.string().min(1).describe('Short notification title.'),
       body: z.string().min(1).describe('Notification body. Keep it concise and action-oriented.'),
+      urgency: z.enum(['normal', 'critical', 'low']).optional().describe("Optional urgency hint. Defaults to normal. 'critical' also sends a push notification to the user's phone, delivered even if they appear to be at their desk -- use it only when the human is genuinely blocking progress."),
     },
-    ({ title, body }) => {
-      forDesktop({ do: 'notify', title, body });
+    ({ title, body, urgency }) => {
+      forDesktop({ do: 'notify', title, body, ...(urgency ? { urgency } : {}) });
       return `The notification is on its way. ${LATER}`;
     });
 

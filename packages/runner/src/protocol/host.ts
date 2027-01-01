@@ -101,8 +101,8 @@ export type LogBody =
   | { kind: 'message'; message: LogMessage }
   /** commandId: the session.update it comes from. */
   | { kind: 'session'; patch: SessionPatch; commandId?: string }
-  /** promptId: a turn started with this prompt. end: a turn ended. */
-  | { kind: 'status'; status: HostedStatus; promptId?: string; end?: TurnEnd }
+  /** promptId: a turn started with this prompt, and has those of `others` in it too. end: a turn ended. */
+  | { kind: 'status'; status: HostedStatus; promptId?: string; others?: string[]; end?: TurnEnd }
   | { kind: 'ask'; ask: Ask }
   /** answer: null when the turn ended before there was one. */
   | { kind: 'answered'; askId: string; answer: AskAnswer | null }
@@ -115,7 +115,7 @@ export type LogBody =
 
 /** Something an agent wants that only the user's computer can do. Doing it twice must not matter, or its id has to prevent that. */
 export type DesktopTask =
-  | { do: 'notify'; title: string; body: string }
+  | { do: 'notify'; title: string; body: string; urgency?: 'normal' | 'critical' | 'low' }
   /** Makes a port of the session's dev container reachable on the user's computer. */
   | { do: 'port'; port: number }
   /** Calls one of the tools the desktop described in HostConfig.app. */
@@ -174,6 +174,8 @@ export type MadeSession = Omit<HostedSession, 'sessionId' | 'logId' | 'cwd' | 'p
 export interface QueuedPrompt {
   promptId: string;
   text: string;
+  /** Epoch ms; the host's own clock when absent. */
+  queuedAt?: number;
   /** Who wrote it and why: shown with the prompt, and given to the provider as its origin. */
   origin?: string;
   /** Files of the runner, uploaded before. */

@@ -6,7 +6,6 @@ import { matchesAllowPattern } from '@nimbalyst/runtime/ai/server/permissions/to
 import { getSessionClaudeInstructions } from '@nimbalyst/runtime/ai/claudeInstructions';
 import { ClaudeCodeProvider } from '@nimbalyst/runtime/ai/server/providers/ClaudeCodeProvider';
 import type { RunnerExecution } from '@nimbalyst/runtime/ai/server/providers/claudeCode/runnerExecution';
-import { configureMcpServers } from '@nimbalyst/runtime/ai/server/services/mcpServerConfig';
 import type { AgentMessage, CreateAgentMessageInput, SessionData } from '@nimbalyst/runtime/ai/server/types';
 import { setHostEnvironment } from '@nimbalyst/runtime/host/hostEnvironment';
 import { AgentMessagesRepository } from '@nimbalyst/runtime/storage/repositories/AgentMessagesRepository';
@@ -34,14 +33,8 @@ export class HostedProvider extends ClaudeCodeProvider {
     return this.flushPendingWrites();
   }
 
-  /** The provider takes the port of the desktop's tool server as the sign that there is such a tool. */
-  protected override buildSystemPrompt(...args: Parameters<ClaudeCodeProvider['buildSystemPrompt']>): string {
-    configureMcpServers({ mcpServerPort: this.describesItself ? 0 : null });
-    try {
-      return super.buildSystemPrompt(...args);
-    } finally {
-      configureMcpServers({ mcpServerPort: null });
-    }
+  protected override hasSessionNamingTool(): boolean {
+    return this.describesItself;
   }
 }
 
@@ -134,7 +127,7 @@ function writeMessages({ db, journal, attachments, turns }: Pick<ProviderSetup, 
       const turn = input.direction === 'input' ? db.session(sessionId)?.turn : undefined;
       // The first is the prompt itself; its id tells the desktop which row it may have shown already.
       const message = turn
-        ? { ...attachments.shown(sessionId, input, turn.prompt.attachments), ...(turn.promptLogged ? {} : { providerMessageId: turn.prompt.promptId }) }
+        ? { ...attachments.shown(sessionId, input, turn.prompt.attachments), ...(turn.promptLogged || turn.merged ? {} : { providerMessageId: turn.prompt.promptId }) }
         : input;
       journal.write(sessionId, [{ kind: 'message', message }], (state) => {
         if (turn && state.turn) state.turn.promptLogged = true;

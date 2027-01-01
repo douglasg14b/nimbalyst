@@ -5272,6 +5272,11 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
     }
   }
 
+  /** Whether the session has update_session_meta. A host with tool servers of its own says so itself. */
+  protected hasSessionNamingTool(): boolean {
+    return isInternalMcpServerEnabled();
+  }
+
   protected buildSystemPrompt(documentContext?: DocumentContext, enableAgentTeams?: boolean, isMetaAgent: boolean = false, workflowPreset: MetaAgentWorkflowPreset = 'default'): string {
     if (isMetaAgent) {
       return buildMetaAgentSystemPrompt('claude', workflowPreset, {
@@ -5281,7 +5286,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
       });
     }
 
-    const hasSessionNaming = isInternalMcpServerEnabled();
+    const hasSessionNaming = this.hasSessionNamingTool();
     const worktreePath = documentContext?.worktreePath;
     const isVoiceMode = (documentContext as any)?.isVoiceMode;
     const voiceModeCodingAgentPrompt = (documentContext as any)?.voiceModeCodingAgentPrompt;

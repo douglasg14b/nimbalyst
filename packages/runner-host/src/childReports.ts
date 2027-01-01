@@ -58,13 +58,14 @@ export function updatePrompt(child: SessionState, { event, error }: ChildReport,
     ...(event === 'session:waiting' && asks.length > 0 ? ['', ...actionRequired(sessionId, asks[0])] : []),
   ].join('\n');
   return {
-    ...own(text, CHILD_ORIGIN),
+    ...own(text),
     context: { promptProvenance: { actor: 'agent', origin: CHILD_ORIGIN, messageKind: KINDS[event], originSessionId: sessionId } },
   };
 }
 
-export function isUpdateOf(childId: string, { origin, context }: QueuedPrompt): boolean {
-  return origin === CHILD_ORIGIN && (context?.promptProvenance as { originSessionId?: string } | undefined)?.originSessionId === childId;
+export function isUpdateOf(childId: string, { context }: QueuedPrompt): boolean {
+  const { origin, originSessionId } = (context?.promptProvenance ?? {}) as { origin?: string; originSessionId?: string };
+  return origin === CHILD_ORIGIN && originSessionId === childId;
 }
 
 export const PROMPT_TYPES = {

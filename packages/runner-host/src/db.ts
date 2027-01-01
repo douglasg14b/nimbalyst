@@ -10,8 +10,11 @@ import { knownToolGroups, type Ask, type AskAnswer, type HostConfig, type Hosted
 /** A session as the host keeps it: what the desktop knows of it, and what it has to do. */
 export interface SessionState extends HostedSession {
   status: HostedStatus;
-  /** The turn that runs. Still here when a new host starts: that turn was cut off. stopped: by the user, while it ran. */
-  turn: { prompt: QueuedPrompt; startedAt: number; promptLogged?: boolean; stopped?: boolean } | null;
+  /**
+   * The turn that runs. Still here when a new host starts: that turn was cut off. stopped: by the user, while it ran.
+   * merged: the prompt is several that waited, so its text is not the row that a desktop may show for the first of them.
+   */
+  turn: { prompt: QueuedPrompt; merged?: boolean; startedAt: number; promptLogged?: boolean; stopped?: boolean } | null;
   asks: Ask[];
   /** Epoch ms: since when it has open asks. */
   waitingSince?: number;

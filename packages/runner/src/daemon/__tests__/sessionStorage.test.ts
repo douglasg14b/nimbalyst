@@ -205,7 +205,7 @@ describe.skipIf(process.platform === 'win32')('saves', () => {
     git(ws, 'checkout', '-q', '-b', 'runner/s2', start);
     git(ws, 'config', 'nimbalyst.branch', 'runner/s2');
     mkdirSync(join(s.dir, 'home-ctr-s2', 'projects'), { recursive: true });
-    s.daemon.makeHosted('s2', { sessionId: 's1', branch: 'runner/s2' });
+    s.daemon.hosted.make('s2', { sessionId: 's1', branch: 'runner/s2' });
     await s.rpc('session.create', { sessionId: 's2', setup: { repo: { repoId: s.base, baseSha: start, branch: 'runner/s2' } } });
 
     const { save } = await s.rpc<{ save: SaveInfo }>('session.save', { sessionId: 's2', turn: 1 });

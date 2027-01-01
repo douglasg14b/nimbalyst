@@ -7,11 +7,8 @@ import { PassThrough, Writable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import type { DaemonToHost, HostToDaemon, SessionExecResult } from '@nimbalyst/runner/host-ipc';
+import type { DaemonToHost, HostRequests, HostToDaemon } from '@nimbalyst/runner/host-ipc';
 import type { RpcError } from '@nimbalyst/runner/protocol';
-
-type RequestType = 'session.claim' | 'session.ensure' | 'session.exec' | 'session.make' | 'session.putHead' | 'session.fetchBranch' | 'process.start' | 'browser.start';
-type Request<T extends RequestType> = Omit<Extract<HostToDaemon, { type: T }>, 'type' | 'id'>;
 
 export interface DaemonLinkEvents {
   clientOpen: (clientId: string) => void;
@@ -54,17 +51,17 @@ export class DaemonLink {
     this.events = events;
   }
 
-  request<T extends RequestType>(type: T, params: Request<T>): Promise<unknown> {
+  request<T extends keyof HostRequests>(type: T, params: HostRequests[T]['params']): Promise<HostRequests[T]['result']> {
     const id = randomUUID();
     return new Promise((resolve, reject) => {
-      this.waiting.set(id, { resolve, reject });
+      this.waiting.set(id, { resolve: resolve as (value: unknown) => void, reject });
       this.post({ type, id, ...params } as unknown as HostToDaemon);
     });
   }
 
   /** Runs a short command in the session's dev container; fails when it does. */
   async exec(sessionId: string, command: string[], input?: Uint8Array): Promise<Buffer> {
-    const { code, stdout, stderr } = await this.request('session.exec', { sessionId, command, ...(input ? { input } : {}) }) as SessionExecResult;
+    const { code, stdout, stderr } = await this.request('session.exec', { sessionId, command, ...(input ? { input } : {}) });
     if (code !== 0) throw new Error(stderr.trim() || `${command[0]} ended with code ${code}`);
     return Buffer.from(stdout);
   }
@@ -105,6 +102,11 @@ export class DaemonLink {
         return;
       case 'stop':
         this.events.stop();
+        return;
+      case 'exit':
+        return; // main.ts leaves
+      default:
+        msg satisfies never;
     }
   }
 
@@ -160,8 +162,8 @@ export class DaemonLink {
     const aborted = new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
     for (let pause = RETRY_MIN_MS; !signal.aborted; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
       try {
-        const cwd = await Promise.race([this.request('session.ensure', { sessionId, waitingSince }), aborted]) as string | undefined;
-        if (!signal.aborted) return cwd;
+        const cwd = await Promise.race([this.request('session.ensure', { sessionId, waitingSince }), aborted]);
+        if (cwd && !signal.aborted) return cwd;
       } catch (error) {
         if (!(error instanceof DaemonRefusal) || !MAY_COME.has(error.code)) throw error;
       }

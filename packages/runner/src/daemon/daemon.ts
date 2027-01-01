@@ -17,14 +17,14 @@ import {
   type SessionInfo,
   type SessionUsage,
 } from '../protocol/messages.ts';
-import type { PutHeadResult } from '../protocol/hostIpc.ts';
 import { takesEnv } from '../protocol/transfer.ts';
 import { validateBaseId, validateSessionId, type SessionRecord, type SessionStore } from './containers.ts';
 import { DaemonError, toRpcError } from './errors.ts';
+import { HostedSessions } from './hostedSessions.ts';
 import type { Inventory } from './inventory.ts';
 import { DATA_OPS, runsInSession, type DataOp, type OpRunner } from './ops.ts';
 import type { ExecTarget } from './exec.ts';
-import type { LocalClient, ProcessManager } from './processManager.ts';
+import type { ClaudeSpec, ProcessManager } from './processManager.ts';
 import type { TurnHost } from './turnHost.ts';
 import { within, type SessionSaver } from './sessionSaver.ts';
 import type { SaveFiles } from './transfer/saveFiles.ts';
@@ -82,10 +82,6 @@ const PREBUILD_INSTALL_SECONDS = 10 * 60;
 /** When a prebuild's session.create stops installing: the control server gives the whole call 30 minutes. */
 const PREBUILD_CREATE_MS = 25 * 60_000;
 
-/** How long a VM that was brought up for a turn of the host waits for that turn. */
-const TURN_EXPECTED_MS = 60_000;
-const CONTROL_AWAY: RpcError = { code: 'runner_offline', message: 'the runner has no connection to its control server' };
-
 type OpenMessage = Extract<ControlToRunner, { type: 'open' }>;
 
 /** A channel id that fits the u32 of a binary data frame. */
@@ -96,18 +92,22 @@ export function isChannelId(value: unknown): value is number {
 export class RunnerDaemon {
   private readonly opts: RunnerDaemonOptions;
   private readonly log: Logger;
+  /** The sessions that the turn host drives. */
+  readonly hosted: HostedSessions;
   private inflight = 0;
   /** Sessions in which everything is being ended; see beforeVmEnds(). */
   private readonly ending = new Set<string>();
-  /** The control server's answers to `ensure` that are awaited. */
-  private readonly ensures = new Map<string, { sessionId: string; settle: (error?: RpcError) => void }>();
-  /** Sessions whose VM the turn host was promised for a turn -> until when it has to start. */
-  private readonly expected = new Map<string, number>();
   private stopping = false;
 
   constructor(opts: RunnerDaemonOptions) {
     this.opts = opts;
     this.log = opts.logger ?? noopLogger;
+    this.hosted = new HostedSessions(opts, {
+      assertNotStopping: () => this.assertNotStopping(),
+      assertNotPaused: (sessionId) => this.assertNotPaused(sessionId),
+      isEnding: (sessionId) => this.ending.has(sessionId),
+      claudeSpec: (sessionId, request) => this.claudeSpec(sessionId, request),
+    });
   }
 
   /** RPCs being handled right now; the updater waits for them, unless it was asked not to. */
@@ -167,7 +167,7 @@ export class RunnerDaemon {
         else this.opts.processes.detach(msg.channelId);
         return;
       case 'ensured':
-        this.ensures.get(msg.id)?.settle(msg.error);
+        this.hosted.ensured(msg.id, msg.error);
         return;
       case 'welcome':
         return;
@@ -225,7 +225,7 @@ export class RunnerDaemon {
   /** The control server connection is gone: keep every process, buffer its output. */
   handleDisconnect(): void {
     this.opts.processes.detachAll();
-    for (const { settle } of [...this.ensures.values()]) settle(CONTROL_AWAY);
+    this.hosted.disconnected();
   }
 
   private handleOpen(msg: OpenMessage): void {
@@ -268,127 +268,13 @@ export class RunnerDaemon {
     }
   }
 
-  private claudeSpec(sessionId: string, { args = [], env = {}, cwd }: { args?: unknown; env?: unknown; cwd?: unknown }): { sessionId: string; target: ExecTarget; args: string[]; env: Record<string, string>; cwd: string } {
+  private claudeSpec(sessionId: string, { args = [], env = {}, cwd }: { args?: unknown; env?: unknown; cwd?: unknown }): ClaudeSpec {
     if (!Array.isArray(args) || args.some(a => typeof a !== 'string')) throw new DaemonError('bad_request', 'args must be strings');
     if (typeof env !== 'object' || env === null || Array.isArray(env)) throw new DaemonError('bad_request', 'env must be an object');
     if (cwd !== undefined && (typeof cwd !== 'string' || !cwd.startsWith('/'))) throw new DaemonError('bad_request', 'cwd must be an absolute path');
     const target = this.opts.store.execTarget(sessionId);
     if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.create first`);
     return { sessionId, target, args: args as string[], env: env as Record<string, string>, cwd: (cwd as string | undefined) ?? target.workspaceDir };
-  }
-
-  /** The turn host starts Claude in a session it drives. The runner counts the turn, and says so before the inventory does. */
-  startHosted(request: { processId: string; sessionId: string; args: string[]; env: Record<string, string>; cwd?: string }, client: LocalClient): void {
-    this.assertNotStopping();
-    const { saver, processes, send } = this.opts;
-    const sessionId = validateSessionId(request.sessionId);
-    if (!saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the turn host`);
-    if (processes.hasClaude(sessionId)) throw new DaemonError('bad_request', `Claude is running in session ${sessionId}`);
-    this.assertNotPaused(sessionId);
-    const spec = this.claudeSpec(sessionId, request);
-    this.expected.delete(sessionId);
-    let turn = 0;
-    processes.spawnLocal({
-      ...spec,
-      processId: request.processId,
-      client: {
-        stdout: client.stdout,
-        stderr: client.stderr,
-        exit: (status) => {
-          send({ type: 'turn', sessionId, turn, state: 'ended' });
-          client.exit(status);
-        },
-      },
-    });
-    turn = saver.started(sessionId, undefined, []);
-    send({ type: 'turn', sessionId, turn, state: 'started' });
-  }
-
-  /**
-   * The VM of a session the turn host drives is up for its next turn, and is not stopped as
-   * idle before that turn starts. One that is not up is the control server's to start: it
-   * knows what else needs the runner's memory. `runner_offline` when it cannot be asked now.
-   * Resolves with the folder of the checkout.
-   */
-  async ensureHosted(rawSessionId: string, waitingSince: string): Promise<string> {
-    this.assertNotStopping();
-    const sessionId = validateSessionId(rawSessionId);
-    if (!this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the turn host`);
-    this.assertNotPaused(sessionId);
-    const { from, turn, config } = this.opts.saver.state(sessionId)!;
-    if (!this.opts.store.execTarget(sessionId) || this.ending.has(sessionId)) {
-      const error = await new Promise<RpcError | undefined>((resolve) => {
-        const id = randomUUID();
-        this.ensures.set(id, { sessionId, settle: (failed) => {
-          this.ensures.delete(id);
-          resolve(failed);
-        } });
-        if (this.opts.send({ type: 'ensure', id, sessionId, waitingSince, ...(from ? { from } : {}) }) === false) this.ensures.get(id)!.settle(CONTROL_AWAY);
-      });
-      if (error) throw new DaemonError(error.code, error.message);
-    }
-    this.expected.set(sessionId, Date.now() + TURN_EXPECTED_MS);
-    const target = this.hostedTarget(sessionId);
-    // A desktop gives a session its config with every start; nobody has given this one any.
-    if (from && turn === 0 && config && this.opts.ops) {
-      await this.opts.ops.applyStoredConfig(target, sessionId, config);
-      this.expected.set(sessionId, Date.now() + TURN_EXPECTED_MS);
-    }
-    return target.workspaceDir;
-  }
-
-  /** The turn host makes a session of its own, for another one it drives. Its VM comes with its first turn. */
-  makeHosted(rawSessionId: string, from: { sessionId: string; branch: string }): void {
-    this.opts.saver.made(validateSessionId(rawSessionId), { sessionId: validateSessionId(from.sessionId), branch: from.branch });
-  }
-
-  /** Puts the commit the session's checkout is at into the runner's store, as `branch`. */
-  putHead(rawSessionId: string, branch: string): Promise<PutHeadResult> {
-    const { commits, host, sessionId, repoId } = this.checkout(rawSessionId);
-    return commits.put(host, sessionId, repoId, branch);
-  }
-
-  /** Gets a branch out of the runner's store into the session's checkout. */
-  fetchBranch(rawSessionId: string, branch: string): Promise<void> {
-    const { commits, host, repoId } = this.checkout(rawSessionId);
-    return commits.fetch(host, repoId, branch);
-  }
-
-  private checkout(rawSessionId: string) {
-    const { hostId, workspaceDir } = this.hostedTarget(rawSessionId);
-    const sessionId = validateSessionId(rawSessionId);
-    const repoId = this.opts.saver.state(sessionId)?.repoId;
-    if (!repoId || !this.opts.ops) throw new DaemonError('bad_request', 'the session has no repository');
-    return { commits: this.opts.ops.commits, host: { hostId, workspaceDir }, sessionId, repoId };
-  }
-
-  /** The turn that waits for the VM was stopped. */
-  cancelEnsure(sessionId: string): void {
-    this.expected.delete(sessionId);
-    if ([...this.ensures.values()].some((ensure) => ensure.sessionId === sessionId)) this.opts.send({ type: 'cancel_ensure', sessionId });
-  }
-
-  /** What the turn host has ahead with a session; the inventory tells the control server. */
-  planned(sessionId: string, ahead: boolean, waitingSince: number | undefined): void {
-    this.opts.saver.planned(sessionId, ahead, waitingSince);
-  }
-
-  /** Where a command of the turn host runs in a session it drives. */
-  hostedTarget(rawSessionId: string): ExecTarget {
-    this.assertNotStopping();
-    const sessionId = validateSessionId(rawSessionId);
-    if (!this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is not driven by the turn host`);
-    this.assertNotPaused(sessionId);
-    return this.claudeSpec(sessionId, {}).target;
-  }
-
-  /** The turn host takes the session over, once no desktop runs Claude in it. */
-  claim(rawSessionId: string): void {
-    const sessionId = validateSessionId(rawSessionId);
-    const { saver, processes } = this.opts;
-    if (!saver.isHosted(sessionId) && processes.hasClaude(sessionId)) throw new DaemonError('bad_request', `Claude is running in session ${sessionId}`);
-    saver.claim(sessionId);
-    this.opts.changed?.();
   }
 
   private assertNotPaused(sessionId: string): void {
@@ -505,7 +391,7 @@ export class RunnerDaemon {
       }
       case 'session.stop': {
         const sessionId = validateSessionId(params.sessionId);
-        if ((this.expected.get(sessionId) ?? 0) > Date.now()) throw new DaemonError('bad_request', `a turn is about to start in session ${sessionId}`);
+        if (this.hosted.expectsTurn(sessionId)) throw new DaemonError('bad_request', `a turn is about to start in session ${sessionId}`);
         const stopped = await this.beforeVmEnds(sessionId, async () => {
           await processes.killSession(sessionId);
           await Promise.all([saver.settled(sessionId), this.usage(sessionId)]);

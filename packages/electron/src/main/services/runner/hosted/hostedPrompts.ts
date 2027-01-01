@@ -104,6 +104,7 @@ export class HostedPrompts implements Outbox<HostedPromptRow> {
     return {
       promptId: row.id,
       text: row.prompt,
+      queuedAt: row.createdAt,
       ...(context.promptOrigin ? { origin: context.promptOrigin } : {}),
       ...(uploaded.length > 0 ? { attachments: uploaded } : {}),
       context: { ...context },

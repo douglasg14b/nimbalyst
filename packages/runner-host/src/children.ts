@@ -85,7 +85,7 @@ export class Children {
       const sessionId = randomUUID();
       const title = wish.title?.trim() || shortened(prompt.trim().split('\n')[0], MAX_TITLE);
       const branch = runnerBranchName(sessionId, title);
-      const { commit, uncommitted } = await this.link.request('session.putHead', { sessionId: callerId, branch }) as PutHeadResult;
+      const { commit, uncommitted } = await this.link.request('session.putHead', { sessionId: callerId, branch });
       await this.link.request('session.make', { sessionId, from: callerId, branch });
       const child = this.db.transaction(() => {
         const caller = this.db.session(callerId);
@@ -175,7 +175,7 @@ export class Children {
   /** The runner has the session's commits as its branch; the line says so to the one that started it. */
   private async handOver({ sessionId, origin }: SessionState): Promise<{ line: string; stored: boolean }> {
     const { branch } = origin!;
-    const put = () => this.link.request('session.putHead', { sessionId, branch }) as Promise<PutHeadResult>;
+    const put = () => this.link.request('session.putHead', { sessionId, branch });
     try {
       const { commit, uncommitted } = await put().catch(async (err: Error) => {
         if (!isVmAway(err)) throw err;

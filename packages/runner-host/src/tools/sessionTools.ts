@@ -21,7 +21,7 @@ const MESSAGE_CHARS = 2000;
 
 export interface SessionToolDeps {
   journal: Journal;
-  turns: Pick<Turns, 'prompt' | 'stop' | 'answer'>;
+  turns: Pick<Turns, 'prompt' | 'stop' | 'asks'>;
   children: Pick<Children, 'spawn' | 'of' | 'collect'>;
 }
 
@@ -178,7 +178,7 @@ Reporting defaults to "none" (fire and forget).`,
         const ask = other(id).asks.find(({ askId }) => askId === promptId);
         if (!ask) throw new Error(`Session ${id} has no open prompt ${promptId}; it may have been answered.`);
         if (PROMPT_TYPES[ask.kind] !== promptType) throw new Error(`Prompt ${promptId} is a ${PROMPT_TYPES[ask.kind]}.`);
-        db.transaction(() => turns.answer(id, promptId, answerOf(ask.kind, response)));
+        db.transaction(() => turns.asks.answer(id, promptId, answerOf(ask.kind, response)));
         return json({ sessionId: id, promptId, promptType, success: true });
       }),
   ];

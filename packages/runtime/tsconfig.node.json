@@ -41,6 +41,8 @@
     "src/ai/adapters/sessionStore.ts",
     "src/ai/server/providers/ClaudeCodeProvider.ts",
     "src/ai/server/browserPage.ts",
+    "src/ai/server/services/coalesceQueuedPrompts.ts",
+    "src/ai/server/services/usageLimitResume.ts",
     // Personal-sync key derivation. A separate entry point rather than part of
     // the session-execution closure: the headless host needs it, and importing
     // it through `./sync` would drag the whole sync barrel and the Y.js graph

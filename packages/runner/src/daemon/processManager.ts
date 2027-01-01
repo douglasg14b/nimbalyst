@@ -64,7 +64,8 @@ export interface OpSpawnRequest {
   handle: ExecHandle;
 }
 
-interface ProcessSpec {
+/** How Claude is started in a session. */
+export interface ClaudeSpec {
   sessionId: string;
   target: ExecTarget;
   args: string[];
@@ -72,7 +73,7 @@ interface ProcessSpec {
   cwd: string;
 }
 
-export interface SpawnRequest extends ProcessSpec {
+export interface SpawnRequest extends ClaudeSpec {
   channelId: number;
 }
 
@@ -83,7 +84,7 @@ export interface LocalClient {
   exit(status: ExitStatus): void;
 }
 
-export interface LocalSpawnRequest extends ProcessSpec {
+export interface LocalSpawnRequest extends ClaudeSpec {
   processId: string;
   client: LocalClient;
 }

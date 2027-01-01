@@ -141,7 +141,7 @@ const handlers: Handlers = {
   },
   'session.answer': ({ commandId, sessionId, askId, answer }) => {
     known(sessionId);
-    return db.once(commandId, sessionId, () => ({ accepted: turns.answer(sessionId, askId, answer) }));
+    return db.once(commandId, sessionId, () => ({ accepted: turns.asks.answer(sessionId, askId, answer) }));
   },
   'session.stop': ({ commandId, sessionId, keepQueue }) => {
     known(sessionId);

@@ -94,7 +94,7 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
       if (task.do === 'port') await this.deps.forwardPort(sessionId, task.port);
       else if (task.do === 'setting') await this.deps.changeSetting(sessionId, task.tool, task.args);
       else if (task.do === 'prompt') await this.deps.promptSession(taskId, sessionId, task);
-      else await this.notify(sessionId, task.title, task.body);
+      else await this.notify(sessionId, task);
     } catch (error) {
       const what = {
         port: 'open a port of its dev container here', setting: 'change a setting of Nimbalyst', prompt: 'send a prompt to another session', notify: 'send you a notification',
@@ -103,10 +103,11 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
     }
   }
 
-  private async notify(sessionId: string, title: string, body: string): Promise<void> {
+  private async notify(sessionId: string, { title, body, urgency = 'normal' }: Extract<DesktopTask, { do: 'notify' }>): Promise<void> {
     const { workspacePath, title: sourceLabel } = await this.session(sessionId);
+    if (urgency === 'critical') void requestMobilePush(sessionId, sourceLabel, body, { force: true, reason: 'notify_urgent' });
     await notificationService.showNotification({
-      title: composeNotificationTitle(sourceLabel, title), body, kind: 'agent-complete', sessionId, workspacePath, sourceLabel, provider: 'agent',
+      title: composeNotificationTitle(sourceLabel, title), body, kind: 'agent-complete', sessionId, workspacePath, sourceLabel, provider: 'agent', urgency,
     });
   }
 

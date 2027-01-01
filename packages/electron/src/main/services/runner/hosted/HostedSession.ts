@@ -228,16 +228,30 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     for (const entry of entries) {
       this.note(entry);
       const { body } = entry;
-      if (body.kind === 'message') messages.push({ ...body.message, at: entry.at });
-      else if (body.kind === 'session') {
-        if (body.commandId) this.applied.add(body.commandId);
-        else patch = merge(patch ?? {}, this.withoutUsers(body.patch));
-      }
-      else if (body.kind === 'wakeup') wakeup = body.wakeup;
-      else if (body.kind === 'desktop') tasks.push({ task: body.task, seq: entry.seq });
-      else if (body.kind === 'status') {
-        if (body.promptId) started.push(body.promptId);
-        if (body.end) ends.push(body.end);
+      switch (body.kind) {
+        case 'message':
+          messages.push({ ...body.message, at: entry.at });
+          break;
+        case 'session':
+          if (body.commandId) this.applied.add(body.commandId);
+          else patch = merge(patch ?? {}, this.withoutUsers(body.patch));
+          break;
+        case 'wakeup':
+          wakeup = body.wakeup;
+          break;
+        case 'desktop':
+          tasks.push({ task: body.task, seq: entry.seq });
+          break;
+        case 'status':
+          if (body.promptId) started.push(body.promptId, ...body.others ?? []);
+          if (body.end) ends.push(body.end);
+          break;
+        case 'ask':
+        case 'answered':
+        case 'queue':
+          break; // noted above
+        default:
+          body satisfies never;
       }
     }
     if (patch) {
@@ -257,15 +271,33 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
 
   /** What an entry says about where the session stands. */
   private note({ seq, body }: LogEntry): void {
-    if (body.kind === 'status' && body.promptId) this.begun.add(body.promptId);
+    if (body.kind === 'status' && body.promptId) for (const id of [body.promptId, ...body.others ?? []]) this.begun.add(id);
     if (body.kind === 'answered') this.answers.set(body.askId, body.answer);
     if (seq <= this.noted) return; // older than the host's summary
     this.noted = seq;
-    if (body.kind === 'status') this.status = body.status;
-    else if (body.kind === 'queue') this.queue = body.prompts.flatMap(({ promptId, own }) => (own ? [] : [promptId]));
-    else if (body.kind === 'wakeup') this.wakeup = body.wakeup;
-    else if (body.kind === 'ask') this.asks.set(body.ask.askId, body.ask);
-    else if (body.kind === 'answered') this.asks.delete(body.askId);
+    switch (body.kind) {
+      case 'status':
+        this.status = body.status;
+        return;
+      case 'queue':
+        this.queue = body.prompts.flatMap(({ promptId, own }) => (own ? [] : [promptId]));
+        return;
+      case 'wakeup':
+        this.wakeup = body.wakeup;
+        return;
+      case 'ask':
+        this.asks.set(body.ask.askId, body.ask);
+        return;
+      case 'answered':
+        this.asks.delete(body.askId);
+        return;
+      case 'message':
+      case 'session':
+      case 'desktop':
+        return;
+      default:
+        body satisfies never;
+    }
   }
 
   // ---------- what the user sees ----------

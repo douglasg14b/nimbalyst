@@ -74,7 +74,8 @@ afterEach(async () => {
 });
 
 async function start(claude: ClaudeScript): Promise<TransferRig> {
-  const { rig, dir, stop } = await startHostRig(claude);
+  // A prompt of another session says whose it is.
+  const { rig, dir, stop } = await startHostRig((session, prompt) => claude(session, prompt.replace(/^\[\d\d:\d\d · session: .*\]\n/, '')));
   cleanups.push(stop);
   repo = giveProject(rig, dir);
   return rig;
@@ -723,7 +724,7 @@ describe('sessions that a session started on the runner', () => {
 
     await app.send('more', 'more', part);
     await app.untilTold('another: idle: completed, did more');
-    expect((await transcript(part)).filter((line) => line.startsWith('input'))).toEqual(['input part', 'input more']);
+    expect((await transcript(part)).filter((line) => line.startsWith('input'))).toEqual([expect.stringMatching(/session: one \(s1\)\]\npart$/), 'input more']);
   }, 60_000);
 
   it('are not added when the one that started them is not here, or when they were here before', async () => {

@@ -49,7 +49,7 @@ async function setup() {
   const saves = new SaveFiles({ dir: join(dir, 'saves') });
   saves.init();
   const saver = new SessionSaver({ run: async () => ({ code: 0, stdout: '', stderr: '' }), files: saves, store, hasClaude: (id) => processes.hasClaude(id), send });
-  const host = new TurnHost({ file, env: {}, processes, daemon: () => daemon, restartMs: 10 });
+  const host = new TurnHost({ file, env: {}, processes, sessions: () => daemon.hosted, restartMs: 10 });
   const daemon: RunnerDaemon = new RunnerDaemon({ store, processes, saver, saves, send, host, name: 'r', daemonVersion: '1' });
   host.start();
   cleanups.push(() => host.exit());

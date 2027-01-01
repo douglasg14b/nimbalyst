@@ -35,6 +35,10 @@ const FORK_TESTS = [
   'packages/electron/src/main/services/ai/__tests__/remoteControlWake.test.ts',
   // fork/autonomous-runners: what a runner's turn host relies on in upstream's Claude provider
   'packages/runner-host/src/__tests__/contract.test.ts',
+  'packages/runner-host/src/__tests__/host.test.ts',
+  'packages/runner-host/src/__tests__/tools.test.ts',
+  // and how its tools differ from the desktop's
+  'packages/electron/src/main/services/runner/hosted/__tests__/hostedTools.test.ts',
 ];
 
 async function latestStableTag() {

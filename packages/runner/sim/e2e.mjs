@@ -643,7 +643,6 @@ if (phases.includes('coordinator')) {
     trust: { trusted: true, mode: 'ask' }, allowRules: ['Bash', 'mcp__nimbalyst-host__spawn_session', 'mcp__nimbalyst-browser__browser_open_session'],
     cliEnv: { GIT_AUTHOR_NAME: 'sim', GIT_AUTHOR_EMAIL: 'sim@example.invalid', GIT_COMMITTER_NAME: 'sim', GIT_COMMITTER_EMAIL: 'sim@example.invalid' },
   });
-  const spawned = () => [...logs.keys()].filter(id => logs.get(id).size > 0 && id !== S && !id.startsWith('e2e-'));
   await purge(S, 'e2e fresh start').catch(() => {});
   for (const [id, record] of await sessionsById()) if (/^runner\/part-/.test(record.branch ?? '')) await purge(id, 'e2e fresh start').catch(() => {});
   try {
@@ -713,7 +712,6 @@ if (phases.includes('coordinator')) {
     host = await desktop(second);
     // The last branch is there before the turn that tells of it.
     await until('the coordinator to rest', async () => endsOf(logOf(logs, S)).length === 4, 60_000);
-    const third = [...served].at(-1);
     const show = file => inCheckout(`g show $(g for-each-ref --format='%(refname)' 'refs/remotes/nimbalyst/runner/part-three-*'):${file}`);
     check('coordinator: the third works on what the first two made', ['plan.txt', 'one.txt', 'two.txt'].every(file => show('three.txt').split('\n').includes(file)), show('three.txt').replaceAll('\n', ' '));
     check("coordinator: they have the user's Claude config", show('two.txt') === 'Written by the user.', show('two.txt'));
@@ -725,7 +723,7 @@ if (phases.includes('coordinator')) {
     check('coordinator: the desktop has its screenshot', shot.toString('latin1', 1, 4) === 'PNG' && shot.readUInt32BE(16) === 1280 && shot.readUInt32BE(20) === 800, `${shot.length} bytes, in ${join(tmpdir(), 'nim-e2e-screenshot.png')}`);
     check('coordinator: nothing is left of the browser', inHost(S, 'pgrep headless-shell || true; grep -c /opt/chromium/ /proc/mounts || true') === '0');
     check('coordinator: nothing waited for a permission', [...logs.values()].every(entries => ![...entries.values()].some(e => e.body.kind === 'ask')));
-    check('coordinator: the desktop gets the logs of the new sessions', spawned().length === 3 && endsOf(logOf(logs, third))[0]?.summary === 'finished', String(spawned().length));
+    check('coordinator: the desktop gets the logs of the new sessions', [...served].every(id => endsOf(logOf(logs, id))[0]?.summary === 'finished'), [...served].map(id => logOf(logs, id).size).join(' '));
     host.close();
     await second.close();
     for (const id of [S, ...served]) await purge(id, 'e2e coordinator done');

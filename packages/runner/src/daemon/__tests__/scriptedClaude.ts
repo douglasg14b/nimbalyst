@@ -16,6 +16,8 @@ export class ScriptedClaude {
   readonly cwd: string;
   /** Tools of in-process MCP servers, as the SDK announced them: server -> names. */
   readonly mcpTools: Record<string, string[]> = {};
+  /** The MCP servers it would connect to itself. */
+  mcpServers: Json = {};
   /** The text the SDK appends to the system prompt. */
   systemPrompt = '';
   /** The last prompt as it arrived, images and files included. */
@@ -168,7 +170,8 @@ export class ScriptedClaude {
       for (const [server, manifest] of Object.entries((message.request.sdkMcpServerManifests ?? {}) as Json)) {
         this.mcpTools[server] = (manifest.toolsListResult?.tools ?? []).map((tool: Json) => tool.name);
       }
-      response = { commands: [], agents: [], output_style: 'default', available_output_styles: [], models: [], account: {} };
+      this.mcpServers = message.request.mcpServers ?? {};
+      response = { commands: [], agents: [], output_style: 'default', available_output_styles: [], models: [], account: {}, ...(message.request.mcpServers ? { mcp_servers_applied: true } : {}) };
     } else if (subtype === 'mcp_status') response = { mcpServers: [] };
     this.send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
   }

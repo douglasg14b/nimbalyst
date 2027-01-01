@@ -102,7 +102,7 @@ describe('the tools of a session on a runner', () => {
     ]);
   });
 
-  it('are explained in the desktop\'s words, or in words that were checked against them', async () => {
+  it('are explained in the desktop\'s words, or in words of their own beside these', async () => {
     const desktop = await desktopTools();
     const own = Object.fromEntries([...runnerTools()].flatMap(([name, tool]) => {
       const counterpart = desktop.get(name);

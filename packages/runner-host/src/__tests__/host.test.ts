@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { createLogger, jsonLineSink } from '@nimbalyst/runner/log';
 import type { AskAnswer } from '@nimbalyst/runner/protocol';
 import type { ClaudeScript, ScriptedClaude } from '../../../runner/src/daemon/__tests__/scriptedClaude.ts';
 import type { TransferRig, TransferRigOptions } from '../../../runner/src/daemon/__tests__/transferRig.ts';
@@ -361,10 +362,10 @@ describe('a prompt with files', () => {
     expect(row.message.metadata?.attachments).toEqual(shown);
     expect(row.message.providerMessageId).toBe('look');
 
-    // Archived: the host forgets the session with the runner.
+    // Deleted: the host forgets the session with the runner.
     const kept = (): string[] => files(join(rig.dataDir, 'host')).filter((file) => blobs.some((id) => file.includes(id)));
     expect(kept()).toHaveLength(2);
-    await desktop.client.controlRpc('session.purge', { sessionId, reason: 'archived', force: true });
+    await desktop.client.controlRpc('session.purge', { sessionId, reason: 'deleted', force: true });
     await until('the files are gone', () => kept().length === 0);
     await expect(desktop.prompt(sessionId, 'more')).rejects.toThrow('does not have session');
   }, 30_000);
@@ -404,25 +405,34 @@ describe('two projects in one host', () => {
 
 describe('the tokens', () => {
   it('reach Claude in its environment, and are kept only in a file that only the host can read', async () => {
+    const written: string[] = [];
     const { rig, dir } = await start(async (claude) => {
       await claude.bash('true');
       claude.say('ok');
-    });
-    const desktop = await connect(rig);
+    }, { logger: createLogger({ level: 'debug', sink: jsonLineSink({ service: 'rig', write: (line) => written.push(line) }) }) });
+    const docs = { type: 'http' as const, url: 'https://docs.example.invalid/mcp', headers: { Authorization: 'Bearer mcp-test-token' } };
+    const desktop = await connect(rig, [project('/projects/one', { mcpServers: { docs } })]);
     await desktop.create('s1');
     await desktop.prompt('s1', 'go');
     await until('the turn is over', () => desktop.ends('s1').length === 1);
 
     const [claude] = rig.claudes;
     expect(claude.env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: CONFIG.claudeToken, GH_TOKEN: CONFIG.githubToken });
-    expect(claude.args.join(' ')).not.toContain(CONFIG.claudeToken);
-    expect(JSON.stringify([...desktop.logs])).not.toContain(CONFIG.claudeToken);
+    // A project's MCP server gets its token with the server, over stdin.
+    expect(claude.mcpServers).toMatchObject({ docs });
+    expect(desktop.ends('s1')[0].outcome).toBe('completed');
 
-    const holders = files(dir).filter((file) => readFileSync(file).includes(CONFIG.claudeToken!));
-    expect(holders.length).toBeGreaterThan(0);
-    for (const file of holders) {
-      expect(file.startsWith(join(rig.dataDir, 'host') + '/')).toBe(true);
-      expect(statSync(file).mode & 0o077).toBe(0);
+    expect(written.length).toBeGreaterThan(0);
+    for (const token of [CONFIG.claudeToken!, 'mcp-test-token']) {
+      expect(claude.args.join(' ')).not.toContain(token);
+      expect(JSON.stringify([...desktop.logs])).not.toContain(token);
+      expect(written.join('\n')).not.toContain(token);
+      const holders = files(dir).filter((file) => readFileSync(file).includes(token));
+      expect(holders.length).toBeGreaterThan(0);
+      for (const file of holders) {
+        expect(file.startsWith(join(rig.dataDir, 'host') + '/')).toBe(true);
+        expect(statSync(file).mode & 0o077).toBe(0);
+      }
     }
     expect(statSync(join(rig.dataDir, 'host')).mode & 0o077).toBe(0);
   }, 30_000);

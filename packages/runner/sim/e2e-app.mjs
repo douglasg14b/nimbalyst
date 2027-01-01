@@ -86,6 +86,13 @@ const startApiIn = (id) => until(`the dev container of ${id}`, () => {
 /** The sessions that have a VM on the runner. */
 const onRunner = () => execFileSync('docker', ['exec', RUNNER.container, 'docker', 'ps', '--filter', 'name=nim-host-', '--format', '{{.Names}}'], { encoding: 'utf8' })
   .split('\n').filter(Boolean).map((name) => name.slice('nim-host-'.length));
+/** What the turn host keeps about a session; null when it has none. */
+const onHost = (id) => JSON.parse(execFileSync('docker', ['exec', '-i', RUNNER.container, 'node', '--no-warnings', '--input-type=module', '-', id], {
+  encoding: 'utf8',
+  input: `import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync('/var/lib/nimbalyst-runner/host/host.sqlite', { readOnly: true });
+    console.log(db.prepare('SELECT state FROM sessions WHERE session_id = ?').get(process.argv[2])?.state ?? 'null');`,
+}));
 
 let sessionId;
 let childId;
@@ -160,6 +167,24 @@ try {
   await until('the update about it', async () => (await transcript(sessionId)).includes('[Child Session Update]'));
   await invoke('ai:sendMessage', 'COUNT', undefined, grandchildId, project);
   await until('the lowest session to take a prompt from here', async () => /"1"/.test(await transcript(grandchildId)));
+  // What the app changes about the lowest session, as its host has it afterwards; then it is archived.
+  await invoke('sessions:update-metadata', grandchildId, { mode: 'planning', model: 'claude-code:sonnet' });
+  await invoke('sessions:update-session-metadata', grandchildId, { phase: 'complete' });
+  await until('the changes on the runner', () => {
+    const state = onHost(grandchildId);
+    return state?.mode === 'planning' && state.model === 'claude-code:sonnet' && state.metadata.phase === 'complete';
+  }, 20_000);
+  log('ok', 'mode, model and completion reach a session two levels down');
+  await invoke('sessions:update-metadata', grandchildId, { isArchived: true });
+  await until('the runner to let go of the archived session', () => !onHost(grandchildId) && !onRunner().includes(grandchildId), 60_000);
+  check('and an archived one is gone from the runner and still here', (await transcript(grandchildId)).includes('finished') && !!onHost(childId));
+  await invoke('sessions:update-metadata', grandchildId, { isArchived: false, mode: 'agent' });
+  const counts = async () => times(await transcript(grandchildId), '"1"');
+  const counted = await counts();
+  await invoke('ai:sendMessage', 'COUNT', undefined, grandchildId, project);
+  await startApiIn(grandchildId);
+  await until('the unarchived session to continue its conversation', async () => await counts() > counted);
+  log('ok', 'and continues its conversation when it is unarchived');
   check('the screenshot is in the transcript', times(await transcript(sessionId), 'iVBORw0KGgo') === 1);
   await page.locator('[data-mode="agent"]').click();
   // The app opens where it was left, and its session and the new one are tabs beside each other.

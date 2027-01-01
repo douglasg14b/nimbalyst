@@ -1772,8 +1772,8 @@ export class Lifecycle {
       if (rec.state === 'purged' && !(force && rec.save)) return { record: this.view(rec) };
       let facts: SessionFacts;
       try {
-        // Force also removes the save file, which only the runner can do.
-        if (holdsVolumes(rec.state) || (force && rec.save)) this.requireOnline(rec.runnerId);
+        // Also without volumes: its turn host forgets the session only when the runner hears of this. The desktop asks again.
+        this.requireOnline(rec.runnerId);
         facts = force ? this.facts(rec, true) : this.requireFreeable(rec, canArchive);
       } catch (err) {
         const error = toControlError(err);
@@ -1915,8 +1915,7 @@ export class Lifecycle {
   /**
    * One step on a session, under its lock, once the caller found that it may run.
    * Rejects with what the runner answered. The save file is left for the desktop
-   * unless forced. A purge of a session whose runner is offline, and which has
-   * nothing there any more, is only recorded.
+   * unless forced.
    */
   private async step(kind: keyof typeof STEPS, facts: SessionFacts, reason: string, opts: { force?: boolean; startedAtMs?: number } = {}): Promise<StoredSession> {
     const { sessionId, runnerId } = facts;

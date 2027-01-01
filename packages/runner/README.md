@@ -233,7 +233,7 @@ Shapes: `RunnerRpcMethods`, `ControlRpcMethods`, `Control*Record`, `ChannelOp` a
 | `session.save { full? }` | Save an `unsaved` session now. `full` when the desktop lacks what a save builds on. |
 | `session.cancelStart` | Take a session whose start waits for memory out of the queue. |
 | `session.free` | Evict now. `bad_request` unless the work state is `none`, `saved` or `copied`. |
-| `session.purge { reason, force? }` | Archive: a working session is stopped, unsaved work is saved, then the disks go. If the save fails nothing is removed, and the desktop tries again on its next connection. `force` (delete) removes everything, the save too. |
+| `session.purge { reason, force? }` | Archive: a working session is stopped, unsaved work is saved, then the disks go. If the save fails or the runner is offline nothing is removed, and the desktop asks again when it or the runner is next connected. `force` (delete) removes everything, the save too. |
 | `session.setCompleted`, `runner.update`, `env.observe` | See above and "Prebuilt environments". |
 
 **Introspection.**

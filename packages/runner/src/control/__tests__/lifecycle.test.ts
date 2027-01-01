@@ -1595,15 +1595,18 @@ describe('session.purge', () => {
     expect(purged).toMatchObject({ kind: 'session.purged', detail: { reason: 'archived', freedBytes: 5 * GB } });
   });
 
-  it('refuses while the runner holding the volumes is offline, but purges an already-evicted record', async () => {
+  it('refuses while the runner is offline, also when it has no volumes of the session any more: its turn host may still know it', async () => {
     const r = rig();
     r.hello();
     r.inventory([inv('a', 'stopped', { ws: 1 }), inv('b', 'stopped', { ws: 1 })]);
     r.store.putSession({ ...r.store.getSession('b')!, state: 'evicted' });
     r.online.delete('r1');
-    await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'runner_offline' });
-    await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'b', reason: 'deleted' })).resolves.toMatchObject({ record: { state: 'purged' } });
+    const purgeBoth = () => Promise.allSettled(['a', 'b'].map((sessionId) => r.lifecycle.controlRpc('session.purge', { sessionId, reason: 'deleted', force: true })));
+    for (const result of await purgeBoth()) expect(result).toMatchObject({ status: 'rejected', reason: { code: 'runner_offline' } });
     expect(r.calls).toEqual([]);
+    r.online.add('r1');
+    for (const result of await purgeBoth()) expect(result).toMatchObject({ status: 'fulfilled', value: { record: { state: 'purged' } } });
+    expect(r.steps()).toEqual(['session.purge:a', 'session.purge:b']);
   });
 
   const purge = (r: ReturnType<typeof rig>, extra: object = {}) => r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'archived', ...extra });
@@ -2154,6 +2157,8 @@ describe('operations record', () => {
     await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'timeout' });
     r.online.delete('r1');
     await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'runner_offline' });
+    r.online.add('r1');
+    r.replies['session.purge'] = () => ({ freedBytes: 0 });
     r.store.putSession({ ...r.store.getSession('s')!, state: 'evicted' });
     await r.lifecycle.controlRpc('session.purge', { sessionId: 's', reason: 'archived' });
     expect(opsOf(r, 'session.purge').map((o) => [o.sessionId, o.outcome, o.reason, o.error?.split(':')[0], o.bytes])).toEqual([

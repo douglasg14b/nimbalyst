@@ -2056,6 +2056,21 @@ describe('RunnerService purge', () => {
     await vi.waitFor(() => expect(pending).toEqual([]));
   });
 
+  it('tells a runner that was away of an archived session as soon as it is back, with this computer connected all along', async () => {
+    client.purgeError = Object.assign(new Error('runner runner-1 is not connected'), { code: 'runner_offline' });
+    await service.purgeSessions([{ id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } }], 'archived');
+    expect(pending).toHaveLength(1);
+
+    client.purgeError = null;
+    client.controlRpc.mockClear();
+    client.emit('runner_status', { runnerId: 'runner-2', online: true });
+    client.emit('runner_status', { runnerId: 'runner-1', online: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge')).toEqual([]);
+    client.emit('runner_status', { runnerId: 'runner-1', online: true });
+    await vi.waitFor(() => expect(pending).toEqual([]));
+  });
+
   it('purges by id, reading each session to skip local ones', async () => {
     addSession('s-1');
     addSession('local-1', {});

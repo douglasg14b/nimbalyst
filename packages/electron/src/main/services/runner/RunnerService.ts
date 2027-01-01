@@ -20,7 +20,8 @@
  *   away: its save is fetched and the messages it missed go to the transcript;
  * - a turn that a restart of the runner cut off ends the same way, without an
  *   error, and is continued once the runner is back (interruptedTurns.ts);
- * - archive/delete: `session.purge`, retried on every connection until it works.
+ * - archive/delete: `session.purge`, retried whenever this computer or the runner is
+ *   connected again, until the runner has done it.
  *
  * Prebuilt environments (protocol rev 4): every ensure names the session's
  * dev-container config (`repo.envKey`), so the control server can clone the
@@ -1217,9 +1218,10 @@ export class RunnerService {
     return this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId);
   }
 
-  /** All of them, or those that go through one connection. */
-  async retryPendingPurges(connection?: RunnerConnection): Promise<void> {
-    const pending = this.deps.pendingPurges.load().filter((entry) => !connection || this.purgeConnection(entry.runnerId) === connection);
+  /** All of them, or those that go through one connection, or those for one runner there. */
+  async retryPendingPurges(connection?: RunnerConnection, runnerId?: string): Promise<void> {
+    const pending = this.deps.pendingPurges.load().filter((entry) => (!connection || this.purgeConnection(entry.runnerId) === connection)
+      && (!runnerId || !entry.runnerId || entry.runnerId === runnerId));
     if (pending.length === 0) return;
     this.deps.log.info(`[runner] retrying ${pending.length} runner purge(s)`);
     // Together: one can take minutes, while the runner saves its session.
@@ -1584,7 +1586,9 @@ export class RunnerService {
     });
     client.on('runner_status', (runner) => {
       this.notePaused(runner);
-      if (runner.online) this.notifyStateSoon();
+      if (!runner.online) return;
+      void this.retryPendingPurges(connection, runner.runnerId);
+      this.notifyStateSoon();
     });
     // The client retries an unreachable server forever; a turn must fail instead of hanging.
     const timeoutMs = this.deps.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;

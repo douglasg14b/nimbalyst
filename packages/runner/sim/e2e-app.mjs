@@ -242,6 +242,24 @@ try {
   const after = await transcript(sessionId);
   check('Stop ends the turn on the runner, with what waited behind it', stopped.success && times(after, '"sleep 1"') === calls && !after.includes('COUNT never'), `${calls} calls`);
   await page.screenshot({ path: join(dir, 'end.png') });
+
+  // Two sessions whose disks were freed: one is archived and one deleted while the runner is away.
+  const online = async () => (await invoke('runner:get-state')).runners?.some((runner) => runner.runnerId === RUNNER.id && runner.online) ?? false;
+  for (const id of [childId, grandchildId]) await until(`the disks of ${id} to be freed`, async () => (await invoke('runner:session:free', { runnerId: RUNNER.id, sessionId: id })).success, 60_000);
+  execFileSync('docker', ['stop', RUNNER.container]);
+  try {
+    await until('the runner to be away', async () => !await online());
+    await invoke('sessions:update-metadata', childId, { isArchived: true });
+    await invoke('sessions:delete', grandchildId);
+    await sleep(2_000);
+  } finally {
+    execFileSync('docker', ['start', RUNNER.container]);
+  }
+  await until('the runner to be back', online);
+  await until('the runner to hear of both', () => !onHost(childId) && !onHost(grandchildId), 60_000);
+  await sleep(3_000);
+  const here = (await invoke('sessions:list', project, { includeArchived: true })).sessions.map(({ id }) => id);
+  check('a runner that was away hears what was archived and deleted meanwhile, and the deleted session does not come back', here.includes(childId) && !here.includes(grandchildId));
 } catch (error) {
   failures.push(error.message);
   log('FAIL', error.message);

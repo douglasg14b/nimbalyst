@@ -214,7 +214,13 @@ describe('a session that starts others', () => {
     await until('it tried again', () => desktop.ends('full').length === 2);
     expect(said[1]).toContain('has started 1 sessions');
 
-    await desktop.client.controlRpc('session.purge', { sessionId, reason: 'archived' });
+    // Nothing says that it is archived before the runner has heard of it.
+    const archive = () => desktop.client.controlRpc('session.purge', { sessionId, reason: 'archived' });
+    await rig.stopDaemon();
+    await until('the runner is away', async () => !(await desktop.client.listRunners())[0].online);
+    await expect(archive()).rejects.toMatchObject({ code: 'runner_offline' });
+    await rig.startDaemon();
+    await archive();
     expect(await child()).toMatchObject({ state: 'purged', save: expect.anything() });
     await desktop.prompt('full', 'another one', { promptId: 'once more' });
     await until('it tried a last time', () => desktop.ends('full').length === 3);

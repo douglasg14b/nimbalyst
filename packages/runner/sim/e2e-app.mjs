@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const simDir = dirname(fileURLToPath(import.meta.url));
 const RUNNER = { id: 'sim-runner-1', container: 'nim-runner-sim-runner-1' };
+const CONTROL = 'nim-runner-sim-control-1';
 const API_PORT = 8199;
 const appMain = join(simDir, '../../electron/out/main/index.js');
 
@@ -88,6 +89,7 @@ const onRunner = () => execFileSync('docker', ['exec', RUNNER.container, 'docker
 
 let sessionId;
 let childId;
+let grandchildId;
 try {
   await startApp();
   const saved = await invoke('runner:save-settings', {
@@ -125,13 +127,16 @@ try {
   await until('the next prompt to continue the conversation', async () => /"6"/.test(await transcript(sessionId)));
 
   // The agent starts another session and looks at its own dev server, and the app is closed again.
+  // That session starts one too.
   const others = new Set(onRunner());
+  const spawn = (title, prompt) => ['mcp__nimbalyst-host__spawn_session', { title, prompt, reporting: 'final' }];
+  const childPlan = { start: [spawn('Below that', 'RUN 1 echo made below that')], updates: 1, then: [['Bash', { command: 'echo made beside it', description: 'Say it' }]] };
   const plan = {
     start: [
       ['Bash', { command: `node -e "require('http').createServer((_, res) => res.end('<!doctype html><meta charset=utf-8><title>Shop</title><body style=font-family:sans-serif;background:#fde68a><h1>The shop is open 🎉</h1><button>Buy</button>')).listen(5199, '127.0.0.1')" >/dev/null 2>&1 & sleep 1`, description: 'Start the dev server' }],
       ['mcp__nimbalyst-browser__browser_open_session', { url: 'http://localhost:5199/' }],
       ['mcp__nimbalyst-browser__browser_screenshot', { label: 'Start page' }],
-      ['mcp__nimbalyst-host__spawn_session', { title: 'Beside it', prompt: 'RUN 1 echo made beside it', reporting: 'final' }],
+      spawn('Beside it', `COORDINATE ${JSON.stringify(childPlan)}`),
     ],
     updates: 1,
     then: [],
@@ -141,12 +146,20 @@ try {
   await app.close();
   childId = await until('a session of the agent', () => onRunner().find((id) => !others.has(id)), 5 * 60_000);
   await startApiIn(childId);
+  grandchildId = await until('a session of that session', () => onRunner().find((id) => !others.has(id) && id !== childId), 5 * 60_000);
+  await startApiIn(grandchildId);
   await sleep(10_000);
   await startApp();
-  const child = await until('the session in the list', async () => (await invoke('sessions:list', project)).sessions.find(({ id }) => id === childId));
+  const listed = (id) => until(`${id} in the list`, async () => (await invoke('sessions:list', project)).sessions.find((session) => session.id === id));
+  const [child, grandchild] = [await listed(childId), await listed(grandchildId)];
   check('a session that the agent started while the app was closed is in the list', child.title === 'Beside it', child.title);
-  await until("the other session's transcript", async () => (await transcript(childId)).includes('made beside it') && (await transcript(childId)).includes('finished'));
+  check('the sessions are nested as their agents started them', child.parentSessionId === sessionId && grandchild.parentSessionId === childId && grandchild.title === 'Below that',
+    JSON.stringify([child, grandchild].map(({ title, parentSessionId }) => [title, parentSessionId])));
+  await until("the other sessions' transcripts", async () => (await transcript(grandchildId)).includes('finished') && (await transcript(childId)).includes('finished'));
+  check('each hears of the one it started', (await transcript(childId)).includes('[Child Session Update]'));
   await until('the update about it', async () => (await transcript(sessionId)).includes('[Child Session Update]'));
+  await invoke('ai:sendMessage', 'COUNT', undefined, grandchildId, project);
+  await until('the lowest session to take a prompt from here', async () => /"1"/.test(await transcript(grandchildId)));
   check('the screenshot is in the transcript', times(await transcript(sessionId), 'iVBORw0KGgo') === 1);
   await page.locator('[data-mode="agent"]').click();
   // The app opens where it was left, and its session and the new one are tabs beside each other.
@@ -171,6 +184,28 @@ try {
   await page.screenshot({ path: join(dir, 'settings.png') });
   await page.locator('[data-mode="agent"]').click();
 
+  // A question, the app started again, and its answer given while the control server cannot be reached.
+  await invoke('ai:sendMessage', 'ASK', undefined, sessionId, project);
+  await until('the question', async () => (await transcript(sessionId)).includes('Which colour?'));
+  await app.close();
+  execFileSync('docker', ['pause', CONTROL]);
+  const isAnswered = async () => /Which colour\?[\\":=]+Amber/.test(await transcript(sessionId));
+  try {
+    await startApp();
+    await page.locator('[data-mode="agent"]').click();
+    await page.locator('.session-tab').first().click();
+    await page.locator('[data-option-label="Amber"]').click({ timeout: 30_000 });
+    await page.screenshot({ path: join(dir, 'question.png') });
+    await page.getByTestId('ask-user-question-submit').click();
+    await sleep(3_000);
+    check('an answer waits while the runner cannot be reached', !await isAnswered());
+  } finally {
+    execFileSync('docker', ['unpause', CONTROL]);
+  }
+  await until('the answer on the runner', isAnswered);
+  log('ok', 'and arrives when it can be');
+  await until('the session to rest', async () => (await invoke('ai:loadSession', sessionId, project)).status !== 'running');
+
   // Stop, and a prompt that waited behind the stopped one.
   await invoke('ai:sendMessage', 'RUN 50 sleep 1', undefined, sessionId, project);
   await until('the long turn', async () => (await transcript(sessionId)).includes('"sleep 1"'));
@@ -187,7 +222,7 @@ try {
   log('FAIL', error.message);
   await page?.screenshot({ path: join(dir, 'failed.png') }).catch(() => {});
 } finally {
-  for (const id of [childId, sessionId]) if (id) await invoke('sessions:delete', id).catch(() => {});
+  for (const id of [grandchildId, childId, sessionId]) if (id) await invoke('sessions:delete', id).catch(() => {});
   await sleep(2_000);
   await app?.close().catch(() => {});
 }

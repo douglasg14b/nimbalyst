@@ -126,7 +126,7 @@ There are no acknowledgements, so a socket drop can lose stdout that was in flig
 The turn host (`packages/runner-host`) is one process per runner, a child of the daemon and outside every session VM. It drives the sessions that a desktop hands to it: it runs the Agent SDK, answers hooks and permission checks, and keeps each session's log, queue, open questions and timers in its own database. The desktop is a client of it, over a channel with `op: "host"` (`protocol/host.ts`): it sends commands with ids, each carried out once, and copies the log from the last sequence number it has.
 
 - **What starts a turn** without a desktop:
-  - a prompt that waits in the queue;
+  - a prompt that waits in the queue. Those that wait together go into one turn, by the desktop's rule (`coalesceQueuedPrompts.ts` in the runtime package);
   - a wakeup the agent scheduled, one per session, also one that came due while the runner was off;
   - background work that finished with news for the agent;
   - an answer to a question whose turn has ended;
@@ -138,7 +138,8 @@ The turn host (`packages/runner-host`) is one process per runner, a child of the
 - **Nimbalyst's tools** for the agent are the host's own (`packages/runner-host/src/tools`), in groups the user picks in Settings > Runners; a session keeps the groups it was created with. What only the desktop can do (a port, a notification, an app setting) is an entry in the session's log, and the desktop does it when it copies that.
 - **Sessions that a session starts** run on the same runner. The host makes them, with `session.make`: each starts from the commit its parent's checkout is at, which `session.putHead` puts into the runner's store for the repository, and gets the parent's Claude config. When one ends a turn, waits for an answer or fails, its parent gets an update as a prompt, and its branch arrives in the parent's checkout as `nimbalyst/<branch>`. The desktop adds these sessions to its list when it connects (`made` in the host's hello and events).
 - **The browser** that the agent's tools drive is headless Chromium in the session's VM. The session host image carries it in `/opt/chromium`, with its own system files, so any dev container works (`docker/nim-browser.sh`). It has the dev container's network, so `localhost` is the agent's own dev server, and nothing else of it. It runs as an unprivileged user in its own mount and process namespaces. The daemon starts it with `browser.start`, the host speaks the DevTools protocol with it over stdin and stdout, and it ends with the turn. Files of the workspace are read by the host and handed to the page that asked for them. A screenshot is part of the call's result, at most about 1 MB, so every desktop that copies the log has it.
-- **Secrets.** The Claude and GitHub tokens the desktop hands over are in the host's database, a file only the host's user can read. They are never in a session's log, a save, the daemon's log or a command line.
+- **Settings.** Permissions, MCP servers with a web address, tool groups and the app settings an agent may read come from the desktop with `configure`, which sends what differs from the last confirmed version. The host works with that version while no desktop is there.
+- **Secrets.** The Claude and GitHub tokens the desktop hands over, and those in the headers of the user's MCP servers, are in the host's database, a file only the host's user can read. They are never in a session's log, a save, the daemon's log or a command line.
 
 ## RPCs (client to control server to runner)
 

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
-- New sessions on a remote runner keep working while Nimbalyst is closed or your computer sleeps or is offline, and the transcript has everything they did once it is back. Queued prompts, scheduled wakeups, the resume after a usage limit and turns that a runner restart cut off go on there too. Needs an updated control server and runner.
+- New sessions on a remote runner keep working while Nimbalyst is closed or your computer sleeps or is offline, and the transcript has everything they did once it is back. Queued prompts, scheduled wakeups, the resume after a usage limit and turns that a runner restart cut off go on there too. What you send, answer, stop or change while the runner cannot be reached is kept and goes out when it can. Needs an updated control server and runner.
 - An agent on a remote runner can start and follow other sessions there while Nimbalyst is closed. Each starts from the commit of the one that started it, and they appear in the session list when the app is back.
 - Agents on a remote runner have a browser of their own, which reaches the dev servers they start and opens HTML files, and its screenshots show in the transcript. Settings > Runners has checkboxes for which Nimbalyst tools new runner sessions get.
 - Runner sessions give memory they no longer use back to the runner, so it runs more of them at once. Settings > Runners shows what a runner's memory is used and reserved for, what each session takes, and what the sessions of each repository have needed so far. Needs an updated control server and runner.

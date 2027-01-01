@@ -1,51 +1,58 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest';
-import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCode/dependencyInjection';
-import type { Ask } from '@nimbalyst/runner/protocol';
-import { HostedTurnProvider } from '../HostedTurnProvider';
+import { ProviderFactory } from '@nimbalyst/runtime/ai/server/ProviderFactory';
+import type { ClaudeCodeProvider } from '@nimbalyst/runtime/ai/server/providers/ClaudeCodeProvider';
+import type { Ask, AskAnswer } from '@nimbalyst/runner/protocol';
+import { hostedStandIns, type AnsweredSession } from '../HostedTurnProvider';
+import { ruleOf } from '../permissionRules';
+import { remoteMcpServers } from '../remoteMcpServers';
 
-afterEach(() => ClaudeCodeDeps.setClaudeSettingsPatternSaver(null));
+afterEach(() => { ProviderFactory.standIn = null; });
 
-function setUp(...asks: Ask[]) {
-  const session = {
-    sessionId: 's1',
-    openAsk: (askId: string) => asks.find((ask) => ask.askId === askId),
-    answer: vi.fn(),
-    stop: vi.fn(() => true),
-  };
-  return { session, provider: new HostedTurnProvider(session) };
+function setUp() {
+  const session = { answer: vi.fn<AnsweredSession['answer']>((askId) => askId === 'q1'), stop: vi.fn(() => true) };
+  ProviderFactory.standIn = hostedStandIns((sessionId) => (sessionId === 's1' ? session : null));
+  return session;
 }
-
-const permission = (pattern: string, toolName = 'Bash') => ({
-  askId: 'a1', kind: 'permission',
-  data: { workspacePath: '/projects/one', request: { toolName, actionsNeedingApproval: [{ action: { pattern } }] } },
-}) as unknown as Ask;
+const provider = () => ProviderFactory.getProvider('claude-code', 's1') as ClaudeCodeProvider;
 
 it('passes an answer to the runner, and says so when nothing there waits for it', () => {
-  const { session, provider } = setUp({ askId: 'q1', kind: 'question', data: {} } as unknown as Ask);
-  expect(provider.resolveAskUserQuestion('q1', { Color: 'red' })).toBe(true);
-  expect(provider.resolveAskUserQuestion('gone', { Color: 'red' })).toBe(false);
-  expect(session.answer.mock.calls).toEqual([['q1', { kind: 'question', answers: { Color: 'red' } }]]);
+  const session = setUp();
+  expect(provider().resolveAskUserQuestion('q1', { Color: 'red' })).toBe(true);
+  expect(provider().resolveAskUserQuestion('gone', { Color: 'red' })).toBe(false);
+  expect(session.answer.mock.calls[0]).toEqual(['q1', 'question', { kind: 'question', answers: { Color: 'red' } }]);
+  expect(ProviderFactory.getProvider('claude-code', 'a local session')).toBeNull();
 });
 
-it('keeps an "always" as a rule of the project here, and a one-time yes nowhere', () => {
-  const save = vi.fn(async () => {});
-  ClaudeCodeDeps.setClaudeSettingsPatternSaver(save);
-
-  const { session, provider } = setUp(permission('Bash(git push:*)'));
-  provider.resolveToolPermission('a1', { decision: 'allow', scope: 'once' });
-  expect(save).not.toHaveBeenCalled();
-  provider.resolveToolPermission('a1', { decision: 'allow', scope: 'always' });
-  setUp(permission('WebFetch(domain:example.com)', 'WebFetch')).provider.resolveToolPermission('a1', { decision: 'allow', scope: 'always-all' });
-
-  expect(save.mock.calls).toEqual([['/projects/one', 'Bash(git push:*)'], ['/projects/one', 'WebFetch']]);
-  expect(session.answer).toHaveBeenLastCalledWith('a1', { kind: 'permission', decision: 'allow', scope: 'always' });
-});
-
-it('ends the turn on the runner only when the user stops it, not when the app lets the provider go', () => {
-  const { session, provider } = setUp();
-  provider.destroy();
+it('is still there when the app lets the provider go, and ends the turn only when the user stops it', () => {
+  const session = setUp();
+  provider();
+  ProviderFactory.destroyProvider('s1');
   expect(session.stop).not.toHaveBeenCalled();
-  provider.abort();
+  provider().abort();
   expect(session.stop).toHaveBeenCalledTimes(1);
+});
+
+it('makes a rule of an "always", and of nothing else', () => {
+  const ask = (pattern: string, toolName = 'Bash') => ({
+    askId: 'a1', kind: 'permission', data: { workspacePath: '/projects/one', request: { toolName, actionsNeedingApproval: [{ action: { pattern } }] } },
+  }) as unknown as Ask;
+  const allow = (scope: 'once' | 'always' | 'always-all') => ({ kind: 'permission', decision: 'allow', scope }) as AskAnswer;
+  expect(ruleOf(ask('Bash(git push:*)'), allow('once'))).toBeNull();
+  expect(ruleOf(ask('Bash(git push:*)'), allow('always'))).toEqual({ projectPath: '/projects/one', rule: 'Bash(git push:*)' });
+  expect(ruleOf(ask('WebFetch(domain:example.com)', 'WebFetch'), allow('always-all'))?.rule).toBe('WebFetch');
+  expect(ruleOf(ask('Bash:compound:1'), allow('always'))).toBeNull();
+});
+
+it('gives the runner the MCP servers that a VM can reach by itself', () => {
+  expect(remoteMcpServers({
+    docs: { type: 'http', url: 'https://mcp.example.com/', headers: { Authorization: 'Bearer x' }, disabled: false },
+    events: { type: 'sse', url: 'https://sse.example.com/' },
+    program: { command: 'npx', args: ['server'] },
+    here: { type: 'http', url: 'http://127.0.0.1:3000/' },
+    broken: null,
+  })).toEqual({
+    docs: { type: 'http', url: 'https://mcp.example.com/', headers: { Authorization: 'Bearer x' } },
+    events: { type: 'sse', url: 'https://sse.example.com/' },
+  });
 });

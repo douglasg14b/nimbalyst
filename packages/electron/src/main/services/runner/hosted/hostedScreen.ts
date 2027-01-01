@@ -40,8 +40,6 @@ export interface HostedScreenDeps {
   sessionManager: Pick<SessionManager, 'updateProviderSessionData' | 'updateSessionTokenUsage'>;
   /** The prompt's row as a turn that runs here would write it. */
   promptRow(sessionId: string, row: HostedPromptRow): Promise<{ content: string; metadata: Record<string, unknown> }>;
-  /** The runner has work of this session, or waits for an answer: calls to its provider go there. */
-  active(sessionId: string): void;
   /** Puts what a slow start waits for into the transcript, until the returned function is called. */
   followStart(sessionId: string): () => void;
   /** Makes a port of the session's dev container reachable on this computer. */
@@ -72,7 +70,6 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
   constructor(private readonly deps: HostedScreenDeps) {}
 
   async promptShown(sessionId: string, row: HostedPromptRow): Promise<void> {
-    this.deps.active(sessionId);
     const { content, metadata } = await this.deps.promptRow(sessionId, row);
     await this.addRow(sessionId, { direction: 'input', content, metadata, providerMessageId: row.id, searchable: true });
   }
@@ -172,7 +169,6 @@ export class HostedScreenOutput implements HostedScreen<HostedPromptRow> {
   async status(sessionId: string, status: HostedStatus, end: TurnEnd | null): Promise<void> {
     const state = getSessionStateManager();
     if (status === 'idle') return this.rest(sessionId, end);
-    this.deps.active(sessionId);
     if (!this.running.has(sessionId)) {
       const { workspacePath } = await this.session(sessionId);
       await state.startSession({ sessionId, workspacePath });

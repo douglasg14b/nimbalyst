@@ -22,6 +22,11 @@ import { ProviderConfig, AIProviderType, assertExhaustiveProvider } from './type
 export class ProviderFactory {
   private static providers: Map<string, AIProvider> = new Map();
   private static providerOwners: Map<string, string> = new Map();
+  /**
+   * Asked first for a session's provider. For a host whose turns run elsewhere
+   * (runner sessions): stop and answers reach the turn through what it gives.
+   */
+  static standIn: ((type: AIProviderType, sessionId: string) => AIProvider | null) | null = null;
 
   /**
    * Get an existing AI provider instance
@@ -32,7 +37,7 @@ export class ProviderFactory {
     sessionId: string
   ): AIProvider | null {
     const key = `${type}-${sessionId}`;
-    const provider = this.providers.get(key) || null;
+    const provider = this.standIn?.(type, sessionId) ?? this.providers.get(key) ?? null;
     // console.log(`[ProviderFactory] getProvider(${key}): ${provider ? 'found' : 'not found'}, map size: ${this.providers.size}`);
     // if (provider && type === 'claude-code') {
     //   const instanceId = (provider as any)._instanceId;
@@ -108,18 +113,6 @@ export class ProviderFactory {
     // console.log(`[ProviderFactory] Created ${type} provider in ${Date.now() - startTime}ms`);
 
     return provider;
-  }
-
-  /**
-   * Makes this instance the session's provider, in place of one it has. For a
-   * host whose turns run elsewhere (runner sessions): stop and answers reach
-   * the turn through it.
-   */
-  static adoptProvider(type: AIProviderType, sessionId: string, provider: AIProvider): void {
-    this.destroyProvider(sessionId, type);
-    const key = `${type}-${sessionId}`;
-    this.providers.set(key, provider);
-    this.providerOwners.set(key, sessionId);
   }
 
   /**

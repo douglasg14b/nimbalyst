@@ -36,6 +36,7 @@ import { getRestartSignalPath, getPackageRoot } from "../utils/appPaths";
 import { setActiveExtensionDevTools, type ExtensionDevToolHandlers } from "./mcpToolProxy";
 import { requireMcpAuth } from "./mcpAuth";
 import { selectFocusedRestartSessions } from "./restartContinuationSelection";
+import { endingWithApp } from "../services/runner/hosted/hostedAccess";
 import { tailFile, grepTailFile } from "./logTail";
 import { app as electronApp } from "electron";
 import { captureRendererHeapSnapshot } from "../services/HeapSnapshotService";
@@ -1550,7 +1551,7 @@ function createExtensionDevToolHandlers(workspacePath: string | undefined): Exte
           // Only sessions whose turn is actually in progress need to be resumed
           // after restart (NIM-846: getTrackedSessionIds would also return idle
           // claude-code-cli sessions retained in the map between turns).
-          const agentSessionIds = stateManager.getRunningSessionIds();
+          const agentSessionIds = endingWithApp(stateManager.getRunningSessionIds());
 
           // Resume only the session the FOCUSED window is viewing, not every
           // running session across every window. Auto-resuming all of them

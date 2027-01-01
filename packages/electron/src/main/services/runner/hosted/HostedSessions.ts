@@ -2,10 +2,14 @@
  * All sessions of this computer that the turn host of a runner drives, and the
  * connections to those hosts. The rest of the app talks to it by session id.
  */
-import type { HostedSummary, HostHello, HostMethods, LiveUpdate, MadeSession } from '@nimbalyst/runner/protocol';
+import type { HostedSummary, HostHello, LiveUpdate, MadeSession } from '@nimbalyst/runner/protocol';
 import type { ControlClient } from '@nimbalyst/runner/client';
-import { HostedSession, type HostedSessionDeps, type OutboxRow } from './HostedSession';
+import { HostedSession, type HostedSessionDeps, type OutboxRow, type SessionChange } from './HostedSession';
+import { HostSettings, type HostConfiguration } from './HostSettings';
 import { RunnerLink } from './RunnerLink';
+
+/** For changes of settings that nobody reports, such as an edited settings file. */
+const SETTINGS_CHECK_MS = 5 * 60_000;
 
 export interface HostedSessionsDeps<Row extends OutboxRow = OutboxRow> extends Omit<HostedSessionDeps<Row>, 'link' | 'prepare' | 'compose'> {
   /** The connection to the control server that has this runner. */
@@ -20,9 +24,9 @@ export interface HostedSessionsDeps<Row extends OutboxRow = OutboxRow> extends O
   /** Every session that is driven by a host and not archived. */
   all(): Promise<Array<{ sessionId: string; runnerId: string }>>;
   /** What the runner's host has to know to run turns of these sessions by itself. */
-  configuration(sessionIds: string[]): Promise<HostMethods['configure']['params']>;
+  configuration(sessionIds: string[]): Promise<HostConfiguration>;
   /** See HostedSessionDeps. `configure` hands the host the settings for the turn. */
-  prepare(sessionId: string, signal: AbortSignal, configure: (configuration: HostMethods['configure']['params']) => Promise<unknown>): ReturnType<HostedSessionDeps<Row>['prepare']>;
+  prepare(sessionId: string, signal: AbortSignal, configure: (configuration: HostConfiguration) => Promise<unknown>): ReturnType<HostedSessionDeps<Row>['prepare']>;
   compose(sessionId: string, row: Row, runnerId: string): ReturnType<HostedSessionDeps<Row>['compose']>;
   onLive(sessionId: string, live: LiveUpdate): void;
   readyTimeoutMs?: number;
@@ -32,6 +36,9 @@ export interface HostedSessionsDeps<Row extends OutboxRow = OutboxRow> extends O
 export class HostedSessions<Row extends OutboxRow = OutboxRow> {
   private readonly sessions = new Map<string, HostedSession<Row>>();
   private readonly links = new Map<string, RunnerLink>();
+  /** By runner, like the links. */
+  private readonly settings = new Map<string, HostSettings>();
+  private settingsCheck: ReturnType<typeof setInterval> | null = null;
   /** Sessions that runners made are added one after the other. */
   private adding: Promise<void> = Promise.resolve();
 
@@ -40,6 +47,8 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
   /** At the app's start: copies what happened meanwhile, and sends what waits. */
   async start(): Promise<void> {
     for (const { sessionId, runnerId } of await this.deps.all()) this.add(sessionId, runnerId);
+    this.settingsCheck = setInterval(() => void this.configure(), SETTINGS_CHECK_MS);
+    this.settingsCheck.unref?.();
     await Promise.all([...this.links.values()].map((link) => link.open()));
   }
 
@@ -63,20 +72,26 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
     return session !== null;
   }
 
-  /** The user, or anything else here, changed the session. */
-  changed(sessionId: string): void {
-    this.sessions.get(sessionId)?.changed().catch((error: Error) =>
-      this.deps.log.warn(`[runner] session ${sessionId}: a change was not sent to its runner: ${error.message}`));
+  /** The session's record here was changed. */
+  changed(sessionId: string, change: SessionChange): void {
+    void this.sessions.get(sessionId)?.changed(change);
   }
 
-  /** The user changed a setting that the runners work with. One that is away gets it when it is back. */
+  /** Settings that the runners work with may have changed. One that is away gets them when it is back. */
   async configure(): Promise<void> {
-    const configuration = await this.deps.configuration([]);
     for (const [runnerId, link] of this.links) {
       if (!link.isConnected) continue;
-      await link.request('configure', configuration).catch((error: Error) =>
+      await this.bringSettings(runnerId).catch((error: Error) =>
         this.deps.log.warn(`[runner] runner ${runnerId} did not get the changed settings, and gets them when it connects again: ${error.message}`));
     }
+  }
+
+  private bringSettings(runnerId: string): Promise<void> {
+    return this.settings.get(runnerId)!.bring(() => this.deps.configuration(this.of(runnerId).map(({ sessionId }) => sessionId)));
+  }
+
+  private of(runnerId: string): Array<HostedSession<Row>> {
+    return [...this.sessions.values()].filter((session) => session.runnerId === runnerId);
   }
 
   /**
@@ -90,11 +105,12 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
 
   /** Deleted, moved or finished. The runner forgets it when it is purged there. */
   forget(sessionId: string): void {
-    this.sessions.get(sessionId)?.close();
+    this.sessions.get(sessionId)?.discard();
     this.sessions.delete(sessionId);
   }
 
   close(): void {
+    if (this.settingsCheck) clearInterval(this.settingsCheck);
     for (const session of this.sessions.values()) session.close();
     for (const link of this.links.values()) link.close();
   }
@@ -105,10 +121,11 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
     const session = new HostedSession<Row>(sessionId, runnerId, {
       ...deps,
       link,
-      prepare: (id, signal) => deps.prepare(id, signal, (configuration) => link.request('configure', configuration)),
+      prepare: (id, signal) => deps.prepare(id, signal, (configuration) => this.settings.get(runnerId)!.bring(async () => configuration)),
       compose: (id, row) => deps.compose(id, row, runnerId),
     });
     this.sessions.set(sessionId, session);
+    if (link.isConnected) session.attach(null); // the host would have named it
     return session;
   }
 
@@ -118,7 +135,7 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
     const link: RunnerLink = new RunnerLink({
       runnerId,
       connect: () => this.deps.connect(runnerId),
-      onHello: (hello) => this.greet(link, runnerId, hello),
+      onHello: (hello) => this.greet(runnerId, hello),
       onEntry: (sessionId, logId, entry) => this.sessions.get(sessionId)?.receive(logId, entry),
       onLive: (sessionId, live) => {
         if (this.sessions.has(sessionId)) this.deps.onLive(sessionId, live);
@@ -130,15 +147,17 @@ export class HostedSessions<Row extends OutboxRow = OutboxRow> {
       retryMs: this.deps.retryMs,
     });
     this.links.set(runnerId, link);
+    this.settings.set(runnerId, new HostSettings((changes) => link.request('configure', changes)));
     return link;
   }
 
-  private async greet(link: RunnerLink, runnerId: string, hello: HostHello): Promise<void> {
+  private async greet(runnerId: string, hello: HostHello): Promise<void> {
     const summaries = new Map(hello.sessions.map((summary) => [summary.sessionId, summary]));
-    const sessions = [...this.sessions.values()].filter((session) => session.runnerId === runnerId);
+    const sessions = this.of(runnerId);
     // Before anything is awaited: entries follow the hello.
     for (const session of sessions) session.attach(summaries.get(session.sessionId) ?? null);
-    await link.request('configure', await this.deps.configuration(sessions.map(({ sessionId }) => sessionId)));
+    this.settings.get(runnerId)!.reset();
+    await this.bringSettings(runnerId);
     void this.addMade(runnerId, hello.sessions);
     void this.catchUp(sessions.sort((a, b) => Number(b.isBusy) - Number(a.isBusy)));
   }

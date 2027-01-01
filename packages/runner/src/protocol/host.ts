@@ -228,6 +228,14 @@ export interface ProjectConfig {
   localAllowRules: string[];
   /** For every Claude process: git identity, the GitHub origin (NIM_GIT_ORIGIN). No tokens. */
   cliEnv: Record<string, string>;
+  /** The user's MCP servers that Claude connects to from the VM, by name. */
+  mcpServers: Record<string, RemoteMcpServer>;
+}
+
+export interface RemoteMcpServer {
+  type: 'http' | 'sse';
+  url: string;
+  headers?: Record<string, string>;
 }
 
 // ---------- requests ----------

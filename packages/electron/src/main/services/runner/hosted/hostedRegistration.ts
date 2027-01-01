@@ -6,7 +6,7 @@
 import * as path from 'path';
 import { app } from 'electron';
 import type { ControlClient } from '@nimbalyst/runner/client';
-import type { AppTool, HostConfig, HostMethods, ProjectConfig, SessionPatch } from '@nimbalyst/runner/protocol';
+import type { AppTool, Ask, AskAnswer, HostConfig, HostMethods, ProjectConfig, SessionPatch } from '@nimbalyst/runner/protocol';
 import { ProviderFactory } from '@nimbalyst/runtime/ai/server/ProviderFactory';
 import { ClaudeCodeDeps } from '@nimbalyst/runtime/ai/server/providers/claudeCode/dependencyInjection';
 import type { SessionManager } from '@nimbalyst/runtime/ai/server/SessionManager';
@@ -18,7 +18,7 @@ import type { UpdateSessionMetadataPayload } from '@nimbalyst/runtime/ai/adapter
 import { database } from '../../../database/PGLiteDatabaseWorker';
 import { logger } from '../../../utils/logger';
 import { dispatchSettingsTool, settingsToolSchemas } from '../../../mcp/settingsServer';
-import { getClaudeCodeSettings, isSettingsAgentToolsDisabled } from '../../../utils/store';
+import { getAppSetting, getClaudeCodeSettings, isSettingsAgentToolsDisabled, setAppSetting } from '../../../utils/store';
 import { broadcastMessageLogged } from '../../ai/claudeCliUserPromptLog';
 import { ClaudeSettingsManager } from '../../ClaudeSettingsManager';
 import { getPermissionService } from '../../PermissionService';
@@ -34,16 +34,21 @@ import { hostedSessions, setHostedSessions } from './hostedAccess';
 import { HostedLogStore } from './hostedLogStore';
 import { HostedPrompts, promptBetweenSessions, type HostedPromptRow } from './hostedPrompts';
 import { HostedScreenOutput } from './hostedScreen';
+import type { SessionChange } from './HostedSession';
 import { HostedSessions } from './HostedSessions';
-import { HostedTurnProvider } from './HostedTurnProvider';
+import { hostedStandIns } from './HostedTurnProvider';
 import { createMadeSession } from './madeSessions';
+import { ruleOf } from './permissionRules';
+import { remoteMcpServers } from './remoteMcpServers';
+import { commandStore } from './savedCommands';
 
 /** Session metadata that the runner has a use for. */
 const SHARED_METADATA = ['phase', 'tags', 'claudeInstructionPreferences'];
 /** Settings tools whose use is their answer. */
 const READING_SETTINGS_TOOLS = ['settings_get_overview', 'extensions_list'];
-/** Fields whose change the runner has to hear of while a turn runs. */
+/** The session's own fields that the runner has too. */
 const SHARED_FIELDS = ['title', 'hasBeenNamed', 'model', 'mode'];
+const COMMANDS_SETTING = 'runnerUnconfirmedCommands';
 
 export interface HostedApp {
   sessionManager: SessionManager;
@@ -121,7 +126,25 @@ async function projectConfig(projectPath: string, cliEnv?: Record<string, string
     allowRules: permissions.allow,
     localAllowRules: (await settings.getLocalPatterns(projectPath))?.allow ?? [],
     cliEnv: cliEnv ?? await getRunnerService().cliEnv(projectPath),
+    mcpServers: await mcpServersOf(projectPath),
   };
+}
+
+/** A failure leaves them out: what the user decided about permissions must reach the runner all the same. */
+async function mcpServersOf(projectPath: string): Promise<ProjectConfig['mcpServers']> {
+  try {
+    return remoteMcpServers(await ClaudeCodeDeps.mcpConfigLoader?.(projectPath) ?? {});
+  } catch (error) {
+    runnerLog.warn(`[runner] the MCP servers of ${projectPath} could not be read for its runner: ${(error as Error).message}`);
+    return {};
+  }
+}
+
+/** The runner keeps an "always" for its session's turns; it is a rule of the project here too. */
+function saveRule(sessionId: string, ask: Ask, answer: AskAnswer): void {
+  const saved = ruleOf(ask, answer);
+  if (saved) ClaudeCodeDeps.claudeSettingsPatternSaver?.(saved.projectPath, saved.rule).catch((error: Error) =>
+    runnerLog.error(`[runner] session ${sessionId}: the rule ${saved.rule} was not saved: ${error.message}`));
 }
 
 async function configuration(sessionIds: string[]): Promise<HostMethods['configure']['params']> {
@@ -155,11 +178,6 @@ export function setUpHostedSessions(host: HostedApp): void {
   const screen = new HostedScreenOutput({
     sessionManager: host.sessionManager,
     promptRow: (sessionId, row) => prompts.transcriptRow(sessionId, row),
-    active: (sessionId) => {
-      const session = sessions.get(sessionId);
-      if (!session || ProviderFactory.getProvider('claude-code', sessionId) instanceof HostedTurnProvider) return;
-      ProviderFactory.adoptProvider('claude-code', sessionId, new HostedTurnProvider(session));
-    },
     followStart: (sessionId) => {
       const runnerId = sessions.get(sessionId)?.runnerId;
       return runnerId ? getRunnerService().followStart(sessionId, runnerId, (text) => void addProgress(sessionId, text)) : () => {};
@@ -240,6 +258,8 @@ export function setUpHostedSessions(host: HostedApp): void {
     },
     compose: (sessionId, row) => prompts.compose(sessionId, row),
     outbox: prompts,
+    commands: commandStore(() => getAppSetting<unknown>(COMMANDS_SETTING), (value) => setAppSetting(COMMANDS_SETTING, value)),
+    onAnswer: saveRule,
     screen,
     onLive: (sessionId, live) => screen.live(sessionId, live),
     store: new HostedLogStore(database),
@@ -247,13 +267,14 @@ export function setUpHostedSessions(host: HostedApp): void {
   });
 
   setHostedSessions(sessions);
+  ProviderFactory.standIn = hostedStandIns((sessionId) => sessions.get(sessionId));
 
   onSessionMetadataWritten((sessionId, update) => {
     const session = sessions.get(sessionId);
     if (!session) return;
     // The user can still move a session whose first turn never began.
     if (update.metadata && RUNNER_METADATA_KEY in update.metadata && readRunnerIdFromMetadata(update.metadata) !== session.runnerId) sessions.forget(sessionId);
-    else if (concernsRunner(update)) sessions.changed(sessionId);
+    else if (concernsRunner(update)) sessions.changed(sessionId, update as SessionChange);
   });
   getRunnerService().onPurge((sessionId, deleted) => deleted ? sessions.forget(sessionId) : sessions.finish(sessionId));
   app.once('will-quit', () => sessions.close()); // not before-quit: the user can still cancel then

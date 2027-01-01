@@ -6,14 +6,18 @@
  *   It is the only source of what the user sees of a turn, whether it ran while this
  *   computer was connected or not;
  * - the outbox: the prompts of the session are rows of the prompt queue until the runner
- *   runs them. They go to the runner as soon as it can be reached.
+ *   runs them. They go to the runner as soon as it can be reached;
+ * - the saved commands: whatever else the user asks of the session, until the runner has it.
  */
+import { randomUUID } from 'crypto';
+import { ControlClientError } from '@nimbalyst/runner/client';
 import type {
-  Ask, AskAnswer, DesktopTask, HostedSession as HostedSessionState, HostedStatus, HostMethods, HostedSummary, LogEntry, QueuedPrompt, SessionPatch, TurnEnd, TurnUsage, Wakeup,
+  Ask, AskAnswer, AskKind, DesktopTask, HostedSession as HostedSessionState, HostedStatus, HostMethods, HostedSummary, LogEntry, QueuedPrompt, SessionPatch, TurnEnd, TurnUsage, Wakeup,
 } from '@nimbalyst/runner/protocol';
 import type { RunnerLog } from '../RunnerService';
 import type { HostedLogStore, StampedMessage } from './hostedLogStore';
 import type { RunnerLink } from './RunnerLink';
+import type { CommandStore, SavedCommand } from './savedCommands';
 
 /** The outcome text of a prompt the user stopped before the runner had it. */
 const STOPPED_BEFORE_START = 'Stopped before the runner had it.';
@@ -73,6 +77,7 @@ export interface HostedSessionDeps<Row extends OutboxRow = OutboxRow> {
   link: RunnerLink;
   store: Pick<HostedLogStore, 'position' | 'append' | 'isPromptShown'>;
   outbox: Outbox<Row>;
+  commands: CommandStore;
   screen: HostedScreen<Row>;
   /** Brings the session up on its runner, and gives the host the settings a turn needs. */
   prepare(sessionId: string, signal: AbortSignal): Promise<HostedPlace>;
@@ -80,10 +85,17 @@ export interface HostedSessionDeps<Row extends OutboxRow = OutboxRow> {
   describe(sessionId: string): Promise<Omit<HostedSessionState, 'logId' | 'cwd' | 'plugins'>>;
   /** The prompt as the host takes it, with its files uploaded. */
   compose(sessionId: string, row: Row): Promise<QueuedPrompt>;
+  /** The answer goes to the runner. Comes again when it has to be sent again. */
+  onAnswer(sessionId: string, ask: Ask, answer: AskAnswer): void;
   log: RunnerLog;
 }
 
+/** What a write to the session's record here changed. */
+export type SessionChange = SessionPatch & Record<string, unknown>;
+
 export class HostedSession<Row extends OutboxRow = OutboxRow> {
+  /** The host has said once what it has of the session. Before that nothing below is known. */
+  private attached = false;
   /** Null while the host does not have the session. */
   private logId: string | null = null;
   /** The last entry that is in the transcript; null until it was looked up. */
@@ -95,26 +107,36 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
   private asks = new Map<string, Ask>();
   /** The prompts from here that wait on the runner, in order. */
   private queue: string[] = [];
-  private hasWakeup = false;
+  private wakeup: Wakeup | null = null;
   /** Prompts that turns started with. */
   private readonly begun = new Set<string>();
   private readonly answers = new Map<string, AskAnswer | null>();
   /** Entries that arrived and are not in the transcript yet. */
   private readonly arrived = new Map<number, LogEntry>();
-  /** The host's copy of what the user can change of the session. */
-  private known: SessionPatch = {};
+  /** What the user asked for and the runner has not confirmed, oldest first. */
+  private unconfirmed: SavedCommand[];
+  /** The ids of those that are on their way, and of the changes that the copied part of the log includes. */
+  private readonly underway = new Set<string>();
+  private readonly applied = new Set<string>();
+  /** The runner's change that is being written to the session's record here. */
+  private writing: SessionPatch = {};
+  private changing: Promise<void> = Promise.resolve();
   /** A prompt is on its way to the runner. preparing: the session is brought up for it. */
   private handing: { controller: AbortController; preparing: boolean } | null = null;
   private toldUnreachable = false;
   /** What the user was last told. */
   private readonly shown = { status: 'idle' as HostedStatus, asks: new Map<string, Ask>() };
+  /** The end of the last turn, until the user is told that the session rests. */
+  private ended: TurnEnd | null = null;
   private showing: Promise<void> = Promise.resolve();
   private importing: Promise<void> | null = null;
   private flushing: Promise<void> | null = null;
   private flushAgain = false;
   private closed = false;
 
-  constructor(readonly sessionId: string, readonly runnerId: string, private readonly deps: HostedSessionDeps<Row>) {}
+  constructor(readonly sessionId: string, readonly runnerId: string, private readonly deps: HostedSessionDeps<Row>) {
+    this.unconfirmed = deps.commands.load(sessionId);
+  }
 
   /** The runner or this computer has something to do for it. */
   get isBusy(): boolean {
@@ -125,6 +147,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
 
   /** On every connection, before anything else of the session arrives. Null: the host does not have it. */
   attach(summary: HostedSummary | null): void {
+    this.attached = true;
     this.toldUnreachable = false;
     this.arrived.clear(); // read again, or sent again
     if (this.logId !== (summary?.logId ?? null)) this.position = null;
@@ -133,10 +156,11 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     this.status = summary?.status ?? 'idle';
     this.asks = new Map(summary?.asks.map((ask) => [ask.askId, ask]));
     this.queue = summary?.queue ?? [];
-    this.hasWakeup = !!summary?.wakeup;
+    this.wakeup = summary?.wakeup ?? null;
     if (summary?.promptId) this.begun.add(summary.promptId);
     if (this.status === 'running') this.deps.screen.starting(this.sessionId);
-    this.known = {};
+    if (summary) this.sendCommands();
+    else this.keep([]); // it is made there as it is here by then
     // The end of a turn is told with its messages; that one runs or waits need not wait for them.
     if (this.status !== 'idle' || !summary) this.show();
   }
@@ -205,7 +229,10 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
       this.note(entry);
       const { body } = entry;
       if (body.kind === 'message') messages.push({ ...body.message, at: entry.at });
-      else if (body.kind === 'session' && !body.commandId) patch = merge(patch ?? {}, body.patch);
+      else if (body.kind === 'session') {
+        if (body.commandId) this.applied.add(body.commandId);
+        else patch = merge(patch ?? {}, this.withoutUsers(body.patch));
+      }
       else if (body.kind === 'wakeup') wakeup = body.wakeup;
       else if (body.kind === 'desktop') tasks.push({ task: body.task, seq: entry.seq });
       else if (body.kind === 'status') {
@@ -214,8 +241,8 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
       }
     }
     if (patch) {
-      this.known = merge(this.known, patch);
-      await screen.patched(sessionId, patch);
+      this.writing = patch;
+      await screen.patched(sessionId, patch).finally(() => { this.writing = {}; });
     }
     if (wakeup !== undefined) await screen.wakeup(sessionId, wakeup);
     for (const { task, seq } of tasks) await screen.task(sessionId, task, `${logId}:${seq}`);
@@ -236,7 +263,7 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     this.noted = seq;
     if (body.kind === 'status') this.status = body.status;
     else if (body.kind === 'queue') this.queue = body.prompts.flatMap(({ promptId, own }) => (own ? [] : [promptId]));
-    else if (body.kind === 'wakeup') this.hasWakeup = body.wakeup !== null;
+    else if (body.kind === 'wakeup') this.wakeup = body.wakeup;
     else if (body.kind === 'ask') this.asks.set(body.ask.askId, body.ask);
     else if (body.kind === 'answered') this.asks.delete(body.askId);
   }
@@ -245,7 +272,8 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
 
   private current(): HostedStatus {
     if (this.status !== 'idle') return this.status;
-    return this.handing?.preparing || this.queue.length > 0 ? 'running' : 'idle';
+    const starts = this.queue.length > 0 && this.wakeup?.kind !== 'usage_limit'; // that holds the queue
+    return this.handing?.preparing || starts ? 'running' : 'idle';
   }
 
   /** Tells what is different from the last time. After an absence that is one change, however many turns ran. */
@@ -261,9 +289,12 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     }
     this.answers.clear();
     const status = this.current();
-    if (status !== shown.status || (status === 'idle' && ends.length > 0)) {
+    this.ended = ends.at(-1) ?? this.ended;
+    if (status !== shown.status || (status === 'idle' && this.ended)) {
       shown.status = status;
-      steps.push(() => screen.status(sessionId, status, ends.at(-1) ?? null));
+      const end = status === 'idle' ? this.ended : null;
+      if (end) this.ended = null;
+      steps.push(() => screen.status(sessionId, status, end));
     }
     for (const ask of this.asks.values()) {
       if (shown.asks.has(ask.askId)) continue;
@@ -312,11 +343,13 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
 
   /** A prompt that was removed here is not run there. */
   private matchQueue(rows: Row[]): void {
-    const { sessionId, queue, deps: { link } } = this;
+    const { sessionId, queue, deps: { link, log } } = this;
     const promptIds = rows.map(({ id }) => id).filter((id) => queue.includes(id));
     if (!link.isConnected || !this.logId || promptIds.join() === queue.join()) return;
     this.queue = promptIds;
-    this.tell(link.command('session.queue', { sessionId, promptIds }), 'its queue');
+    link.command('session.queue', { sessionId, promptIds }).catch((error: Error) => {
+      if (!this.closed) log.warn(`[runner] session ${sessionId}: runner ${this.runnerId} did not take its queue: ${error.message}`);
+    });
   }
 
   /** False when it has to wait for the runner. */
@@ -378,13 +411,13 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     if (this.logId) {
       const patch = changeable(session);
       await unlessAborted(link.command('session.update', { sessionId, patch, cwd, plugins }), signal);
-      this.known = patch;
     } else {
       const { logId } = await unlessAborted(link.command('session.create', { session: { ...session, cwd, plugins } }), signal);
+      if (!this.attached) this.keep([]);
+      this.attached = true;
       this.logId = logId;
       this.position = null;
       this.last = this.noted = 0;
-      this.known = changeable(session);
     }
     return notices;
   }
@@ -404,20 +437,24 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     if (!this.isOnRunner(row.id)) this.queue.push(row.id);
   }
 
-  /** The user's Stop. keepQueue: only the turn ends, and the next prompt runs. False when nothing was there to stop. */
+  /**
+   * The user's Stop. keepQueue: only the turn ends, and the next prompt runs. False when nothing
+   * was there to stop. One that reaches the runner late stops what the session does by then.
+   */
   stop(keepQueue = false): boolean {
-    const { sessionId, deps: { link } } = this;
+    const { sessionId } = this;
     const busy = this.isBusy;
     if (!keepQueue) this.handing?.controller.abort();
-    if (this.logId && (this.status !== 'idle' || (!keepQueue && (this.queue.length > 0 || this.hasWakeup || this.handing)))) {
-      this.tell(link.command('session.stop', { sessionId, keepQueue }), 'the stop');
-    }
+    const stoppable = this.status !== 'idle' || (!keepQueue && (this.queue.length > 0 || this.wakeup || this.handing));
+    if (!this.attached || (this.logId && stoppable)) this.command({ method: 'session.stop', params: { commandId: randomUUID(), sessionId, keepQueue } });
     return busy;
   }
 
-  /** The runner closes the question when it has the answer. */
-  answer(askId: string, answer: AskAnswer): void {
-    this.tell(this.deps.link.command('session.answer', { sessionId: this.sessionId, askId, answer }), 'an answer');
+  /** False when the runner no longer waits for it. It closes the question when it has the answer. */
+  answer(askId: string, kind: AskKind, answer: AskAnswer): boolean {
+    if (this.attached && this.asks.get(askId)?.kind !== kind) return false;
+    this.command({ method: 'session.answer', params: { commandId: randomUUID(), sessionId: this.sessionId, askId, answer } });
+    return true;
   }
 
   /** Fails without a connection: the wakeup may be carried out before the runner hears of it. */
@@ -427,18 +464,67 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     await link.command('session.wakeup', { sessionId: this.sessionId, action });
   }
 
-  openAsk(askId: string): Ask | undefined {
-    return this.asks.get(askId);
+  /** The session's record here was changed, by the user or by what the runner sent. */
+  changed(change: SessionChange): Promise<void> {
+    if (isPartOf(change, this.writing)) return Promise.resolve();
+    return this.changing = this.changing.then(async () => {
+      if (this.closed || (this.attached && !this.logId)) return;
+      const { sessionId, deps: { describe, log } } = this;
+      try {
+        const patch = parts(change, changeable(await describe(sessionId)));
+        if (Object.keys(patch).length > 0) this.command({ method: 'session.update', params: { commandId: randomUUID(), sessionId, patch } });
+      } catch (error) {
+        log.warn(`[runner] session ${sessionId}: a change could not be read for its runner: ${(error as Error).message}`);
+      }
+    });
   }
 
-  /** The user may have changed the session. A turn that starts later takes the change along. */
-  async changed(): Promise<void> {
-    if (!this.logId || this.status === 'idle' || this.closed) return;
-    const { sessionId, deps: { link, describe } } = this;
-    const patch = difference(this.known, changeable(await describe(sessionId)));
-    if (Object.keys(patch).length === 0) return;
-    this.known = merge(this.known, patch);
-    this.tell(link.command('session.update', { sessionId, patch }), 'a change');
+  private command(command: SavedCommand): void {
+    this.keep([...this.unconfirmed, command]);
+    this.sendCommands();
+  }
+
+  private keep(commands: SavedCommand[]): void {
+    if (commands.length === 0 && this.unconfirmed.length === 0) return;
+    this.unconfirmed = commands;
+    this.deps.commands.save(this.sessionId, commands);
+  }
+
+  /** The runner carries each out once, however often it is sent. */
+  private sendCommands(): void {
+    if (!this.attached || this.closed) return;
+    const { sessionId, underway, deps: { link, log, onAnswer } } = this;
+    for (const { method, params } of this.unconfirmed) {
+      const { commandId } = params;
+      if (underway.has(commandId)) continue;
+      underway.add(commandId);
+      if (method === 'session.answer') {
+        const ask = this.asks.get(params.askId);
+        if (ask) onAnswer(sessionId, ask, params.answer);
+      }
+      const drop = (): void => this.keep(this.unconfirmed.filter((command) => command.params.commandId !== commandId));
+      (link.command(method, params as never) as Promise<unknown>)
+        // A change stays the user's until the log is copied up to it: what the runner changed before must not undo it here.
+        .then(() => (method === 'session.update' ? this.catchUp() : undefined))
+        .then(drop, (error: Error) => {
+          if (!isRefusal(error)) return; // sent again on the next connection
+          log.warn(`[runner] session ${sessionId}: runner ${this.runnerId} did not take ${method}: ${error.message}`);
+          drop();
+        })
+        .finally(() => {
+          underway.delete(commandId);
+          this.applied.delete(commandId);
+        });
+    }
+  }
+
+  /** The runner's change without what the user has changed since. */
+  private withoutUsers(patch: SessionPatch): SessionPatch {
+    let rest = patch;
+    for (const command of this.unconfirmed) {
+      if (command.method === 'session.update' && !this.applied.has(command.params.commandId)) rest = without(rest, command.params.patch);
+    }
+    return rest;
   }
 
   /** Nothing more is sent, and what there is of the log is copied. False when the runner cannot be reached. */
@@ -467,11 +553,16 @@ export class HostedSession<Row extends OutboxRow = OutboxRow> {
     this.handing?.controller.abort();
   }
 
-  private tell(command: Promise<unknown>, what: string): void {
-    command.catch((error: Error) => {
-      if (!this.closed) this.deps.log.warn(`[runner] session ${this.sessionId}: runner ${this.runnerId} did not take ${what}: ${error.message}`);
-    });
+  /** The session is not this runner's any more, or not here. */
+  discard(): void {
+    this.close();
+    this.keep([]);
   }
+}
+
+/** The host answered, and will not do it. Any other failure is the connection's. */
+function isRefusal(error: Error): boolean {
+  return error instanceof ControlClientError && error.code !== 'closed' && error.code !== 'disconnected';
 }
 
 /** Resolves with the work, or fails as soon as the signal does; the work then ends on its own. */
@@ -492,11 +583,23 @@ function merge(into: SessionPatch, patch: SessionPatch): SessionPatch {
   return { ...into, ...patch, ...(into.metadata || patch.metadata ? { metadata: { ...into.metadata, ...patch.metadata } } : {}) };
 }
 
-/** The parts of `now` that differ. */
-function difference(known: SessionPatch, now: SessionPatch): SessionPatch {
-  const { metadata, ...fields } = now;
-  const differs = (a: unknown, b: unknown): boolean => JSON.stringify(a) !== JSON.stringify(b);
-  const patch: SessionPatch = Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== undefined && differs(value, known[key as keyof SessionPatch])));
-  const changed = Object.entries(metadata ?? {}).filter(([key, value]) => differs(value, known.metadata?.[key]));
-  return changed.length > 0 ? { ...patch, metadata: Object.fromEntries(changed) } : patch;
+/** The parts of the session that a change is about, as they are now. The model decides what effort and thinking mean. */
+function parts(change: SessionChange, { metadata: nowMetadata = {}, model, effortLevel, thinkingMode, ...now }: SessionPatch): SessionPatch {
+  const { metadata: changedMetadata = {} } = change;
+  const patch: SessionPatch = Object.fromEntries(Object.entries(now).filter(([key]) => key in change));
+  if ('model' in change || 'effortLevel' in changedMetadata || 'thinkingMode' in changedMetadata) Object.assign(patch, { model, effortLevel, thinkingMode });
+  const metadata = Object.fromEntries(Object.entries(nowMetadata).filter(([key]) => key in changedMetadata));
+  return Object.keys(metadata).length > 0 ? { ...patch, metadata } : patch;
+}
+
+function without({ metadata, ...fields }: SessionPatch, other: SessionPatch): SessionPatch {
+  const rest: SessionPatch = Object.fromEntries(Object.entries(fields).filter(([key]) => other[key as keyof SessionPatch] === undefined));
+  return metadata ? { ...rest, metadata: Object.fromEntries(Object.entries(metadata).filter(([key]) => !(key in (other.metadata ?? {})))) } : rest;
+}
+
+/** Whether every value of the change is the patch's. `effortLevel` and `thinkingMode` are kept as metadata here. */
+function isPartOf({ metadata, ...fields }: SessionChange, patch: SessionPatch): boolean {
+  const same = (values: Record<string, unknown>, others: Record<string, unknown>): boolean =>
+    Object.entries(values).every(([key, value]) => value === undefined || (key in others && JSON.stringify(value) === JSON.stringify(others[key])));
+  return same(fields, patch as Record<string, unknown>) && same(metadata ?? {}, { ...patch, ...patch.metadata });
 }

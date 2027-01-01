@@ -126,7 +126,7 @@ export class Desktop {
 }
 
 export function project(projectPath: string, extra: Partial<ProjectConfig> = {}): ProjectConfig {
-  return { projectPath, trust: { trusted: true, mode: 'bypass-all' }, allowRules: [], localAllowRules: [], cliEnv: { GIT_AUTHOR_NAME: 'Doug' }, ...extra };
+  return { projectPath, trust: { trusted: true, mode: 'bypass-all' }, allowRules: [], localAllowRules: [], cliEnv: { GIT_AUTHOR_NAME: 'Doug' }, mcpServers: {}, ...extra };
 }
 
 export async function startHostRig(claude: ClaudeScript, options: Omit<TransferRigOptions, 'claude' | 'hostFile'> = {}): Promise<{ rig: TransferRig; dir: string; stop: () => Promise<void> }> {
@@ -163,9 +163,9 @@ export function giveProject(rig: TransferRig, dir: string): { repoId: string; ba
   return { repoId, baseSha };
 }
 
-export async function until(what: string, condition: () => boolean, timeoutMs = 10_000): Promise<void> {
+export async function until(what: string, condition: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
   const start = Date.now();
-  while (!condition()) {
+  while (!await condition()) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting until ${what}`);
     await new Promise((resolve) => setTimeout(resolve, 5));
   }

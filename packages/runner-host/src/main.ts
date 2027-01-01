@@ -184,13 +184,13 @@ setUpProvider({
     const state = known(sessionId);
     const { claudeToken, githubToken, settingsEnv } = db.config();
     if (!claudeToken) throw new Error('This is a runner session, but its runner has no Claude token. Add it in Settings > Runners.');
-    const { cliEnv } = db.project(state.projectPath);
+    const { cliEnv, mcpServers } = db.project(state.projectPath);
     return {
       cwd: state.cwd,
       describe: 'the session VM',
       plugins: state.plugins.map((path) => ({ type: 'local' as const, path })),
       ...(state.turn?.prompt.notices?.length ? { notices: state.turn.prompt.notices } : {}),
-      mcpServers: () => toolServers(state, db.config().app, { journal, turns, images, children, browsers, writeInSession }),
+      mcpServers: () => ({ ...mcpServers, ...toolServers(state, db.config().app, { journal, turns, images, children, browsers, writeInSession }) }),
       recover: turns.recovery(sessionId),
       spawnClaudeCodeProcess: (options) => link.spawnClaude(options, {
         sessionId,

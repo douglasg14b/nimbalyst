@@ -119,7 +119,7 @@ export class HostDb {
 
   project(projectPath: string): ProjectConfig {
     return this.setting<ProjectConfig>(`project:${projectPath}`)
-      ?? { projectPath, trust: { trusted: false, mode: null }, allowRules: [], localAllowRules: [], cliEnv: {} };
+      ?? { projectPath, trust: { trusted: false, mode: null }, allowRules: [], localAllowRules: [], cliEnv: {}, mcpServers: {} };
   }
 
   setProject(project: ProjectConfig): void {

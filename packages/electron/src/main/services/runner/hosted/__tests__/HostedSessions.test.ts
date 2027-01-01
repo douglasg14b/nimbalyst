@@ -5,12 +5,15 @@
  * around it is a small one: a real database, a prompt queue in memory, and a screen that
  * writes down what it is told.
  */
+import { randomUUID } from 'crypto';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ControlClient } from '@nimbalyst/runner/client';
-import type { AskAnswer, Wakeup } from '@nimbalyst/runner/protocol';
+import type { AskAnswer, SessionPatch, Wakeup } from '@nimbalyst/runner/protocol';
+import { ProviderFactory } from '@nimbalyst/runtime/ai/server/ProviderFactory';
+import type { ClaudeCodeProvider } from '@nimbalyst/runtime/ai/server/providers/ClaudeCodeProvider';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import type { ClaudeScript, ScriptedClaude } from '../../../../../../../runner/src/daemon/__tests__/scriptedClaude';
 import type { TransferRig } from '../../../../../../../runner/src/daemon/__tests__/transferRig';
@@ -18,11 +21,14 @@ import { CONFIG, giveProject, project, startHostRig, until } from '../../../../.
 import { SQLiteDatabase } from '../../../../database/sqlite/SQLiteDatabase';
 import { createSQLiteStoreAdapter } from '../../../../database/sqlite/SQLiteStoreAdapter';
 import { createPGLiteSessionStore } from '../../../PGLiteSessionStore';
-import { answerHostedForm, setHostedSessions } from '../hostedAccess';
+import { answerHostedForm, endingWithApp, setHostedSessions } from '../hostedAccess';
 import { HostedLogStore } from '../hostedLogStore';
+import type { SessionChange } from '../HostedSession';
 import { HostedSessions } from '../HostedSessions';
+import { hostedStandIns } from '../HostedTurnProvider';
 import { createMadeSession } from '../madeSessions';
 import { RunnerLink } from '../RunnerLink';
+import { commandStore, type CommandStore } from '../savedCommands';
 
 vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }));
 
@@ -38,7 +44,11 @@ interface Row {
 interface Disk {
   db: SQLiteDatabase;
   rows: Row[];
-  session: { title: string; mode: string; providerSessionId: string | null };
+  session: { title: string; mode: string; providerSessionId: string | null; metadata: Record<string, unknown> };
+  /** The user's settings. */
+  permissions: 'ask' | 'bypass-all';
+  resumeAfterUsageLimit: boolean;
+  commands: CommandStore;
 }
 
 const SESSION = 's1';
@@ -52,7 +62,8 @@ beforeEach(async () => {
   await db.initialize();
   await db.query('INSERT INTO ai_sessions (id, provider, workspace_id, title) VALUES ($1, $2, $3, $4)', [SESSION, 'claude-code', '/projects/one', 'one']);
   AISessionsRepository.setStore(createPGLiteSessionStore(createSQLiteStoreAdapter(db)));
-  disk = { db, rows: [], session: { title: 'one', mode: 'agent', providerSessionId: null } };
+  let saved: unknown;
+  disk = { db, rows: [], session: { title: 'one', mode: 'agent', providerSessionId: null, metadata: {} }, permissions: 'ask', resumeAfterUsageLimit: false, commands: commandStore(() => saved, (value) => { saved = JSON.parse(JSON.stringify(value)); }) };
   cleanups.push(async () => {
     await db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -76,12 +87,15 @@ class App {
   readonly hosted: HostedSessions<Row>;
   /** Resolves before the session counts as up. */
   preparation: Promise<void> = Promise.resolve();
+  /** Resolves before there is any connection. */
+  network: Promise<void> = Promise.resolve();
   usage = 0;
   wakeup: Wakeup | null = null;
 
   constructor(private readonly rig: TransferRig, private readonly known = true) {
     this.hosted = new HostedSessions<Row>({
       connect: async () => {
+        await this.network;
         await this.client.connect(rig.url, rig.clientToken);
         return this.client;
       },
@@ -91,17 +105,19 @@ class App {
         const { rows } = await disk.db.query<{ id: string }>('SELECT id FROM ai_sessions', []);
         return this.known ? rows.map(({ id }) => ({ sessionId: id, runnerId: rig.runnerId })) : [];
       },
-      configuration: async () => ({ config: CONFIG, projects: [project('/projects/one', { trust: { trusted: true, mode: 'ask' } })] }),
+      configuration: async (sessionIds) => this.settings(sessionIds.length > 0),
       store: new HostedLogStore(disk.db),
       describe: async (sessionId) => ({
-        sessionId, projectPath: '/projects/one', hasBeenNamed: true, model: 'claude-code:haiku', metadata: {}, ...disk.session,
+        sessionId, projectPath: '/projects/one', hasBeenNamed: true, model: 'claude-code:haiku', ...disk.session,
       }),
       prepare: async (sessionId, _signal, configure) => {
         await this.preparation;
         const { session } = await this.client.controlRpc('session.ensure', { sessionId, runnerId: rig.runnerId, ...(sessionId === SESSION ? { repo: { ...repo, branch: 'runner/one' } } : {}) });
-        await configure({ config: CONFIG, projects: [project('/projects/one', { trust: { trusted: true, mode: 'ask' } })] });
+        await configure(this.settings(true));
         return { cwd: session.workspaceDir, plugins: [], notices: [] };
       },
+      commands: disk.commands,
+      onAnswer: (_sessionId, ask) => { this.told.push(`answer to: ${ask.kind}`); },
       compose: async (_sessionId, row) => ({ promptId: row.id, text: row.text }),
       outbox: {
         waiting: async (sessionId) => disk.rows.filter((row) => row.sessionId === sessionId && (row.state === 'pending' || row.state === 'taken')),
@@ -120,9 +136,12 @@ class App {
         promptFailed: async (_sessionId, message) => { this.told.push(`prompt failed: ${message}`); },
         unreachable: async () => { this.told.push('unreachable'); },
         messages: async () => {},
-        patched: async (_sessionId, { providerSessionId, mode }) => {
+        patched: async (sessionId, patch) => {
+          const { providerSessionId, mode, title } = patch;
           if (providerSessionId !== undefined) disk.session.providerSessionId = providerSessionId;
           if (mode !== undefined) disk.session.mode = mode;
+          if (title !== undefined && sessionId === SESSION) disk.session.title = title;
+          this.hosted.changed(sessionId, patch as SessionChange); // as the database tells of every write
         },
         wakeup: async (_sessionId, wakeup) => {
           this.wakeup = wakeup;
@@ -150,14 +169,32 @@ class App {
     await this.hosted.flush(sessionId);
   }
 
+  private settings(withProject: boolean) {
+    return {
+      config: { ...CONFIG, resumeAfterUsageLimit: disk.resumeAfterUsageLimit },
+      projects: withProject ? [project('/projects/one', { trust: { trusted: true, mode: disk.permissions } })] : [],
+    };
+  }
+
+  /** What the runner has of the session: every change of it, the last one last. */
+  async onRunner(): Promise<SessionPatch[]> {
+    const { entries } = await this.hosted['links'].get(this.rig.runnerId)!.request('log.read', { sessionId: SESSION, after: 0 });
+    return entries.flatMap(({ body }) => (body.kind === 'session' ? [body.patch] : []));
+  }
+
   async quit(): Promise<void> {
     this.hosted.close();
     await this.client.close();
   }
 
-  answer(answer: AskAnswer): void {
-    const session = this.hosted.get(SESSION)!;
-    session.answer(session['asks'].keys().next().value!, answer);
+  /** As the app's own handlers reach a session that waits or runs. */
+  provider(): ClaudeCodeProvider {
+    ProviderFactory.standIn = hostedStandIns((sessionId) => this.hosted.get(sessionId));
+    return ProviderFactory.getProvider('claude-code', SESSION) as ClaudeCodeProvider;
+  }
+
+  openAsk(): string {
+    return this.hosted.get(SESSION)!['asks'].keys().next().value!;
   }
 
   untilTold(line: string, times = 1): Promise<void> {
@@ -374,6 +411,7 @@ describe('a changed setting', () => {
     await app.hosted.start();
     await until('it is connected', () => [...app.hosted['links'].values()].some((link) => link.isConnected));
     const request = vi.spyOn(RunnerLink.prototype, 'request').mockRejectedValue(new Error('the connection was lost'));
+    disk.permissions = 'bypass-all';
     try {
       await expect(app.hosted.configure()).resolves.toBeUndefined();
       expect(request).toHaveBeenCalledWith('configure', expect.anything());
@@ -381,6 +419,97 @@ describe('a changed setting', () => {
       request.mockRestore();
     }
   });
+});
+
+describe('what the user decides here', () => {
+  it('about permissions holds for the turns that the runner starts by itself', async () => {
+    disk.permissions = 'bypass-all';
+    const rig = await start(async (claude, prompt) => {
+      if (prompt === 'go') await claude.wakeMeUp(3600, 'look again');
+      else await claude.bash('make', { ask: true });
+      claude.say(prompt);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await app.untilTold('idle: completed, go');
+    disk.permissions = 'ask';
+    await app.hosted.configure();
+    await app.hosted.get(SESSION)!.changeWakeup({ do: 'run', wakeupId: app.wakeup!.wakeupId });
+    await app.untilTold('asked: permission');
+  }, 30_000);
+
+  it('about a session that rests reaches the runner, also when it was away and the app was closed since', async () => {
+    const rig = await start(async (claude) => claude.say('done'));
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await app.untilTold('idle: completed, done');
+    await app.quit();
+
+    const away = new App(rig);
+    away.network = new Promise(() => {});
+    void away.hosted.start();
+    await until('it knows the session', () => away.hosted.get(SESSION) !== null);
+    disk.session.metadata = { phase: 'complete' };
+    away.hosted.changed(SESSION, { metadata: { phase: 'complete' } });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await away.quit();
+
+    const next = new App(rig);
+    await next.hosted.start();
+    await until('the runner knows', async () => (await next.onRunner().catch(() => [])).at(-1)?.metadata?.phase === 'complete');
+  }, 30_000);
+
+  it('stays when the agent changed the same before the runner heard of it, and the agent can change it after', async () => {
+    let step = 0;
+    const rig = await start(async (claude) => {
+      await until('the app is closed', () => step === 1);
+      await claude.mcp('nimbalyst', 'update_session_meta', { name: 'By the agent' });
+      step = 2;
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('go');
+    await until('the runner has the prompt', () => rig.processes().length > 0 && disk.rows[0].state === 'completed');
+    await app.quit();
+    const away = new App(rig);
+    away.network = new Promise(() => {});
+    void away.hosted.start();
+    await until('it knows the session', () => away.hosted.get(SESSION) !== null);
+    disk.session.title = 'By the user';
+    await away.hosted.get(SESSION)!.changed({ title: 'By the user' });
+    await away.quit();
+    step = 1;
+    await until('the agent is done', () => step === 2 && rig.processes().length === 0);
+
+    const next = new App(rig);
+    await next.hosted.start();
+    await next.untilTold('idle: completed');
+    await until('the runner has confirmed it', () => disk.commands.load(SESSION).length === 0);
+    expect(disk.session.title).toBe('By the user');
+    expect((await next.onRunner()).flatMap(({ title }) => title ?? [])).toEqual(['By the agent', 'By the user']);
+  }, 30_000);
+});
+
+describe('a usage limit', () => {
+  it('shows as such, also when a prompt waits behind it', async () => {
+    disk.resumeAfterUsageLimit = true;
+    let waits = false;
+    const rig = await start(async (claude) => {
+      await until('the second prompt is there', () => waits);
+      claude.send({ type: 'rate_limit_event', session_id: claude.sessionId, uuid: randomUUID(), rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600, rateLimitType: 'five_hour' } });
+      claude.fail("You've hit your session limit", { error: 'rate_limit' });
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('one');
+    await app.untilTold('running');
+    await app.send('two');
+    await until('the runner has both', () => app.hosted.get(SESSION)!['queue'].length === 1);
+    waits = true;
+    await until('the user is told of the limit', () => app.told.at(-1)!.startsWith('idle: usage_limit'));
+  }, 30_000);
 });
 
 describe('what an agent asks of this computer', () => {
@@ -424,6 +553,7 @@ describe('what a turn waits for', () => {
     await app.send('go');
     await app.untilTold('asked: form');
     const askId = app.hosted.get(SESSION)!['asks'].keys().next().value!;
+    expect(endingWithApp([SESSION, 'a local session'])).toEqual(['a local session']); // a restart of the app needs to continue only that
     expect(answerHostedForm(SESSION, 'another form', { answers: {} })).toBe(false);
     expect(answerHostedForm('another session', askId, { answers: {} })).toBe(false);
     expect(answerHostedForm(SESSION, askId, { answers: { go: true } })).toBe(true);
@@ -447,10 +577,46 @@ describe('what a turn waits for', () => {
     await next.hosted.start();
     await next.untilTold('asked: permission');
     expect(next.told).toEqual(['waiting', 'asked: permission']);
-    next.answer({ kind: 'permission', decision: 'allow', scope: 'once' });
+    next.provider().resolveToolPermission(next.openAsk(), { decision: 'allow', scope: 'once' });
     await next.untilTold('idle: completed, it was allow');
-    expect(next.told.slice(2)).toEqual(['answered: permission permission', 'running', 'idle: completed, it was allow']);
+    expect(next.told.slice(2)).toEqual(['answer to: permission', 'answered: permission permission', 'running', 'idle: completed, it was allow']);
   }, 30_000);
+
+  it('takes an answer and a stop that were given before the runner was reached, also when the app was closed since', async () => {
+    const rig = await start(async (claude, prompt) => {
+      if (prompt === 'two') await claude.askUser('Which one?', ['a', 'b']);
+      const { behavior } = prompt === 'one' ? await claude.bash('make', { ask: true }) : { behavior: 'nothing' };
+      claude.say(`it was ${behavior}`);
+    });
+    const app = new App(rig);
+    await app.hosted.start();
+    await app.send('one');
+    await app.untilTold('asked: permission');
+    const askId = app.openAsk();
+    await app.quit();
+
+    const unreachable = async (act: (provider: ClaudeCodeProvider) => void): Promise<App> => {
+      const away = new App(rig);
+      away.network = new Promise(() => {});
+      void away.hosted.start();
+      await until('it knows the session', () => away.hosted.get(SESSION) !== null);
+      act(away.provider());
+      await away.quit();
+      const next = new App(rig);
+      await next.hosted.start();
+      return next;
+    };
+    const next = await unreachable((provider) => provider.resolveToolPermission(askId, { decision: 'allow', scope: 'always' }));
+    await next.untilTold('idle: completed, it was allow');
+    expect(next.told).toContain('answer to: permission');
+
+    await next.send('two');
+    await next.untilTold('asked: question');
+    await next.quit();
+    const last = await unreachable((provider) => provider.abort());
+    await last.untilTold('idle: stopped');
+    expect(disk.commands.load(SESSION)).toEqual([]);
+  }, 40_000);
 
   it('ends with a stop, also when that was pressed while the runner could not be reached', async () => {
     const rig = await start(async (claude) => {
@@ -481,12 +647,9 @@ describe('what a turn waits for', () => {
     await app.send('one');
     await until('it runs', () => seen.length === 1 && disk.session.providerSessionId !== null);
     const session = app.hosted.get(SESSION)!;
-    await session.changed();
-    const before = session['last'];
-    await session.changed();
-    expect(session['last']).toBe(before);
+    expect(session['unconfirmed']).toEqual([]);
     disk.session.mode = 'planning';
-    await session.changed();
+    await session.changed({ mode: 'planning' });
     await app.send('two');
     await until('both are there', () => session['queue'].length === 1);
     go = true;

@@ -10,6 +10,7 @@ import { dialog, BrowserWindow } from 'electron';
 import { ClaudeCodeProvider } from '@nimbalyst/runtime/ai/server';
 import { getPermissionService, resolveWorkspacePathForPermissions } from '../services/PermissionService';
 import { ClaudeSettingsManager } from '../services/ClaudeSettingsManager';
+import { hostedSessions } from '../services/runner/hosted/hostedAccess';
 import { logger } from '../utils/logger';
 import {
   getDefaultBackendModuleLifecycleDeps,
@@ -31,6 +32,7 @@ import { getDialogDefaultPath, rememberDialogSelection } from '../utils/dialogPa
 function broadcastPermissionChange(workspacePath: string): void {
   const windows = BrowserWindow.getAllWindows();
   const projectPath = resolveProjectPath(workspacePath);
+  void hostedSessions()?.configure();
 
   for (const window of windows) {
     // Always broadcast for the original path

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useAtomValue } from 'jotai';
-import type { ControlEvent } from '@nimbalyst/runner/protocol';
+import type { ControlEvent, ToolGroup } from '@nimbalyst/runner/protocol';
 import { LOCAL_RUNNER_ID, runnerStateAtom } from '../../../store/atoms/runners';
 import { refreshRunnerState } from '../../../store/listeners/runnerListeners';
+import { SettingsToggle } from '../../GlobalSettings/SettingsToggle';
 import { LocalRunnerSection } from './LocalRunnerSection';
 import { RunnerBases } from './RunnerBases';
 import { RunnerMemory } from './RunnerMemory';
@@ -29,6 +30,7 @@ interface RunnerSettingsView {
   claudeTokenFileError?: string;
   claudeTokenError?: string;
   githubTokenFileError?: string;
+  toolGroups: Array<ToolGroup & { enabled: boolean }>;
 }
 
 type RunnerSettingsUpdate = {
@@ -212,6 +214,26 @@ export function RunnersPanel() {
             testId="runners-github-token"
           />
           {saveError && <div className="select-text text-[12px] text-[var(--nim-error)]" role="alert">{saveError}</div>}
+        </div>
+      </section>
+
+      <section className={sectionClass} data-testid="runners-tools-section">
+        <h4 className={headingClass}>Tools for runner sessions</h4>
+        <p className={hintClass}>
+          What the agent of a runner session has besides Claude Code&apos;s own tools. They work while this computer is
+          off. A change is for new sessions: a session keeps the tools it started with.
+        </p>
+        <div className="flex flex-col divide-y divide-[var(--nim-border)]">
+          {settings?.toolGroups.map(({ id, label, description, enabled }) => (
+            <SettingsToggle
+              key={id}
+              name={label}
+              description={description}
+              checked={enabled}
+              onChange={(on) => void window.electronAPI.invoke('runner:set-tool-group', { id, enabled: on }).then(setSettings)}
+              testId={`runners-tools-${id}`}
+            />
+          ))}
         </div>
       </section>
 

@@ -8,6 +8,9 @@
  *   the runner. Renderer writes of it are dropped.
  * - `runnerQueue` is there while the session's start waits for the runner's
  *   memory (runnerQueue.ts). Main-owned too.
+ * - `runnerHosted: true` says that the runner's turn host drives the session
+ *   (hosted/). Set with its first prompt, for as long as it stays on that
+ *   runner. Main-owned too.
  *
  * Pure: no Electron, no database. Values may arrive as JSON text (SQLite) or
  * as parsed objects (PGLite), so every reader parses defensively.
@@ -16,6 +19,7 @@
 export const RUNNER_METADATA_KEY = 'runner';
 export const RUNNER_SYNC_METADATA_KEY = 'runnerSync';
 export const RUNNER_QUEUE_METADATA_KEY = 'runnerQueue';
+export const RUNNER_HOSTED_METADATA_KEY = 'runnerHosted';
 /**
  * The runner id of the local runner (local/localRunner.ts): containers on this
  * machine's Docker engine, reached through its own control server. Not "local",
@@ -70,6 +74,22 @@ export function readRunnerIdFromMetadata(metadata: unknown): string | undefined 
   return typeof runnerId === 'string' && runnerId.trim() ? runnerId.trim() : undefined;
 }
 
+/** The runner whose turn host drives the session; undefined when this app runs its turns. */
+export function readHostingRunner(metadata: unknown): string | undefined {
+  return asObject(metadata)?.[RUNNER_HOSTED_METADATA_KEY] === true ? remoteRunner(metadata) : undefined;
+}
+
+/** Whether the first prompt of a session makes its runner's turn host drive it. */
+export function becomesHosted({ metadata, provider, providerSessionId }: { metadata?: unknown; provider?: string | null; providerSessionId?: string | null }): boolean {
+  return provider === RUNNER_PROVIDER && !providerSessionId && remoteRunner(metadata) !== undefined;
+}
+
+/** The local runner is this computer, asleep and awake with it. */
+function remoteRunner(metadata: unknown): string | undefined {
+  const runnerId = readRunnerIdFromMetadata(metadata);
+  return runnerId === LOCAL_RUNNER_ID ? undefined : runnerId;
+}
+
 export function readRunnerSyncState(metadata: unknown): RunnerSyncState {
   const sync = asObject(asObject(metadata)?.[RUNNER_SYNC_METADATA_KEY]);
   if (!sync) return {};
@@ -121,7 +141,7 @@ export function changesRunnerBinding(currentMetadata: unknown, updates: Record<s
 
 /**
  * Guard for renderer/IPC metadata writes:
- * - `runnerSync` and `runnerQueue` are main-owned and always dropped;
+ * - `runnerSync`, `runnerQueue` and `runnerHosted` are main-owned and always dropped;
  * - `runner` may change only while the session has no provider conversation.
  * Returns the metadata to write; throws when the runner change is refused.
  */
@@ -130,7 +150,7 @@ export function guardRunnerMetadataUpdate(
   updates: Record<string, unknown>,
 ): Record<string, unknown> {
   let next = updates;
-  for (const key of [RUNNER_SYNC_METADATA_KEY, RUNNER_QUEUE_METADATA_KEY]) {
+  for (const key of [RUNNER_SYNC_METADATA_KEY, RUNNER_QUEUE_METADATA_KEY, RUNNER_HOSTED_METADATA_KEY]) {
     if (!Object.prototype.hasOwnProperty.call(next, key)) continue;
     next = { ...next };
     delete next[key];
@@ -138,6 +158,8 @@ export function guardRunnerMetadataUpdate(
   if (current.providerSessionId && changesRunnerBinding(current.metadata, next)) {
     throw new Error('The runner of a session cannot change after its first turn. Start a new session instead.');
   }
+  // Its first turn failed: the next one decides again who drives the session.
+  if (asObject(current.metadata)?.[RUNNER_HOSTED_METADATA_KEY] && changesRunnerBinding(current.metadata, next)) return { ...next, [RUNNER_HOSTED_METADATA_KEY]: null };
   return next;
 }
 
@@ -151,7 +173,7 @@ export const RUNNER_PROVIDER = 'claude-code';
  */
 export function runnerPatchForProviderChange(currentMetadata: unknown, nextProvider: string | undefined): Record<string, unknown> | null {
   if (!nextProvider || nextProvider === RUNNER_PROVIDER) return null;
-  return readRunnerIdFromMetadata(currentMetadata) ? { [RUNNER_METADATA_KEY]: null } : null;
+  return readRunnerIdFromMetadata(currentMetadata) ? { [RUNNER_METADATA_KEY]: null, [RUNNER_HOSTED_METADATA_KEY]: null } : null;
 }
 
 /**
@@ -183,15 +205,4 @@ export function describeRunnersForAgent(
   };
 }
 
-/** Branch-safe slug: lowercase, [a-z0-9-], at most 40 chars, plus a session id fragment so titles never collide. */
-export function runnerBranchName(sessionId: string, title?: string | null): string {
-  const idPart = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase() || 'session';
-  const titlePart = (title ?? '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40)
-    .replace(/-+$/g, '');
-  const generic = !titlePart || /^(untitled|untitled-session|new-session|meta-task)$/.test(titlePart);
-  return `runner/${generic ? idPart : `${titlePart}-${idPart}`}`;
-}
+export { runnerBranchName } from '@nimbalyst/runner/protocol';

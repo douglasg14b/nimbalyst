@@ -36,6 +36,7 @@ if (args[0] === 'exec') {
   folders['${HOST_CLAUDE_HOME}'] = path.join(__dirname, 'home-' + name);
   // A command for the dev container goes through its session host, whose Claude files it has mounted.
   if (args[i] === 'docker') folders['${RUNNER_CLAUDE_HOME}'] = folders['${HOST_CLAUDE_HOME}'];
+  folders['/tmp/nimbalyst-attachments'] = path.join(__dirname, 'host-' + name, 'attachments');
   folders['/workspaces/'] = path.join(__dirname, 'ws-');
   folders['${HOST_MIRRORS}'] = path.join(__dirname, '${MIRRORS_VOLUME}');
   folders['${HOST_CONVERSATION_STORE}'] = path.join(__dirname, 'host-' + name, 'conversation.git');

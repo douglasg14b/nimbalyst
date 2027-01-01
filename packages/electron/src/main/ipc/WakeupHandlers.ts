@@ -16,7 +16,9 @@ import { ipcMain, BrowserWindow } from 'electron';
 import log from 'electron-log/main';
 import { getSessionWakeupsStore } from '../services/RepositoryManager';
 import { SessionWakeupScheduler } from '../services/SessionWakeupScheduler';
-import { setUsageLimitAutoResume } from '../services/ai/usageLimitAutoResume';
+import { planUsageLimitResume, setUsageLimitAutoResume } from '../services/ai/usageLimitAutoResume';
+import { hostedSessions } from '../services/runner/hosted/hostedAccess';
+import { changeHostedWakeup, listHostedWakeups } from '../services/runner/hosted/hostedWakeups';
 
 const logger = log.scope('WakeupHandlers');
 
@@ -24,15 +26,17 @@ export function registerWakeupHandlers(): void {
   ipcMain.handle('wakeup:list-active', async (_event, workspacePath?: string) => {
     try {
       const store = getSessionWakeupsStore();
+      // Those of sessions that runners drive, which wake up there also while this app is closed.
+      const hosted = await listHostedWakeups();
       if (workspacePath) {
-        return await store.listActiveForWorkspace(workspacePath);
+        return [...await store.listActiveForWorkspace(workspacePath), ...hosted.filter((row) => row.workspaceId === workspacePath)];
       }
       // No workspace filter: return all pending + waiting_for_workspace + overdue.
       // We don't have a direct "all active" method; iterate via listPending() and
       // listWaitingForWorkspace per workspace would require knowing all workspaces.
       // For the renderer use case, callers always pass workspacePath, so this branch
       // exists only for completeness.
-      return await store.listPending();
+      return [...await store.listPending(), ...hosted];
     } catch (error) {
       logger.error('wakeup:list-active failed', error);
       throw error;
@@ -44,7 +48,7 @@ export function registerWakeupHandlers(): void {
       if (!id || typeof id !== 'string') {
         throw new Error('id is required');
       }
-      const updated = await SessionWakeupScheduler.getInstance().cancel(id);
+      const updated = await changeHostedWakeup(id, 'cancel') ?? await SessionWakeupScheduler.getInstance().cancel(id);
       return updated;
     } catch (error) {
       logger.error('wakeup:cancel failed', error);
@@ -57,7 +61,7 @@ export function registerWakeupHandlers(): void {
       if (!id || typeof id !== 'string') {
         throw new Error('id is required');
       }
-      const updated = await SessionWakeupScheduler.getInstance().runNow(id);
+      const updated = await changeHostedWakeup(id, 'run') ?? await SessionWakeupScheduler.getInstance().runNow(id);
       return updated;
     } catch (error) {
       logger.error('wakeup:run-now failed', error);
@@ -74,7 +78,15 @@ export function registerWakeupHandlers(): void {
   ) => {
     try {
       if (typeof enabled !== 'boolean') throw new Error('enabled must be a boolean');
-      return await setUsageLimitAutoResume(enabled, current);
+      const hosted = current ? hostedSessions()?.get(current.sessionId) : null;
+      // The runner of a hosted session makes its wakeup.
+      const plan = await setUsageLimitAutoResume(enabled, hosted ? undefined : current);
+      await hostedSessions()?.configure();
+      if (enabled && current && hosted) {
+        await hosted.changeWakeup({ do: 'resume', resetsAtMs: current.resetsAtMs });
+        return planUsageLimitResume({ resetsAtMs: current.resetsAtMs, now: Date.now(), otherPendingResumes: 0 });
+      }
+      return plan;
     } catch (error) {
       logger.error('wakeup:set-usage-limit-auto-resume failed', error);
       throw error;

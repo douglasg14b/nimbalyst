@@ -1,6 +1,12 @@
 /**
- * The page-info serializer that BrowserSessionService injects into an
- * agent-driven page.
+ * What an agent's browser tools do to a page, for both browsers that have them:
+ * the desktop's (BrowserSessionService) and the one of a runner session
+ * (packages/runner-host). Scripts to run in the page, and input for the
+ * DevTools protocol.
+ */
+
+/**
+ * The page-info serializer, injected into an agent-driven page.
  *
  * It lives here as a standalone string rather than inline in the service so the
  * exact source that runs in the page is the source the unit tests evaluate. A
@@ -94,3 +100,73 @@ export const PAGE_INFO_SCRIPT = `(() => {
     truncated: els.length > 200,
   };
 })()`;
+
+/** An element: a CSS selector, or an index from the page info's `interactive` list. */
+export interface PageTarget {
+  selector?: string;
+  index?: number;
+}
+
+function locator({ selector, index }: PageTarget): string {
+  const query = typeof index === 'number' ? `[data-nim-idx="${index}"]` : selector ?? '';
+  return `document.querySelector(${JSON.stringify(query)})`;
+}
+
+/** Scrolls the target into view. Its middle as `{x, y}` in CSS pixels of the viewport, or null when there is none. */
+export function targetPointScript(target: PageTarget): string {
+  return `(() => {
+    const el = ${locator(target)};
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`;
+}
+
+/** Focuses the target and empties it with `clear`. False when there is none. */
+export function focusScript(target: PageTarget, clear = false): string {
+  return `(() => { const el = ${locator(target)}; if (!el) return false; el.focus(); ${
+    clear ? "if ('value' in el) el.value = ''; else el.textContent = '';" : ''
+  } return true; })()`;
+}
+
+export type CdpParams = Record<string, unknown>;
+
+/** `Input.dispatchKeyEvent` params that type `text`; `\n` (or `\r\n`) becomes Enter. */
+export function keyEventsForText(text: string): CdpParams[] {
+  const events: CdpParams[] = [];
+  for (const ch of text.replace(/\r\n?/g, '\n')) {
+    if (ch === '\n') {
+      const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+      events.push({ type: 'keyDown', ...enter, text: '\r', unmodifiedText: '\r' }, { type: 'keyUp', ...enter });
+    } else {
+      events.push({ type: 'keyDown', key: ch, text: ch, unmodifiedText: ch }, { type: 'keyUp', key: ch });
+    }
+  }
+  return events;
+}
+
+/**
+ * Select-all + Delete for the focused field. macOS performs editing through
+ * commands rather than key bindings, so they are passed explicitly there.
+ */
+export function clearEventsFor(platform: string): CdpParams[] {
+  const mac = platform === 'darwin';
+  const a = { key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: mac ? 4 : 2 };
+  const del = { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 };
+  return [
+    { type: 'rawKeyDown', ...a, ...(mac ? { commands: ['selectAll'] } : {}) },
+    { type: 'keyUp', ...a },
+    { type: 'rawKeyDown', ...del, ...(mac ? { commands: ['deleteForward'] } : {}) },
+    { type: 'keyUp', ...del },
+  ];
+}
+
+/** `Input.dispatchMouseEvent` params for a left click at CSS pixel (x, y). */
+export function clickEvents(x: number, y: number): CdpParams[] {
+  return [
+    { type: 'mouseMoved', x, y },
+    { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 },
+    { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 },
+  ];
+}

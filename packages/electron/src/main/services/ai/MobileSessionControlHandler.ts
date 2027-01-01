@@ -28,6 +28,8 @@ import { isInteractivePromptClosed } from './questionTerminalResultLookup';
 import { handleGitCommitResponse } from './MobileGitCommitResponse';
 import { buildToolPermissionResponseRecord } from './claudeCliToolPermission';
 import { findWindowByWorkspace } from '../../window/WindowManager';
+import { answerHostedForm } from '../runner/hosted/hostedAccess';
+import { getRunnerService } from '../runner/runnerRegistration';
 
 const log = logger.ai;
 
@@ -345,6 +347,7 @@ async function handleRequestUserInputResponse(
   log.info(
     `[Mobile] RequestUserInput response: promptId=${promptId}, sessionId=${sessionId}, cancelled=${response.cancelled === true}`,
   );
+  if (answerHostedForm(sessionId, promptId, response)) return;
   // A form closed by a newer user turn must not be answered, and must never
   // reach the session fallback channel where it could settle a newer form.
   if (await isInteractivePromptClosed(sessionId, promptId)) {
@@ -422,6 +425,7 @@ async function handleArchive(sessionId: string, isArchived: boolean): Promise<vo
 
   try {
     await AISessionsRepository.updateMetadata(sessionId, { isArchived });
+    if (isArchived) void getRunnerService().purgeSessionIds([sessionId], 'archived');
 
     // Notify renderer to update UI
     notifyAllWindows('ai:sessionMetadataUpdated', { sessionId, isArchived });

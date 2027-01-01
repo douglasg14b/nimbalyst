@@ -3,6 +3,8 @@
  *
  * - `runner:get-settings` / `runner:save-settings`: control server URL and the
  *   two tokens. Tokens go in, never out: the renderer only sees `has*Token`.
+ * - `runner:set-tool-group { id, enabled }`: a group of Nimbalyst's tools for
+ *   new runner sessions. Answers the settings.
  * - `runner:get-state`: runners and sessions from every control server set up
  *   (the remote one and the local runner's).
  * - `runner:repo-names { repoIds }`: names for the repo ids in that state, from
@@ -73,7 +75,13 @@ export function registerRunnerHandlers(): void {
     }
   });
 
-  safeHandle('runner:get-state', () => getRunnerService().refreshState());
+  safeHandle('runner:set-tool-group', (_event, params: { id?: string; enabled?: boolean }) => {
+    if (!params?.id) throw new Error('runner:set-tool-group requires id');
+    if (typeof params.enabled !== 'boolean') throw new Error('runner:set-tool-group requires enabled');
+    return getRunnerSettingsStore().setToolGroup(params.id, params.enabled);
+  });
+
+  safeHandle('runner:get-state',() => getRunnerService().refreshState());
 
   safeHandle('runner:repo-names', (_event, params: { repoIds?: string[] }) => {
     if (!Array.isArray(params?.repoIds)) throw new Error('runner:repo-names requires repoIds');

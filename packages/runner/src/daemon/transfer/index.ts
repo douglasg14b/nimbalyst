@@ -12,7 +12,7 @@ import type { BlobStore } from './blobs.ts';
 import { restoreConversation } from './conversation.ts';
 import { opHandle, type BlobIO } from './helper.ts';
 import type { SaveFiles } from './saveFiles.ts';
-import { RepoStore, validateConfigCommit, validateRepoId, validateShas } from './store.ts';
+import { RepoStore, type ConfigCommit, validateConfigCommit, validateRepoId, validateShas } from './store.ts';
 
 export interface TransferRequest {
   op: TransferOp;
@@ -31,6 +31,7 @@ export interface TransfersOptions {
   blobs: BlobStore;
   saves: SaveFiles;
   onConversationRestored?: (sessionId: string, commit: string) => void;
+  onConfigApplied?: (sessionId: string, commit: ConfigCommit) => void;
   logger?: Logger;
 }
 
@@ -63,7 +64,11 @@ export class Transfers {
       case 'config.apply': {
         const session = running(target, sessionId);
         const commit = validateConfigCommit(opArgs);
-        return this.withBlob(opArgs.blobId, (io) => this.config.apply(session, sessionId, commit, io));
+        return this.withBlob(opArgs.blobId, async (io) => {
+          const code = await this.config.apply(session, sessionId, commit, io);
+          if (code === 0) this.opts.onConfigApplied?.(sessionId, commit);
+          return code;
+        });
       }
       case 'conversation.restore': {
         const session = running(target, sessionId);
@@ -80,6 +85,11 @@ export class Transfers {
   /** Puts a config the runner already has into a prebuild's builder (ClaudeConfigImport.prebuild). */
   async prebuildConfig(target: ExecTarget, config: PrebuildConfig, installSeconds: number): Promise<string[]> {
     return this.config.prebuild(target, validateConfigCommit(config), installSeconds);
+  }
+
+  /** Puts a config the runner already has into a session (ClaudeConfigImport.applyStored). */
+  applyStoredConfig(target: ExecTarget, sessionId: string, config: ConfigCommit): Promise<void> {
+    return this.config.applyStored(target, sessionId, config);
   }
 
   /** Runs `body` with the uploaded file as its input, or with none. The file goes once it succeeded: until then a retry needs it. */

@@ -10,6 +10,8 @@ export interface MeteredLink {
   down(): number;
   /** Drops the connections and refuses new ones, as a sleeping computer does, until the returned function runs. */
   cut(): () => void;
+  /** Nothing crosses any more, and nobody is told: a computer that just went to sleep. The returned function wakes it. */
+  freeze(): () => void;
   close(): Promise<void>;
 }
 
@@ -53,6 +55,13 @@ export async function meteredLink(targetPort: number, options: { upBytesPerSecon
       isCut = true;
       for (const socket of sockets) socket.destroy();
       return () => { isCut = false; };
+    },
+    freeze: () => {
+      const frozen = [...sockets];
+      for (const socket of frozen) socket.pause();
+      return () => {
+        for (const socket of frozen) socket.resume();
+      };
     },
     close: () =>
       new Promise((resolve) => {

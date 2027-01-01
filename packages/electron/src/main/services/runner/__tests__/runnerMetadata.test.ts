@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
-import { describeRunnersForAgent, guardRunnerMetadataUpdate, readRunnerIdFromMetadata, runnerBranchName } from '../runnerMetadata';
+import { becomesHosted, describeRunnersForAgent, guardRunnerMetadataUpdate, readHostingRunner, readRunnerIdFromMetadata, runnerBranchName } from '../runnerMetadata';
 import { RunnerSettingsStore, type RunnerSettingsBackend } from '../runnerSettings';
 
 describe('runner metadata', () => {
@@ -24,8 +24,24 @@ describe('runner metadata', () => {
     expect(guardRunnerMetadataUpdate(started, { runner: { runnerId: 'r1' }, phase: 'x' })).toEqual({ runner: { runnerId: 'r1' }, phase: 'x' });
   });
 
+  it('lets a session that moves before its first turn be driven from here again', () => {
+    const hosted = { metadata: { runner: { runnerId: 'r1' }, runnerHosted: true }, providerSessionId: null };
+    expect(guardRunnerMetadataUpdate(hosted, { runner: { runnerId: 'local-runner' } })).toEqual({ runner: { runnerId: 'local-runner' }, runnerHosted: null });
+    expect(guardRunnerMetadataUpdate(hosted, { runner: { runnerId: 'r1' } })).toEqual({ runner: { runnerId: 'r1' } });
+  });
+
   it('drops main-owned sync state from renderer writes', () => {
-    expect(guardRunnerMetadataUpdate({}, { runnerSync: { branch: 'main' }, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
+    expect(guardRunnerMetadataUpdate({}, { runnerSync: { branch: 'main' }, runnerHosted: false, effortLevel: 'high' })).toEqual({ effortLevel: 'high' });
+  });
+
+  it('has a remote runner drive new Claude Agent sessions, and no session that already has a conversation', () => {
+    const metadata = { runner: { runnerId: 'r1' } };
+    expect(becomesHosted({ metadata, provider: 'claude-code' })).toBe(true);
+    expect(becomesHosted({ metadata, provider: 'claude-code', providerSessionId: 'conv-1' })).toBe(false);
+    expect(becomesHosted({ metadata: { runner: { runnerId: 'local-runner' } }, provider: 'claude-code' })).toBe(false);
+    expect(becomesHosted({ metadata: {}, provider: 'claude-code' })).toBe(false);
+    expect(readHostingRunner(metadata)).toBeUndefined();
+    expect(readHostingRunner(JSON.stringify({ ...metadata, runnerHosted: true }))).toBe('r1');
   });
 
   // No disk or budget figure: the budget manages itself, and agents read it as a full disk and stopped using the runner.
@@ -95,6 +111,19 @@ describe('RunnerSettingsStore', () => {
     expect(store.get().clientToken).toBe('from-file');
   });
 
+  it('keeps the choice of tool groups, and tells nobody that connections must be made again', () => {
+    const store = new RunnerSettingsStore(backend());
+    const changed = vi.fn();
+    store.onChange(changed);
+    expect(store.toolGroups()).toContain('browser');
+    const view = store.setToolGroup('browser', false);
+    expect(view.toolGroups.find(({ id }) => id === 'browser')?.enabled).toBe(false);
+    expect(store.toolGroups()).not.toContain('browser');
+    expect(store.toolGroups()).toContain('display');
+    expect(() => store.setToolGroup('nonsense', true)).toThrow('no tool group');
+    expect(changed).not.toHaveBeenCalled();
+  });
+
   it('reports an unreadable token file instead of a token', () => {
     const store = new RunnerSettingsStore(backend());
     const view = store.update({ clientTokenFile: '~/missing' });
@@ -123,6 +152,7 @@ describe('RunnerSettingsStore', () => {
       clientTokenFile: '',
       claudeTokenFile: '',
       githubTokenFile: '',
+      toolGroups: expect.any(Array),
     });
     expect(JSON.stringify(view)).not.toContain('secret');
     expect(store.get()).toEqual({ controlUrl: 'ws://control:8787', clientToken: 'client-secret', claudeToken: 'oauth', githubToken: null });

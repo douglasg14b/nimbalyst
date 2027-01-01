@@ -3,6 +3,7 @@
 # a session host on this engine (README "Isolation"), and the dev container nests
 # inside that. Build context: packages/runner.
 #
+#   node ../runner-host/build.mjs
 #   docker build -f docker/runner.Dockerfile -t nim-runner .
 #   docker run -d --privileged -e CONTROL_URL=ws://host.docker.internal:8787 -e RUNNER_TOKEN=... nim-runner
 #
@@ -75,11 +76,13 @@ WORKDIR /opt/runner
 COPY package.json ./
 COPY --from=deps /opt/runner/node_modules ./node_modules
 COPY src ./src
+# The turn host, bundled beforehand: node packages/runner-host/build.mjs (sim/up.mjs does it).
+COPY dist/host.mjs ./dist/host.mjs
 
 # Build context for the session host image.
 COPY --from=claude /pack/package/claude /opt/session-host/claude
 COPY --from=gh /pack/gh /opt/session-host/gh
-COPY docker/session-host.Dockerfile docker/session-host-entrypoint.sh docker/nim-session-setup.mjs /opt/session-host/
+COPY docker/session-host.Dockerfile docker/session-host-entrypoint.sh docker/nim-session-setup.mjs docker/nim-browser.sh /opt/session-host/
 ENV SESSION_HOST_CONTEXT=/opt/session-host
 
 COPY docker/runner-entrypoint.sh /usr/local/bin/runner-entrypoint.sh

@@ -598,7 +598,7 @@ describe('turns and saves', () => {
     r.inventory([{ ...listed, save: save(1, 'a') }]);
     await settle();
     expect(r.steps()).toEqual(['session.purge:a']);
-    expect(r.calls.at(-1)!.params).toEqual({ sessionId: 'a', keepSave: true });
+    expect(r.calls.at(-1)!.params).toEqual({ sessionId: 'a', keepSave: true, evict: true });
   });
 
   it('records a save of an evicted session, or of one it never heard of, without giving it volumes', async () => {
@@ -731,7 +731,7 @@ describe('turns and saves', () => {
     expect(r.calls).toEqual([]);
     r.saved('s1');
     expect((await free()).record).toMatchObject({ state: 'evicted', work: 'saved' });
-    expect(r.calls.map((c) => [c.method, c.params])).toEqual([['session.purge', { sessionId: 's1', keepSave: true }]]);
+    expect(r.calls.map((c) => [c.method, c.params])).toEqual([['session.purge', { sessionId: 's1', keepSave: true, evict: true }]]);
     await free();
     expect(r.calls).toHaveLength(1);
   });
@@ -867,6 +867,68 @@ describe('making room for a new session', () => {
   });
 });
 
+describe('a session the runner starts by itself', () => {
+  const ensure = (r: ReturnType<typeof rig>, runnerId = 'r1') => r.lifecycle.ensureForRunner(runnerId, 's1', new Date(r.now).toISOString());
+
+  it('gets its stopped VM back with what is on record', async () => {
+    const r = rig();
+    r.hello();
+    const repo = { repoId: REPO, baseSha: C1, branch: 'main' };
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo: { ...repo, envKey: ENV } });
+    r.inventory([inv('s1', 'stopped', { ws: 1 })]);
+    r.replies['session.create'] = (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: false });
+    await ensure(r);
+    expect(r.store.getSession('s1')!.state).toBe('running');
+    expect(r.calls.at(-1)).toMatchObject({ method: 'session.create', params: { sessionId: 's1', setup: { repo } } });
+  });
+
+  it('can be one that the runner made itself: it starts like the session that made it, also after a failed try', async () => {
+    const r = rig();
+    r.hello();
+    const repo = { repoId: REPO, baseSha: C1, branch: 'runner/parent' };
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1', repo: { ...repo, envKey: ENV } });
+    const child = (from = 's1') => r.lifecycle.ensureForRunner('r1', 'child', new Date(r.now).toISOString(), { sessionId: from, branch: 'runner/child' });
+    await expect(child('unknown')).rejects.toMatchObject({ code: 'not_found' });
+
+    const create = r.replies['session.create']!;
+    r.replies['session.create'] = () => { throw new ControlError('internal', 'no luck'); };
+    await expect(child()).rejects.toMatchObject({ code: 'internal' });
+    r.replies['session.create'] = create;
+    await child();
+    expect(r.calls.at(-1)).toMatchObject({ method: 'session.create', params: { sessionId: 'child', setup: { repo: { ...repo, branch: 'runner/child' } } } });
+    expect(r.store.getSession('child')).toMatchObject({ state: 'running', envKey: ENV, branch: 'runner/child' });
+
+    // Its first turn made files that only this runner has: from now on it is a session like any other.
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'child', turn: 1, state: 'started' });
+    r.store.putSession({ ...r.store.getSession('child')!, state: 'evicted' });
+    await expect(child()).rejects.toMatchObject({ code: 'not_found', message: expect.stringContaining('your next message brings them back') });
+  });
+
+  it('is never rebuilt without its files, nor started for another runner', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('s1', 'stopped', { ws: 1 })]);
+    await expect(ensure(r, 'r2')).rejects.toMatchObject({ code: 'not_found' });
+    r.store.putSession({ ...r.store.getSession('s1')!, state: 'evicted' });
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'not_found', message: expect.stringContaining('your next message brings them back') });
+    expect(r.steps()).toEqual([]);
+  });
+
+  it('counts as made ready once a turn ran after a rebuild, also when there was no conversation to restore', async () => {
+    const r = rig();
+    r.hello();
+    r.inventory([inv('s1', 'stopped', { ws: 1 })]);
+    r.store.putSession({ ...r.store.getSession('s1')!, state: 'evicted' });
+    const desktop = await r.lifecycle.controlRpc('session.ensure', { sessionId: 's1', runnerId: 'r1' });
+    expect(desktop.rebuilt).toBe(true);
+    r.replies['session.create'] = (p) => ({ sessionId: p.sessionId, containerId: 'c', workspaceDir: '/w', state: 'running', processes: [], freshWorkspace: false });
+    await expect(ensure(r)).rejects.toMatchObject({ code: 'not_found' });
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 's1', turn: r.store.getSession('s1')!.turn + 1, state: 'started' });
+    await ensure(r);
+    expect(r.store.getSession('s1')!.state).toBe('running');
+  });
+});
+
 describe('a runner without memory for the VM', () => {
   const LOW = "The runner is low on memory: 4 GB of its 56 GB is left, and this session's VM needs 6 GB.";
   const ensure = (r: ReturnType<typeof rig>, sessionId = 'new') => r.lifecycle.controlRpc('session.ensure', { sessionId, runnerId: 'r1' });
@@ -972,6 +1034,21 @@ describe('a runner without memory for the VM', () => {
     await report();
     await Promise.all([second, third]);
     expect(r.kinds('c').at(-1)).toBe('session.created');
+  });
+
+  it('ends the turn of a session that waits for a person when nothing is idle, and stops its VM', async () => {
+    const r = rig();
+    r.hello();
+    const waiting = (over: Partial<RunnerInventorySession>) => r.inventory([{ ...inv('asks', 'running', { ws: 1 }, 1), ...over }]);
+    waiting({ hosted: { turn: 1, waitingMs: 3 * MIN } });
+    r.replies['session.park'] = () => {
+      waiting({ processes: 0, save: save(1, 'asks'), hosted: { turn: 1, ahead: true, waitingMs: 3 * MIN } });
+      return { parked: true };
+    };
+    lowUntil(r, () => r.steps().includes('session.stop:asks'));
+    await ensure(r);
+    expect(r.steps().filter((step) => step !== 'session.create:new')).toEqual(['session.park:asks', 'session.stop:asks']);
+    expect(r.kinds('asks')).toContain('session.parked');
   });
 
   it('does not queue a session whose VM is up', async () => {
@@ -1396,6 +1473,63 @@ describe('a runner that restarts', () => {
   });
 });
 
+describe('turns the runner counts (hosted sessions)', () => {
+  const hosted = (turn: number, processes = 0): RunnerInventorySession => ({ ...inv('a', 'running', { ws: 1, docker: 1 }, processes), hosted: { turn } });
+  const ensured = async (opts: Parameters<typeof rig>[0] = {}) => {
+    const r = rig(opts);
+    r.hello();
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 'a', runnerId: 'r1' });
+    return r;
+  };
+
+  it('never frees a turn it only heard of from the runner, before its save is known', async () => {
+    const r = await ensured({ budget: GB });
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 1, state: 'started' });
+    expect(await r.work('a')).toBe('working');
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 1, state: 'ended' });
+    r.inventory4([hosted(1)]);
+    expect(await r.work('a')).toBe('unsaved');
+    r.replies['session.save'] = () => { throw new ControlError('internal', 'no'); };
+    r.advance(60 * MIN);
+    for (let i = 0; i < 4; i++) {
+      await r.lifecycle.tick();
+      r.inventory4([hosted(1)]);
+    }
+    expect(r.steps()).not.toContain('session.purge:a');
+    r.saved('a');
+    expect(await r.work('a')).toBe('saved');
+  });
+
+  it('learns the turn from the inventory when it missed the message', async () => {
+    const r = await ensured();
+    r.inventory4([hosted(3)]);
+    expect(r.store.getSession('a')?.turn).toBe(3);
+    expect(await r.work('a')).toBe('unsaved');
+  });
+
+  it('starts the idle time when the turn ends, not when the session was started', async () => {
+    const r = await ensured();
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 1, state: 'started' });
+    r.inventory4([hosted(1, 1)]);
+    r.advance(60 * MIN);
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 1, state: 'ended' });
+    r.saved('a');
+    r.inventory4([hosted(1)]);
+    await r.lifecycle.tick();
+    expect(r.steps()).not.toContain('session.stop:a');
+    r.advance(16 * MIN);
+    await r.lifecycle.tick();
+    expect(r.steps()).toContain('session.stop:a');
+  });
+
+  it('tells a runner that lost the session at which turn it was', async () => {
+    const r = await ensured();
+    r.lifecycle.turnReported('r1', { type: 'turn', sessionId: 'a', turn: 4, state: 'started' });
+    await r.lifecycle.controlRpc('session.ensure', { sessionId: 'a', runnerId: 'r1' });
+    expect(r.calls.filter((c) => c.method === 'session.create').map((c) => c.params.turn)).toEqual([undefined, 4]);
+  });
+});
+
 describe('runner.update', () => {
   const update = (r: ReturnType<typeof rig>, params: object = {}) => r.lifecycle.controlRpc('runner.update', { runnerId: 'r1', ...params } as { runnerId: string });
 
@@ -1461,15 +1595,18 @@ describe('session.purge', () => {
     expect(purged).toMatchObject({ kind: 'session.purged', detail: { reason: 'archived', freedBytes: 5 * GB } });
   });
 
-  it('refuses while the runner holding the volumes is offline, but purges an already-evicted record', async () => {
+  it('refuses while the runner is offline, also when it has no volumes of the session any more: its turn host may still know it', async () => {
     const r = rig();
     r.hello();
     r.inventory([inv('a', 'stopped', { ws: 1 }), inv('b', 'stopped', { ws: 1 })]);
     r.store.putSession({ ...r.store.getSession('b')!, state: 'evicted' });
     r.online.delete('r1');
-    await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'runner_offline' });
-    await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'b', reason: 'deleted' })).resolves.toMatchObject({ record: { state: 'purged' } });
+    const purgeBoth = () => Promise.allSettled(['a', 'b'].map((sessionId) => r.lifecycle.controlRpc('session.purge', { sessionId, reason: 'deleted', force: true })));
+    for (const result of await purgeBoth()) expect(result).toMatchObject({ status: 'rejected', reason: { code: 'runner_offline' } });
     expect(r.calls).toEqual([]);
+    r.online.add('r1');
+    for (const result of await purgeBoth()) expect(result).toMatchObject({ status: 'fulfilled', value: { record: { state: 'purged' } } });
+    expect(r.steps()).toEqual(['session.purge:a', 'session.purge:b']);
   });
 
   const purge = (r: ReturnType<typeof rig>, extra: object = {}) => r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'archived', ...extra });
@@ -2020,6 +2157,8 @@ describe('operations record', () => {
     await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'timeout' });
     r.online.delete('r1');
     await expect(r.lifecycle.controlRpc('session.purge', { sessionId: 'a', reason: 'deleted' })).rejects.toMatchObject({ code: 'runner_offline' });
+    r.online.add('r1');
+    r.replies['session.purge'] = () => ({ freedBytes: 0 });
     r.store.putSession({ ...r.store.getSession('s')!, state: 'evicted' });
     await r.lifecycle.controlRpc('session.purge', { sessionId: 's', reason: 'archived' });
     expect(opsOf(r, 'session.purge').map((o) => [o.sessionId, o.outcome, o.reason, o.error?.split(':')[0], o.bytes])).toEqual([

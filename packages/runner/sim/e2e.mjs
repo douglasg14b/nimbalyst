@@ -5,6 +5,11 @@
 //   node sim/e2e.mjs                 all phases
 //   node sim/e2e.mjs basic reattach  chosen phases
 //
+//   node sim/e2e.mjs host            the turn host: a turn goes on and ends while no desktop is
+//                                    connected and the control server restarts, and a desktop
+//                                    then gets all of it. The model is fakeApi.mjs: no token.
+//   node sim/e2e.mjs coordinator     a session that starts others on its runner, with no desktop. Same model.
+//
 // Phases on state and transfers. Without a token a turn is `claude --version`: the
 // runner counts and saves that like any other.
 //   rebuild    a session's save alone is enough to resume its conversation in a new VM.
@@ -48,7 +53,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { DEFAULT_ENV_ALLOWLIST, ControlClient, createRunnerSpawner } from '../src/client/index.ts';
+import { ControlClient, createRunnerSpawner, HostClient } from '../src/client/index.ts';
+import { DEFAULT_ENV_ALLOWLIST } from '../src/protocol/claudeEnv.ts';
 
 const simDir = dirname(fileURLToPath(import.meta.url));
 const BASES_SIM = process.argv.includes('--bases');
@@ -301,6 +307,51 @@ async function copySave(sessionId) {
   return { ...parts, bytes: file.length };
 }
 
+// ---------- helpers for the turn host ----------
+
+const API_PORT = 8199;
+/** The copy of a session's log: seq -> entry. */
+const logOf = (logs, sessionId) => logs.get(sessionId) ?? logs.set(sessionId, new Map()).get(sessionId);
+const endsOf = entries => [...entries.values()].filter(e => e.body.kind === 'status' && e.body.end).map(e => e.body.end);
+/** A desktop: hands the turn host its configuration and copies the logs of its sessions. */
+async function hostDesktop(control, logs, project = {}) {
+  const host = new HostClient({
+    client: control, runnerId: RUNNER_ID,
+    onHello: async hello => {
+      await host.request('configure', {
+        config: {
+          claudeToken: 'sim', githubToken: null, settingsEnv: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${API_PORT}` },
+          claudeCode: { projectCommandsEnabled: true, userCommandsEnabled: true, promptSuggestions: false }, resumeAfterUsageLimit: false,
+          toolGroups: ['session', 'display', 'forms', 'sessions', 'wakeups', 'browser', 'ports', 'settings'],
+          childSessions: { concurrent: 4, lifetime: 50, reports: true }, app: { overview: {}, tools: [] },
+        },
+        projects: [{ projectPath: '/e2e', trust: { trusted: true, mode: 'bypass-all' }, allowRules: [], localAllowRules: [], cliEnv: {}, ...project }],
+      });
+      for (const { sessionId } of hello.sessions) {
+        const entries = logOf(logs, sessionId);
+        for (let more = true; more;) {
+          const page = await host.request('log.read', { sessionId, after: Math.max(0, ...entries.keys()) });
+          for (const entry of page.entries) entries.set(entry.seq, entry);
+          more = page.more;
+        }
+      }
+    },
+  });
+  host.on('entry', (sessionId, _log, entry) => logOf(logs, sessionId).set(entry.seq, entry));
+  host.on('failed', err => log('host', `failed: ${err.message}`));
+  await new Promise(resolve => host.once('connected', resolve));
+  return host;
+}
+/** Runs something in the dev container of a session with the default image. */
+const inDevOf = (sessionId, flag, command, input) => execFileSync('docker',
+  ['exec', '-i', SIM.runnerContainer, 'docker', 'exec', '-i', `nim-host-${sessionId}`, 'docker', 'exec', flag, 'nim-dev', ...command], { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+/** The model, until the VM ends. The dev container has a network of its own, so it runs in there. */
+const startApiIn = sessionId => until(`the dev container of ${sessionId}`, async () => {
+  inDevOf(sessionId, '-i', ['sh', '-c', 'cat > /tmp/fakeApi.mjs'], readFileSync(join(simDir, 'fakeApi.mjs')));
+  inDevOf(sessionId, '-d', ['node', '/tmp/fakeApi.mjs', String(API_PORT)]);
+  return true;
+});
+
 const NEWEST = 'refs/heads/newest';
 /** This computer's copy of a conversation: a bare repository that takes the bundle of every save. */
 function conversationCopy() {
@@ -494,6 +545,191 @@ if (phases.includes('reattach')) {
   results.reattach = { result: r?.result, isError: r?.is_error, restarted };
   results.reattachFile = execFileSync('docker', ['compose', '-f', SIM.compose, 'exec', '-T', 'runner',
     'sh', '-c', `docker exec $(docker ps -q --filter label=nimbalyst.session=e2e-reattach) cat ${info.workspaceDir}/reattach.txt`], { encoding: 'utf8' }).trim();
+}
+
+// Phase host: a turn of the runner's own, with nobody connected.
+if (phases.includes('host')) {
+  const S = 'e2e-host';
+  const logs = new Map();
+  const entries = logOf(logs, S);
+  const desktop = control => hostDesktop(control, logs);
+  const ends = () => endsOf(entries);
+  await purge(S, 'e2e fresh start').catch(() => {});
+  const info = await createSession(S);
+  const inDev = (flag, command, input) => inDevOf(S, flag, command, input);
+  const startApi = () => startApiIn(S);
+  await startApi();
+  const first = await secondClient();
+  let host = await desktop(first);
+  await host.command('session.create', {
+    session: { sessionId: S, projectPath: '/e2e', title: S, hasBeenNamed: true, model: 'claude-code:haiku', mode: 'agent', providerSessionId: null, metadata: {}, cwd: info.workspaceDir, plugins: [] },
+  });
+  await host.command('session.prompt', {
+    sessionId: S,
+    prompt: { promptId: 'p1', text: 'RUN 6 sleep 3; date +%s%3N >> times.txt' },
+  });
+  await until('the first tool call', async () => [...entries.values()].some(e => JSON.stringify(e.body).includes('times.txt') && e.body.message?.direction === 'output'));
+  const seen = entries.size;
+  host.close();
+  await first.close();
+  restartControl();
+  const left = Date.now();
+  log('host', `desktop gone after ${seen} entries, control server restarted`);
+  await sleep(25_000);
+  const back = Date.now();
+  const second = await secondClient();
+  host = await desktop(second);
+  const during = inDev('-i', ['cat', `${info.workspaceDir}/times.txt`]).split('\n').map(Number).filter(t => t > left && t < back);
+  check('the turn goes on without a desktop', during.length >= 5, `${during.length} tool calls while it was gone`);
+  check('the turn ends without a desktop', ends().length === 1 && ends()[0].outcome === 'completed', JSON.stringify(ends()[0] ?? null));
+  check('the desktop gets every entry', [...entries.keys()].sort((a, b) => a - b).every((seq, i) => seq === i + 1), `${entries.size} entries`);
+  await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'p2', text: 'COUNT' } });
+  await until('the second turn', async () => ends().length === 2);
+  check('the next turn continues the conversation', ends()[1].summary === '6', ends()[1].summary);
+
+  await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'p3', text: 'RUN 40 sleep 3; echo again >> again.txt' } });
+  await until('it works again', async () => inDev('-i', ['sh', '-c', `cat ${info.workspaceDir}/again.txt || true`]) !== '');
+  log('host', 'restarting the runner in the middle of the turn');
+  execFileSync('docker', ['compose', '-f', SIM.compose, 'restart', 'runner'], { stdio: 'ignore' });
+  await startApi();
+  await until('the turn that was cut off is continued', async () => ends().length === 4, 5 * 60_000);
+  check('a restart of the runner does not end the work', ends()[2].outcome === 'interrupted' && ends()[3].outcome === 'completed', JSON.stringify(ends().slice(2)));
+
+  await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'p4', text: 'ASK' } });
+  const ask = await until('the question', async () => [...entries.values()].find(e => e.body.kind === 'ask')?.body.ask);
+  const { parked } = await client.rpc(RUNNER_ID, 'session.park', { sessionId: S });
+  await client.rpc(RUNNER_ID, 'session.stop', { sessionId: S });
+  check('the VM of a session that waits for a person can stop', parked && !(await sessionsById()).get(S).processes, `parked=${parked}`);
+  await host.command('session.answer', { sessionId: S, askId: ask.askId, answer: { kind: 'question', answers: { 'Which colour?': 'Amber' } } });
+  await startApi();
+  await until('the answer goes on in a new turn', async () => ends().length === 5, 5 * 60_000);
+  check('an answer starts the stopped VM', ends()[4].outcome === 'completed' && [...entries.values()].some(e => JSON.stringify(e.body).includes('Which colour?: Amber')), JSON.stringify(ends()[4]));
+
+  // The real Claude Code calls Nimbalyst's tools, which run in the turn host outside of the VM.
+  inDev('-i', ['sh', '-c', `printf not-really-a-png > ${info.workspaceDir}/shot.png`]);
+  await host.command('session.prompt', {
+    sessionId: S,
+    prompt: { promptId: 'p5', text: `CALLS ${JSON.stringify([
+      ['mcp__nimbalyst__update_session_meta', { name: 'Named by its agent', add: ['sim'], phase: 'validating' }],
+      ['mcp__nimbalyst__display_to_user', { items: [{ description: 'A shot', image: { path: `${info.workspaceDir}/shot.png` } }] }],
+      ['mcp__nimbalyst-host__forward_port', { port: 5173 }],
+      ['mcp__nimbalyst__PromptForUserInput', { title: 'Release', fields: [{ type: 'confirm', id: 'go', label: 'Go?' }] }],
+    ])}` },
+  });
+  const form = await until('the form', async () => [...entries.values()].find(e => e.body.kind === 'ask' && e.body.ask.kind === 'form')?.body.ask);
+  await host.command('session.answer', { sessionId: S, askId: form.askId, answer: { kind: 'form', answers: { go: true } } });
+  await until('the turn with the tools', async () => ends().length === 6);
+  const bodies = [...entries.values()].map(e => e.body);
+  check('the agent names its session', bodies.some(b => b.kind === 'session' && b.patch.title === 'Named by its agent'));
+  check('an image of the workspace is in the log', bodies.some(b => b.kind === 'message' && b.message.content.includes(Buffer.from('not-really-a-png').toString('base64'))));
+  check('a port is handed to the desktop', bodies.some(b => b.kind === 'desktop' && b.task.port === 5173));
+  check('a form is answered within the turn', bodies.some(b => b.kind === 'message' && b.message.content.includes('\\"go\\":true')) && ends()[5].outcome === 'completed', JSON.stringify(ends()[5]));
+
+  await purge(S, 'e2e host done');
+  await until('the host forgets the purged session', async () =>
+    host.request('log.read', { sessionId: S, after: 0 }).then(() => false, (err) => /does not have session/.test(err.message)));
+  host.close();
+  await second.close();
+}
+
+// Phase coordinator: with nobody connected, a session starts two others on its work, merges what
+// they made and starts a third on that. The project does not bypass permissions.
+if (phases.includes('coordinator')) {
+  const S = 'e2e-coordinator';
+  const branch = 'runner/coordinator';
+  const repo = mkdtempSync(join(tmpdir(), 'nim-coordinator-'));
+  const logs = new Map();
+  const desktop = control => hostDesktop(control, logs, {
+    trust: { trusted: true, mode: 'ask' }, allowRules: ['Bash', 'mcp__nimbalyst-host__spawn_session', 'mcp__nimbalyst-browser__browser_open_session'],
+    cliEnv: { GIT_AUTHOR_NAME: 'sim', GIT_AUTHOR_EMAIL: 'sim@example.invalid', GIT_COMMITTER_NAME: 'sim', GIT_COMMITTER_EMAIL: 'sim@example.invalid' },
+  });
+  await purge(S, 'e2e fresh start').catch(() => {});
+  for (const [id, record] of await sessionsById()) if (/^runner\/part-/.test(record.branch ?? '')) await purge(id, 'e2e fresh start').catch(() => {});
+  try {
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'config', 'user.email', 'e2e@example.invalid');
+    git(repo, 'config', 'user.name', 'e2e');
+    writeFileSync(join(repo, 'a.txt'), 'one\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'first');
+    const repoId = git(repo, 'rev-list', '--max-parents=0', 'HEAD');
+    const baseSha = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'update-ref', `refs/nimbalyst/bases/${S}`, baseSha);
+    git(repo, 'bundle', 'create', '-q', 'base.bundle', `refs/nimbalyst/bases/${S}`);
+    await pushBundle(S, repoId, readFileSync(join(repo, 'base.bundle')));
+    const { session } = await ensure({ sessionId: S, repo: { repoId, baseSha, branch } });
+    // Claude's config, as a desktop gives it to a session it starts.
+    const config = join(repo, 'claude');
+    mkdirSync(join(config, 'config'), { recursive: true });
+    writeFileSync(join(config, 'config', 'CLAUDE.md'), 'Written by the user.\n');
+    git(config, 'init', '-q', '-b', 'newest');
+    git(config, 'add', '.');
+    git(config, '-c', 'user.name=e2e', '-c', 'user.email=e2e@example.invalid', 'commit', '-q', '-m', 'config');
+    git(config, 'bundle', 'create', '-q', 'config.bundle', NEWEST);
+    await runOp(S, 'config.apply', { storeId: 'e2e-desktop', commit: git(config, 'rev-parse', 'HEAD'), blobId: await putBlob(S, readFileSync(join(config, 'config.bundle'))) });
+    await startApiIn(S);
+
+    const first = await secondClient();
+    let host = await desktop(first);
+    await host.command('session.create', {
+      session: { sessionId: S, projectPath: '/e2e', title: S, hasBeenNamed: true, model: 'claude-code:haiku', mode: 'agent', providerSessionId: null, metadata: {}, cwd: session.workspaceDir, plugins: [] },
+    });
+    const save = (file, content) => `${content} > ${file} && git add ${file} && git commit -q -m ${file}`;
+    const worker = (title, command) => ['mcp__nimbalyst-host__spawn_session', { title, reporting: 'final', prompt: `RUN 1 ${command}` }];
+    const plan = {
+      start: [
+        ['Bash', { command: save('plan.txt', 'echo plan'), description: 'Commit the plan' }],
+        worker('Part one', save('one.txt', 'ls')),
+        worker('Part two', save('two.txt', 'cat ~/.claude/CLAUDE.md')),
+      ],
+      updates: 2,
+      then: [
+        ['Bash', { command: "git merge -q --no-edit $(git for-each-ref --format='%(refname)' refs/remotes/nimbalyst)", description: 'Merge both' }],
+        worker('Part three', save('three.txt', 'ls')),
+        ['Bash', { command: `node -e "require('http').createServer((_, res) => res.end('<!doctype html><meta charset=utf-8><title>Parts</title><body style=background:teal><h1>All parts 🎉</h1>')).listen(5199, '127.0.0.1')" >/dev/null 2>&1 & sleep 1`, description: 'Start a dev server' }],
+        ['mcp__nimbalyst-browser__browser_open_session', { url: 'http://localhost:5199/' }],
+        ['mcp__nimbalyst-browser__browser_screenshot', { label: 'parts' }],
+      ],
+    };
+    await host.command('session.prompt', { sessionId: S, prompt: { promptId: 'c1', text: `COORDINATE ${JSON.stringify(plan)}` } });
+    host.close();
+    await first.close();
+    log('coordinator', 'desktop gone');
+    // The model has to be in each new VM; nothing else of this looks at the runner.
+    const served = new Set();
+    await until('three sessions of its own', async () => {
+      for (const [id, record] of await sessionsById()) {
+        if (served.has(id) || record.state !== 'running' || !/^runner\/part-/.test(record.branch ?? '')) continue;
+        await startApiIn(id);
+        served.add(id);
+        log('coordinator', `${record.branch} is up`);
+      }
+      return served.size === 3;
+    }, 5 * 60_000);
+    const inCheckout = script => inDevOf(S, '-i', ['sh', '-c', `cd ${session.workspaceDir} && g() { git -c "safe.directory=*" "$@"; } && ${script}`]);
+    await until('the last of them', async () => inCheckout('g for-each-ref refs/remotes/nimbalyst').split('\n').length === 3, 60_000);
+    const second = await secondClient();
+    host = await desktop(second);
+    // The last branch is there before the turn that tells of it.
+    await until('the coordinator to rest', async () => endsOf(logOf(logs, S)).length === 4, 60_000);
+    const show = file => inCheckout(`g show $(g for-each-ref --format='%(refname)' 'refs/remotes/nimbalyst/runner/part-three-*'):${file}`);
+    check('coordinator: the third works on what the first two made', ['plan.txt', 'one.txt', 'two.txt'].every(file => show('three.txt').split('\n').includes(file)), show('three.txt').replaceAll('\n', ' '));
+    check("coordinator: they have the user's Claude config", show('two.txt') === 'Written by the user.', show('two.txt'));
+    check('coordinator: it was told of each', endsOf(logOf(logs, S)).length === 4 && endsOf(logOf(logs, S)).every(end => end.outcome === 'completed'), JSON.stringify(endsOf(logOf(logs, S))));
+    const results = [...logOf(logs, S).values()].flatMap(({ body }) => (body.kind === 'message' && body.message.content.includes('"tool_result"') ? JSON.parse(body.message.content).message?.content ?? [] : []));
+    check('coordinator: the browser opened its dev server', results.some(({ content }) => JSON.stringify(content)?.includes('\\"title\\": \\"Parts\\"')));
+    const shot = Buffer.from(results.flatMap(({ content }) => (Array.isArray(content) ? content : [])).find(({ type }) => type === 'image')?.source.data ?? '', 'base64');
+    writeFileSync(join(tmpdir(), 'nim-e2e-screenshot.png'), shot);
+    check('coordinator: the desktop has its screenshot', shot.toString('latin1', 1, 4) === 'PNG' && shot.readUInt32BE(16) === 1280 && shot.readUInt32BE(20) === 800, `${shot.length} bytes, in ${join(tmpdir(), 'nim-e2e-screenshot.png')}`);
+    check('coordinator: nothing is left of the browser', inHost(S, 'pgrep headless-shell || true; grep -c /opt/chromium/ /proc/mounts || true') === '0');
+    check('coordinator: nothing waited for a permission', [...logs.values()].every(entries => ![...entries.values()].some(e => e.body.kind === 'ask')));
+    check('coordinator: the desktop gets the logs of the new sessions', [...served].every(id => endsOf(logOf(logs, id))[0]?.summary === 'finished'), [...served].map(id => logOf(logs, id).size).join(' '));
+    host.close();
+    await second.close();
+    for (const id of [S, ...served]) await purge(id, 'e2e coordinator done');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 }
 
 // Phase lifecycle: idle stop -> slim -> eviction, the copied session before the saved one; save_pending; runner_full.

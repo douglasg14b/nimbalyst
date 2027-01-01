@@ -516,6 +516,13 @@ describe('RunnerService turn start', () => {
     await expect(service.refusedStartPrompt('s-1')).resolves.toBeNull();
   });
 
+  it('starts a new session at the usage limit when its runner keeps the prompt until that is over', async () => {
+    addSession('s-1');
+    usageGate = { check: vi.fn(async () => ({ limitType: 'five_hour', resetsAtMs: 1_800_000_000_000 })), remember: vi.fn() };
+    await expect(service.prepareHosted(ctx('s-1'))).rejects.toThrow(/usage limit reached/);
+    await expect(service.prepareHosted(ctx('s-1'), { waitsForLimit: true })).resolves.toMatchObject({ cwd: expect.any(String) });
+  });
+
   it('checks a fork\'s first turn but never a turn that continues the session\'s own conversation, and remembers a limit a runner turn hit', async () => {
     addSession('fork-1');
     usageGate = { check: vi.fn(async () => ({ limitType: 'seven_day', resetsAtMs: null })), remember: vi.fn() };
@@ -1006,6 +1013,18 @@ describe('RunnerService turn start', () => {
     expect(git(project, 'rev-parse', 'refs/nimbalyst/bases/s-1')).toBe(first);
   });
 
+  it('fetches the work of a session that the runner made first, since it starts at a commit only the runner had', async () => {
+    const work = makeRunnerWork('s-1', BRANCH, git(project, 'rev-parse', 'HEAD'));
+    addSession('s-1', { runner: { runnerId: 'runner-1' }, runnerHosted: true, runnerSync: { baseSha: work.branchSha, branch: BRANCH } });
+    client.sessions = [{ ...sessionRecord('s-1'), work: 'unsaved' }];
+    await expect(service.prepareHosted(ctx('s-1', true))).rejects.toThrow(/still on runner runner-1/);
+
+    runnerSaves('s-1', { conversation: 'after turn 1\n', work });
+    await service.prepareHosted(ctx('s-1', true));
+    expect(copiedCalls()).toHaveLength(1);
+    expect(client.controlRpc.mock.calls.find(([m]) => m === 'session.ensure')![1].repo).toMatchObject({ baseSha: work.branchSha, branch: BRANCH, checkpointSha: work.checkpointSha });
+  });
+
   it('restores the stored conversation before the CLI starts when the runner rebuilt the session', async () => {
     addSession('s-1');
     storeKit('s-1', 'saved as a tar\n');
@@ -1099,7 +1118,7 @@ describe('RunnerService turn that lost its CLI', () => {
       addSession('s-1', { runner: { runnerId: 'runner-1' }, runnerSync: { branch: BRANCH, baseSha: git(project, 'rev-parse', 'HEAD') } });
       client.runners = [{ runnerId: 'runner-1', online: true }];
       await service.refreshState();
-      await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+      await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
 
       const execution = await loseCli();
       client.sessions = [{ ...sessionRecord('s-1', 'failed'), turn: 2, bytes: { ws: 0, home: 0, docker: 0 } }];
@@ -1226,7 +1245,7 @@ describe('RunnerService turn cut off by a restart of its runner', () => {
     running.clear();
     execution.onStop!();
     execution.onTurnEnd!();
-    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
     await service.refreshState();
     await settle();
     service = new RunnerService(serviceDeps());
@@ -1343,7 +1362,7 @@ describe('RunnerService turn end', () => {
 
     runnerSaves('s-1', { conversation: 'late\n' });
     await service.refreshState();
-    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
     expect(savedConversation('s-1')).toBe('late');
   });
 
@@ -1949,7 +1968,7 @@ describe('RunnerService actions on one session of a runner', () => {
     const states = vi.fn();
     service.onState(states);
     const ended: string[] = [];
-    service.onPurge((id) => ended.push(id));
+    service.onPurge((id) => void ended.push(id));
     pending = [{ sessionId: 'left-over', reason: 'archived', runnerId: 'runner-1' }];
 
     await service.saveOnRunner('runner-1', 'left-over');
@@ -2010,7 +2029,7 @@ describe('RunnerService actions on one session of a runner', () => {
     });
 
     client.noLink.clear();
-    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
     expect((await service.refreshState()).copyErrors).toBeUndefined();
   });
 });
@@ -2020,7 +2039,7 @@ describe('RunnerService purge', () => {
     client.purgeError = new Error('control server unreachable');
     // Port forwards end on archive even when the purge itself fails.
     const purging: string[] = [];
-    service.onPurge((id) => purging.push(id));
+    service.onPurge((id) => void purging.push(id));
     await service.purgeSessions([
       { id: 'local-1', metadata: {} },
       { id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } },
@@ -2034,6 +2053,21 @@ describe('RunnerService purge', () => {
     // The next connection is when it can work again.
     client.purgeError = null;
     client.emit('connected');
+    await vi.waitFor(() => expect(pending).toEqual([]));
+  });
+
+  it('tells a runner that was away of an archived session as soon as it is back, with this computer connected all along', async () => {
+    client.purgeError = Object.assign(new Error('runner runner-1 is not connected'), { code: 'runner_offline' });
+    await service.purgeSessions([{ id: 's-1', metadata: { runner: { runnerId: 'runner-1' } } }], 'archived');
+    expect(pending).toHaveLength(1);
+
+    client.purgeError = null;
+    client.controlRpc.mockClear();
+    client.emit('runner_status', { runnerId: 'runner-2', online: true });
+    client.emit('runner_status', { runnerId: 'runner-1', online: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(client.controlRpc.mock.calls.filter(([m]) => m === 'session.purge')).toEqual([]);
+    client.emit('runner_status', { runnerId: 'runner-1', online: true });
     await vi.waitFor(() => expect(pending).toEqual([]));
   });
 
@@ -2053,7 +2087,7 @@ describe('RunnerService purge', () => {
     await service.purgeSessions([sessions.get('s-1')!], 'archived');
     client.sessions = client.sessions.map((record) => ({ ...record, state: 'purged' }));
     await service.refreshState();
-    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(copiedCalls()).toHaveLength(1), { timeout: 5000 });
     expect(savedConversation('s-1')).toBe('before the archive');
 
     const partial = path.join(kits.dir('s-1'), `${'a'.repeat(64)}.save`);

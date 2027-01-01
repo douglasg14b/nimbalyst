@@ -19,7 +19,7 @@
  * many notifications into one turn. This applies the same idea to the queue.
  */
 
-import type { DocumentContext } from '@nimbalyst/runtime/ai/server/types';
+import type { DocumentContext } from '../types';
 
 export interface CoalescibleQueuedPrompt {
   id: string;

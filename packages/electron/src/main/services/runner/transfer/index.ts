@@ -49,12 +49,13 @@ export class RunnerTransfer {
   private readonly config: ConfigTransfer;
   private readonly conversation: ConversationTransfer;
   private readonly saves: SaveFetcher;
+  private readonly uploads: FileUpload;
 
   constructor(private readonly deps: RunnerTransferDeps) {
     const { git, kits, log, pausesMs } = deps;
     const tempFile = (sessionId: string, name: string) => this.tempFile(sessionId, name);
     const channel = new TransferChannel({ log, stallMs: deps.stallMs });
-    const uploads = new FileUpload({ channel, log, pausesMs });
+    const uploads = this.uploads = new FileUpload({ channel, log, pausesMs });
     this.project = new ProjectTransfer({ channel, uploads, git, log, tempFile });
     this.config = new ConfigTransfer({ channel, uploads, dir: deps.configDir, tempFile });
     this.conversation = new ConversationTransfer({ uploads, kits, log, tempFile, logsDir: deps.logsDir });
@@ -89,6 +90,11 @@ export class RunnerTransfer {
   /** The Claude config this runner holds of this computer, for a prebuild; null when it has none. */
   storedConfig(runnerId: string): Promise<PrebuildConfig | null> {
     return this.config.storedOn(runnerId);
+  }
+
+  /** Puts a file on the runner, for a prompt; its SHA-256, which names it there. */
+  uploadFile(target: TransferTarget, file: string): Promise<string> {
+    return this.uploads.put(target, file);
   }
 
   hasConversation(sessionId: string): Promise<boolean> {

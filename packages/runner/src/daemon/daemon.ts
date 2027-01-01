@@ -1,6 +1,8 @@
 // Dispatches control server messages to the session store (RPCs), the process
 // manager (channels) and the session saver, in the order a session's work needs:
 // its processes end, its work is saved, then its VM may go.
+import { randomUUID } from 'node:crypto';
+
 import { errorMessage, noopLogger, type Logger } from '../log/logger.ts';
 import { decodeDataFrame } from '../protocol/frames.ts';
 import {
@@ -8,6 +10,7 @@ import {
   STREAM_STDIN,
   type ControlToRunner,
   type PrebuildConfig,
+  type RpcError,
   type RunnerRpcMethod,
   type RunnerToControl,
   type SessionCreateParams,
@@ -17,9 +20,12 @@ import {
 import { takesEnv } from '../protocol/transfer.ts';
 import { validateBaseId, validateSessionId, type SessionRecord, type SessionStore } from './containers.ts';
 import { DaemonError, toRpcError } from './errors.ts';
+import { HostedSessions } from './hostedSessions.ts';
 import type { Inventory } from './inventory.ts';
 import { DATA_OPS, runsInSession, type DataOp, type OpRunner } from './ops.ts';
-import type { ProcessManager } from './processManager.ts';
+import type { ExecTarget } from './exec.ts';
+import type { ClaudeSpec, ProcessManager } from './processManager.ts';
+import type { TurnHost } from './turnHost.ts';
 import { within, type SessionSaver } from './sessionSaver.ts';
 import type { SaveFiles } from './transfer/saveFiles.ts';
 import { validateRepoId, validateShas } from './transfer/store.ts';
@@ -45,7 +51,10 @@ export interface RunnerDaemonOptions {
   updater?: Pick<Updater, 'start' | 'status'>;
   /** Channel ops and the mirror; without it every non-claude op is refused. */
   ops?: OpRunner;
-  send: (msg: RunnerToControl) => void;
+  /** Drives the hosted sessions; without it a desktop drives them all. */
+  host?: Pick<TurnHost, 'openClient' | 'gone' | 'park' | 'stopTurns' | 'exit'>;
+  /** false: it was dropped, the control server is not connected. */
+  send: (msg: RunnerToControl) => boolean | void;
   name: string;
   daemonVersion: string;
   capacity?: () => Record<string, number>;
@@ -83,6 +92,8 @@ export function isChannelId(value: unknown): value is number {
 export class RunnerDaemon {
   private readonly opts: RunnerDaemonOptions;
   private readonly log: Logger;
+  /** The sessions that the turn host drives. */
+  readonly hosted: HostedSessions;
   private inflight = 0;
   /** Sessions in which everything is being ended; see beforeVmEnds(). */
   private readonly ending = new Set<string>();
@@ -91,6 +102,12 @@ export class RunnerDaemon {
   constructor(opts: RunnerDaemonOptions) {
     this.opts = opts;
     this.log = opts.logger ?? noopLogger;
+    this.hosted = new HostedSessions(opts, {
+      assertNotStopping: () => this.assertNotStopping(),
+      assertNotPaused: (sessionId) => this.assertNotPaused(sessionId),
+      isEnding: (sessionId) => this.ending.has(sessionId),
+      claudeSpec: (sessionId, request) => this.claudeSpec(sessionId, request),
+    });
   }
 
   /** RPCs being handled right now; the updater waits for them, unless it was asked not to. */
@@ -106,6 +123,8 @@ export class RunnerDaemon {
   async stop(): Promise<void> {
     const { processes, saver, stopReportMs = STOP_REPORT_MS, stopEndMs = STOP_END_MS } = this.opts;
     this.stopping = true;
+    // First of all: a turn that ends while its host does not know why would look like a failed one.
+    await this.opts.host?.stopTurns();
     for (const sessionId of processes.midTurn()) saver.interrupted(sessionId);
     const reported = this.inventory(true).then(this.opts.send).catch((err) => this.log.error(`the last inventory failed: ${errorMessage(err)}`, { err: errorMessage(err) }));
     if (!(await within(reported, stopReportMs))) this.log.warn('stopping without the last inventory: it takes too long');
@@ -115,6 +134,7 @@ export class RunnerDaemon {
       await saver.settled(sessionId);
     })));
     if (!(await within(ended, stopEndMs))) this.log.warn(`stopping before every turn was saved: ${saver.saving.join(', ')}`);
+    await this.opts.host?.exit();
   }
 
   hello(): RunnerToControl {
@@ -145,6 +165,9 @@ export class RunnerDaemon {
         }
         if (msg.type === 'eof') this.opts.processes.eof(msg.channelId);
         else this.opts.processes.detach(msg.channelId);
+        return;
+      case 'ensured':
+        this.hosted.ensured(msg.id, msg.error);
         return;
       case 'welcome':
         return;
@@ -202,6 +225,7 @@ export class RunnerDaemon {
   /** The control server connection is gone: keep every process, buffer its output. */
   handleDisconnect(): void {
     this.opts.processes.detachAll();
+    this.hosted.disconnected();
   }
 
   private handleOpen(msg: OpenMessage): void {
@@ -217,9 +241,12 @@ export class RunnerDaemon {
       }
       this.assertNotStopping();
       const op = msg.op ?? 'claude';
-      if (runsInSession(op) && this.opts.store.paused().includes(sessionId)) {
-        throw new DaemonError('runner_full', "the runner's session storage is almost full; its sessions are paused until there is space");
+      if (op === 'host') {
+        if (!this.opts.host) throw new DaemonError('bad_request', 'this runner has no turn host');
+        this.opts.processes.spawnOp({ channelId, sessionId, op, handle: this.opts.host.openClient() });
+        return;
       }
+      if (runsInSession(op)) this.assertNotPaused(sessionId);
       if (op !== 'claude') {
         if (!DATA_OPS.includes(op as DataOp)) throw new DaemonError('bad_request', `unknown op ${String(op)}`);
         if (!this.opts.ops) throw new DaemonError('bad_request', `this runner does not support ${op}`);
@@ -229,23 +256,30 @@ export class RunnerDaemon {
         this.opts.processes.spawnOp({ channelId, sessionId, op: op as DataOp, handle });
         return;
       }
-      const args = msg.args ?? [];
-      if (!Array.isArray(args) || args.some(a => typeof a !== 'string')) throw new DaemonError('bad_request', 'args must be strings');
-      const env = msg.env ?? {};
-      if (typeof env !== 'object' || Array.isArray(env)) throw new DaemonError('bad_request', 'env must be an object');
-      if (msg.cwd !== undefined && (typeof msg.cwd !== 'string' || !msg.cwd.startsWith('/'))) {
-        throw new DaemonError('bad_request', 'cwd must be an absolute path');
-      }
+      if (this.opts.saver.isHosted(sessionId)) throw new DaemonError('bad_request', `session ${sessionId} is driven by the runner's turn host`);
       if (msg.turn !== undefined && !Number.isSafeInteger(msg.turn)) throw new DaemonError('bad_request', 'turn must be an integer');
       const have = validateShas(msg.have, 'have');
-      const target = this.opts.store.execTarget(sessionId);
-      if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.create first`);
-      this.opts.processes.spawn({ channelId, sessionId, target, args, env, cwd: msg.cwd ?? target.workspaceDir });
+      this.opts.processes.spawn({ channelId, ...this.claudeSpec(sessionId, msg) });
       this.opts.saver.started(sessionId, msg.turn, have);
     } catch (err) {
       const error = toRpcError(err);
       this.log.warn(`open on channel ${channelId} failed: ${error.code} ${error.message}`, { channelId, sessionId: msg.sessionId, code: error.code, err: error.message });
       this.opts.send({ type: 'open_failed', channelId, error });
+    }
+  }
+
+  private claudeSpec(sessionId: string, { args = [], env = {}, cwd }: { args?: unknown; env?: unknown; cwd?: unknown }): ClaudeSpec {
+    if (!Array.isArray(args) || args.some(a => typeof a !== 'string')) throw new DaemonError('bad_request', 'args must be strings');
+    if (typeof env !== 'object' || env === null || Array.isArray(env)) throw new DaemonError('bad_request', 'env must be an object');
+    if (cwd !== undefined && (typeof cwd !== 'string' || !cwd.startsWith('/'))) throw new DaemonError('bad_request', 'cwd must be an absolute path');
+    const target = this.opts.store.execTarget(sessionId);
+    if (!target) throw new DaemonError('not_found', `no running session ${sessionId}; call session.create first`);
+    return { sessionId, target, args: args as string[], env: env as Record<string, string>, cwd: (cwd as string | undefined) ?? target.workspaceDir };
+  }
+
+  private assertNotPaused(sessionId: string): void {
+    if (this.opts.store.paused().includes(sessionId)) {
+      throw new DaemonError('runner_full', "the runner's session storage is almost full; its sessions are paused until there is space");
     }
   }
 
@@ -329,7 +363,7 @@ export class RunnerDaemon {
         const started = Date.now();
         await this.opts.repair?.(validateSessionId(create.sessionId));
         const rec = await store.create(create);
-        saver.created(rec.sessionId, create.setup?.repo);
+        saver.created(rec.sessionId, create.setup?.repo, Number.isSafeInteger(create.turn) ? create.turn : 0);
         const timings = { ...rec.timings };
         if (create.config) timings.claude_config = await this.prebuildConfig(rec.sessionId, create.config, started);
         changed();
@@ -357,6 +391,7 @@ export class RunnerDaemon {
       }
       case 'session.stop': {
         const sessionId = validateSessionId(params.sessionId);
+        if (this.hosted.expectsTurn(sessionId)) throw new DaemonError('bad_request', `a turn is about to start in session ${sessionId}`);
         const stopped = await this.beforeVmEnds(sessionId, async () => {
           await processes.killSession(sessionId);
           await Promise.all([saver.settled(sessionId), this.usage(sessionId)]);
@@ -377,8 +412,19 @@ export class RunnerDaemon {
         const sessionId = validateSessionId(params.sessionId);
         const freedBytes = await this.beforeVmEnds(sessionId, () =>
           saver.purge(sessionId, params.keepSave === true, () => processes.killSession(sessionId), () => store.purge(sessionId)));
+        if (params.evict !== true) this.opts.host?.gone(sessionId);
         changed();
         return { freedBytes };
+      }
+      case 'session.park': {
+        const sessionId = validateSessionId(params.sessionId);
+        const parked = await this.opts.host?.park(sessionId) ?? false;
+        if (parked) {
+          await saver.settled(sessionId);
+          // Before the reply: the control server decides with it whether the VM can stop.
+          this.opts.send(await this.inventory(true));
+        }
+        return { parked };
       }
       case 'session.save':
         return { save: await saver.save(validateSessionId(params.sessionId), params.turn, params.have, params.full === true) };

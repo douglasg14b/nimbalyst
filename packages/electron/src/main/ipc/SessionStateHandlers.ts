@@ -28,6 +28,7 @@ import {
 } from '../services/ai/pendingPromptTerminalClear';
 import { hasLiveInteractivePrompt } from '../mcp/tools/interactivePromptLiveness';
 import { getGitOperationLogService } from '../services/GitOperationLogService';
+import { endingWithApp } from '../services/runner/hosted/hostedAccess';
 
 // Track if handlers are registered to prevent double registration
 let handlersRegistered = false;
@@ -526,7 +527,7 @@ function setupSyncSubscription(stateManager: ReturnType<typeof getSessionStateMa
  * Used by the quit handler to show a confirmation dialog.
  */
 export function hasActiveStreamingSessions(): boolean {
-  return getSessionStateManager().getRunningSessionIds().length > 0;
+  return endingWithApp(getSessionStateManager().getRunningSessionIds()).length > 0;
 }
 
 /**

@@ -6,7 +6,7 @@
  */
 
 import type { ControlRunnerRecord, ControlSessionRecord } from '@nimbalyst/runner/protocol';
-import { readRunnerIdFromMetadata } from './runnerMetadata';
+import { readHostingRunner, readRunnerIdFromMetadata } from './runnerMetadata';
 import { missedMessages } from './missedMessages';
 import type { RunnerLog, RunnerSessionPort } from './RunnerService';
 
@@ -75,6 +75,7 @@ export class InterruptedTurns {
     const session = await sessions.get(sessionId);
     // A session missing here belongs to another computer that uses the same control server.
     if (!session || session.isArchived || readRunnerIdFromMetadata(session.metadata) !== runnerId) return true;
+    if (readHostingRunner(session.metadata)) return true; // the runner continues it by itself
     if (session.metadata?.[CONTINUED_TURN_METADATA_KEY] === turn) return true;
     // The turn is still ending, or the user's next message waits for the runner and takes its place.
     if (sessions.isRunning(sessionId)) return false;

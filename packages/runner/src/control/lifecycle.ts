@@ -39,6 +39,7 @@ import type {
   ControlSessionRecord,
   ControlSessionState,
   ControlStartSource,
+  HostedReport,
   LeftoverProcess,
   PrebuildConfig,
   RpcError,
@@ -74,6 +75,7 @@ import {
   isGone,
   leftoverReason,
   needsCleanup,
+  nextParkForMemory,
   nextStopForMemory,
   planPolicy,
   retryPauseMs,
@@ -361,6 +363,8 @@ export class Lifecycle {
   private readonly absent = new Map<string, number>();
   /** Session -> its Claude processes without a client, as of the last inventory. */
   private readonly leftovers = new Map<string, LeftoverProcess[]>();
+  /** Session -> what its runner's turn host has ahead with it, as of the last inventory. */
+  private readonly hosted = new Map<string, HostedReport>();
   /** Channels whose new Claude process the runner has not answered for: the turn each one started, and the record's interruptedTurn before it. */
   private readonly startingTurns = new Map<number, { runnerId: string; sessionId: string; turn: number; interruptedTurn?: number }>();
   /** Session -> when its activity was last written. */
@@ -546,6 +550,10 @@ export class Lifecycle {
       const leftovers = validLeftovers(item?.leftovers);
       if (leftovers.length) this.leftovers.set(sessionId, leftovers);
       else this.leftovers.delete(sessionId);
+      if (item?.hosted) {
+        this.hosted.set(sessionId, item.hosted);
+        this.noteTurn(sessionId, item.hosted.turn);
+      } else this.hosted.delete(sessionId);
       if (item?.interruptedTurn !== undefined) this.noteInterrupted(sessionId, item.interruptedTurn, validSave(item.save)?.turn ?? 0);
       // A runner of another version does not report saves as this one knows them.
       if (!rt.outdated) this.reconcileSave(sessionId, validSave(item?.save), item?.saveError);
@@ -858,6 +866,35 @@ export class Lifecycle {
       r.turn -= 1;
       r.interruptedTurn = start.interruptedTurn;
     });
+  }
+
+  /**
+   * Claude started or ended in a session the runner's turn host drives. No channel of
+   * it comes past here, so this is what counts its turns and shows that it is in use.
+   */
+  turnReported(runnerId: string, msg: Extract<RunnerToControl, { type: 'turn' }>): void {
+    const { sessionId, turn, state } = msg;
+    if (typeof sessionId !== 'string' || this.store.getSession(sessionId)?.runnerId !== runnerId) return;
+    this.noteTurn(sessionId, turn);
+    // Until the next inventory: a session at work must not look like one that waits for its save.
+    if (state === 'started') this.patch(sessionId, (r) => { r.processes = Math.max(1, r.processes); });
+    this.absent.delete(sessionId);
+    this.starting.delete(sessionId);
+    this.touch(sessionId);
+  }
+
+  /** The runner has counted up to this turn. */
+  private noteTurn(sessionId: string, turn: unknown): void {
+    const rec = this.store.getSession(sessionId);
+    if (!rec || !Number.isSafeInteger(turn) || (turn as number) <= rec.turn) return;
+    this.patch(sessionId, (r) => {
+      r.turn = turn as number;
+      delete r.saveError;
+      delete r.interruptedTurn;
+    });
+    this.saveRetries.delete(sessionId);
+    // No turn starts before a rebuilt session has its conversation back, if it had one.
+    this.store.setRestorePending(sessionId, false);
   }
 
   channelTraffic(sessionId: string, op: string): void {
@@ -1240,6 +1277,33 @@ export class Lifecycle {
     return { baseId: base.baseId, ...waited };
   }
 
+  /**
+   * A runner's turn host needs the VM of one of the sessions there. As a desktop's
+   * session.ensure, from what is on record. Only while the runner has the session's disks:
+   * what is on them is newer than any commit the control server knows.
+   *
+   * from: the runner made the session itself, for this one. Until its first turn it has no
+   * files, and is made like the one it is from, on a branch of its own.
+   */
+  async ensureForRunner(runnerId: string, sessionId: string, waitingSince: string, from?: { sessionId: string; branch: string }): Promise<void> {
+    const own = this.store.getSession(requireSessionId(sessionId));
+    const isNew = !!from && !own?.turn;
+    const rec = isNew ? this.store.getSession(requireSessionId(from.sessionId)) : own;
+    if (rec?.runnerId !== runnerId) throw new ControlError('not_found', `session ${isNew ? from.sessionId : sessionId} is not on this runner`);
+    const gone = (): ControlError => new ControlError('not_found', 'the files of this session are not on the runner any more; your next message brings them back from your computer');
+    if (!isNew && (!holdsVolumes(rec.state) || (rec.state === 'failed' && totalBytes(rec) === 0))) throw gone();
+    const { repoId, baseSha, checkpointSha, envKey } = rec;
+    const branch = isNew ? from.branch : rec.branch;
+    const repo = repoId && baseSha && branch ? { repoId, baseSha, branch, ...(checkpointSha && !isNew ? { checkpointSha } : {}), ...(envKey ? { envKey } : {}) } : undefined;
+    const { rebuilt } = await this.ensure({ sessionId, runnerId, waitingSince, ...(repo ? { repo } : {}) });
+    if (rebuilt && !isNew) throw gone();
+  }
+
+  /** The turn that an ensureForRunner was for does not start any more. */
+  cancelForRunner(runnerId: string, sessionId: string): void {
+    if (this.store.getSession(sessionId)?.runnerId === runnerId) this.leaveMemoryQueue(sessionId);
+  }
+
   private async ensure(params: Record<string, unknown>): Promise<ControlRpcMethods['session.ensure']['result']> {
     const sessionId = requireSessionId(params.sessionId);
     if (isBuilderSession(sessionId)) throw new ControlError('bad_request', 'session ids starting with pb- are reserved for prebuilds');
@@ -1320,7 +1384,7 @@ export class Lifecycle {
         const send = async (): Promise<RunnerRpcMethods['session.create']['result']> => {
           const createStart = this.now();
           try {
-            return await this.link.call(runnerId, 'session.create', { sessionId, setup: setupSpec(repo, image as string | undefined), ...(fromBase ? { fromBase } : {}) }, this.createTimeoutMs);
+            return await this.link.call(runnerId, 'session.create', { sessionId, setup: setupSpec(repo, image as string | undefined), ...(rec.turn > 0 ? { turn: rec.turn } : {}), ...(fromBase ? { fromBase } : {}) }, this.createTimeoutMs);
           } finally {
             phases.runner_create = Math.max(0, this.now() - createStart);
           }
@@ -1507,6 +1571,11 @@ export class Lifecycle {
           changed = true;
           continue;
         }
+        const waits = ahead === 0 ? nextParkForMemory(this.sessionFacts(), runnerId, this.now()) : undefined;
+        if (waits) {
+          await this.park(waits);
+          continue; // its VM can be stopped now, if its turn was saved
+        }
         await new Promise<void>((resolve) => {
           wake = resolve;
         });
@@ -1518,6 +1587,18 @@ export class Lifecycle {
       this.wakeMemoryQueue(runnerId);
     }
     throw new ControlError(start.endsWith, reason());
+  }
+
+  /** Ends the turn of a session that waits for a person. The runner sends an inventory before it answers. */
+  private async park({ sessionId, runnerId, waitingMs }: SessionFacts): Promise<void> {
+    this.hosted.delete(sessionId); // until the runner says more
+    try {
+      const { parked } = await this.link.call(runnerId, 'session.park', { sessionId }, this.opTimeoutMs);
+      if (parked) this.event('session.parked', { runnerId, sessionId, detail: { waitingMs } });
+    } catch (err) {
+      this.noteFailure(this.stepRetries, sessionId);
+      this.log.warn(`ending the turn of ${sessionId}, which waits for a person, failed: ${errorMessage(err)}`, { sessionId, runnerId, err: errorMessage(err) });
+    }
   }
 
   /** The runner's memory queue, first come, first served. One whose VM is starting is not in it. */
@@ -1691,8 +1772,8 @@ export class Lifecycle {
       if (rec.state === 'purged' && !(force && rec.save)) return { record: this.view(rec) };
       let facts: SessionFacts;
       try {
-        // Force also removes the save file, which only the runner can do.
-        if (holdsVolumes(rec.state) || (force && rec.save)) this.requireOnline(rec.runnerId);
+        // Also without volumes: its turn host forgets the session only when the runner hears of this. The desktop asks again.
+        this.requireOnline(rec.runnerId);
         facts = force ? this.facts(rec, true) : this.requireFreeable(rec, canArchive);
       } catch (err) {
         const error = toControlError(err);
@@ -1834,8 +1915,7 @@ export class Lifecycle {
   /**
    * One step on a session, under its lock, once the caller found that it may run.
    * Rejects with what the runner answered. The save file is left for the desktop
-   * unless forced. A purge of a session whose runner is offline, and which has
-   * nothing there any more, is only recorded.
+   * unless forced.
    */
   private async step(kind: keyof typeof STEPS, facts: SessionFacts, reason: string, opts: { force?: boolean; startedAtMs?: number } = {}): Promise<StoredSession> {
     const { sessionId, runnerId } = facts;
@@ -1848,9 +1928,9 @@ export class Lifecycle {
     let freedBytes = 0;
     if (this.link.isOnline(runnerId)) {
       if (kind !== 'stop') this.freeing.set(sessionId, { runnerId, space });
-      else if (canFree(facts)) this.freeing.set(sessionId, { runnerId, space: sessionSpace('evict', facts, hasStore), stopping: true });
+      else if (canFree(facts) && !facts.workAhead) this.freeing.set(sessionId, { runnerId, space: sessionSpace('evict', facts, hasStore), stopping: true });
       try {
-        const result = await this.link.call(runnerId, method, { sessionId, ...(keepSave ? { keepSave } : {}) }, this.opTimeoutMs);
+        const result = await this.link.call(runnerId, method, { sessionId, ...(keepSave ? { keepSave } : {}), ...(kind === 'evict' ? { evict: true } : {}) }, this.opTimeoutMs);
         freedBytes = (result as { freedBytes?: number }).freedBytes ?? 0;
         this.stepRetries.delete(sessionId);
       } catch (err) {
@@ -1954,6 +2034,7 @@ export class Lifecycle {
     const { sessionId } = rec;
     const saveRetryAt = this.saveRetries.get(sessionId)?.at;
     const stepRetryAt = this.stepRetries.get(sessionId)?.at;
+    const hosted = this.hosted.get(sessionId);
     return {
       ...this.view(rec),
       openChannels: this.link.openChannels(sessionId).filter((op) => op !== 'save.fetch').length,
@@ -1961,6 +2042,8 @@ export class Lifecycle {
       ...(this.starting.has(sessionId) ? { starting: true } : {}),
       ...(this.missingSaves.has(sessionId) ? { saveMissing: true } : {}),
       ...(this.leftovers.has(sessionId) ? { leftovers: this.leftovers.get(sessionId) } : {}),
+      ...(hosted?.ahead ? { workAhead: true } : {}),
+      ...(hosted?.waitingMs !== undefined ? { waitingMs: hosted.waitingMs } : {}),
       ...(this.absent.has(sessionId) ? { absentCount: this.absent.get(sessionId) } : {}),
       ...(saveRetryAt !== undefined ? { saveRetryAt } : {}),
       ...(stepRetryAt !== undefined ? { stepRetryAt } : {}),

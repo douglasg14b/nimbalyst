@@ -1,0 +1,19 @@
+{
+  // The runtime's types come from its Node build (`build:node`), like in packages/node;
+  // build.mjs bundles its source.
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "customConditions": ["node"],
+    "paths": { "@nimbalyst/runtime/*": ["../runtime/dist-node/*"] },
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts", "../runner/src/control/nodeSqlite.d.ts"]
+}

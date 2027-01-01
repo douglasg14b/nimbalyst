@@ -5,11 +5,11 @@
 import { TRANSFER_OPS, type TransferOp } from './transfer.ts';
 
 /**
- * 5: turns, saves on the runner and files that resume in both directions. The
+ * 6: the turn host on the runner drives turns, and counts them. The
  * control server starts no session on a runner of another version (`outdated`),
  * and the desktop refuses a control server of another version.
  */
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 /** Stream tag inside a binary data frame. */
 export const STREAM_STDIN = 0;
@@ -168,6 +168,8 @@ export interface SessionCreateParams {
   fromBase?: string;
   /** A prebuild: put this Claude config, with its skill dependencies, into the session, so that its clones share them. */
   config?: PrebuildConfig;
+  /** The turn the control server's record is at. The runner counts on from it when it knows of fewer. */
+  turn?: number;
 }
 export interface SessionInfo {
   sessionId: string;
@@ -224,8 +226,11 @@ export interface RunnerRpcMethods {
   'session.stop': { params: { sessionId: string }; result: { stopped: boolean } };
   /** VM must be stopped. Remove the docker disk only (images, dev container); workspace and home survive. */
   'session.slim': { params: { sessionId: string }; result: { freedBytes: number } };
-  /** Remove the VM, the disks and the session's volumes. keepSave leaves its save file for the desktop to fetch. */
-  'session.purge': { params: { sessionId: string; keepSave?: boolean }; result: { freedBytes: number } };
+  /**
+   * Remove the VM, the disks and the session's volumes. keepSave leaves its save file for the desktop to fetch.
+   * evict: only to free space, so the turn host keeps the session, which goes on with its next turn.
+   */
+  'session.purge': { params: { sessionId: string; keepSave?: boolean; evict?: boolean }; result: { freedBytes: number } };
   /**
    * Save the session's work now, starting its VM if it is stopped. Refused with
    * bad_request while a Claude process is alive. `have`: commits the desktop holds
@@ -235,6 +240,8 @@ export interface RunnerRpcMethods {
   'session.save': { params: { sessionId: string; turn: number; have?: string[]; full?: boolean }; result: { save: SaveInfo } };
   /** The desktop holds this save: delete the file and leave its commits out of the next one. */
   'session.saveCopied': { params: { sessionId: string; saveId: string }; result: { dropped: boolean } };
+  /** Ends and saves the turn of a hosted session that waits for a person, so that its VM can stop. parked: false when it does not wait any more. */
+  'session.park': { params: { sessionId: string }; result: { parked: boolean } };
   /** The largest folders of a session: read now when its VM runs, else as of its last stop. `not_found` when never read. */
   'session.usage': { params: { sessionId: string }; result: SessionUsage };
   /** How many bytes of an uploaded file the runner holds (blob.put sends the rest). */
@@ -641,11 +648,12 @@ export interface RpcError {
  * What a channel runs (rev 3). claude: the CLI (default). port.forward: stdin and
  * stdout carry the port mux (src/protocol/portMux.ts) to loopback ports in the
  * session's dev container; it runs until the client ends stdin and is killed on
- * detach. The rest are transfers, described in transfer.ts. Every op but claude
+ * detach. host: JSON lines to and from the runner's turn host (host.ts), for as
+ * long as the client is there; it needs no session. The rest are transfers, described in transfer.ts. Every op but claude
  * reports success through `exit` code 0.
  */
-export type ChannelOp = 'claude' | 'port.forward' | TransferOp;
-export const CHANNEL_OPS: readonly ChannelOp[] = ['claude', 'port.forward', ...TRANSFER_OPS];
+export type ChannelOp = 'claude' | 'port.forward' | 'host' | TransferOp;
+export const CHANNEL_OPS: readonly ChannelOp[] = ['claude', 'port.forward', 'host', ...TRANSFER_OPS];
 export interface ChannelOpArgs {
   repoId?: string;
   /** save.fetch: the save to send. */
@@ -724,6 +732,16 @@ export type ControlToClient =
 
 // ---------- Runner <-> control server ----------
 
+/** A session that the turn host drives. */
+export interface HostedReport {
+  /** The turn the runner has counted for it. */
+  turn: number;
+  /** The host will start a turn in it by itself: a prompt, a timer or an answer is due. Its disks have to stay, since only a desktop could rebuild them. */
+  ahead?: true;
+  /** It has waited this long for a person to answer. Its turn can be parked: the answer then starts a new one. */
+  waitingMs?: number;
+}
+
 export interface RunnerInventorySession {
   sessionId: string;
   hostState: 'running' | 'stopped' | 'absent';
@@ -734,6 +752,7 @@ export interface RunnerInventorySession {
   bytes: { ws: number; home: number; docker: number };
   homeInStore?: boolean;
   processes: number;
+  hosted?: HostedReport;
   /** Absent when there are none, and from a runner before 0.1.21. */
   leftovers?: LeftoverProcess[];
   /** The session's save file, if one is waiting to be fetched. Also reported for a session that is otherwise gone. */
@@ -765,6 +784,17 @@ export type RunnerToControl =
        */
       restarting?: true;
     }
+  /** A Claude process of a hosted session started, or ended. The inventory repeats the turn. */
+  | { type: 'turn'; sessionId: string; turn: number; state: 'started' | 'ended' }
+  /**
+   * The turn host is about to start a turn in this session of the runner, and its VM is not
+   * up. Answered with `ensured`, after the same waits as a desktop's session.ensure.
+   * waitingSince: since when it has asked, for its place in the memory queue.
+   * from: the session for which the runner made this one, and the new one's branch.
+   */
+  | { type: 'ensure'; id: string; sessionId: string; waitingSince: string; from?: { sessionId: string; branch: string } }
+  /** That turn was stopped. */
+  | { type: 'cancel_ensure'; sessionId: string }
   /** At once when a turn's save was written or failed; the inventory repeats it. */
   | { type: 'save'; sessionId: string; turn: number; save?: SaveInfo; error?: string }
   | { type: 'event'; sessionId?: string; kind: string; detail?: Record<string, unknown> }
@@ -777,6 +807,8 @@ export type RunnerToControl =
 export type ControlToRunner =
   | { type: 'welcome'; protocolVersion: number; role: 'runner'; runnerId: string }
   | { type: 'rpc'; id: string; method: RunnerRpcMethod; params: unknown }
+  /** Answers `ensure`; without an error the VM is up. */
+  | { type: 'ensured'; id: string; error?: RpcError }
   | {
       type: 'open';
       channelId: number;

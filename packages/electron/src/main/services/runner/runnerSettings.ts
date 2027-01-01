@@ -15,8 +15,13 @@
  * the file is read each time the token is needed. Each token has exactly one
  * source at a time: saving a file path deletes a stored token, and storing a
  * token clears the file path.
+ *
+ * And which groups of Nimbalyst's tools new runner sessions get.
  */
+import { DEFAULT_TOOL_GROUPS, TOOL_GROUPS, type ToolGroup, type ToolGroupId } from '@nimbalyst/runner/protocol';
 
+/** The user's choices by group id; a group without one is as it is by default. */
+export const RUNNER_TOOL_GROUPS_SETTING = 'runnerToolGroups';
 export const RUNNER_CONTROL_URL_SETTING = 'runnerControlUrl';
 export const RUNNER_CLIENT_TOKEN_SECRET = 'runner-client-token';
 export const RUNNER_CLAUDE_TOKEN_SECRET = 'runner-claude-token';
@@ -69,6 +74,7 @@ export interface RunnerSettingsView {
   githubTokenFileError?: string;
   /** Set when the saved Claude token (stored or from the file) is an API key rather than an OAuth token. */
   claudeTokenError?: string;
+  toolGroups: Array<ToolGroup & { enabled: boolean }>;
 }
 
 /** `null` clears a secret; `undefined` leaves it alone. An empty file path clears it. */
@@ -151,7 +157,24 @@ export class RunnerSettingsStore {
       ...(claude.fileError && { claudeTokenFileError: claude.fileError }),
       ...(claudeError && { claudeTokenError: claudeError }),
       ...(github.fileError && { githubTokenFileError: github.fileError }),
+      toolGroups: TOOL_GROUPS.map((group) => ({ ...group, enabled: this.toolGroups().includes(group.id) })),
     };
+  }
+
+  /** The groups of Nimbalyst's tools that a new runner session gets. */
+  toolGroups(): ToolGroupId[] {
+    const choices = this.toolGroupChoices();
+    return TOOL_GROUPS.map(({ id }) => id).filter((id) => choices[id] ?? DEFAULT_TOOL_GROUPS.includes(id));
+  }
+
+  setToolGroup(id: string, enabled: boolean): RunnerSettingsView {
+    if (!TOOL_GROUPS.some((group) => group.id === id)) throw new Error(`There is no tool group ${id}`);
+    this.backend.setSetting(RUNNER_TOOL_GROUPS_SETTING, { ...this.toolGroupChoices(), [id]: enabled });
+    return this.view();
+  }
+
+  private toolGroupChoices(): Record<string, boolean> {
+    return (this.backend.getSetting(RUNNER_TOOL_GROUPS_SETTING) ?? {}) as Record<string, boolean>;
   }
 
   /** True when the desktop can reach a control server at all. */

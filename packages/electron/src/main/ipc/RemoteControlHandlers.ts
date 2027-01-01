@@ -24,6 +24,7 @@ import {
   type RemoteControlStatus,
 } from '@nimbalyst/runtime/ai/server/providers/claudeCode/remoteControl';
 import { BrowserWindow } from 'electron';
+import { hostedSessions } from '../services/runner/hosted/hostedAccess';
 import { safeHandle } from '../utils/ipcRegistry';
 
 /** Same broadcast as claudeCliUserPromptLog's: `sessionStateListeners` reloads the transcript. */
@@ -249,6 +250,10 @@ export async function runRemoteControlCommand(
 ): Promise<RemoteControlCommandResult> {
   if (!REMOTE_CONTROL_PROVIDERS.has(provider)) {
     return { success: false, error: 'Remote Control is only available in Claude Agent sessions.', snapshot: getRemoteControlSnapshot(sessionId, provider) };
+  }
+  if (action === 'enable' && hostedSessions()?.get(sessionId)) {
+    const error = 'it does not work for a session on a runner, since Claude allows it only with a full login and not with the long-lived token that runners use.';
+    return { success: false, error, snapshot: getRemoteControlSnapshot(sessionId, provider) };
   }
   const instance = capableProvider(sessionId, provider);
   if (!instance) {

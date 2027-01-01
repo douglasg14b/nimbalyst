@@ -34,7 +34,9 @@ import { createHash } from 'crypto';
 import { resolve as resolvePath } from 'path';
 import { logger } from '../utils/logger';
 import { ensureNimPreviewProtocolForSession } from '../protocols/nimPreviewProtocol';
-import { PAGE_INFO_SCRIPT } from './browserPageInfoScript';
+import {
+  clearEventsFor, clickEvents, focusScript, keyEventsForText, PAGE_INFO_SCRIPT, targetPointScript, type CdpParams,
+} from '@nimbalyst/runtime/ai/server/browserPage';
 import { installMicrophoneGate } from '../mediaPermissionGate';
 
 export interface BrowserSessionInitOptions {
@@ -341,50 +343,10 @@ export function resolveBrowserPartitionName(partition?: string, workspacePath?: 
  * and `el.focus()` fired no focus event (editors such as Lexical then ignore
  * input). CDP input does not need window focus, and focus emulation makes the
  * page behave as focused -- the same approach Playwright takes.
+ *
+ * The bound is on one input batch or screenshot attempt.
  */
-type CdpParams = Record<string, unknown>;
-
-/** Bound on one input batch or screenshot attempt. */
 const BROWSER_COMMAND_TIMEOUT_MS = 10_000;
-
-/** `Input.dispatchKeyEvent` params that type `text`; `\n` (or `\r\n`) becomes Enter. */
-export function keyEventsForText(text: string): CdpParams[] {
-  const events: CdpParams[] = [];
-  for (const ch of text.replace(/\r\n?/g, '\n')) {
-    if (ch === '\n') {
-      const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
-      events.push({ type: 'keyDown', ...enter, text: '\r', unmodifiedText: '\r' }, { type: 'keyUp', ...enter });
-    } else {
-      events.push({ type: 'keyDown', key: ch, text: ch, unmodifiedText: ch }, { type: 'keyUp', key: ch });
-    }
-  }
-  return events;
-}
-
-/**
- * Select-all + Delete for the focused field. macOS performs editing through
- * commands rather than key bindings, so they are passed explicitly there.
- */
-export function clearEventsFor(platform: NodeJS.Platform): CdpParams[] {
-  const mac = platform === 'darwin';
-  const a = { key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: mac ? 4 : 2 };
-  const del = { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 };
-  return [
-    { type: 'rawKeyDown', ...a, ...(mac ? { commands: ['selectAll'] } : {}) },
-    { type: 'keyUp', ...a },
-    { type: 'rawKeyDown', ...del, ...(mac ? { commands: ['deleteForward'] } : {}) },
-    { type: 'keyUp', ...del },
-  ];
-}
-
-/** `Input.dispatchMouseEvent` params for a left click at CSS pixel (x, y). */
-export function clickEvents(x: number, y: number): CdpParams[] {
-  return [
-    { type: 'mouseMoved', x, y },
-    { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 },
-    { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 },
-  ];
-}
 
 async function withBrowserTimeout<T>(operation: Promise<T>, message: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -931,7 +893,7 @@ export class BrowserSessionService extends EventEmitter {
    * without the agent needing CSS selectors.
    *
    * Form-control values are deliberately absent from the result -- see the
-   * header of `browserPageInfoScript.ts` for why.
+   * header of `PAGE_INFO_SCRIPT` for why.
    */
   public async getPageInfo(sessionId: string): Promise<unknown> {
     const entry = this.requireEntry(sessionId);
@@ -947,18 +909,7 @@ export class BrowserSessionService extends EventEmitter {
     entry: SessionEntry,
     target: { selector?: string; index?: number },
   ): Promise<{ x: number; y: number } | null> {
-    const locator =
-      typeof target.index === 'number'
-        ? `document.querySelector('[data-nim-idx="' + ${JSON.stringify(String(target.index))} + '"]')`
-        : `document.querySelector(${JSON.stringify(target.selector ?? '')})`;
-    const script = `(() => {
-      const el = ${locator};
-      if (!el) return null;
-      el.scrollIntoView({ block: 'center', inline: 'center' });
-      const r = el.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    })()`;
-    const point = (await entry.view.webContents.executeJavaScript(script, true)) as
+    const point = (await entry.view.webContents.executeJavaScript(targetPointScript(target), true)) as
       | { x: number; y: number }
       | null;
     return point;
@@ -1009,16 +960,7 @@ export class BrowserSessionService extends EventEmitter {
     const dbg = await this.cdpInput(entry);
 
     if (args.selector !== undefined || typeof args.index === 'number') {
-      const locator =
-        typeof args.index === 'number'
-          ? `document.querySelector('[data-nim-idx="' + ${JSON.stringify(String(args.index))} + '"]')`
-          : `document.querySelector(${JSON.stringify(args.selector ?? '')})`;
-      const focused = (await wc.executeJavaScript(
-        `(() => { const el = ${locator}; if (!el) return false; el.focus(); ${
-          args.clear ? "if ('value' in el) el.value = ''; else el.textContent = '';" : ''
-        } return true; })()`,
-        true,
-      )) as boolean;
+      const focused = (await wc.executeJavaScript(focusScript(args, args.clear), true)) as boolean;
       if (!focused) {
         throw new Error('Type target not found');
       }

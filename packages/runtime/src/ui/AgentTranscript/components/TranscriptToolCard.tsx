@@ -9,8 +9,10 @@ import { JSONViewer } from './JSONViewer';
 import { formatToolArguments, extractFilePathFromArgs } from '../utils/pathResolver';
 import { EditToolResultCard } from './EditToolResultCard';
 import { formatToolDisplayName } from '../utils/toolNameFormatter';
+import { isBrowserScreenshot } from '../utils/transcriptImages';
 import {
   BashWidget,
+  EditorScreenshotWidget,
   getCustomToolWidget,
   SuperProgressSnapshotWidget,
   ToolWidgetErrorBoundary,
@@ -636,7 +638,9 @@ export const TranscriptToolCard = React.memo(function TranscriptToolCard({
     [providerToolCallId, createdAtMs, loadToolCallDiffs]
   );
 
-  const CustomWidget = tool?.toolName ? getCustomToolWidget(tool.toolName) : undefined;
+  const CustomWidget = tool?.toolName
+    ? getCustomToolWidget(tool.toolName) ?? (isBrowserScreenshot(tool) ? EditorScreenshotWidget : undefined)
+    : undefined;
 
   // Codex `file_change` carries its patch text in the tool arguments, so it
   // renders as a red/green diff without any main-side enrichment.

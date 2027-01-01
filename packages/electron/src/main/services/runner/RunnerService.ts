@@ -20,7 +20,8 @@
  *   away: its save is fetched and the messages it missed go to the transcript;
  * - a turn that a restart of the runner cut off ends the same way, without an
  *   error, and is continued once the runner is back (interruptedTurns.ts);
- * - archive/delete: `session.purge`, retried on every connection until it works.
+ * - archive/delete: `session.purge`, retried whenever this computer or the runner is
+ *   connected again, until the runner has done it.
  *
  * Prebuilt environments (protocol rev 4): every ensure names the session's
  * dev-container config (`repo.envKey`), so the control server can clone the
@@ -32,15 +33,15 @@
  */
 
 import {
-  DEFAULT_ENV_ALLOWLIST,
   createRunnerSpawner,
   type ControlClient,
   type RunnerProcess,
 } from '@nimbalyst/runner/client';
 import * as fs from 'fs';
 import {
+  DEFAULT_ENV_ALLOWLIST,
   MISSING_SAVE_EXIT,
-  withGithubCredentialHelper,
+  withTokens,
   type ControlBaseRecord,
   type ControlBaseState,
   type ControlEvent,
@@ -73,11 +74,11 @@ import type { RunnerKitStore } from './runnerKitStore';
 import { missedMessages } from './missedMessages';
 import { InterruptedTurns, RESTARTED_NOTICE, isCutOff } from './interruptedTurns';
 import { QueuedStart, type RunnerQueueNews } from './runnerQueue';
-import { RunnerStartProgress, SETUP_PROGRESS_EVENT, WAITING_FOR_RESTART } from './runnerStartProgress';
+import { RunnerStartProgress, SETUP_PROGRESS_EVENT, WAITING_FOR_RESTART, type RunnerStartProgressDeps } from './runnerStartProgress';
 import { ClaudeConfigSync, isSessionStopped, type ClaudeConfigSource } from './claudeConfig';
 import { claudeTokenProblem, type RunnerSettings } from './runnerSettings';
 import { SaveQueue, type SaveJob, type SaveQueueDeps } from './saveQueue';
-import { RunnerTransfer } from './transfer';
+import { RunnerTransfer, type TransferTarget } from './transfer';
 import { formatBytes } from './transfer/channel';
 import type { ProjectTarget } from './transfer/project';
 import { KeyedQueue } from './transfer/queue';
@@ -121,6 +122,9 @@ export interface RunnerSessionPort {
   /** Queues a prompt of Nimbalyst's own for the session. */
   sendPrompt(sessionId: string, prompt: string): Promise<void>;
 }
+
+/** deleted: nothing of the session is kept. */
+export type PurgeListener = (sessionId: string, deleted: boolean) => void | Promise<void>;
 
 export interface PendingPurge {
   sessionId: string;
@@ -206,6 +210,22 @@ function usageLimitWording(limit: BlockingUsageLimit): string {
   const name = limit.limitType === 'five_hour' ? '5-hour' : limit.limitType === 'seven_day' ? 'weekly' : limit.limitType;
   const reset = limit.resetsAtMs != null ? `, resets ${new Date(limit.resetsAtMs).toLocaleString()}` : '';
   return `${name} limit${reset}`;
+}
+
+/** A session that is up on its runner, and what a turn in it needs. */
+export interface PreparedSession {
+  client: RunnerControlPort;
+  target: ProjectTarget;
+  cwd: string;
+  /** Folders of the extension plugins in the session. */
+  plugins: string[];
+  /** Problems of the setup that do not stop the turn. */
+  notices: string[];
+  settingsEnvNames: string[];
+  /** Without the tokens. */
+  cliEnv: Record<string, string>;
+  claudeToken: string;
+  githubToken: string | null;
 }
 
 export interface CopyError {
@@ -377,6 +397,36 @@ export class RunnerService {
     const session = await this.deps.sessions.get(ctx.sessionId);
     const runnerId = readRunnerIdFromMetadata(session?.metadata);
     if (!session || !runnerId) return null;
+    return this.starting(session, runnerId, ctx, (queue) => this.startTurn(session, runnerId, ctx, queue));
+  }
+
+  /**
+   * For a session its runner's turn host drives: brings it up there, with its conversation and the user's Claude config.
+   * waitsForLimit: at the usage limit the runner keeps the prompt, and goes on when it is over.
+   */
+  async prepareHosted(ctx: RunnerExecutionContext, { waitsForLimit = false }: { waitsForLimit?: boolean } = {}): Promise<PreparedSession> {
+    const session = await this.deps.sessions.get(ctx.sessionId);
+    const runnerId = readRunnerIdFromMetadata(session?.metadata);
+    if (!session || !runnerId) throw new Error(`Session ${ctx.sessionId} is not a runner session.`);
+    return this.starting(session, runnerId, ctx, (queue) => this.prepareSession(session, runnerId, ctx, queue, { waitsForLimit }));
+  }
+
+  /** Reports what a start waits for that the runner began by itself, until the returned function is called. */
+  followStart(sessionId: string, runnerId: string, report: (text: string) => void): () => void {
+    const progress = new RunnerStartProgress(sessionId, this.startProgress(sessionId, async () => this.connectedClient(runnerId), report));
+    return () => progress.stop();
+  }
+
+  private startProgress(sessionId: string, client: () => Promise<RunnerControlPort>, report: (text: string) => void): RunnerStartProgressDeps {
+    return {
+      events: async (id) => (await client()).controlRpc('state.events', { sessionId: id, limit: 50 }, { timeoutMs: START_PROGRESS_TIMEOUT_MS }),
+      report,
+      onError: (error) => this.deps.log.warn(`[runner] session ${sessionId}: cannot read the progress of its start: ${message(error)}`),
+      ...this.deps.startProgressPoll,
+    };
+  }
+
+  private async starting<T>(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, start: (queue: QueuedStart) => Promise<T>): Promise<T> {
     const queue = new QueuedStart(ctx.sessionId, runnerId, ctx.prompt, readRunnerQueue(session.metadata), {
       mergeMetadata: (id, patch) => this.deps.sessions.mergeMetadata(id, patch),
       announce: this.deps.onQueueNews,
@@ -385,7 +435,7 @@ export class RunnerService {
       announceAfterMs: this.deps.queueTiming?.announceAfterMs,
     });
     try {
-      return await this.startTurn(session, runnerId, ctx, queue);
+      return await start(queue);
     } catch (error) {
       if (ctx.signal?.aborted) this.deps.log.info(`[runner] session ${ctx.sessionId}: its start on runner ${runnerId} was stopped`);
       else this.deps.log.error(`[runner] session ${ctx.sessionId} could not start on runner ${runnerId}: ${message(error)}`);
@@ -397,6 +447,50 @@ export class RunnerService {
   }
 
   private async startTurn(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, queue: QueuedStart): Promise<RunnerExecution> {
+    const { client, target, cwd, plugins, notices, settingsEnvNames, cliEnv, claudeToken, githubToken } = await this.prepareSession(session, runnerId, ctx, queue);
+    const sessionId = session.id;
+    const spawner = createRunnerSpawner({
+      client: client as ControlClient,
+      runnerId,
+      sessionId,
+      envAllowlist: [...DEFAULT_ENV_ALLOWLIST, ...settingsEnvNames],
+      extraEnv: withTokens(cliEnv, claudeToken, githubToken),
+      cwd,
+      onProcess: (process) => this.watchProcess(sessionId, process),
+    });
+    return {
+      cwd,
+      spawnClaudeCodeProcess: spawner,
+      describe: `runner ${runnerId}`,
+      mcpServers: runnerMcpServers,
+      plugins: plugins.map((path) => ({ type: 'local' as const, path })),
+      ...(notices.length ? { notices } : {}),
+      onQuery: (query) => { this.queries.set(sessionId, query); },
+      recover: async ({ claudeSessionId, progress }) => {
+        const lost = this.lost.get(sessionId);
+        // The VM stopped between session.ensure and the CLI's start (this computer slept): a retry starts it. Once.
+        if (lost && !lost.opened) {
+          if (!RETRY_CODES.has(lost.code) || this.retried.delete(sessionId)) return null;
+          this.retried.add(sessionId);
+          return { kind: 'retry' };
+        }
+        const record = await this.sessionRecord(client, runnerId, sessionId).catch((error: unknown) => {
+          this.deps.log.warn(`[runner] session ${sessionId}: cannot tell whether a restart of runner ${runnerId} ended its turn: ${message(error)}`);
+          return null;
+        });
+        // Turns of the local runner are not continued (noteState).
+        if (isCutOff(record) && this.connectionOf(runnerId) === 'remote') return this.endCutOffTurn(target, claudeSessionId, record.turn, progress);
+        if (lost?.code !== 'process_gone' || !claudeSessionId) return null;
+        return this.recoverTurn(target, claudeSessionId);
+      },
+      onStop: () => this.interrupted.noteStopped(sessionId),
+      onTurnEnd: () => this.turnEnded(client, runnerId, sessionId),
+      onUsageLimit: (limit) => this.deps.usageGate?.remember(claudeToken, limit),
+    };
+  }
+
+  /** Sends the project's commits and brings the session up on the runner: a new one, a stopped one, or one that has to be rebuilt. */
+  private async prepareSession(session: RunnerSessionRecord, runnerId: string, ctx: RunnerExecutionContext, queue: QueuedStart, { waitsForLimit = false }: { waitsForLimit?: boolean } = {}): Promise<PreparedSession> {
     const sessionId = session.id;
     const settings = this.deps.settings.get();
     if (!settings.claudeToken) {
@@ -411,7 +505,7 @@ export class RunnerService {
     if (newSession && !settings.githubToken) {
       throw new Error('This is a new runner session, but no GitHub token for runner sessions is saved, or its token file cannot be read. Add it in Settings > Runners.');
     }
-    if (newSession && this.deps.usageGate) {
+    if (newSession && !waitsForLimit && this.deps.usageGate) {
       const limit = await this.deps.usageGate.check(claudeToken);
       if (limit) {
         if (ctx.prompt) await this.deps.sessions.mergeMetadata(sessionId, { [RUNNER_REFUSED_PROMPT_METADATA_KEY]: ctx.prompt });
@@ -430,7 +524,7 @@ export class RunnerService {
     await this.waitForRestart(client, runnerId, ctx.onProgress);
     await this.assertUpToDate(client, runnerId);
     const repoCwd = session.worktreePath || session.workspacePath;
-    let repo = await this.prepareRepo(session, repoCwd);
+    let repo = await this.prepareRepo(await this.withItsCommits(client, runnerId, session, repoCwd), repoCwd);
     const envKey = await this.envKeyOrNull(repoCwd, repo.baseSha, sessionId);
 
     const target: ProjectTarget = {
@@ -440,20 +534,17 @@ export class RunnerService {
     await this.transfer.sendProject(target, repo);
 
     // Working in the session again: a purge left over from an earlier archive must not run later.
-    if (this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId)) this.setPending(sessionId, null);
+    if (this.isPurgePending(sessionId)) this.setPending(sessionId, null);
 
     let started = false;
     // A new environment's prebuild can take up to 30 minutes, then a cold create up to 30 more.
     const progress = ctx.onProgress && new RunnerStartProgress(sessionId, {
-      events: (id) => client.controlRpc('state.events', { sessionId: id, limit: 50 }, { timeoutMs: START_PROGRESS_TIMEOUT_MS }),
-      report: ctx.onProgress,
+      ...this.startProgress(sessionId, async () => client, ctx.onProgress),
       onQueue: (place) => {
         if (started) return;
         if (place) queue.enter(place);
         else queue.gotIn();
       },
-      onError: (error) => this.deps.log.warn(`[runner] session ${sessionId}: cannot read the progress of its start: ${message(error)}`),
-      ...this.deps.startProgressPoll,
     });
     const setUp = async () => {
       started = false;
@@ -522,52 +613,14 @@ export class RunnerService {
     }).finally(() => progress?.stop());
 
     const cwd = ensured.session.workspaceDir;
-    const extraEnv = await this.cliEnv(repoCwd, settings.claudeToken, settings.githubToken);
+    const cliEnv = await this.cliEnv(repoCwd);
     this.deps.log.info(
       `[runner] session ${sessionId} -> runner ${runnerId} cwd ${cwd}${ensured.rebuilt ? ' (rebuilt)' : ''}`
-      + `, GitHub origin ${extraEnv.NIM_GIT_ORIGIN ?? 'none'}, GitHub token ${settings.githubToken ? 'set' : 'not set'}`
+      + `, GitHub origin ${cliEnv.NIM_GIT_ORIGIN ?? 'none'}, GitHub token ${settings.githubToken ? 'set' : 'not set'}`
       + `, Claude settings env ${settingsEnvNames.length ? settingsEnvNames.join(' ') : 'none'}`,
     );
     this.notifyStateSoon();
-
-    const spawner = createRunnerSpawner({
-      client: client as ControlClient,
-      runnerId,
-      sessionId,
-      envAllowlist: [...DEFAULT_ENV_ALLOWLIST, ...settingsEnvNames],
-      extraEnv,
-      cwd,
-      onProcess: (process) => this.watchProcess(sessionId, process),
-    });
-    return {
-      cwd,
-      spawnClaudeCodeProcess: spawner,
-      describe: `runner ${runnerId}`,
-      mcpServers: runnerMcpServers,
-      plugins: plugins.map((path) => ({ type: 'local' as const, path })),
-      ...(notices.length ? { notices } : {}),
-      onQuery: (query) => { this.queries.set(sessionId, query); },
-      recover: async ({ claudeSessionId, progress }) => {
-        const lost = this.lost.get(sessionId);
-        // The VM stopped between session.ensure and the CLI's start (this computer slept): a retry starts it. Once.
-        if (lost && !lost.opened) {
-          if (!RETRY_CODES.has(lost.code) || this.retried.delete(sessionId)) return null;
-          this.retried.add(sessionId);
-          return { kind: 'retry' };
-        }
-        const record = await this.sessionRecord(client, runnerId, sessionId).catch((error: unknown) => {
-          this.deps.log.warn(`[runner] session ${sessionId}: cannot tell whether a restart of runner ${runnerId} ended its turn: ${message(error)}`);
-          return null;
-        });
-        // Turns of the local runner are not continued (noteState).
-        if (isCutOff(record) && this.connectionOf(runnerId) === 'remote') return this.endCutOffTurn(target, claudeSessionId, record.turn, progress);
-        if (lost?.code !== 'process_gone' || !claudeSessionId) return null;
-        return this.recoverTurn(target, claudeSessionId);
-      },
-      onStop: () => this.interrupted.noteStopped(sessionId),
-      onTurnEnd: () => this.turnEnded(client, runnerId, sessionId),
-      onUsageLimit: (limit) => this.deps.usageGate?.remember(claudeToken, limit),
-    };
+    return { client, target, cwd, plugins, notices, settingsEnvNames, cliEnv, claudeToken, githubToken: settings.githubToken };
   }
 
   /** What `work` gives, unless the turn is stopped first; `work` then ends on its own. */
@@ -635,17 +688,15 @@ export class RunnerService {
    * The runner CLI's environment beyond the SDK's allowlisted variables:
    * - the user's commit identity (a clone on the runner has no git config);
    * - NIM_GIT_ORIGIN, the https URL of the repo's GitHub origin, which the
-   *   runner adds as `origin` to a workspace that has none;
-   * - with a GitHub token: GH_TOKEN (the GitHub CLI reads it) and a git
-   *   credential helper for github.com that answers with it;
-   * - the Claude token.
+   *   runner adds as `origin` to a workspace that has none.
+   * withTokens adds the rest: the Claude token and, with a GitHub token, GH_TOKEN and a
+   * git credential helper for github.com that answers with it.
    */
-  private async cliEnv(repoCwd: string, claudeToken: string, githubToken: string | null): Promise<Record<string, string>> {
-    let env: Record<string, string> = { ...(await this.deps.git.commitIdentityEnv(repoCwd)) };
+  async cliEnv(repoCwd: string): Promise<Record<string, string>> {
+    const env: Record<string, string> = { ...(await this.deps.git.commitIdentityEnv(repoCwd)) };
     const origin = await this.deps.git.githubOrigin(repoCwd);
     if (origin) env.NIM_GIT_ORIGIN = origin;
-    if (githubToken) env = { ...withGithubCredentialHelper(env), GH_TOKEN: githubToken };
-    return { ...env, CLAUDE_CODE_OAUTH_TOKEN: claudeToken };
+    return env;
   }
 
   /** The envKey at a commit; null (logged) when git cannot tell, so the session starts without a base. */
@@ -656,6 +707,20 @@ export class RunnerService {
       this.deps.log.warn(`[runner] ${label}: cannot read the dev-container config at ${sha}: ${message(error)}`);
       return null;
     }
+  }
+
+  /** The session, once this project has the commit it starts at: one that was made on the runner may start at a commit that comes with its save. */
+  private async withItsCommits(client: RunnerControlPort, runnerId: string, session: RunnerSessionRecord, repoCwd: string): Promise<RunnerSessionRecord> {
+    const { git, sessions } = this.deps;
+    const { baseSha } = readRunnerSyncState(session.metadata);
+    if (!baseSha || await git.resolveRef(repoCwd, baseSha)) return session;
+    const target = await this.projectTarget(client, runnerId, session.id, repoCwd, await git.repoId(repoCwd));
+    const record = await this.waitForSave(client, runnerId, session.id, 'recoverMs');
+    if (record) await this.copyMissing(target, record);
+    if (!await git.resolveRef(repoCwd, baseSha)) {
+      throw new Error(`The commits this session builds on are still on runner ${runnerId}${record?.saveError ? `, which could not save them: ${record.saveError}` : ''}. Send your message again in a moment.`);
+    }
+    return (await sessions.get(session.id)) ?? session;
   }
 
   /** Branch, base and repo identity; fixed on the first turn and persisted. */
@@ -822,6 +887,18 @@ export class RunnerService {
       this.notifyStateSoon();
     });
     this.turnEnds.set(sessionId, end);
+  }
+
+  /** A turn that the runner's turn host drove has ended. limit: the usage limit that stopped it. */
+  async hostedTurnEnded(sessionId: string, runnerId: string, limit?: BlockingUsageLimit): Promise<void> {
+    const { claudeToken } = this.deps.settings.get();
+    if (limit && claudeToken) this.deps.usageGate?.remember(claudeToken, limit);
+    this.turnEnded(await this.connectedClient(runnerId), runnerId, sessionId);
+  }
+
+  /** Puts a file on the runner; its SHA-256, which names it there. */
+  uploadFile(target: TransferTarget, file: string): Promise<string> {
+    return this.transfer.uploadFile(target, file);
   }
 
   /** Resolves when the save of the session's last turn was tried to fetch, or did not come in time. */
@@ -1136,9 +1213,15 @@ export class RunnerService {
     }
   }
 
-  /** All of them, or those that go through one connection. */
-  async retryPendingPurges(connection?: RunnerConnection): Promise<void> {
-    const pending = this.deps.pendingPurges.load().filter((entry) => !connection || this.purgeConnection(entry.runnerId) === connection);
+  /** The session was archived or deleted here, and its runner has not freed it yet. */
+  isPurgePending(sessionId: string): boolean {
+    return this.deps.pendingPurges.load().some((entry) => entry.sessionId === sessionId);
+  }
+
+  /** All of them, or those that go through one connection, or those for one runner there. */
+  async retryPendingPurges(connection?: RunnerConnection, runnerId?: string): Promise<void> {
+    const pending = this.deps.pendingPurges.load().filter((entry) => (!connection || this.purgeConnection(entry.runnerId) === connection)
+      && (!runnerId || !entry.runnerId || entry.runnerId === runnerId));
     if (pending.length === 0) return;
     this.deps.log.info(`[runner] retrying ${pending.length} runner purge(s)`);
     // Together: one can take minutes, while the runner saves its session.
@@ -1159,13 +1242,16 @@ export class RunnerService {
     }
   }
 
-  /** Called when a runner session is archived, deleted, or removed from its runner (port forwards end there). */
-  onPurge(listener: (sessionId: string) => void): () => void {
+  /**
+   * Called when a runner session is archived, deleted, or removed from its runner (port
+   * forwards end there), and again when its purge is retried. The purge waits for the listener.
+   */
+  onPurge(listener: PurgeListener): () => void {
     this.purgeListeners.add(listener);
     return () => { this.purgeListeners.delete(listener); };
   }
 
-  private readonly purgeListeners = new Set<(sessionId: string) => void>();
+  private readonly purgeListeners = new Set<PurgeListener>();
 
   /** Entries from before local runners name no runner: the remote control server. */
   private purgeConnection(runnerId: string | undefined): RunnerConnection {
@@ -1183,22 +1269,23 @@ export class RunnerService {
     return purge;
   }
 
-  private tellPurgeListeners(sessionId: string): void {
-    for (const listener of this.purgeListeners) {
+  private async tellPurgeListeners(sessionId: string, deleted: boolean): Promise<void> {
+    await Promise.all([...this.purgeListeners].map(async (listener) => {
       try {
-        listener(sessionId);
+        await listener(sessionId, deleted);
       } catch (error) {
         this.deps.log.warn(`[runner] session ${sessionId}: purge listener failed: ${message(error)}`);
       }
-    }
+    }));
   }
 
   private async purgeNow(sessionId: string, reason: string, runnerId?: string): Promise<void> {
-    this.tellPurgeListeners(sessionId);
+    const told = this.tellPurgeListeners(sessionId, reason === DELETED);
     // Recorded first, so quitting mid-purge still retries it on the next start.
     this.setPending(sessionId, reason, runnerId);
     if (reason === DELETED) this.transfer.dropSave(sessionId);
     try {
+      await told;
       const client = await this.clientForConnection(this.purgeConnection(runnerId), { start: true });
       await client.controlRpc('session.purge', { sessionId, reason, ...(reason === DELETED ? { force: true } : {}) }, { timeoutMs: REMOVE_TIMEOUT_MS });
       this.setPending(sessionId, null);
@@ -1265,7 +1352,7 @@ export class RunnerService {
   deleteFromRunner(runnerId: string, sessionId: string): Promise<void> {
     return this.onRunner(runnerId, async (client) => {
       await client.controlRpc('session.purge', { sessionId, reason: 'deleted from the runner in Settings', force: true }, { timeoutMs: REMOVE_TIMEOUT_MS });
-      this.tellPurgeListeners(sessionId);
+      void this.tellPurgeListeners(sessionId, true);
       this.setPending(sessionId, null);
       this.transfer.dropSave(sessionId);
     });
@@ -1499,7 +1586,9 @@ export class RunnerService {
     });
     client.on('runner_status', (runner) => {
       this.notePaused(runner);
-      if (runner.online) this.notifyStateSoon();
+      if (!runner.online) return;
+      void this.retryPendingPurges(connection, runner.runnerId);
+      this.notifyStateSoon();
     });
     // The client retries an unreachable server forever; a turn must fail instead of hanging.
     const timeoutMs = this.deps.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;

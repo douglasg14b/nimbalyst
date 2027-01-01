@@ -17,6 +17,8 @@
 // mtime = the commit time, scripts 0755, everything else 0644. Dependencies are
 // installed with exact versions taken from pnpm-lock.yaml and checked against its
 // integrity hashes, so the bundle carries the same `ws` the repository was tested with.
+// The turn host (packages/runner-host) is bundled into dist/host.mjs first, which needs
+// its dependencies: pnpm install --filter @nimbalyst/runner-host...
 // Signing happens in the release workflow, never here.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -145,9 +147,14 @@ async function verifyPins(pins) {
   }
   // The runner image (local simulation and local runner) carries the same pins as build args.
   const simArgs = readFileSync(join(RUNNER_DIR, 'docker', 'runner.Dockerfile'), 'utf8');
-  for (const key of ['GH_VERSION', 'GH_SHA256', 'GH_SHA256_ARM64']) {
+  for (const key of ['CLAUDE_SDK_VERSION', 'GH_VERSION', 'GH_SHA256', 'GH_SHA256_ARM64']) {
     const arg = new RegExp(`^ARG ${key}=(\\S+)$`, 'm').exec(simArgs)?.[1];
     if (arg !== pins[key]) problems.push(`${key}: docker/runner.Dockerfile has ${arg ?? 'no default'}, versions.env has ${pins[key]}`);
+  }
+  // The turn host drives the pinned Claude Code with the SDK these packages declare.
+  for (const name of ['runtime', 'runner-host']) {
+    const sdk = JSON.parse(readFileSync(join(REPO_ROOT, 'packages', name, 'package.json'), 'utf8')).dependencies['@anthropic-ai/claude-agent-sdk'];
+    if (sdk !== pins.CLAUDE_SDK_VERSION) problems.push(`CLAUDE_SDK_VERSION: packages/${name} uses the SDK ${sdk}, versions.env has ${pins.CLAUDE_SDK_VERSION}`);
   }
 
   if (problems.length) fail(`pinned versions do not match upstream:\n  ${problems.join('\n  ')}`);
@@ -222,7 +229,7 @@ function installDependencies(pkg, dir) {
 const TEXT_CHECKED = /\.(sh|env|mjs|mts|Dockerfile)$|(^|\/)release-signers$|(^|\/)Dockerfile$/;
 
 /** Every file of the bundle as { path (posix, relative), data, mode }. */
-function collectFiles(opts, signerLine, pinsText, stagingDeps) {
+function collectFiles(opts, signerLine, pinsText, stagingDeps, hostFile) {
   const files = [];
   const add = (path, data, mode) => files.push({ path, data, mode });
   const walk = (absDir, relDir, filter) => {
@@ -247,6 +254,7 @@ function collectFiles(opts, signerLine, pinsText, stagingDeps) {
   walk(join(RUNNER_DIR, 'docker'), 'docker', () => true);
   walk(join(RUNNER_DIR, 'installer'), 'installer', rel => rel !== 'installer/release-signers' && rel !== 'installer/install.sh');
   walk(join(stagingDeps, 'node_modules'), 'node_modules', rel => !rel.split('/').includes('.bin') && rel !== 'node_modules/.package-lock.json');
+  add('dist/host.mjs', readFileSync(hostFile), 0o644);
   add('package.json', readFileSync(join(RUNNER_DIR, 'package.json')), 0o644);
   add('README.md', readFileSync(join(RUNNER_DIR, 'README.md')), 0o644);
   add('versions.env', Buffer.from(pinsText), 0o644);
@@ -351,7 +359,9 @@ async function main() {
   const staging = mkdtempSync(join(tmpdir(), 'nim-runner-bundle-'));
   try {
     const locked = installDependencies(pkg, staging);
-    const files = collectFiles(opts, signerLine, pinsText, staging);
+    // Imported here: --verify-pins-only runs without any dependency installed.
+    const { buildHost } = await import('../../runner-host/build.mjs');
+    const files = collectFiles(opts, signerLine, pinsText, staging, await buildHost());
     const name = `nimbalyst-runner-${opts.version}.tar.gz`;
     const bundle = tarGz(`nimbalyst-runner-${opts.version}`, files, mtime);
     mkdirSync(opts.out, { recursive: true });

@@ -64,13 +64,29 @@ export interface OpSpawnRequest {
   handle: ExecHandle;
 }
 
-export interface SpawnRequest {
-  channelId: number;
+/** How Claude is started in a session. */
+export interface ClaudeSpec {
   sessionId: string;
   target: ExecTarget;
   args: string[];
   env: Record<string, string>;
   cwd: string;
+}
+
+export interface SpawnRequest extends ClaudeSpec {
+  channelId: number;
+}
+
+/** A client on this runner: the turn host. It has no channel, so a lost control server connection does not reach it. */
+export interface LocalClient {
+  stdout(chunk: Buffer): void;
+  stderr(chunk: Buffer): void;
+  exit(status: ExitStatus): void;
+}
+
+export interface LocalSpawnRequest extends ClaudeSpec {
+  processId: string;
+  client: LocalClient;
 }
 
 interface ProcessEntry {
@@ -82,6 +98,8 @@ interface ProcessEntry {
   handle: ExecHandle;
   startedAt: number;
   channelId: number | null;
+  /** Set for good at the start: such a process never has a channel, and nothing of it is kept for a replay. */
+  local: LocalClient | null;
   buffer: ReplayBuffer;
   /** Stdout offset at the last detach; null while attached. */
   detachedAtOffset: number | null;
@@ -137,6 +155,22 @@ export class ProcessManager {
     return this.register(processId, req.channelId, req.sessionId, 'claude', req.target, handle);
   }
 
+  /** Starts a process for a client on this runner, under the id that client chose. */
+  spawnLocal({ processId, client, ...spec }: LocalSpawnRequest): void {
+    if (this.processes.has(processId)) throw new DaemonError('bad_request', `process ${processId} exists already`);
+    const handle = this.opts.backend.spawn({ processId, target: spec.target, args: spec.args, env: spec.env, cwd: spec.cwd });
+    this.register(processId, null, spec.sessionId, 'claude', spec.target, handle, client);
+  }
+
+  /** The local client's bytes for the process's stdin. */
+  localStdin(processId: string, payload: Buffer): void {
+    this.write(this.processes.get(processId), payload);
+  }
+
+  localEof(processId: string): void {
+    this.endStdin(this.processes.get(processId));
+  }
+
   /** Registers a started channel op like a process: same streaming, replay, detach and `exit`. */
   spawnOp(req: OpSpawnRequest): string {
     if (this.channels.has(req.channelId)) {
@@ -146,7 +180,7 @@ export class ProcessManager {
     return this.register(randomUUID(), req.channelId, req.sessionId, req.op, null, req.handle);
   }
 
-  private register(processId: string, channelId: number, sessionId: string, op: ChannelOp, target: ExecTarget | null, handle: ExecHandle): string {
+  private register(processId: string, channelId: number | null, sessionId: string, op: ChannelOp, target: ExecTarget | null, handle: ExecHandle, local: LocalClient | null = null): string {
     const entry: ProcessEntry = {
       processId,
       sessionId,
@@ -155,6 +189,7 @@ export class ProcessManager {
       handle,
       startedAt: Date.now(),
       channelId,
+      local,
       buffer: new ReplayBuffer(this.opts.replayBufferBytes),
       detachedAtOffset: null,
       detachedAt: 0,
@@ -167,12 +202,14 @@ export class ProcessManager {
       ttlTimer: null,
       killTimer: null,
     };
-    if (op === 'claude') for (const e of this.inSession(sessionId)) if (e.channelId === null) e.superseded = true;
+    if (op === 'claude') for (const e of this.inSession(sessionId)) if (!isAttached(e)) e.superseded = true;
     this.processes.set(processId, entry);
-    this.channels.set(channelId, processId);
-    this.opts.sink.send({ type: 'opened', channelId, processId, replayFromOffset: 0, replayedBytes: 0, gap: false });
+    if (channelId !== null) {
+      this.channels.set(channelId, processId);
+      this.opts.sink.send({ type: 'opened', channelId, processId, replayFromOffset: 0, replayedBytes: 0, gap: false });
+    }
     this.wire(entry);
-    this.opts.logger.info(`spawned ${processId} ${op}`, { processId, op, sessionId, channelId });
+    this.opts.logger.info(`spawned ${processId} ${op}`, { processId, op, sessionId, ...(channelId === null ? {} : { channelId }) });
     this.opts.onChange();
     return processId;
   }
@@ -190,6 +227,7 @@ export class ProcessManager {
    */
   attach(channelId: number, processId: string, sessionId?: string, resumeFromOffset?: number): ReplayInfo {
     const live = this.processes.get(processId);
+    if (live?.local) throw new DaemonError('bad_request', `process ${processId} belongs to the turn host`);
     const result = this.results.get(processId);
     const from = live ?? result;
     if (!from || (sessionId !== undefined && from.sessionId !== sessionId)) throw new DaemonError('not_found', `no process ${processId}`);
@@ -219,7 +257,10 @@ export class ProcessManager {
 
   /** Client bytes for the process's stdin. Frames for an unknown channel are dropped. */
   stdin(channelId: number, payload: Buffer): void {
-    const entry = this.byChannel(channelId);
+    this.write(this.byChannel(channelId), payload);
+  }
+
+  private write(entry: ProcessEntry | undefined, payload: Buffer): void {
     if (!entry || entry.stdinEnded || entry.exited) return;
     entry.hadInput = true;
     entry.turn.input(payload);
@@ -228,7 +269,10 @@ export class ProcessManager {
 
   /** Session ended: close stdin so the CLI exits by itself. */
   eof(channelId: number): void {
-    const entry = this.byChannel(channelId);
+    this.endStdin(this.byChannel(channelId));
+  }
+
+  private endStdin(entry: ProcessEntry | undefined): void {
     if (!entry || entry.stdinEnded) return;
     entry.stdinEnded = true;
     entry.handle.stdin.end();
@@ -302,13 +346,13 @@ export class ProcessManager {
   /** The live processes in session VMs, of one session or of all. */
   list(sessionId?: string): ProcessInfo[] {
     return this.inSession(sessionId).map((e) => ({
-      processId: e.processId, sessionId: e.sessionId, attached: e.channelId !== null, startedAt: new Date(e.startedAt).toISOString(),
+      processId: e.processId, sessionId: e.sessionId, attached: isAttached(e), startedAt: new Date(e.startedAt).toISOString(),
     }));
   }
 
   /** The Claude processes nobody is attached to, of one session or of all, and what tells a forgotten one from one that works. */
   leftovers(sessionId?: string): LeftoverProcess[] {
-    return this.inSession(sessionId).filter((e) => e.op === 'claude' && e.channelId === null && !e.killRequested).map((e) => ({
+    return this.inSession(sessionId).filter((e) => e.op === 'claude' && !isAttached(e) && !e.killRequested).map((e) => ({
       processId: e.processId, unattachedMs: Math.max(0, Date.now() - e.detachedAt), hadInput: e.hadInput, superseded: e.superseded, turnOver: e.turn.over, waiting: e.turn.waiting,
     }));
   }
@@ -323,9 +367,12 @@ export class ProcessManager {
     return this.inSession().filter((e) => e.op === 'claude' && !e.stdinEnded && !e.killRequested).map((e) => e.sessionId);
   }
 
-  /** Everything that runs, transfers that need no session included: the updater waits for all of it, unless it was asked not to. */
+  /**
+   * Everything that runs, transfers that need no session included: the updater waits for all of it, unless it was asked not to.
+   * Not the desktops' connections to the turn host, which last as long as the desktops do.
+   */
   get running(): number {
-    return this.processes.size;
+    return [...this.processes.values()].filter((e) => e.op !== 'host').length;
   }
 
   private inSession(sessionId?: string): ProcessEntry[] {
@@ -396,6 +443,10 @@ export class ProcessManager {
     handle.stdout.on('data', (chunk: Buffer) => {
       if (entry.exited) return;
       if (entry.op === 'claude') entry.turn.output(chunk);
+      if (entry.local) {
+        entry.local.stdout(chunk);
+        return;
+      }
       if (entry.channelId !== null) sink.sendData(entry.channelId, STREAM_STDOUT, chunk);
       if (!endsWithChannel(entry.op)) {
         entry.buffer.append(chunk);
@@ -405,6 +456,7 @@ export class ProcessManager {
       }
     });
     handle.stderr.on('data', (chunk: Buffer) => {
+      if (entry.local && !entry.exited) entry.local.stderr(chunk);
       // Stderr is not buffered while detached.
       if (entry.channelId !== null && !entry.exited) sink.sendData(entry.channelId, STREAM_STDERR, chunk);
     });
@@ -423,9 +475,10 @@ export class ProcessManager {
     const { channelId, processId, op } = entry;
     if (channelId !== null) this.channels.delete(channelId);
     this.processes.delete(processId);
-    this.opts.sink.send({ type: 'exit', channelId, processId, ...exit });
+    if (entry.local) entry.local.exit(exit);
+    else this.opts.sink.send({ type: 'exit', channelId, processId, ...exit });
     this.opts.logger.info(`exited ${processId} ${op}`, { processId, op, ...exit });
-    if (!endsWithChannel(op)) this.keepResult(entry, exit);
+    if (!entry.local && !endsWithChannel(op)) this.keepResult(entry, exit);
     if (op === 'claude') this.opts.onClaudeExit(entry.sessionId);
     this.opts.onChange();
   }
@@ -453,6 +506,10 @@ export class ProcessManager {
     clearTimeout(result.timer);
     this.results.delete(result.processId);
   }
+}
+
+function isAttached(entry: ProcessEntry): boolean {
+  return entry.channelId !== null || entry.local !== null;
 }
 
 /** What to resend for an attach; see ProcessManager.attach(). Throws for an offset the process never reached. */

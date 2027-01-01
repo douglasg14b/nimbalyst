@@ -6,6 +6,7 @@ packages:
   - packages/cli
   - packages/node
   - packages/runner
+  - packages/runner-host
   - packages/tracker-core
   - packages/tracker-schema
   - packages/tracker-engine

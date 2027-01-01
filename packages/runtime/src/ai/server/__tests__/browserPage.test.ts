@@ -11,7 +11,7 @@
  * the agent transcript, so a leak here is a credential in durable storage.
  */
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
-import { PAGE_INFO_SCRIPT } from '../browserPageInfoScript';
+import { PAGE_INFO_SCRIPT } from '../browserPage';
 
 const PASSWORD = 'SENTINEL-PW-9f3a71';
 const EMAIL = 'SENTINEL-EMAIL-4c2b@example.com';

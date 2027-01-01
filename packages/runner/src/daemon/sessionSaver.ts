@@ -15,7 +15,7 @@ import { DaemonError } from './errors.ts';
 import { inHost } from './exec.ts';
 import { collectSave } from './transfer/collect.ts';
 import { saveInfo, type SaveFiles, type SessionState, type StoredSave } from './transfer/saveFiles.ts';
-import { validateShas, type RepoStore } from './transfer/store.ts';
+import { validateShas, type ConfigCommit, type RepoStore } from './transfer/store.ts';
 import { SAVE_TIMEOUT_S } from './transfer/workspace.ts';
 
 export interface SessionSaverOptions {
@@ -80,29 +80,64 @@ export class SessionSaver {
     }
   }
 
-  /** The session exists (again), made from commits the desktop holds. */
-  created(sessionId: string, repo: Partial<SessionRepoSpec> | undefined): void {
-    if (!repo && !this.files.get(sessionId)?.purged) return;
+  /** The session exists (again), made from commits the desktop holds, unless the turn host made it: made() says what the desktop holds then. */
+  created(sessionId: string, repo: Partial<SessionRepoSpec> | undefined, turn = 0): void {
+    const known = this.files.get(sessionId);
+    if (!repo && !known?.purged && turn <= (known?.turn ?? 0)) return;
     this.files.update(sessionId, (s) => {
       s.purged = undefined;
+      s.turn = Math.max(s.turn, turn);
       if (typeof repo?.repoId === 'string') s.repoId = repo.repoId;
-      s.have.unshift(...[repo?.checkpointSha, repo?.baseSha].filter((sha) => typeof sha === 'string'));
+      if (!s.from || turn > 0) s.have.unshift(...[repo?.checkpointSha, repo?.baseSha].filter((sha) => typeof sha === 'string'));
     });
   }
 
-  /** A Claude process started. Written at once: after a crash the turn must count as not saved. */
-  started(sessionId: string, turn: number | undefined, have: string[]): void {
-    this.files.update(sessionId, (s) => {
+  /** From now on the turn host drives the session. */
+  claim(sessionId: string): void {
+    if (!this.isHosted(sessionId)) this.files.update(sessionId, (s) => (s.hosted = true));
+  }
+
+  /** The turn host made the session itself, for another one. */
+  made(sessionId: string, from: { sessionId: string; branch: string }): void {
+    const { config, have = [] } = this.files.get(from.sessionId) ?? {};
+    this.files.update(sessionId, (s) => Object.assign(s, { hosted: true, from, have: [...have], ...(config ? { config } : {}) }));
+  }
+
+  /** The desktop gave the session this version of Claude's config. */
+  configured(sessionId: string, config: ConfigCommit): void {
+    this.files.update(sessionId, (s) => (s.config = config));
+  }
+
+  /** What is known of a session's work. */
+  state(sessionId: string): SessionState | undefined {
+    return this.files.get(sessionId);
+  }
+
+  isHosted(sessionId: string): boolean {
+    return this.files.get(sessionId)?.hosted === true;
+  }
+
+  /** What the turn host has ahead with a session it drives. Kept: the control server asks before a restarted host has said it again. */
+  planned(sessionId: string, ahead: boolean, waitingSince: number | undefined): void {
+    if (!this.isHosted(sessionId)) return;
+    this.files.update(sessionId, (s) => Object.assign(s, { ahead, waitingSince }));
+    this.opts.changed?.();
+  }
+
+  /** A Claude process started. Written at once: after a crash the turn must count as not saved. Without `turn` the runner counts. */
+  started(sessionId: string, turn: number | undefined, have: string[]): number {
+    return this.files.update(sessionId, (s) => {
       s.turn = turn ?? s.turn + 1;
       s.unsaved = true;
       s.have.unshift(...have);
       s.error = undefined;
       s.interruptedTurn = undefined;
-    });
+    }).turn;
   }
 
-  /** The daemon stops and is about to end the session's running turn. */
+  /** The daemon stops and is about to end the session's running turn. The turn host continues its own turns by itself. */
   interrupted(sessionId: string): void {
+    if (this.isHosted(sessionId)) return;
     this.files.update(sessionId, (s) => (s.interruptedTurn = s.turn));
   }
 
@@ -210,14 +245,19 @@ export class SessionSaver {
 
   /** Adds saves, save errors and interrupted turns to the store's sessions, and the sessions of which only that is left. */
   inventory(sessions: RunnerInventorySession[]): RunnerInventorySession[] {
-    const report = (state: SessionState | undefined): Pick<RunnerInventorySession, 'save' | 'saveError' | 'interruptedTurn'> => ({
+    const report = (state: SessionState | undefined): Pick<RunnerInventorySession, 'save' | 'saveError' | 'interruptedTurn' | 'hosted'> => ({
+      ...(state?.hosted ? { hosted: {
+        turn: state.turn,
+        ...(state.ahead ? { ahead: true as const } : {}),
+        ...(state.waitingSince !== undefined ? { waitingMs: Math.max(0, Date.now() - state.waitingSince) } : {}),
+      } } : {}),
       ...(state?.save ? { save: saveInfo(state.save) } : {}),
       ...(state?.error ? { saveError: state.error } : {}),
       ...(state?.interruptedTurn !== undefined ? { interruptedTurn: state.interruptedTurn } : {}),
     });
     const known = new Set(sessions.map((s) => s.sessionId));
     const gone = this.files.all()
-      .filter((state) => !known.has(state.sessionId) && Object.keys(report(state)).length > 0)
+      .filter((state) => !known.has(state.sessionId) && (state.save || state.error || state.interruptedTurn !== undefined))
       .map((state): RunnerInventorySession => ({ sessionId: state.sessionId, hostState: 'absent', bytes: { ws: 0, home: 0, docker: 0 }, processes: 0 }));
     return [...sessions, ...gone].map((s) => ({ ...s, ...report(this.files.get(s.sessionId)) }));
   }

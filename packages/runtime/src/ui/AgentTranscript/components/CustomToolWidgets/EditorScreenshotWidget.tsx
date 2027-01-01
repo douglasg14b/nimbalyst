@@ -18,7 +18,7 @@ import { ZoomableImageSurface } from '../ZoomableImageSurface';
 import { useEditorScreenshotImage } from './editorScreenshotImage';
 import { useRememberedImageHeight } from './rememberedImageHeight';
 import { useTranscriptImageGallery } from '../transcriptImageGalleryContext';
-import { screenshotFileName, screenshotImageKey } from '../../utils/transcriptImages';
+import { isBrowserScreenshot, screenshotFileName, screenshotImageKey } from '../../utils/transcriptImages';
 
 /**
  * Check if the tool result indicates an error
@@ -99,7 +99,7 @@ export const EditorScreenshotWidget: React.FC<CustomToolWidgetProps> = ({
     <div className="editor-screenshot-widget rounded bg-nim-secondary border border-nim overflow-hidden">
       <div className="flex items-center gap-2 p-2">
         <div className="flex-1 min-w-0 flex flex-col gap-0.5">
-          <span className="text-xs text-nim-faint font-medium">Editor Screenshot</span>
+          <span className="text-xs text-nim-faint font-medium">{isBrowserScreenshot(tool) ? 'Browser Screenshot' : 'Editor Screenshot'}</span>
           <span className="font-mono text-sm text-nim font-semibold overflow-hidden text-ellipsis whitespace-nowrap" title={filePath}>
             {fileName}
           </span>

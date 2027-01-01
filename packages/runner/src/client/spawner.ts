@@ -1,5 +1,6 @@
 // The Agent SDK's `spawnClaudeCodeProcess`, backed by a control server channel instead of a
 // local child process.
+import { pickEnv } from '../protocol/claudeEnv.ts';
 import type { ControlClient } from './controlClient.ts';
 import type { RunnerProcess } from './runnerProcess.ts';
 
@@ -11,20 +12,6 @@ export interface SdkSpawnOptions {
   env: { [name: string]: string | undefined };
   signal: AbortSignal;
 }
-
-/**
- * SDK-set variables worth forwarding to a CLI on a runner. Credentials are not in it;
- * pass CLAUDE_CODE_OAUTH_TOKEN through `extraEnv`.
- */
-export const DEFAULT_ENV_ALLOWLIST: readonly string[] = [
-  'CLAUDE_AGENT_SDK_VERSION',
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS',
-  'CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT',
-  'CLAUDE_CODE_EFFORT_LEVEL',
-  'ENABLE_TOOL_SEARCH',
-  'DISABLE_AUTOUPDATER',
-];
 
 export interface RunnerSpawnerOptions {
   client: ControlClient;
@@ -44,12 +31,7 @@ export function createRunnerSpawner(options: RunnerSpawnerOptions): (spawnOption
   const { client, runnerId, sessionId, envAllowlist, extraEnv, cwd, onProcess } = options;
   return (spawnOptions) => {
     // spawnOptions.command is the desktop's local CLI path; the runner runs its own `claude`.
-    const env: Record<string, string> = {};
-    for (const name of envAllowlist) {
-      const value = spawnOptions.env[name];
-      if (value !== undefined) env[name] = value;
-    }
-    Object.assign(env, extraEnv);
+    const env = { ...pickEnv(spawnOptions.env, envAllowlist), ...extraEnv };
     const remote = client.openProcess({
       runnerId,
       sessionId,

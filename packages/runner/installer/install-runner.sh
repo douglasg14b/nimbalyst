@@ -185,6 +185,7 @@ resolve_release() {
     VERSION="dev"; SRC_DIR="$BUNDLE_DIR"
   fi
   [ -f "$SRC_DIR/src/daemon/main.ts" ] || die "$SRC_DIR does not look like packages/runner"
+  [ -f "$SRC_DIR/dist/host.mjs" ] || die "$SRC_DIR has no dist/host.mjs; build it first: node packages/runner-host/build.mjs"
   if [ "$VERSION" != "dev" ] && [ ! -d "$SRC_DIR/node_modules" ]; then die "the release bundle in $SRC_DIR has no node_modules"; fi
   case "$AUTO_UPDATE" in
     1|0) ;;
@@ -738,6 +739,7 @@ install_release() {
     rm -rf "$staging"
     mkdir -p "$staging"
     cp -R "$SRC_DIR/src" "$SRC_DIR/docker" "$SRC_DIR/installer" "$SRC_DIR/package.json" "$staging/"
+    install -D -m 0644 "$SRC_DIR/dist/host.mjs" "$staging/dist/host.mjs"
     for f in versions.env README.md; do if [ -f "$SRC_DIR/$f" ]; then cp "$SRC_DIR/$f" "$staging/"; fi; done
     find "$staging" -type d -name __tests__ -prune -exec rm -rf {} +
     find "$staging" -type f \( -name '*.sh' -o -name '*.env' \) -exec sed -i 's/\r$//' {} +
@@ -777,8 +779,8 @@ install_session_host() {
   local ctx="$SESSION_HOST_DIR"
   local from="$RELEASES_DIR/$VERSION/docker"
   mkdir -p "$ctx"
-  cp "$from/session-host.Dockerfile" "$from/session-host-entrypoint.sh" "$from/nim-session-setup.mjs" "$ctx/"
-  sed -i 's/\r$//' "$ctx/session-host-entrypoint.sh" "$ctx/nim-session-setup.mjs"
+  cp "$from/session-host.Dockerfile" "$from/session-host-entrypoint.sh" "$from/nim-session-setup.mjs" "$from/nim-browser.sh" "$ctx/"
+  sed -i 's/\r$//' "$ctx/session-host-entrypoint.sh" "$ctx/nim-session-setup.mjs" "$ctx/nim-browser.sh"
   [ -z "$TEST_SKIP_SYSTEM" ] || return 0
   # The daemon hashes every file in the context into the image tag, so the version marker lives elsewhere.
   mkdir -p "$CONFIG_DIR"

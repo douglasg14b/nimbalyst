@@ -55,7 +55,15 @@ export class FileUpload {
   /** Puts `file` on the runner, then runs an op that reads it (opArgs.blobId). */
   async run(request: TransferRequest & { report?: (text: string) => void }, file: string): Promise<void> {
     const { report, ...op } = request;
-    const { client, runnerId, sessionId } = op;
+    await this.put({ ...op, report }, file, (blobId) => this.deps.channel.attempt({ ...op, opArgs: { ...op.opArgs, blobId } }));
+  }
+
+  /** Puts `file` on the runner; its SHA-256, which names it there. `use` is part of an attempt. */
+  async put(
+    { client, runnerId, sessionId, report }: Pick<TransferRequest, 'client' | 'runnerId' | 'sessionId'> & { report?: (text: string) => void },
+    file: string,
+    use?: (blobId: string) => Promise<void>,
+  ): Promise<string> {
     const { channel } = this.deps;
     const { size } = fs.statSync(file);
     const blobId = await sha256(file);
@@ -69,8 +77,9 @@ export class FileUpload {
           client, runnerId, sessionId, op: 'blob.put', opArgs: { blobId, offset: held, size },
           input: () => fs.createReadStream(file, { start: held }),
         });
-        await channel.attempt({ ...op, opArgs: { ...op.opArgs, blobId } });
+        await use?.(blobId);
       }, () => held, this.deps);
+      return blobId;
     } catch (error) {
       if (!isChannelLost(error)) throw error;
       throw Object.assign(

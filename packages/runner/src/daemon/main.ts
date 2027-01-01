@@ -27,6 +27,8 @@
 // in the inventory; what is freed in the store is given back to its disk every hour.
 // DATA_DIR (/var/lib/nimbalyst-runner), on the system disk: saves/ holds the sessions'
 // save files and state, blobs/ what desktops upload. Neither may be in the store.
+// host/ is the turn host's: transcripts, queues and the user's tokens, readable by root only.
+// TURN_HOST_FILE is the host's program (default dist/host.mjs of this package).
 // Logging: readable lines on stdout (journald, `docker logs`). LOG_LEVEL (debug, info
 // (default), warn, error). LOG_OTLP_URL (full OTLP/HTTP logs endpoint, e.g.
 // https://logs.example/api/<org>/v1/logs) also ships every record there; LOG_OTLP_AUTH_FILE
@@ -38,11 +40,12 @@
 // the updater says of itself is reported to the control server; see updater.ts.
 // SIGTERM or SIGINT ends the running turns, saves them and then exits; a second one exits at once.
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, statSync, watchFile } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, watchFile } from 'node:fs';
 import { readdir, readFile, statfs } from 'node:fs/promises';
 import { cpus, freemem, hostname, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
 
 import { createLogger, errorMessage, fanOutSink, isLogLevel, OtlpLogShipper, prettySink } from '../log/logger.ts';
 import type { OtlpMetricsExporter } from '../log/metrics.ts';
@@ -61,6 +64,7 @@ import { metricsUrlFromEnv, startDaemonMetrics } from './metrics.ts';
 import { DockerOps } from './ops.ts';
 import { ProcessManager } from './processManager.ts';
 import { RegistryCache } from './registryCache.ts';
+import { TurnHost } from './turnHost.ts';
 import { SessionSaver } from './sessionSaver.ts';
 import { readSessionUsage } from './sessionUsage.ts';
 import { SpaceWatch } from './spaceWatch.ts';
@@ -383,11 +387,10 @@ async function main(): Promise<void> {
     blobs,
     saves,
     onConversationRestored: (sessionId, commit) => saver.restored(sessionId, commit),
+    onConfigApplied: (sessionId, commit) => saver.configured(sessionId, commit),
     logger,
   });
-  const send = (msg: RunnerToControl): void => {
-    control?.send(msg);
-  };
+  const send = (msg: RunnerToControl): boolean => control?.send(msg) ?? false;
   const saver = new SessionSaver({
     run: runCommand,
     files: saves,
@@ -430,6 +433,17 @@ async function main(): Promise<void> {
       logger,
     })
     : undefined;
+  // Built by packages/runner-host/build.mjs; a source checkout has it after that.
+  const hostFile = process.env.TURN_HOST_FILE || fileURLToPath(new URL('../../dist/host.mjs', import.meta.url));
+  const hostDir = join(dataDir, 'host');
+  const host = existsSync(hostFile) ? new TurnHost({
+    file: hostFile,
+    env: { PATH: process.env.PATH ?? '', HOME: hostDir, HOST_DIR: hostDir, UPLOADS_DIR: join(dataDir, 'blobs') },
+    processes,
+    sessions: () => daemon.hosted,
+    logger,
+  }) : undefined;
+  if (!host) logger.error(`the turn host is missing (${hostFile}): this runner cannot run turns by itself`, { file: hostFile });
   const updater = new Updater({ run: runCommand });
   // Whoever asked for an update sees each step, not only what the next regular inventory finds.
   watchFile(updater.statusFile, { interval: 2000, persistent: false }, () => reporter?.poke());
@@ -444,6 +458,7 @@ async function main(): Promise<void> {
     readUsage: (host) => readSessionUsage('docker', runCommand, host),
     repair: (sessionId) => repair.repair(sessionId),
     pausedForSpace: () => spaceWatch.paused,
+    ...(host ? { host } : {}),
     ops,
     send,
     name,
@@ -467,6 +482,8 @@ async function main(): Promise<void> {
   } catch (err) {
     logger.error(`container rediscovery failed: ${errorMessage(err)}`, { err: errorMessage(err) });
   }
+  // The host may start turns at once, so not before the containers are known.
+  host?.start();
   spaceWatch.start();
   void disks.trim();
   setInterval(() => void disks.trim(), STORE_TRIM_INTERVAL_MS).unref();

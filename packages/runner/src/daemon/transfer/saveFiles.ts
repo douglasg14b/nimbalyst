@@ -20,6 +20,7 @@ import { DaemonError } from '../errors.ts';
 import type { ExecHandle } from '../exec.ts';
 import { syncDir, validateFileId, validateOffset } from './blobs.ts';
 import { opHandle } from './helper.ts';
+import type { ConfigCommit } from './store.ts';
 
 const STATE_FILE = 'state.json';
 /** A state file that could not be read is kept under this name, with the session's save files. */
@@ -34,6 +35,15 @@ export interface SessionState {
   repoId?: string;
   /** The turn whose Claude process started last; 0 before the first. */
   turn: number;
+  /** The turn host drives it: no desktop starts Claude in it. */
+  hosted?: boolean;
+  /** What the turn host said last of its plans with it; see HostedReport. waitingSince: epoch ms. */
+  ahead?: boolean;
+  waitingSince?: number;
+  /** The turn host made it itself, for this session. */
+  from?: { sessionId: string; branch: string };
+  /** Claude's config as the desktop applied it last; a session made for this one gets it too. */
+  config?: ConfigCommit;
   /** What `turn` did is in no save yet. */
   unsaved?: boolean;
   save?: StoredSave;

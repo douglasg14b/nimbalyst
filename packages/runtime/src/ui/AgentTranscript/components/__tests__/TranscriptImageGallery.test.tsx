@@ -5,6 +5,7 @@ import type { TranscriptViewMessage } from '../../../../ai/server/transcript/Tra
 import { TranscriptImageGalleryProvider } from '../TranscriptImageGallery';
 import { collectTranscriptImages } from '../../utils/transcriptImages';
 import { MessageSegment } from '../MessageSegment';
+import { TranscriptToolCard } from '../TranscriptToolCard';
 import { EditorScreenshotWidget } from '../CustomToolWidgets/EditorScreenshotWidget';
 import * as assets from '../../../../utils/localAssetUrl';
 
@@ -61,6 +62,19 @@ describe('collectTranscriptImages', () => {
 
     expect(images.map(image => image.label)).toEqual(['one.png', 'a.mockup.html', 'Shot B', 'child.mockup.html']);
     expect(new Set(images.map(image => image.key)).size).toBe(4);
+  });
+
+  it("has the pictures of a runner session's browser, and not the desktop's file paths", () => {
+    const [onRunner, onDesktop] = [[{ type: 'text', text: 'Screenshot saved to /tmp/a.png' }, ...screenshotResult], '{"data":{"path":"/w/b.png"}}']
+      .map((result) => makeTool('mcp__nimbalyst-browser__browser_screenshot', { label: 'Start page' }, result));
+    expect(collectTranscriptImages([onRunner, onDesktop]).map(image => image.label)).toEqual(['Start page']);
+
+    const { container } = render(<>
+      {[onRunner, onDesktop].map((message) => (
+        <TranscriptToolCard key={message.id} toolMsg={message} toolIndex={0} depth={0} isExpanded={false} superseded={false} shared={{ sessionId: 's', onToggleTool: () => {} }} />
+      ))}
+    </>);
+    expect([...container.querySelectorAll('img')].map(({ src }) => src)).toEqual([`data:image/png;base64,${PIXEL}`]);
   });
 });
 

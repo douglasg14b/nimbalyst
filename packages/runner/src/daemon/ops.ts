@@ -12,12 +12,13 @@ import { listListeningPorts, startPortForwardOp } from './ports.ts';
 import type { BlobStore } from './transfer/blobs.ts';
 import { Transfers } from './transfer/index.ts';
 import type { SaveFiles } from './transfer/saveFiles.ts';
-import type { RepoStore } from './transfer/store.ts';
+import type { ConfigCommit, RepoStore } from './transfer/store.ts';
+import { CheckoutCommits } from './transfer/workspace.ts';
 
 export type DataOp = Exclude<ChannelOp, 'claude'>;
 export const DATA_OPS: readonly DataOp[] = CHANNEL_OPS.filter((op) => op !== 'claude');
-/** Ops that work on the runner's own files. They need no session, so the end of one does not end them. */
-const RUNNER_OPS: readonly ChannelOp[] = ['save.fetch', 'blob.put', 'repo.fetch', 'git.push'];
+/** Ops that work on the runner itself. They need no session, so the end of one does not end them. */
+const RUNNER_OPS: readonly ChannelOp[] = ['save.fetch', 'blob.put', 'repo.fetch', 'git.push', 'host'];
 
 /** Whether the process lives in the session's VM. */
 export function runsInSession(op: ChannelOp): boolean {
@@ -26,10 +27,11 @@ export function runsInSession(op: ChannelOp): boolean {
 
 /**
  * Ops that end with their channel. A transfer that resumes is started again at an
- * offset, and a port forward is a live TCP stream with nothing to replay.
+ * offset, a port forward is a live TCP stream with nothing to replay, and a desktop
+ * asks the turn host for what it missed.
  */
 export function endsWithChannel(op: ChannelOp): boolean {
-  return op === 'port.forward' || (isTransferOp(op) && TRANSFERS[op].resumes);
+  return op === 'port.forward' || op === 'host' || (isTransferOp(op) && TRANSFERS[op].resumes);
 }
 
 export interface OpRequest {
@@ -57,6 +59,10 @@ export interface OpRunner {
    * rejects when the config could not be copied.
    */
   prebuildConfig(target: ExecTarget, config: PrebuildConfig, installSeconds: number): Promise<string[]>;
+  /** Gives a session the Claude config another one has: what config.apply does, without a desktop. */
+  applyStoredConfig(target: ExecTarget, sessionId: string, config: ConfigCommit): Promise<void>;
+  /** Carries commits between the sessions' checkouts, for the turn host. */
+  readonly commits: Pick<CheckoutCommits, 'put' | 'fetch'>;
 }
 
 export interface DockerOpsOptions {
@@ -67,6 +73,8 @@ export interface DockerOpsOptions {
   saves: SaveFiles;
   /** A conversation.restore finished: the desktop holds this commit. */
   onConversationRestored?: (sessionId: string, commit: string) => void;
+  /** A config.apply finished. */
+  onConfigApplied?: (sessionId: string, commit: ConfigCommit) => void;
   docker?: string;
   logger?: Logger;
 }
@@ -76,12 +84,14 @@ export class DockerOps implements OpRunner {
   private readonly docker: string;
   private readonly blobs: BlobStore;
   private readonly transfers: Transfers;
+  readonly commits: CheckoutCommits;
 
   constructor(opts: DockerOpsOptions) {
     this.run = opts.run;
     this.docker = opts.docker ?? 'docker';
     this.blobs = opts.blobs;
     this.transfers = new Transfers({ ...opts, docker: this.docker });
+    this.commits = new CheckoutCommits({ docker: this.docker, run: this.run, repos: this.repos });
   }
 
   /** The runner's git stores, which a save feeds too. */
@@ -115,5 +125,9 @@ export class DockerOps implements OpRunner {
 
   prebuildConfig(target: ExecTarget, config: PrebuildConfig, installSeconds: number): Promise<string[]> {
     return this.transfers.prebuildConfig(target, config, installSeconds);
+  }
+
+  applyStoredConfig(target: ExecTarget, sessionId: string, config: ConfigCommit): Promise<void> {
+    return this.transfers.applyStoredConfig(target, sessionId, config);
   }
 }

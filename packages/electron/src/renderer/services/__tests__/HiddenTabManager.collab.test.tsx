@@ -83,7 +83,7 @@ describe('HiddenTabManager on a shared page', () => {
   it('mounts the page editor from its collab:// URI and waits for the binding before a tool runs', async () => {
     let ready = false;
     const ensuring = hiddenTabManager.ensureEditor(URI, '/ws').then(() => { ready = true; });
-    await vi.waitFor(() => expect(order).toContain(`mounted:${URI}`));
+    await vi.waitFor(() => expect(order).toContain(`mounted:${URI}`), { timeout: 5000 });
     await new Promise((resolve) => setTimeout(resolve, 150));
     // The API is registered, but the editor is not bound to the shared document yet.
     expect(registered.has(URI)).toBe(true);

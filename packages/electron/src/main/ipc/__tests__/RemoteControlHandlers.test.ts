@@ -9,7 +9,7 @@
  * `/rc` outcome lands in the transcript as a host notice, not a model prompt.
  */
 
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { describe, expect, it, onTestFinished, vi, beforeEach } from 'vitest';
 
 const getProvider = vi.fn();
 
@@ -38,6 +38,7 @@ import {
   remoteControlNoticeText,
   runRemoteControlCommand,
 } from '../RemoteControlHandlers';
+import { setHostedSessions } from '../../services/runner/hosted/hostedAccess';
 import { remoteControlCarryOver } from '@nimbalyst/runtime/ai/server/providers/claudeCode/remoteControl';
 
 const READY = {
@@ -149,6 +150,14 @@ describe('runRemoteControlCommand', () => {
       success: true,
       snapshot: { desired: false, state: 'off' },
     });
+    expect(remoteControlCarryOver.peek('s1')).toBeUndefined();
+  });
+
+  it('says why it cannot start for a session that its runner drives, instead of keeping the wish for ever', async () => {
+    setHostedSessions({ get: (id: string) => (id === 's1' ? {} : null) } as unknown as Parameters<typeof setHostedSessions>[0]);
+    onTestFinished(() => setHostedSessions(null));
+    const result = await runRemoteControlCommand('enable', 's1', 'claude-code');
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('on a runner'), snapshot: { state: 'off' } });
     expect(remoteControlCarryOver.peek('s1')).toBeUndefined();
   });
 

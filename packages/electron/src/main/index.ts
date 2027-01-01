@@ -222,6 +222,7 @@ import { SessionWakeupScheduler } from './services/SessionWakeupScheduler';
 import { createSessionWakeupExecutor } from './services/sessionWakeupExecutor';
 import { createSessionWakeup } from './services/sessionWakeupCreation';
 import { configureUsageLimitAutoResume } from './services/ai/usageLimitAutoResume';
+import { startHostedSessions } from './services/runner/hosted/hostedRegistration';
 import { getRunnerService } from './services/runner/runnerRegistration';
 import { startClaudeUsageRepair } from './services/ai/claudeUsageRecords';
 import { getSettingsService } from './services/SettingsService';
@@ -2789,6 +2790,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     } catch (recoveryErr) {
       logger.main.error('[Main] Boot queue recovery failed:', recoveryErr);
     }
+    startHostedSessions();
 
     try {
       await startAgentMentionDispatchService(aiService);

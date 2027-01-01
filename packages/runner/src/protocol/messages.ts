@@ -226,8 +226,11 @@ export interface RunnerRpcMethods {
   'session.stop': { params: { sessionId: string }; result: { stopped: boolean } };
   /** VM must be stopped. Remove the docker disk only (images, dev container); workspace and home survive. */
   'session.slim': { params: { sessionId: string }; result: { freedBytes: number } };
-  /** Remove the VM, the disks and the session's volumes. keepSave leaves its save file for the desktop to fetch. */
-  'session.purge': { params: { sessionId: string; keepSave?: boolean }; result: { freedBytes: number } };
+  /**
+   * Remove the VM, the disks and the session's volumes. keepSave leaves its save file for the desktop to fetch.
+   * evict: only to free space, so the turn host keeps the session, which goes on with its next turn.
+   */
+  'session.purge': { params: { sessionId: string; keepSave?: boolean; evict?: boolean }; result: { freedBytes: number } };
   /**
    * Save the session's work now, starting its VM if it is stopped. Refused with
    * bad_request while a Claude process is alive. `have`: commits the desktop holds

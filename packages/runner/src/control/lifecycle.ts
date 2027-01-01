@@ -1931,7 +1931,7 @@ export class Lifecycle {
       if (kind !== 'stop') this.freeing.set(sessionId, { runnerId, space });
       else if (canFree(facts) && !facts.workAhead) this.freeing.set(sessionId, { runnerId, space: sessionSpace('evict', facts, hasStore), stopping: true });
       try {
-        const result = await this.link.call(runnerId, method, { sessionId, ...(keepSave ? { keepSave } : {}) }, this.opTimeoutMs);
+        const result = await this.link.call(runnerId, method, { sessionId, ...(keepSave ? { keepSave } : {}), ...(kind === 'evict' ? { evict: true } : {}) }, this.opTimeoutMs);
         freedBytes = (result as { freedBytes?: number }).freedBytes ?? 0;
         this.stepRetries.delete(sessionId);
       } catch (err) {

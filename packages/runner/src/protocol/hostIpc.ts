@@ -82,7 +82,7 @@ export type DaemonToHost =
   | { type: 'client.close'; clientId: string }
   /** Its VM is needed for others: end its turn if that waits for a person. Answered with `session.parked`. */
   | { type: 'session.park'; sessionId: string }
-  /** The runner has purged the session (archived or deleted), its save too: forget it. */
+  /** The session was archived or deleted, and the runner has removed it: forget it. */
   | { type: 'session.gone'; sessionId: string }
   /** The daemon is about to end every turn and exit. Start nothing more, and answer `stopped`. */
   | { type: 'stop' }

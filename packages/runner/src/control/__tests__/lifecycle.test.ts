@@ -598,7 +598,7 @@ describe('turns and saves', () => {
     r.inventory([{ ...listed, save: save(1, 'a') }]);
     await settle();
     expect(r.steps()).toEqual(['session.purge:a']);
-    expect(r.calls.at(-1)!.params).toEqual({ sessionId: 'a', keepSave: true });
+    expect(r.calls.at(-1)!.params).toEqual({ sessionId: 'a', keepSave: true, evict: true });
   });
 
   it('records a save of an evicted session, or of one it never heard of, without giving it volumes', async () => {
@@ -731,7 +731,7 @@ describe('turns and saves', () => {
     expect(r.calls).toEqual([]);
     r.saved('s1');
     expect((await free()).record).toMatchObject({ state: 'evicted', work: 'saved' });
-    expect(r.calls.map((c) => [c.method, c.params])).toEqual([['session.purge', { sessionId: 's1', keepSave: true }]]);
+    expect(r.calls.map((c) => [c.method, c.params])).toEqual([['session.purge', { sessionId: 's1', keepSave: true, evict: true }]]);
     await free();
     expect(r.calls).toHaveLength(1);
   });

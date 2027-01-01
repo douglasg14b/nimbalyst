@@ -410,10 +410,9 @@ export class RunnerDaemon {
       }
       case 'session.purge': {
         const sessionId = validateSessionId(params.sessionId);
-        const evicted = params.keepSave === true;
         const freedBytes = await this.beforeVmEnds(sessionId, () =>
-          saver.purge(sessionId, evicted, () => processes.killSession(sessionId), () => store.purge(sessionId)));
-        if (!evicted) this.opts.host?.gone(sessionId);
+          saver.purge(sessionId, params.keepSave === true, () => processes.killSession(sessionId), () => store.purge(sessionId)));
+        if (params.evict !== true) this.opts.host?.gone(sessionId);
         changed();
         return { freedBytes };
       }

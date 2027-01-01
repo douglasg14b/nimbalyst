@@ -153,7 +153,7 @@ The turn host (`packages/runner-host`) is one process per runner, a child of the
 | `session.slim` | Remove a stopped session's VM and Docker disk. |
 | `session.save { turn, have, full? }` | Save the session's last turn, starting its VM when needed (a slimmed session gets one just for this). Returns the existing save when it is of that turn. `bad_request` while Claude runs. |
 | `session.saveCopied { saveId }` | The desktop has this save: delete it. |
-| `session.purge { keepSave? }` | Remove the session's VM and disks. With `keepSave` its save file stays, and it is refused while the last turn is not saved. |
+| `session.purge { keepSave?, evict? }` | Remove the session's VM and disks. With `keepSave` its save file stays, and it is refused while the last turn is not saved. The turn host forgets the session, unless it was only evicted for space (`evict`). |
 | `session.destroy` | Kill the session's processes, then remove its session host. Its disks stay unless the daemon runs with `DESTROY_VOLUMES=1`. |
 | `session.usage` | The up to 10 largest folders of the session (workspace, Docker, Claude files), read with low priority for at most 30 s while its VM runs. It is also read when the VM stops and remembered; `not_found` when it was never read. |
 | `session.ports` | See "Ports". |

@@ -193,4 +193,33 @@ describe('a session that starts others', () => {
       .toEqual(new Set(['mcp__nimbalyst-host__spawn_session', 'mcp__nimbalyst-host__send_prompt']));
     expect(updates.some((text) => text.includes('run on'))).toBe(false); // reporting: none
   }, 60_000);
+
+  it('has room for another one when one was archived, and not when only its VM was removed for space', async () => {
+    const said: string[] = [];
+    scripts['a small job'] = async (claude) => claude.say('small job done');
+    const trySpawn: ClaudeScript = async (claude) => {
+      said.push(await claude.mcp('nimbalyst-host', 'spawn_session', { prompt: 'a small job', reporting: 'none' }));
+      claude.say('tried');
+    };
+    scripts['another one'] = trySpawn;
+    await desktop.host.request('configure', { config: { ...CONFIG, childSessions: { concurrent: 1, lifetime: 1, reports: true } } });
+    await start('full', 'the first one', trySpawn);
+    await until('it has one', () => desktop.ends('full').length === 1);
+    const { sessionId } = JSON.parse(said[0]);
+    const child = async () => (await desktop.client.controlRpc('state.sessions', {})).find((session) => session.sessionId === sessionId)!;
+    await until('that is done and saved', async () => desktop.ends(sessionId).length === 1 && (await child()).work === 'saved');
+
+    await desktop.client.controlRpc('session.free', { sessionId });
+    await desktop.prompt('full', 'another one');
+    await until('it tried again', () => desktop.ends('full').length === 2);
+    expect(said[1]).toContain('has started 1 sessions');
+
+    await desktop.client.controlRpc('session.purge', { sessionId, reason: 'archived' });
+    expect(await child()).toMatchObject({ state: 'purged', save: expect.anything() });
+    await desktop.prompt('full', 'another one', { promptId: 'once more' });
+    await until('it tried a last time', () => desktop.ends('full').length === 3);
+    await desktop.host.request('configure', { config: CONFIG });
+    expect(JSON.parse(said[2]).sessionId).not.toBe(sessionId);
+    await expect(desktop.host.request('log.read', { sessionId, after: 0 })).rejects.toThrow('does not have session');
+  }, 60_000);
 });
